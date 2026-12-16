@@ -1,0 +1,46 @@
+[package]
+name = "tailnet-desk-service"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "tailnet-desk-svc"
+path = "src/main.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tailnet-desk-protocol.workspace = true
+tailnet-desk-tailnet.workspace = true
+tailnet-desk-capture.workspace = true
+tailnet-desk-input.workspace = true
+tokio.workspace = true
+sha2.workspace = true
+zeroize = "1"
+rand.workspace = true
+tracing.workspace = true
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Services",
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_Threading",
+    "Win32_System_LibraryLoader",
+    "Win32_System_IO",
+    "Win32_System_SystemInformation",
+    "Win32_System_JobObjects",
+    "Win32_System_Environment",
+    "Win32_System_EventLog",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }

@@ -1,0 +1,170 @@
+use std::{
+    ffi::c_void,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
+use tailnet_desk_service::{
+    check_software_sas_policy, check_uac_control_policy, collect_local_service_snapshot,
+    install_global_manager, notify_power_resume, notify_session_change, run_desktop_observer,
+    run_host_worker, secure_dll_search, set_uac_control_policy, HostManager, ServiceError,
+    ServiceIpcServer, SessionHelperLauncher, SERVICE_NAME,
+};
+use windows::{
+    core::{HSTRING, PWSTR},
+    Win32::{
+        Foundation::{ERROR_CALL_NOT_IMPLEMENTED, ERROR_SERVICE_SPECIFIC_ERROR},
+        System::{EventLog::*, Services::*},
+    },
+};
+
+static STOP: AtomicBool = AtomicBool::new(false);
+
+unsafe extern "system" fn control(
+    code: u32,
+    event: u32,
+    _data: *mut c_void,
+    _ctx: *mut c_void,
+) -> u32 {
+    match code {
+        SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
+            STOP.store(true, Ordering::Release);
+            notify_session_change(0);
+            0
+        }
+        SERVICE_CONTROL_SESSIONCHANGE => {
+            notify_session_change(event);
+            0
+        }
+        SERVICE_CONTROL_POWEREVENT => {
+            // PBT_APMRESUMEAUTOMATIC / PBT_APMRESUMESUSPEND.
+            if matches!(event, 18 | 7) {
+                notify_power_resume();
+            }
+            0
+        }
+        SERVICE_CONTROL_INTERROGATE => 0,
+        _ => ERROR_CALL_NOT_IMPLEMENTED.0,
+    }
+}
+
+unsafe extern "system" fn service_main(_count: u32, _args: *mut PWSTR) {
+    // SAFETY: The callback has static lifetime and does not use a context.
+    let Ok(handle) = (unsafe {
+        RegisterServiceCtrlHandlerExW(&HSTRING::from(SERVICE_NAME), Some(control), None)
+    }) else {
+        return;
+    };
+    let report = |state, failure: u32| {
+        let pending = matches!(state, SERVICE_START_PENDING | SERVICE_STOP_PENDING);
+        let status = SERVICE_STATUS {
+            dwServiceType: SERVICE_WIN32_OWN_PROCESS,
+            dwCurrentState: state,
+            dwControlsAccepted: if state == SERVICE_RUNNING {
+                SERVICE_ACCEPT_STOP
+                    | SERVICE_ACCEPT_SHUTDOWN
+                    | SERVICE_ACCEPT_SESSIONCHANGE
+                    | SERVICE_ACCEPT_POWEREVENT
+            } else {
+                0
+            },
+            dwWin32ExitCode: if failure != 0 {
+                ERROR_SERVICE_SPECIFIC_ERROR.0
+            } else {
+                0
+            },
+            dwServiceSpecificExitCode: failure,
+            dwCheckPoint: u32::from(pending),
+            dwWaitHint: if pending { 5000 } else { 0 },
+        };
+        // SAFETY: SCM supplied the handle and copies status synchronously.
+        unsafe { SetServiceStatus(handle, &status) }
+    };
+    let run = || -> Result<(), tailnet_desk_service::ServiceError> {
+        report(SERVICE_START_PENDING, 0)?;
+        let manager = Arc::new(HostManager::system_default()?);
+        install_global_manager(manager.clone());
+        let mut server = ServiceIpcServer::console_server()?;
+        report(SERVICE_RUNNING, 0)?;
+        let result = std::thread::scope(|scope| {
+            let monitor_mgr = manager.clone();
+            scope.spawn(|| SessionHelperLauncher::monitor(&STOP));
+            scope.spawn(move || monitor_mgr.monitor(&STOP));
+            let result = server.serve_until(&STOP);
+            STOP.store(true, Ordering::Release);
+            manager.wake();
+            result
+        });
+        report(SERVICE_STOP_PENDING, 0)?;
+        result
+    };
+    let result = run();
+    if let Err(e) = &result {
+        tracing::error!(error=%e,"service failed");
+        if matches!(e, ServiceError::PipeSquatted) {
+            // SAFETY: The source remains registered until ReportEventW has copied the message.
+            unsafe {
+                if let Ok(source) = RegisterEventSourceW(None, &HSTRING::from(SERVICE_NAME)) {
+                    let _=ReportEventW(source,EVENTLOG_ERROR_TYPE,0,5,None,0,Some(&[windows::core::w!("First service pipe instance denied (5). Check for a conflicting server.")]),None);
+                    let _ = DeregisterEventSource(source);
+                }
+            }
+        }
+    }
+    let code = match result {
+        Ok(()) => 0,
+        Err(ServiceError::PipeSquatted) => 5,
+        Err(_) => 1,
+    };
+    let _ = report(SERVICE_STOPPED, code);
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    secure_dll_search()?;
+    match std::env::args().nth(1).as_deref() {
+        Some("--helper") => {
+            run_desktop_observer(&std::env::args().nth(2).ok_or("missing observer ID")?)?
+        }
+        Some("--host-worker") => {
+            run_host_worker(&std::env::args().nth(2).ok_or("missing worker nonce")?)?
+        }
+        Some("--set-uac-control") => {
+            let enabled = match std::env::args().nth(2).as_deref() {
+                Some("on") => true,
+                Some("off") => false,
+                _ => return Err("usage: tailnet-desk-svc --set-uac-control on|off".into()),
+            };
+            set_uac_control_policy(enabled)?;
+            println!("AllowUacControl updated: {}", check_uac_control_policy());
+        }
+        Some("--status") => println!(
+            "{}",
+            serde_json::to_string(&collect_local_service_snapshot())?
+        ),
+        Some("--check-sas") => println!(
+            "SoftwareSASGeneration enabled: {}",
+            check_software_sas_policy()?
+        ),
+        Some("--service") => {
+            let mut name: Vec<u16> = SERVICE_NAME.encode_utf16().chain([0]).collect();
+            let table = [
+                SERVICE_TABLE_ENTRYW {
+                    lpServiceName: PWSTR(name.as_mut_ptr()),
+                    lpServiceProc: Some(service_main),
+                },
+                SERVICE_TABLE_ENTRYW::default(),
+            ];
+            // SAFETY: The null-terminated table and mutable UTF-16 service name
+            // remain live until the dispatcher returns.
+            unsafe {
+                StartServiceCtrlDispatcherW(table.as_ptr())?;
+            }
+        }
+        _ => return Err(
+            "usage: tailnet-desk-svc --status | --check-sas | --set-uac-control on|off | --service"
+                .into(),
+        ),
+    }
+    Ok(())
+}

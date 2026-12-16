@@ -1,0 +1,793 @@
+/* TailnetDesk v0.2.1 공통 — LivingScape 무채색 글래스.
+ * 버튼: 기본 = 글래스 고스트 / 주 동작 = 14% --primary-bg / 위험 = 투명 빨간 글자. 채운 채도 버튼 0개.
+ * 선택 = --sel-bg + --sel-ring + 600. 상태색은 점 · 작은 아이콘 · 글자에만. 굵기 400 · 500 · 600.
+ * CSP: 인라인 style 0 · 툴팁 좌표는 이 파일의 #td-tip 규칙(CSSStyleRule)에만 씁니다. */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+html,
+body {
+  margin: 0;
+  height: 100%;
+}
+body {
+  font: 400 13px/1.45 var(--font);
+  color: var(--fg);
+  background: var(--win-bg);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+  overflow: hidden;
+}
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+button {
+  cursor: pointer;
+}
+h1,
+h2,
+h3,
+p {
+  margin: 0;
+}
+kbd {
+  font: 500 11px/1 var(--mono);
+}
+:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+::selection {
+  background: rgba(var(--accent-rgb), 0.3);
+}
+[hidden] {
+  display: none !important;
+}
+
+/* ---------- 유틸 ---------- */
+.sr-only,
+.td-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+.rx-name, .fr-name, .bd-item .ell, .conn-peer, .approval .val, #c-name, .tofu-pc, #td-tip { unicode-bidi: isolate; }
+.ell {
+  unicode-bidi: isolate;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.grow {
+  flex: 1 1 auto;
+}
+.mono {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+.muted {
+  color: var(--fg2);
+}
+.muted.sm,
+.note {
+  font-size: 12px;
+  color: var(--fg2);
+}
+.tnum {
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------- 버튼 ---------- */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: var(--btn-h);
+  min-width: 0;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--fill);
+  box-shadow: inset 0 0 0 0.5px var(--edge-c);
+  color: var(--fg);
+  font: 500 12.5px/1 var(--font);
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+}
+.btn:hover {
+  background: var(--fill-hi);
+}
+.btn:active {
+  background: var(--sel-bg);
+}
+.btn.ghost {
+  background: transparent;
+  box-shadow: none;
+}
+.btn.ghost:hover {
+  background: var(--fill);
+}
+.btn.primary {
+  background: var(--primary-bg);
+  box-shadow: inset 0 0 0 0.5px var(--primary-ring);
+  color: var(--primary-fg);
+  font-weight: 600;
+}
+.btn.primary:hover {
+  background: var(--primary-hover);
+}
+.btn.danger {
+  background: transparent;
+  box-shadow: none;
+  color: var(--bad);
+}
+.btn.danger:hover {
+  background: var(--fill);
+}
+.btn.sm {
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 7px;
+  font-size: 12px;
+}
+.btn.dlg {
+  min-width: 84px;
+}
+.btn.act {
+  min-width: 64px;
+  height: 28px;
+}
+.btn:disabled,
+.btn[aria-disabled="true"] {
+  opacity: 0.42;
+  cursor: default;
+  background: var(--fill);
+}
+.btn.ghost:disabled,
+.btn.danger:disabled {
+  background: transparent;
+}
+.btn.primary:disabled {
+  background: var(--primary-bg);
+}
+
+/* 28×28 고스트 아이콘 버튼 */
+.ib {
+  position: relative;
+  width: var(--ib);
+  height: var(--ib);
+  padding: 0;
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--fg2);
+  cursor: pointer;
+}
+.ib:hover {
+  background: var(--fill);
+  color: var(--fg);
+}
+.ib:active {
+  background: var(--fill-hi);
+}
+.ib[aria-pressed="true"],
+.ib[aria-expanded="true"] {
+  background: var(--sel-bg);
+  box-shadow: inset 0 0 0 0.5px var(--sel-ring);
+  color: var(--fg);
+}
+.ib.accent {
+  background: var(--primary-bg);
+  color: var(--primary-fg);
+}
+.ib.accent:hover {
+  background: var(--primary-hover);
+}
+.ib.danger:hover {
+  color: var(--bad);
+}
+.ib:disabled,
+.ib[aria-disabled="true"] {
+  opacity: 0.38;
+  cursor: default;
+}
+.ib:disabled:hover,
+.ib[aria-disabled="true"]:hover {
+  background: transparent;
+  color: var(--fg2);
+}
+.tsep,
+.td-vline {
+  width: 0.5px;
+  height: 18px;
+  flex: none;
+  margin: 0 4px;
+  background: var(--line-2);
+}
+
+/* ---------- 진행 표시 (실제 대기 중에만) ---------- */
+.ring,
+.spin-ib::before {
+  display: inline-block;
+  width: 14px;
+  height: 14px;
+  flex: none;
+  border-radius: 50%;
+  border: 1.6px solid var(--line-2);
+  border-top-color: var(--fg);
+  animation: td-spin 0.9s linear infinite;
+}
+.ring.lg {
+  width: 20px;
+  height: 20px;
+}
+.spin-ib {
+  width: var(--ib);
+  height: var(--ib);
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+}
+.spin-ib::before {
+  content: "";
+}
+@keyframes td-spin {
+  to {
+    rotate: 360deg;
+  }
+}
+@keyframes td-breathe {
+  0%,
+  100% {
+    opacity: 0.55;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+@keyframes td-late {
+  from {
+    visibility: hidden;
+  }
+  to {
+    visibility: visible;
+  }
+}
+
+/* ---------- 상태 점 + 글자 (색 배지 0) ---------- */
+.dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  flex: none;
+  border-radius: 50%;
+  /* 상태 없음 · 오프라인 = 속 빈 링 (v0.3 #2) */
+  background: transparent;
+  box-shadow: inset 0 0 0 1.2px var(--dot-off);
+}
+.dot.ok {
+  background: var(--dot-ok);
+  box-shadow: none;
+}
+.dot.warn {
+  background: var(--dot-warn);
+  box-shadow: none;
+}
+.dot.err {
+  background: var(--dot-bad);
+  box-shadow: none;
+}
+.dot.vio {
+  background: var(--dot-derp);
+  box-shadow: none;
+}
+.dot.orange {
+  background: var(--dot-warn);
+  box-shadow: none;
+}
+.bdg {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  max-width: 100%;
+  height: 22px;
+  color: var(--fg2);
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+.bdg::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--fg3);
+}
+.bdg > .bdg-t {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.bdg.t-ok::before {
+  background: var(--ok);
+}
+.bdg.t-warn::before {
+  background: var(--warn);
+}
+.bdg.t-err::before {
+  background: var(--bad);
+}
+.bdg.t-vio::before {
+  background: var(--vio);
+}
+.bdg.t-info::before {
+  background: var(--fg2);
+}
+.bdg.t-busy::before {
+  width: 9px;
+  height: 9px;
+  background: transparent;
+  border: 1.4px solid var(--line-2);
+  border-top-color: var(--fg);
+  animation: td-spin 0.9s linear infinite;
+}
+.bdg.t-err {
+  color: var(--bad);
+}
+.bdg.t-warn {
+  color: var(--warn);
+}
+
+/* ---------- 무채색 스위치 (ON = 흰 / 차콜) ---------- */
+.switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  width: 38px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-full);
+  background: transparent;
+  cursor: pointer;
+}
+.switch .trk {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: var(--track);
+  transition: background-color var(--m-enter) var(--ease-out);
+}
+.switch .trk::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--thumb-off);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
+  transition: translate var(--m-sheet) var(--ease-out), background-color var(--m-enter) var(--ease-out);
+}
+.switch[aria-checked="true"] .trk {
+  background: var(--sw-on);
+}
+.switch[aria-checked="true"] .trk::after {
+  translate: 16px 0;
+  background: var(--sw-on-thumb);
+}
+.switch:disabled {
+  opacity: 0.42;
+  cursor: default;
+}
+
+/* ---------- 세그먼트 ---------- */
+.seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 28px;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--fill);
+}
+.seg > button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  flex: 1 1 0;
+  min-width: 0;
+  height: 24px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--fg2);
+  font: 500 12px/1 var(--font);
+  white-space: nowrap;
+}
+.seg > button:hover {
+  color: var(--fg);
+  background: var(--fill);
+}
+.seg > button[aria-pressed="true"],
+.seg > button[aria-checked="true"] {
+  background: var(--sel-bg);
+  box-shadow: inset 0 0 0 0.5px var(--sel-ring);
+  color: var(--fg);
+  font-weight: 600;
+}
+
+/* ---------- 입력 ---------- */
+.field {
+  height: 30px;
+  min-width: 0;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--fill);
+  box-shadow: inset 0 0 0 0.5px var(--line-2);
+  color: var(--fg);
+  font-size: 13px;
+  outline: none;
+}
+.field:focus-visible,
+.field:focus {
+  box-shadow: inset 0 0 0 1.5px var(--focus);
+}
+.field::placeholder {
+  color: var(--fg3);
+}
+select.field {
+  padding-right: 6px;
+}
+select.field option {
+  background: var(--win-bg);
+  color: var(--fg);
+}
+.field.pin {
+  width: 168px;
+  font: 500 16px/1 var(--mono);
+  letter-spacing: 0.3em;
+  text-align: center;
+}
+.field.pin::placeholder {
+  font: 400 13px/1 var(--font);
+  letter-spacing: 0;
+}
+
+/* ---------- 대화상자 = 글래스 시트 ---------- */
+.dlg-back {
+  position: fixed;
+  inset: 0;
+  z-index: 2000;
+  display: grid;
+  place-items: center;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  padding: 24px;
+  background: var(--scrim);
+}
+body.launcher .dlg-back {
+  inset: var(--titlebar-h) 0 0 0;
+}
+body.viewer .dlg-back {
+  inset: 0;
+}
+.dlg:not(.btn) {
+  display: flex;
+  flex-direction: column;
+  width: min(520px, 100%);
+  max-height: 100%;
+  min-height: 0;
+  overflow: hidden;
+  border-radius: var(--r-xl);
+  background: var(--mat-sheet);
+  -webkit-backdrop-filter: var(--blur-sheet);
+  backdrop-filter: var(--blur-sheet);
+  box-shadow: 0 0 0 0.5px var(--edge-c), var(--specular), var(--sh-3);
+  color: var(--fg);
+}
+.dlg.sm:not(.btn) {
+  width: min(400px, 100%);
+}
+.dlg.lg:not(.btn) {
+  width: min(760px, 100%);
+}
+.dlg-h {
+  flex: 0 0 48px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 0 10px 0 20px;
+}
+.dlg-h h2 {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 14px;
+  font-weight: 600;
+}
+.dlg-h .dlg-x {
+  margin-left: auto;
+}
+.dlg-b {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  padding: 2px 20px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.dlg-f {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 12px 16px 16px 20px;
+}
+.dlg-f .lead {
+  margin-right: auto;
+}
+.dlg .err-msg {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--bad);
+  font-size: 12.5px;
+}
+.dlg .lede {
+  color: var(--fg2);
+  font-size: 12.5px;
+}
+.kv {
+  display: grid;
+  grid-template-columns: 112px minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+  min-height: 34px;
+}
+.kv .lbl {
+  color: var(--fg2);
+  font-size: 12.5px;
+}
+.kv .val {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.kv .val .mono {
+  font-size: 12px;
+}
+
+/* ---------- 글래스 알약 토스트 (색 띠 0) — v0.3 B1: 하단 가운데 · 공지 띠가 보이면 위로 비킴 ---------- */
+.toasts {
+  position: fixed;
+  z-index: 2500;
+  bottom: 20px;
+  left: 50%;
+  translate: -50% 0;
+  width: min(560px, calc(100vw - 32px));
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  pointer-events: none;
+  transition: bottom var(--m-sheet) var(--ease-out);
+}
+body:has(#notice:not([hidden])) .toasts {
+  bottom: 84px;
+}
+.toast-n {
+  flex: none;
+  min-width: 22px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 9px;
+  background: var(--fill-hi);
+  color: var(--fg2);
+  font: 600 11px/18px var(--font);
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+.toast.bump {
+  animation: toast-bump 180ms var(--ease-out);
+}
+@keyframes toast-bump {
+  40% {
+    scale: 1.03;
+  }
+}
+.toast {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  max-width: 100%;
+  min-height: 36px;
+  padding: 5px 5px 5px 14px;
+  border-radius: 18px;
+  background: var(--glass-strong);
+  -webkit-backdrop-filter: var(--blur);
+  backdrop-filter: var(--blur);
+  box-shadow: 0 0 0 0.5px var(--glass-edge), var(--specular), var(--sh-2);
+  color: var(--fg);
+  font: 500 12.5px/1.4 var(--font);
+  pointer-events: auto;
+}
+.toast > .ico {
+  width: 14px;
+  height: 14px;
+  color: var(--fg2);
+}
+.toast.ok > .ico {
+  color: var(--ok);
+}
+.toast.warn > .ico {
+  color: var(--orange);
+}
+.toast.err > .ico {
+  color: var(--bad);
+}
+.toast-message {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.toast .btn {
+  flex: none;
+  height: 26px;
+  border-radius: 13px;
+}
+.toast .ib {
+  flex: none;
+  width: 26px;
+  height: 26px;
+  border-radius: 13px;
+}
+.toast .ib .ico {
+  width: 13px;
+  height: 13px;
+}
+
+/* ---------- 결정론적 툴팁 (외부 CSSStyleRule 좌표 · DOM style 0) ---------- */
+#td-tip {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 3000;
+  transform: translate3d(var(--tip-x, -9999px), var(--tip-y, -9999px), 0);
+  visibility: hidden;
+  pointer-events: none;
+  box-sizing: border-box;
+  width: max-content;
+  max-width: min(280px, calc(100vw - 16px));
+  max-height: calc(100vh - 16px);
+  overflow: hidden;
+  padding: 6px 9px;
+  border-radius: 8px;
+  background: var(--tip-bg);
+  -webkit-backdrop-filter: blur(20px);
+  backdrop-filter: blur(20px);
+  color: var(--tip-fg);
+  box-shadow: 0 0 0 0.5px var(--glass-edge), 0 6px 20px rgba(0, 0, 0, 0.3);
+  font: 400 12px/1.4 var(--font);
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+  animation: none;
+  transition: none;
+}
+#td-tip.one {
+  max-width: min(520px, calc(100vw - 16px));
+  white-space: pre;
+  text-overflow: ellipsis;
+}
+#td-tip.is-open {
+  visibility: visible;
+}
+
+/* ---------- 브랜드 ---------- */
+.logo {
+  width: 18px;
+  height: 18px;
+  flex: none;
+  border-radius: 5px;
+}
+
+/* ---------- 모션 (버튼 색만 110ms · 위치 보간 0) ---------- */
+.btn,
+.ib,
+.seg > button,
+.set-nav button,
+.td-win button {
+  transition: background-color 110ms ease, color 110ms ease, box-shadow 110ms ease;
+}
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}
+
+/* ---------- v0.3 B1: IPC 진행 중 스위치 (aria-busy) — 손잡이가 숨 쉬듯 깜빡 · 비활성처럼 흐리지 않음 ---------- */
+.switch[aria-busy="true"] {
+  cursor: progress;
+}
+.switch[aria-busy="true"]:disabled {
+  opacity: 0.78;
+}
+.switch[aria-busy="true"] .trk::after {
+  animation: td-busy-thumb 900ms ease-in-out infinite alternate;
+}
+@keyframes td-busy-thumb {
+  from { opacity: 1; }
+  to { opacity: 0.45; }
+}
+.btn[aria-busy="true"] {
+  cursor: progress;
+}
+@media (prefers-reduced-motion: reduce) {
+  .switch[aria-busy="true"] .trk::after {
+    animation: none;
+  }
+}
+
+/* ---------- v0.4 과제 5: 6px 스크롤바 — 위아래 화살표 0 · 트랙/모서리 투명 · 알약 손잡이(최소 28px) ----------
+ * 고대비(forced-colors)에서는 UA 기본 스크롤바 유지. */
+@media not (forced-colors: active) {
+  :is(.set-pane, .set-nav, .plist, .pal-list, .dlg-b, .fc-list, .panel-pop, .stage.actual .pane, .help-body, .pop-scroll)::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  :is(.set-pane, .set-nav, .plist, .pal-list, .dlg-b, .fc-list, .panel-pop, .stage.actual .pane, .help-body, .pop-scroll)::-webkit-scrollbar-button {
+    display: none;
+    width: 0;
+    height: 0;
+  }
+  :is(.set-pane, .set-nav, .plist, .pal-list, .dlg-b, .fc-list, .panel-pop, .stage.actual .pane, .help-body, .pop-scroll)::-webkit-scrollbar-track,
+  :is(.set-pane, .set-nav, .plist, .pal-list, .dlg-b, .fc-list, .panel-pop, .stage.actual .pane, .help-body, .pop-scroll)::-webkit-scrollbar-corner {
+    background: transparent;
+  }
+  :is(.set-pane, .set-nav, .plist, .pal-list, .dlg-b, .fc-list, .panel-pop, .stage.actual .pane, .help-body, .pop-scroll)::-webkit-scrollbar-thumb {
+    min-height: 28px;
+    border-radius: 999px;
+    background: var(--scroll-thumb);
+  }
+  :is(.set-pane, .set-nav, .plist, .pal-list, .dlg-b, .fc-list, .panel-pop, .stage.actual .pane, .help-body, .pop-scroll)::-webkit-scrollbar-thumb:hover {
+    background: var(--scroll-hover);
+  }
+  :is(.set-pane, .set-nav, .plist, .pal-list, .dlg-b, .fc-list, .panel-pop, .stage.actual .pane, .help-body, .pop-scroll)::-webkit-scrollbar-thumb:active {
+    background: var(--scroll-active);
+  }
+}

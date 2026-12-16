@@ -1,0 +1,550 @@
+//! Thread-affine Media Foundation transforms behind a Send handle.
+mod bitstream;
+mod media;
+mod transform;
+
+use super::{
+    CaptureError, DirtyRectEncoder, EncodedFrame, HardwareEncoderInfo, QualityProfile, RawFrame,
+    VideoCodec, VideoEncoder,
+};
+use media::Media;
+use std::{
+    sync::mpsc::{self, Receiver, Sender, SyncSender},
+    thread,
+    time::{Duration, Instant},
+};
+use transform::Transform;
+use windows::Win32::Media::MediaFoundation::{IMFActivate, MFT_FRIENDLY_NAME_Attribute};
+
+type Result<T> = std::result::Result<T, CaptureError>;
+fn failure(s: &str) -> CaptureError {
+    CaptureError::EncodeFailed(s.into())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Format {
+    width: u32,
+    height: u32,
+    monitor: u32,
+    fps: u32,
+    bitrate: u32,
+}
+
+struct Request {
+    format: Format,
+    nv12: Vec<u8>,
+    force: bool,
+    response: Sender<Result<Picture>>,
+}
+struct Picture {
+    payload: Vec<u8>,
+    idr: bool,
+    hardware: bool,
+}
+
+fn vendor(object: &IMFActivate) -> Option<String> {
+    let mut buf = [0u16; 512];
+    // SAFETY: The name buffer and reported length belong to this call only.
+    let mut n = 0;
+    unsafe { object.GetString(&MFT_FRIENDLY_NAME_Attribute, &mut buf, Some(&mut n)) }.ok()?;
+    let name = String::from_utf16_lossy(buf.get(..n as usize)?).to_ascii_lowercase();
+    for (vendor, terms) in [
+        ("NVIDIA", ["nvidia", "nvenc"]),
+        ("Intel", ["intel", "qsv"]),
+        ("AMD", ["amd", "amf"]),
+    ] {
+        if terms.iter().any(|term| name.contains(term)) {
+            return Some(vendor.to_string());
+        }
+    }
+    None
+}
+
+struct Candidate {
+    object: IMFActivate,
+    hardware: bool,
+}
+
+fn enumerate(mf: &Media) -> Result<Vec<Candidate>> {
+    let mut candidates = Vec::new();
+    for hardware in [true, false] {
+        match mf.encoders(hardware) {
+            Ok(list) => candidates.extend(
+                list.into_iter()
+                    .map(|object| Candidate { object, hardware }),
+            ),
+            Err(e) => tracing::debug!(%e,hardware,"H.264 enumeration failed"),
+        }
+    }
+    if candidates.is_empty() {
+        return Err(failure("No Media Foundation NV12/H.264 encoder"));
+    }
+    Ok(candidates)
+}
+
+fn run(rx: Receiver<Request>, ready: Sender<Result<HardwareEncoderInfo>>) {
+    // Rust drops these locals in reverse order. No MF object or buffer crosses the MTA.
+    let mf = match Media::start() {
+        Ok(mf) => mf,
+        Err(e) => {
+            let _ = ready.send(Err(e));
+            return;
+        }
+    };
+    let candidates = match enumerate(&mf) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = ready.send(Err(e));
+            return;
+        }
+    };
+    let hardware = candidates.iter().find(|c| c.hardware);
+    let info = HardwareEncoderInfo {
+        mf_h264_available: true,
+        preferred_vendor: hardware.and_then(|c| vendor(&c.object).or_else(crate::display::vendor)),
+        fallback_reason: hardware
+            .is_none()
+            .then(|| "Only a software H.264 transform was enumerated".into()),
+    };
+    if ready.send(Ok(info)).is_err() {
+        return;
+    }
+    let mut active: Option<(usize, Transform)> = None;
+    for job in rx {
+        let mut result = Err(failure("No compatible H.264 transform"));
+        if active.as_ref().is_some_and(|(_, t)| t.format != job.format) {
+            active = None;
+        }
+        let start = active.as_ref().map_or(0, |(i, _)| *i);
+        for (index, candidate) in candidates.iter().enumerate().skip(start) {
+            if active.is_none() {
+                match Transform::new(&mf, &candidate.object, job.format) {
+                    Ok(t) => active = Some((index, t)),
+                    Err(e) => {
+                        tracing::debug!(%e,"MFT activation failed");
+                        result = Err(e);
+                        continue;
+                    }
+                }
+            }
+            let Some((_, encoder)) = &mut active else {
+                break;
+            };
+            match encoder.encode(&mf, &job.nv12, job.force) {
+                Ok((payload, idr)) => {
+                    result = Ok(Picture {
+                        payload,
+                        idr,
+                        hardware: candidate.hardware,
+                    });
+                    break;
+                }
+                Err(e) => {
+                    tracing::debug!(%e,"MFT encoding failed");
+                    result = Err(e);
+                    active = None;
+                }
+            }
+        }
+        if job.response.send(result).is_err() {
+            break;
+        }
+    }
+}
+
+// Dropped after the last request sender. Let the MTA finish releasing its
+// transform and MF runtime before reuse or process exit, but bound driver stalls.
+struct WorkerExit(Option<thread::JoinHandle<()>>);
+
+impl Drop for WorkerExit {
+    fn drop(&mut self) {
+        let Some(worker) = self.0.take() else { return };
+        let deadline = Instant::now() + Duration::from_millis(250);
+        while !worker.is_finished() {
+            if Instant::now() >= deadline {
+                tracing::warn!("Media Foundation encoder shutdown timed out");
+                return;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        let _ = worker.join();
+    }
+}
+
+/// Hardware MFTs are preferred. A synchronous software MFT is tried on driver failure.
+pub struct MfH264Encoder {
+    requests: SyncSender<Request>,
+    _worker: WorkerExit,
+    info: HardwareEncoderInfo,
+    fps: u32,
+    profile: QualityProfile,
+    previous: Option<(u64, u32, u32, u32)>,
+    hardware: Option<bool>,
+}
+
+impl MfH264Encoder {
+    pub fn new() -> Result<Self> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let (ready, result) = mpsc::channel();
+        let worker = thread::Builder::new()
+            .name("tailnet-mf-h264".into())
+            .spawn(move || run(rx, ready))
+            .map_err(|e| failure(&e.to_string()))?;
+        // Locals drop in reverse order on initialization failure or timeout.
+        // Disconnect the request channel before waiting for the worker.
+        let worker = WorkerExit(Some(worker));
+        let requests = tx;
+        let info = result
+            .recv_timeout(Duration::from_secs(4))
+            .map_err(|_| failure("Media Foundation initialization timeout"))??;
+        Ok(Self {
+            requests,
+            _worker: worker,
+            info,
+            fps: 30,
+            profile: QualityProfile::Auto,
+            previous: None,
+            hardware: None,
+        })
+    }
+    /// Enumeration reports candidates. Actual negotiation depends on the frame size and driver load.
+    pub fn probe_hardware() -> HardwareEncoderInfo {
+        match Self::new() {
+            Ok(encoder) => encoder.info,
+            Err(e) => HardwareEncoderInfo {
+                mf_h264_available: false,
+                preferred_vendor: None,
+                fallback_reason: Some(e.to_string()),
+            },
+        }
+    }
+    /// Set only after the first complete access unit has been encoded.
+    pub fn hardware_active(&self) -> Option<bool> {
+        self.hardware
+    }
+}
+
+impl VideoEncoder for MfH264Encoder {
+    fn codec(&self) -> VideoCodec {
+        VideoCodec::H264AnnexB
+    }
+    fn set_profile(&mut self, profile: QualityProfile, target_fps: u8) {
+        self.profile = profile;
+        self.fps = u32::from(target_fps.clamp(1, 120));
+    }
+    fn encode(&mut self, frame: &RawFrame, force_keyframe: bool) -> Result<EncodedFrame> {
+        let (width, height, nv12) = bitstream::nv12(frame)?;
+        let divisor = if self.profile == QualityProfile::LowBandwidth {
+            24
+        } else {
+            10
+        };
+        let bitrate = (u64::from(width) * u64::from(height) * u64::from(self.fps) / divisor)
+            .clamp(300_000, 50_000_000) as u32;
+        let format = Format {
+            width,
+            height,
+            monitor: frame.monitor_id,
+            fps: self.fps,
+            bitrate,
+        };
+        let previous = self.previous.take();
+        let force = force_keyframe
+            || previous.is_none_or(|(seq, id, w, h)| {
+                (seq.wrapping_add(1), id, w, h)
+                    != (frame.sequence, frame.monitor_id, frame.width, frame.height)
+            });
+        let (response, rx) = mpsc::channel();
+        self.requests
+            .try_send(Request {
+                format,
+                nv12,
+                force,
+                response,
+            })
+            .map_err(|_| failure("MFT worker stopped or busy"))?;
+        let picture = rx
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|_| failure("MFT worker did not respond"))??;
+        self.hardware = Some(picture.hardware);
+        self.previous = Some((frame.sequence, frame.monitor_id, frame.width, frame.height));
+        Ok(EncodedFrame {
+            sequence: frame.sequence,
+            monitor_id: frame.monitor_id,
+            width: frame.width,
+            height: frame.height,
+            timestamp_ms: frame.timestamp_ms,
+            codec: self.codec(),
+            is_keyframe: picture.idr,
+            rects: Vec::new(),
+            payload: picture.payload,
+        })
+    }
+}
+
+/// For peers that negotiated H.264 and dirty rectangles. SharpText always uses lossless tiles.
+pub struct AdaptiveEncoder {
+    video: Option<MfH264Encoder>,
+    tiles: DirtyRectEncoder,
+    profile: QualityProfile,
+    reset: bool,
+    fallback: Option<String>,
+}
+
+impl Default for AdaptiveEncoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl AdaptiveEncoder {
+    pub fn new() -> Self {
+        Self::with_tiles(64, true)
+    }
+    pub fn with_tiles(tile_size: u32, use_zlib: bool) -> Self {
+        Self::from_encoder(MfH264Encoder::new(), tile_size, use_zlib)
+    }
+    /// Start without initializing Media Foundation or reserving an encoder session.
+    pub fn new_tiles_only(tile_size: u32, use_zlib: bool) -> Self {
+        Self {
+            video: None,
+            tiles: DirtyRectEncoder::new(tile_size, use_zlib),
+            profile: QualityProfile::Auto,
+            reset: true,
+            fallback: None,
+        }
+    }
+    fn from_encoder(video: Result<MfH264Encoder>, tile_size: u32, use_zlib: bool) -> Self {
+        let (video, fallback) = match video {
+            Ok(encoder) => (Some(encoder), None),
+            Err(e) => (None, Some(e.to_string())),
+        };
+        Self {
+            video,
+            fallback,
+            ..Self::new_tiles_only(tile_size, use_zlib)
+        }
+    }
+    pub fn fallback_reason(&self) -> Option<&str> {
+        self.fallback.as_deref()
+    }
+
+    fn try_video(&mut self, frame: &RawFrame, force: bool) -> Option<EncodedFrame> {
+        if self.profile == QualityProfile::SharpText {
+            return None;
+        }
+        let video = self.video.as_mut()?;
+        match video.encode(frame, force || self.reset) {
+            Ok(output) => {
+                self.reset = false;
+                if video.hardware_active() == Some(false) && self.fallback.is_none() {
+                    self.fallback = Some("Software H.264 encoder in use".into());
+                }
+                Some(output)
+            }
+            Err(e) => {
+                self.fallback = Some(e.to_string());
+                self.video = None;
+                self.reset = true;
+                None
+            }
+        }
+    }
+
+    pub fn encode_chunks(
+        &mut self,
+        frame: &RawFrame,
+        force_keyframe: bool,
+        max_wire_bytes: usize,
+    ) -> Result<Vec<Vec<u8>>> {
+        self.encode_chunks_tagged(frame, force_keyframe, max_wire_bytes, false)
+    }
+
+    /// Use monitor-tagged fragmentation only for peers that negotiated it.
+    pub fn encode_chunks_tagged(
+        &mut self,
+        frame: &RawFrame,
+        force_keyframe: bool,
+        max_wire_bytes: usize,
+        tagged: bool,
+    ) -> Result<Vec<Vec<u8>>> {
+        if let Some(encoded) = self.try_video(frame, force_keyframe) {
+            let packets = super::codec::split_frame(&encoded, max_wire_bytes, tagged);
+            self.reset = packets.is_err();
+            return packets;
+        }
+        let chunks = self.tiles.encode_chunks_tagged(
+            frame,
+            force_keyframe || self.reset,
+            max_wire_bytes,
+            tagged,
+        )?;
+        self.reset = false;
+        Ok(chunks)
+    }
+}
+impl VideoEncoder for AdaptiveEncoder {
+    fn codec(&self) -> VideoCodec {
+        if self.video.is_some() && self.profile != QualityProfile::SharpText {
+            VideoCodec::H264AnnexB
+        } else {
+            self.tiles.codec()
+        }
+    }
+    fn set_profile(&mut self, profile: QualityProfile, target_fps: u8) {
+        let old = self.codec();
+        self.profile = profile;
+        self.tiles.set_profile(profile, target_fps);
+        if let Some(video) = &mut self.video {
+            video.set_profile(profile, target_fps);
+        }
+        self.reset |= self.codec() != old;
+    }
+    fn encode(&mut self, frame: &RawFrame, force_keyframe: bool) -> Result<EncodedFrame> {
+        if let Some(encoded) = self.try_video(frame, force_keyframe) {
+            return Ok(encoded);
+        }
+        let output = self.tiles.encode(frame, force_keyframe || self.reset)?;
+        self.reset = false;
+        Ok(output)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{FrameSource, MockFrameSource};
+
+    fn frame() -> RawFrame {
+        let mut source = MockFrameSource::new(640, 480);
+        source.select_monitor(0).unwrap();
+        source.capture_frame(1).unwrap().unwrap()
+    }
+
+    #[test]
+    fn missing_media_pack_and_sharp_text_use_tiles() {
+        let mut encoder = AdaptiveEncoder::from_encoder(Err(failure("no MF")), 64, true);
+        let frame = frame();
+        let key = encoder.encode(&frame, false).unwrap();
+        assert_eq!(key.codec, VideoCodec::DirtyRectBgraZlib);
+        assert!(key.is_keyframe && encoder.fallback_reason().is_some());
+        assert!(encoder.encode(&frame, false).unwrap().rects.is_empty());
+        encoder.set_profile(QualityProfile::SharpText, 60);
+        assert_eq!(encoder.codec(), VideoCodec::DirtyRectBgraZlib);
+    }
+
+    fn mock_video(requests: SyncSender<Request>) -> MfH264Encoder {
+        MfH264Encoder {
+            requests,
+            _worker: WorkerExit(None),
+            info: HardwareEncoderInfo {
+                mf_h264_available: true,
+                preferred_vendor: None,
+                fallback_reason: None,
+            },
+            fps: 30,
+            profile: QualityProfile::Auto,
+            previous: None,
+            hardware: None,
+        }
+    }
+
+    #[test]
+    fn tagged_video_split_failure_requests_a_fresh_idr() {
+        let (requests, rx) = mpsc::sync_channel::<Request>(1);
+        let worker = thread::spawn(move || {
+            let mut force = Vec::new();
+            for request in rx {
+                force.push(request.force);
+                request
+                    .response
+                    .send(Ok(Picture {
+                        payload: vec![42; 128],
+                        idr: request.force,
+                        hardware: true,
+                    }))
+                    .unwrap();
+            }
+            force
+        });
+        let video = mock_video(requests);
+        let mut encoder = AdaptiveEncoder::from_encoder(Ok(video), 64, true);
+        let mut source = MockFrameSource::new(16, 16);
+        source.select_monitor(0).unwrap();
+        let mut assembler = tailnet_desk_protocol::MultiMonitorChunkAssembler::default();
+        for seq in 1..=3 {
+            let mut raw = source.capture_frame(0).unwrap().unwrap();
+            raw.monitor_id = 8;
+            let packets =
+                encoder.encode_chunks_tagged(&raw, false, if seq == 2 { 32 } else { 80 }, true);
+            if seq == 2 {
+                assert!(packets.is_err());
+                continue;
+            }
+            let packets = packets.unwrap();
+            assert_eq!(packets[0][7], 0x05);
+            let mut output = None;
+            for packet in packets {
+                output = assembler.push_wire_frame(&packet).unwrap();
+            }
+            let frame = output.unwrap();
+            assert_eq!((frame.sequence, frame.monitor_id), (seq, 8));
+            assert_eq!(frame.codec, VideoCodec::H264AnnexB);
+            assert!(frame.is_keyframe);
+            assert_eq!(frame.payload, [42; 128]);
+        }
+        drop(encoder);
+        assert_eq!(worker.join().unwrap(), [true, false, true]);
+    }
+
+    #[test]
+    fn sharp_text_bypasses_video_and_driver_failure_restarts_tile_history() {
+        let (requests, rx) = mpsc::sync_channel(1);
+        let video = mock_video(requests);
+        let mut encoder = AdaptiveEncoder::from_encoder(Ok(video), 64, false);
+        let raw = frame();
+        encoder.set_profile(QualityProfile::SharpText, 60);
+        assert!(encoder.encode(&raw, false).unwrap().is_keyframe);
+        assert!(encoder.encode(&raw, false).unwrap().rects.is_empty());
+        assert!(rx.try_recv().is_err());
+        assert!(encoder.fallback_reason().is_none());
+        drop(rx);
+        encoder.set_profile(QualityProfile::Balanced, 45);
+        assert_eq!(encoder.codec(), VideoCodec::H264AnnexB);
+        let packet = encoder.encode(&raw, false).unwrap();
+        assert!(packet.is_keyframe);
+        assert_eq!(packet.codec, VideoCodec::DirtyRectBgraRaw);
+        assert!(encoder.fallback_reason().is_some());
+        assert!(encoder.encode(&raw, false).unwrap().rects.is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires Windows Media Foundation and a working NV12/H.264 encoder"]
+    fn live_mft_annex_b() {
+        let mut encoder = MfH264Encoder::new().unwrap();
+        let mut raw = frame();
+        for seq in 1..=4 {
+            raw.sequence = seq;
+            raw.bgra[0] = seq as u8;
+            let force = seq == 3;
+            let packet = encoder.encode(&raw, force).unwrap();
+            assert_eq!(packet.codec, VideoCodec::H264AnnexB);
+            assert!(packet.payload.starts_with(&[0, 0, 0, 1]));
+            if seq == 1 || force {
+                assert!(packet.is_keyframe);
+            }
+            println!(
+                "H.264 seq={seq} hardware={:?} bytes={} idr={}",
+                encoder.hardware_active(),
+                packet.payload.len(),
+                packet.is_keyframe
+            );
+        }
+        raw.sequence = 5;
+        raw.monitor_id += 1;
+        assert!(encoder.encode(&raw, false).unwrap().is_keyframe);
+        raw.sequence = 6;
+        raw.width = 320;
+        raw.height = 240;
+        assert!(encoder.encode(&raw, false).unwrap().is_keyframe);
+    }
+}

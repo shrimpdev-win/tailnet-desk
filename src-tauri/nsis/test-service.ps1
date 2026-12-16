@@ -1,0 +1,78 @@
+# Exercise only the policy and ownership predicates with in-memory providers.
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$tokens = $errorsFound = $null
+$ast = [Management.Automation.Language.Parser]::ParseFile("$PSScriptRoot\service.ps1", [ref]$tokens, [ref]$errorsFound)
+if ($errorsFound.Count) { throw $errorsFound }
+$functions = $ast.FindAll({
+    param($node)
+    $node -is [Management.Automation.Language.FunctionDefinitionAst] -and
+        $node.Name -in 'Enable-ServicePolicy','Restore-ServicePolicy','Remove-DeskFirewall','Test-LegacyConsent'
+}, $false)
+if ($functions.Count -ne 4) { throw 'Unexpected policy helpers' }
+foreach ($fn in $functions) { . ([scriptblock]::Create($fn.Extent.Text)) }
+
+$policy = 'mock-policy'
+$marker = 'mock-state'
+$value = 'SoftwareSASGeneration'
+$key = [pscustomobject]@{}
+$key | Add-Member ScriptMethod GetValueNames { @($script:values.Keys) }
+$key | Add-Member ScriptMethod GetValueKind { 'DWord' }
+$key | Add-Member ScriptMethod GetValue { param($name) $script:values[$name] }
+function Get-Item($LiteralPath) { if ($LiteralPath -ne $policy) { throw 'Wrong policy' }; $key }
+function Test-Path($LiteralPath) { $null -ne $script:saved }
+function New-Item($Path, [switch]$Force) { $script:saved = @{} }
+function New-ItemProperty($LiteralPath, $Name, $PropertyType, $Value, [switch]$Force) {
+    if ($PropertyType -ne 'DWord') { throw 'Incorrect type' }
+    if ($LiteralPath -eq $marker) { $script:saved[$Name] = $Value }
+    elseif ($LiteralPath -eq $policy) { $script:values[$Name] = $Value }
+    else { throw 'Unexpected registry path' }
+}
+function Get-ItemProperty($LiteralPath) { [pscustomobject]$script:saved }
+function Set-ItemProperty($LiteralPath, $Name, $Value) { $script:values[$Name] = $Value }
+function Remove-ItemProperty($LiteralPath, $Name) { $script:values.Remove($Name) }
+function Remove-Item($LiteralPath) { if ($LiteralPath -ne $marker) { throw 'Unknown path' }; $script:saved = $null }
+foreach ($prior in $null,0,1,2,3) {
+    $script:values = @{}
+    $script:saved = $null
+    if ($null -ne $prior) { $script:values[$value] = $prior }
+    Enable-ServicePolicy
+    Enable-ServicePolicy
+    if ($script:saved.AllowUacControl -ne 1 -or $script:values[$value] -ne ([int]$prior -bor 1)) { throw 'Opt-in failed' }
+    Restore-ServicePolicy
+    if ($null -ne $script:saved -or $script:values[$value] -ne $prior) { throw 'Policy restore failed' }
+}
+$script:values = @{ SoftwareSASGeneration = 1 }
+if (Test-LegacyConsent) { throw 'Administrator SAS setting is not application consent' }
+$script:saved = @{ Present = 1; Prior = 0; AllowUacControl = 0 }
+if (Test-LegacyConsent) { throw 'Explicit opt-out must survive updates' }
+$script:saved = @{ Present = 1; Prior = 2 }
+if (Test-LegacyConsent) { throw 'Externally changed policy must not trigger migration' }
+$script:saved = @{ Present = 1; Prior = 0 }
+if (!(Test-LegacyConsent)) { throw 'Lost legacy opt-in' }
+Enable-ServicePolicy
+if ($script:saved.AllowUacControl -ne 1 -or (Test-LegacyConsent)) { throw 'Migration must be one-shot' }
+Restore-ServicePolicy
+if ($script:values[$value] -ne 0) { throw 'Legacy restore failed' }
+
+$base = Join-Path $PSScriptRoot 'TailnetDesk'
+$exe = Join-Path $base 'Service\tailnet-desk-svc.exe'
+$ruleFixture = [pscustomobject]@{
+    Name = 'TailnetDesk.41730.TCP.v1'; DisplayName = 'TailnetDesk-Remote-In'
+    Direction = 'Inbound'; Action = 'Allow'; Description = 'TailnetDesk-v1-' + ('a' * 32)
+}
+function Get-DeskRules { if (!$script:removed) { $ruleFixture } }
+function Get-NetFirewallApplicationFilter { [pscustomobject]@{ Program = $program } }
+function Get-NetFirewallPortFilter { [pscustomobject]@{ Protocol = 'TCP'; LocalPort = $port; RemotePort = 'Any' } }
+function Get-NetFirewallAddressFilter { [pscustomobject]@{ RemoteAddress = '100.64.0.0/10' } }
+function Remove-NetFirewallRule { $script:removed = $true }
+foreach ($program in $exe,(Join-Path $base 'tailnet-desk.exe'),(Join-Path $base 'other.exe')) {
+    foreach ($port in '41730','41731') {
+        $script:removed = $false
+        $owned = $port -eq '41730' -and $program -notlike '*other.exe'
+        try { Remove-DeskFirewall | Out-Null }
+        catch { if ($owned -or $_.Exception.Message -notlike 'Ambiguous*') { throw } }
+        if ($script:removed -ne $owned) { throw 'Rule ownership mismatch' }
+    }
+}
+Write-Output 'Policy and firewall mock checks passed'

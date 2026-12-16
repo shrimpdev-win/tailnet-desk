@@ -1,0 +1,552 @@
+use super::{
+    build_pipe_sddl, caller, query_active_console_session_id, requests, PipeSecurityConfig,
+    ServiceError,
+};
+use std::{
+    fs::{File, OpenOptions},
+    os::windows::{
+        fs::OpenOptionsExt,
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    },
+    sync::atomic::{AtomicBool, Ordering},
+    thread::{self, sleep},
+    time::{Duration, Instant},
+};
+use tailnet_desk_protocol::{
+    decode_ipc_message, encode_ipc_message, ErrorCode, ServiceIpcRequest, ServiceIpcResponse,
+    MAX_IPC_MESSAGE_BYTES, PIPE_NAME,
+};
+use windows::{
+    core::HSTRING,
+    Win32::{
+        Foundation::{
+            LocalFree, ERROR_ACCESS_DENIED, ERROR_IO_PENDING, ERROR_PIPE_BUSY,
+            ERROR_PIPE_CONNECTED, HANDLE, HLOCAL, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        },
+        Security::{
+            Authorization::{
+                ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+            },
+            PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
+        },
+        Storage::FileSystem::{
+            ReadFile, WriteFile, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_FIRST_PIPE_INSTANCE,
+            FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION,
+            SECURITY_SQOS_PRESENT, WRITE_DAC,
+        },
+        System::{
+            Pipes::{
+                ConnectNamedPipe, CreateNamedPipeW, SetNamedPipeHandleState, PIPE_READMODE_MESSAGE,
+                PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE, PIPE_WAIT,
+            },
+            Threading::{CreateEventW, WaitForSingleObject},
+            IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
+        },
+    },
+};
+
+use super::helper::EPOCH;
+use windows::Win32::{
+    Security::{SetKernelObjectSecurity, DACL_SECURITY_INFORMATION},
+    System::{
+        Pipes::{GetNamedPipeServerProcessId, GetNamedPipeServerSessionId},
+        Services::*,
+    },
+};
+use zeroize::Zeroizing;
+
+fn verify_service(pipe: HANDLE) -> Result<(), ServiceError> {
+    let (mut pid, mut session, mut needed) = (0, 0, 0);
+    let mut status = SERVICE_STATUS_PROCESS::default();
+    // SAFETY: Query the connected instance and compare it to the live SCM
+    // registration. The aligned status record is valid for the entire query.
+    unsafe {
+        GetNamedPipeServerSessionId(pipe, &mut session)?;
+        GetNamedPipeServerProcessId(pipe, &mut pid)?;
+        let manager = OpenSCManagerW(None, None, SC_MANAGER_CONNECT)?;
+        let opened = OpenServiceW(
+            manager,
+            &HSTRING::from(super::SERVICE_NAME),
+            SERVICE_QUERY_STATUS,
+        );
+        let _ = CloseServiceHandle(manager);
+        let service = opened?;
+        let bytes = std::slice::from_raw_parts_mut(
+            std::ptr::addr_of_mut!(status).cast::<u8>(),
+            size_of_val(&status),
+        );
+        let result =
+            QueryServiceStatusEx(service, SC_STATUS_PROCESS_INFO, Some(bytes), &mut needed);
+        let _ = CloseServiceHandle(service);
+        result?;
+    }
+    if session != 0
+        || pid == 0
+        || pid != status.dwProcessId
+        || status.dwCurrentState != SERVICE_RUNNING
+    {
+        return Err(ServiceError::AccessDenied(
+            "unverified service instance".into(),
+        ));
+    }
+    Ok(())
+}
+
+enum Limit {
+    Deadline(Instant),
+    Session(u64),
+}
+impl Limit {
+    fn expired(&self) -> bool {
+        match self {
+            Self::Deadline(end) => Instant::now() >= *end,
+            Self::Session(epoch) => EPOCH.load(Ordering::Acquire) != *epoch,
+        }
+    }
+}
+
+const TIMEOUT: Duration = Duration::from_secs(5);
+const POLL: Duration = Duration::from_millis(10);
+const BUFFER: u32 = (MAX_IPC_MESSAGE_BYTES + 4) as u32;
+
+fn pipe_error(e: impl std::fmt::Display) -> ServiceError {
+    ServiceError::PipeIo(e.to_string())
+}
+
+fn validate_name(name: &str) -> Result<(), ServiceError> {
+    if name.encode_utf16().count() <= 256
+        && name.strip_prefix(r"\\.\pipe\").is_some_and(|leaf| {
+            !leaf.is_empty() && !leaf.contains(['\\', '/', '\0']) && !matches!(leaf, "." | "..")
+        })
+    {
+        Ok(())
+    } else {
+        Err(ServiceError::AccessDenied(
+            "expected a local pipe name".into(),
+        ))
+    }
+}
+
+fn handle(file: &File) -> HANDLE {
+    HANDLE(file.as_raw_handle())
+}
+
+// Pin the OVERLAPPED record, event and caller's buffers until completion,
+// including the cancellation race. A new manual-reset event is used per call.
+fn operation(
+    pipe: &File,
+    stop: &AtomicBool,
+    limit: Limit,
+    start: impl FnOnce(HANDLE, *mut OVERLAPPED) -> windows::core::Result<()>,
+) -> Result<u32, ServiceError> {
+    let pipe = handle(pipe);
+    // SAFETY: The private event has a single owner and no shared name.
+    let owned = unsafe { OwnedHandle::from_raw_handle(CreateEventW(None, true, false, None)?.0) };
+    let event = HANDLE(owned.as_raw_handle());
+    let mut ov = OVERLAPPED {
+        hEvent: event,
+        ..Default::default()
+    };
+    let mut count = 0;
+    if let Err(err) = start(pipe, &mut ov) {
+        if err.code() == ERROR_PIPE_CONNECTED.to_hresult() {
+            return Ok(0);
+        }
+        if err.code() != ERROR_IO_PENDING.to_hresult() {
+            return Err(pipe_error(err));
+        }
+        loop {
+            // SAFETY: The event remains owned until the kernel releases ov.
+            let state = unsafe { WaitForSingleObject(event, 25) };
+            if state == WAIT_OBJECT_0 {
+                break;
+            }
+            if state != WAIT_TIMEOUT || stop.load(Ordering::Acquire) || limit.expired() {
+                // SAFETY: Cancel this operation only and wait before releasing its buffer.
+                unsafe {
+                    let _ = CancelIoEx(pipe, Some(&ov));
+                    let _ = GetOverlappedResult(pipe, &ov, &mut count, true);
+                }
+                return Err(pipe_error("pipe operation cancelled or timed out"));
+            }
+        }
+    }
+    // SAFETY: The operation completed synchronously or its event was signalled.
+    unsafe { GetOverlappedResult(pipe, &ov, &mut count, true) }.map_err(pipe_error)?;
+    Ok(count)
+}
+
+fn receive<T: serde::de::DeserializeOwned>(
+    pipe: &File,
+    stop: &AtomicBool,
+    timeout: Duration,
+) -> Result<T, ServiceError> {
+    let mut bytes = Zeroizing::new(vec![0; BUFFER as usize]);
+    let n = operation(
+        pipe,
+        stop,
+        Limit::Deadline(Instant::now() + timeout),
+        |h, ov| {
+            // SAFETY: operation waits through completion. ERROR_MORE_DATA aborts the message.
+            unsafe { ReadFile(h, Some(&mut bytes), None, Some(ov)) }
+        },
+    )? as usize;
+    decode_frame(&bytes[..n])
+}
+
+fn decode_frame<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, ServiceError> {
+    // Serde diagnostics can include user-controlled strings. Keep them off the log.
+    let (value, used) =
+        decode_ipc_message(bytes).map_err(|_| pipe_error("invalid pipe message"))?;
+    if used != bytes.len() {
+        return Err(pipe_error("trailing pipe message data"));
+    }
+    Ok(value)
+}
+
+fn send<T: serde::Serialize>(
+    pipe: &File,
+    stop: &AtomicBool,
+    value: &T,
+) -> Result<(), ServiceError> {
+    let bytes = Zeroizing::new(encode_ipc_message(value)?);
+    let n = operation(
+        pipe,
+        stop,
+        Limit::Deadline(Instant::now() + TIMEOUT),
+        |h, ov| {
+            // SAFETY: bytes remains valid until operation completes or cancellation drains.
+            unsafe { WriteFile(h, Some(&bytes), None, Some(ov)) }
+        },
+    )?;
+    if n as usize != bytes.len() {
+        return Err(pipe_error("incomplete pipe write"));
+    }
+    Ok(())
+}
+
+pub struct ServiceIpcClient {
+    pipe_name: String,
+}
+
+impl ServiceIpcClient {
+    pub fn new(pipe_name: impl Into<String>) -> Self {
+        Self {
+            pipe_name: pipe_name.into(),
+        }
+    }
+    pub fn default_pipe() -> Self {
+        Self::new(PIPE_NAME)
+    }
+    pub fn request(&self, req: &ServiceIpcRequest) -> Result<ServiceIpcResponse, ServiceError> {
+        validate_name(&self.pipe_name)?;
+
+        let stop = AtomicBool::new(false);
+        if super::is_running_as_system() && self.pipe_name != PIPE_NAME && !cfg!(test) {
+            return Err(ServiceError::AccessDenied(
+                "custom SYSTEM pipe forbidden".into(),
+            ));
+        }
+        let mut options = OpenOptions::new();
+        options
+            .access_mode(super::CLIENT_ACCESS)
+            .custom_flags(FILE_FLAG_OVERLAPPED.0)
+            .security_qos_flags((SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION).0);
+        let deadline = Instant::now() + TIMEOUT;
+        let pipe = loop {
+            match options.open(&self.pipe_name) {
+                Ok(file) => break file,
+                Err(e)
+                    if e.raw_os_error() == Some(ERROR_PIPE_BUSY.0 as i32)
+                        && Instant::now() < deadline =>
+                {
+                    sleep(POLL)
+                }
+                Err(e) => return Err(pipe_error(e)),
+            }
+        };
+        if self.pipe_name == PIPE_NAME {
+            verify_service(handle(&pipe))?;
+        }
+        // SAFETY: The opened handle has FILE_WRITE_ATTRIBUTES and the mode is live.
+        unsafe {
+            SetNamedPipeHandleState(handle(&pipe), Some(&PIPE_READMODE_MESSAGE), None, None)?;
+        }
+        send(&pipe, &stop, req)?;
+        // Allow for status, rule creation, readback and bounded rollback,
+        // as well as host worker launch and PIN KDF derivation.
+        let timeout = if matches!(req, ServiceIpcRequest::ConfigureFirewall { .. }) {
+            Duration::from_secs(35)
+        } else if matches!(
+            req,
+            ServiceIpcRequest::SetHostEnabled { .. } | ServiceIpcRequest::SetUnattendedPin { .. }
+        ) {
+            Duration::from_secs(15)
+        } else {
+            TIMEOUT
+        };
+        receive(&pipe, &stop, timeout)
+    }
+}
+
+pub struct ServiceIpcServer {
+    name: String,
+    pipe: File,
+    sddl: String,
+    security: PipeSecurityConfig,
+    console: bool,
+    epoch: u64,
+}
+
+fn create(name: &str, sddl: &str, first: bool) -> Result<File, ServiceError> {
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    let mut mode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
+    if name == PIPE_NAME {
+        mode |= FILE_FLAGS_AND_ATTRIBUTES(WRITE_DAC.0);
+    }
+    if first {
+        mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
+    }
+    // SAFETY: The OS copies the descriptor during creation. Preserve the
+    // original error across LocalFree and transfer a successful handle once.
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            &HSTRING::from(sddl),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            None,
+        )?;
+        let attrs = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor.0,
+            bInheritHandle: false.into(),
+        };
+        let pipe = CreateNamedPipeW(
+            &HSTRING::from(name),
+            mode,
+            PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            10,
+            BUFFER,
+            BUFFER,
+            0,
+            Some(&attrs),
+        );
+        let error = pipe.is_invalid().then(std::io::Error::last_os_error);
+        let _ = LocalFree(HLOCAL(descriptor.0));
+        if let Some(e) = error {
+            if first && e.raw_os_error() == Some(ERROR_ACCESS_DENIED.0 as i32) {
+                return Err(ServiceError::PipeSquatted);
+            }
+            return Err(pipe_error(e));
+        }
+        Ok(File::from_raw_handle(pipe.0))
+    }
+}
+
+fn exchange(
+    pipe: File,
+    security: &PipeSecurityConfig,
+    stop: &AtomicBool,
+    epoch: u64,
+) -> Result<(), ServiceError> {
+    let req: requests::PipeRequest = receive(&pipe, stop, TIMEOUT)?;
+    let auth = caller::identify(handle(&pipe))
+        .and_then(|client| client.authorize(security, query_active_console_session_id(), &req.0));
+    if stop.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let response = if auth.is_ok() && epoch == EPOCH.load(Ordering::Acquire) {
+        requests::authorized(&req.0)
+    } else {
+        ServiceIpcResponse::Error {
+            code: ErrorCode::Unauthorized,
+            message: "client identity or permission denied".into(),
+        }
+    };
+    send(&pipe, stop, &response)?;
+    // Closing the instance lets its peer drain pending data without an
+    // unbounded FlushFileBuffers or a premature DisconnectNamedPipe.
+    Ok(())
+}
+
+impl ServiceIpcServer {
+    // A non-elevated test process cannot create another instance under the
+    // production DACL. Exercise real message I/O and caller checks on one.
+    #[cfg(test)]
+    pub(super) fn serve_test_connection(self, stop: &AtomicBool) -> Result<(), ServiceError> {
+        operation(
+            &self.pipe,
+            stop,
+            Limit::Deadline(Instant::now() + TIMEOUT),
+            |h, ov| {
+                // SAFETY: operation owns the event and waits before returning.
+                unsafe { ConnectNamedPipe(h, Some(ov)) }
+            },
+        )?;
+        exchange(self.pipe, &self.security, stop, self.epoch)
+    }
+    pub fn new(
+        pipe_name: impl Into<String>,
+        security: PipeSecurityConfig,
+    ) -> Result<Self, ServiceError> {
+        let name = pipe_name.into();
+        validate_name(&name)?;
+        let sddl = build_pipe_sddl(&security)?;
+        let pipe = create(&name, &sddl, true)?;
+        Ok(Self {
+            name,
+            pipe,
+            sddl,
+            security,
+            console: false,
+            epoch: EPOCH.load(Ordering::Acquire),
+        })
+    }
+
+    pub fn sddl(&self) -> &str {
+        &self.sddl
+    }
+
+    pub fn console_server() -> Result<Self, ServiceError> {
+        let epoch = EPOCH.load(Ordering::Acquire);
+        let mut server = Self::new(
+            PIPE_NAME,
+            PipeSecurityConfig {
+                allowed_user_sid: caller::active_user_sid(),
+                ..Default::default()
+            },
+        )?;
+        server.console = true;
+        server.epoch = epoch;
+        Ok(server)
+    }
+
+    fn refresh_session(&mut self) -> Result<(), ServiceError> {
+        let epoch = EPOCH.load(Ordering::Acquire);
+        if epoch == self.epoch {
+            return Ok(());
+        }
+        if self.console {
+            self.security.allowed_user_sid = caller::active_user_sid();
+            self.sddl = build_pipe_sddl(&self.security)?;
+            let mut sd = PSECURITY_DESCRIPTOR::default();
+            // SAFETY: Update the pipe object in place so the name never lapses.
+            unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    &HSTRING::from(self.sddl.as_str()),
+                    SDDL_REVISION_1,
+                    &mut sd,
+                    None,
+                )?;
+                let result =
+                    SetKernelObjectSecurity(handle(&self.pipe), DACL_SECURITY_INFORMATION, sd);
+                let _ = LocalFree(HLOCAL(sd.0));
+                result?;
+            }
+        }
+        self.epoch = epoch;
+        Ok(())
+    }
+
+    pub fn serve_until(&mut self, stop: &AtomicBool) -> Result<(), ServiceError> {
+        thread::scope(|scope| {
+            let mut workers: Vec<thread::ScopedJoinHandle<'_, ()>> = Vec::new();
+            while !stop.load(Ordering::Acquire) {
+                workers.retain(|w| !w.is_finished());
+                if workers.len() >= 8 {
+                    sleep(POLL);
+                    continue;
+                }
+                self.refresh_session()?;
+                let result = operation(&self.pipe, stop, Limit::Session(self.epoch), |h, ov| {
+                    // SAFETY: operation keeps the overlapped record alive.
+                    unsafe { ConnectNamedPipe(h, Some(ov)) }
+                });
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                self.refresh_session()?;
+                let next = create(&self.name, &self.sddl, false)?;
+                let connected = std::mem::replace(&mut self.pipe, next);
+                if let Err(e) = result {
+                    tracing::debug!(error=%e,"pipe connection closed");
+                    continue;
+                }
+                let security = self.security.clone();
+                let epoch = self.epoch;
+                workers.push(scope.spawn(move || {
+                    if let Err(err) = exchange(connected, &security, stop, epoch) {
+                        tracing::debug!(error=%err,"pipe exchange closed");
+                    }
+                }));
+            }
+            Ok(())
+        })
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn invalid_frames_never_echo_payloads() {
+    let invalid = serde_json::json!({"op": "private-test-value"});
+    let bytes = encode_ipc_message(&invalid).unwrap();
+    for frame in [&bytes[..], &bytes[..3]] {
+        let Err(error) = decode_frame::<requests::PipeRequest>(frame) else {
+            panic!("invalid frame accepted");
+        };
+        assert!(!error.to_string().contains("private-test-value"));
+    }
+    let mut bytes = encode_ipc_message(&ServiceIpcRequest::SetUnattendedPin {
+        enabled: true,
+        pin: Some("private-test-value".into()),
+    })
+    .unwrap();
+    assert!(decode_frame::<requests::PipeRequest>(&bytes).is_ok());
+    bytes.push(0);
+    assert!(decode_frame::<requests::PipeRequest>(&bytes).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn idle_connection_does_not_block_second_client() {
+    // In this process only, the test runner owns both server and clients.
+    // Grant its owner the server rights on an unrelated, random test name.
+    let name = format!(
+        r"\\.\pipe\TailnetDesk-Parallel-{:032x}",
+        rand::random::<u128>()
+    );
+    let sddl = "D:P(A;;GA;;;OW)".to_owned();
+    let pipe = create(&name, &sddl, true).unwrap();
+    let mut server = ServiceIpcServer {
+        name: name.clone(),
+        pipe,
+        sddl,
+        security: PipeSecurityConfig::default(),
+        console: false,
+        epoch: EPOCH.load(Ordering::Acquire),
+    };
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let idle = OpenOptions::new()
+            .access_mode(super::CLIENT_ACCESS)
+            .security_qos_flags((SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION).0)
+            .open(&name)
+            .unwrap();
+        let worker = scope.spawn(|| server.serve_until(&stop));
+        let before = Instant::now();
+        let response = ServiceIpcClient::new(name).request(&ServiceIpcRequest::GetStatus);
+        stop.store(true, Ordering::Release);
+        drop(idle);
+        worker.join().unwrap().unwrap();
+        // Default policy denies a non-admin even though the test ACL permits access.
+        assert!(matches!(
+            response.unwrap(),
+            ServiceIpcResponse::Status { .. }
+                | ServiceIpcResponse::Error {
+                    code: ErrorCode::Unauthorized,
+                    ..
+                }
+        ));
+        assert!(before.elapsed() < TIMEOUT);
+    });
+}

@@ -1,0 +1,627 @@
+use super::*;
+use bytes::{Buf, BufMut};
+use std::io::{self, Write};
+
+pub(super) fn check_len(len: usize, max: usize) -> Result<(), ProtocolError> {
+    if len > max {
+        return Err(ProtocolError::PayloadTooLarge { len, max });
+    }
+    Ok(())
+}
+
+// Stop the serializer before it can allocate an unbounded intermediate payload.
+struct JsonBuffer {
+    bytes: Vec<u8>,
+    limit: usize,
+    overflow: Option<usize>,
+}
+
+impl Write for JsonBuffer {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let end = self.bytes.len().saturating_add(data.len());
+        if end > self.limit {
+            self.overflow = Some(end);
+            return Err(io::Error::other("JSON size limit exceeded"));
+        }
+        self.bytes.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_frame<T: Serialize>(msg: &T, prefix: usize, max: usize) -> Result<Vec<u8>, ProtocolError> {
+    let mut buffer = JsonBuffer {
+        bytes: vec![0; prefix],
+        limit: max + prefix,
+        overflow: None,
+    };
+    serde_json::to_writer(&mut buffer, msg).map_err(|e| match buffer.overflow {
+        Some(end) => ProtocolError::PayloadTooLarge {
+            len: end - prefix,
+            max,
+        },
+        None => ProtocolError::Serialization(e.to_string()),
+    })?;
+    let len = (buffer.bytes.len() - prefix) as u32;
+    buffer.bytes[prefix - 4..prefix].copy_from_slice(&len.to_be_bytes());
+    Ok(buffer.bytes)
+}
+
+fn parse_json<T: serde::de::DeserializeOwned>(payload: &[u8]) -> Result<T, ProtocolError> {
+    serde_json::from_slice(payload).map_err(|e| ProtocolError::Serialization(e.to_string()))
+}
+
+pub fn encode_ipc_message<T: Serialize>(msg: &T) -> Result<Vec<u8>, ProtocolError> {
+    json_frame(msg, 4, MAX_IPC_MESSAGE_BYTES)
+}
+
+pub fn decode_ipc_message<T: serde::de::DeserializeOwned>(
+    bytes: &[u8],
+) -> Result<(T, usize), ProtocolError> {
+    let mut input = bytes;
+    if input.len() < 4 {
+        return Err(ProtocolError::TruncatedFrame);
+    }
+    let len = input.get_u32() as usize;
+    check_len(len, MAX_IPC_MESSAGE_BYTES)?;
+    let payload = input.get(..len).ok_or(ProtocolError::TruncatedFrame)?;
+    Ok((parse_json(payload)?, len + 4))
+}
+
+fn kind(msg: &WireMessage) -> FrameKind {
+    match msg {
+        WireMessage::Input(_) => FrameKind::Input,
+        WireMessage::ClipboardText { .. } | WireMessage::ClipboardFiles { .. } => {
+            FrameKind::Clipboard
+        }
+        WireMessage::Ping { .. } | WireMessage::Pong { .. } => FrameKind::Heartbeat,
+        WireMessage::Error { .. } => FrameKind::Error,
+        _ => FrameKind::Control,
+    }
+}
+
+pub(super) fn header(mut out: &mut [u8], kind: FrameKind) {
+    let len = (out.len() - FRAME_HEADER_LEN) as u32;
+    out.put_slice(&FRAME_MAGIC);
+    out.put_u16(PROTOCOL_VERSION);
+    out.put_u8(kind as u8);
+    out.put_u8(0);
+    out.put_u32(len);
+}
+
+fn payload_limit(kind: FrameKind) -> usize {
+    match kind {
+        FrameKind::FileData => MAX_FILE_CHUNK_BYTES + 8,
+        FrameKind::Input => 2 * 1024,
+        _ => MAX_FRAME_PAYLOAD_BYTES,
+    }
+}
+
+pub fn decode_frame_header(bytes: &[u8]) -> Result<FrameHeader, ProtocolError> {
+    parse_header_flags(bytes, false)
+}
+
+fn parse_header_flags(mut bytes: &[u8], tagged: bool) -> Result<FrameHeader, ProtocolError> {
+    if bytes.len() < FRAME_HEADER_LEN {
+        return Err(ProtocolError::TruncatedFrame);
+    }
+    if bytes[..4] != FRAME_MAGIC {
+        return Err(ProtocolError::InvalidMagic);
+    }
+    bytes.advance(4);
+    let version = bytes.get_u16();
+    if version != PROTOCOL_VERSION {
+        return Err(ProtocolError::UnsupportedVersion(version));
+    }
+    let kind = match bytes.get_u8() {
+        1 => FrameKind::Control,
+        2 => FrameKind::Video,
+        3 => FrameKind::Input,
+        4 => FrameKind::Clipboard,
+        5 => FrameKind::Heartbeat,
+        6 => FrameKind::Error,
+        7 => FrameKind::FileData,
+        n => return Err(ProtocolError::InvalidFrameKind(n)),
+    };
+    let h = FrameHeader {
+        version,
+        kind,
+        flags: bytes.get_u8(),
+        payload_len: bytes.get_u32(),
+    };
+    let required = FRAME_FLAG_CHUNKED | if tagged { FRAME_FLAG_MONITOR_TAGGED } else { 0 };
+    if h.flags != 0 && (kind != FrameKind::Video || h.flags & !FRAME_FLAG_CHUNK_LAST != required) {
+        return Err(ProtocolError::Serialization(
+            "unsupported frame flags".into(),
+        ));
+    }
+    check_len(h.payload_len as usize, payload_limit(kind))?;
+    Ok(h)
+}
+
+pub(super) fn split(bytes: &[u8]) -> Result<(FrameHeader, &[u8]), ProtocolError> {
+    split_with_flags(bytes, false)
+}
+
+pub(super) fn split_with_flags(
+    bytes: &[u8],
+    tagged: bool,
+) -> Result<(FrameHeader, &[u8]), ProtocolError> {
+    let h = parse_header_flags(bytes, tagged)?;
+    let bytes = &bytes[FRAME_HEADER_LEN..];
+    let len = h.payload_len as usize;
+    Ok((h, bytes.get(..len).ok_or(ProtocolError::TruncatedFrame)?))
+}
+
+pub fn encode_wire_message(msg: &WireMessage) -> Result<Vec<u8>, ProtocolError> {
+    validate_message(msg)?;
+    let kind = kind(msg);
+    let mut out = json_frame(msg, FRAME_HEADER_LEN, payload_limit(kind))?;
+    header(&mut out, kind);
+    Ok(out)
+}
+
+pub fn decode_wire_message(bytes: &[u8]) -> Result<(WireMessage, usize), ProtocolError> {
+    let (h, payload) = split(bytes)?;
+    if matches!(h.kind, FrameKind::Video | FrameKind::FileData)
+        || (h.kind == FrameKind::Clipboard && payload.starts_with(&CLIPBOARD_IMAGE_MAGIC))
+    {
+        return Err(ProtocolError::InvalidFrameKind(h.kind as u8));
+    }
+    let msg = parse_json(payload)?;
+    if kind(&msg) != h.kind {
+        return Err(ProtocolError::InvalidFrameKind(h.kind as u8));
+    }
+    // Legacy subscriptions and chords are rejected by the host in-band.
+    // New display control messages must be validated in both directions.
+    if !matches!(msg, WireMessage::SessionControl(_) | WireMessage::Input(_)) {
+        validate_message(&msg)?;
+    }
+    Ok((msg, FRAME_HEADER_LEN + payload.len()))
+}
+
+fn valid_extensions(values: &[String], limit: usize) -> bool {
+    values.len() <= limit
+        && values.iter().enumerate().all(|(i, v)| {
+            (1..=32).contains(&v.len())
+                && v.bytes().all(|b| b.is_ascii_graphic())
+                && !values[..i].contains(v)
+        })
+}
+
+fn valid_request_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn layout_ids(ids: &[u32], max: usize, monitors: &[MonitorInfo]) -> bool {
+    ids.len() <= max
+        && ids
+            .iter()
+            .enumerate()
+            .all(|(i, id)| !ids[..i].contains(id) && monitors.iter().any(|m| m.id == *id))
+}
+
+fn validate_message(msg: &WireMessage) -> Result<(), ProtocolError> {
+    let valid = match msg {
+        WireMessage::Hello {
+            extensions,
+            extra_extensions,
+            ..
+        }
+        | WireMessage::HelloAck {
+            extensions,
+            extra_extensions,
+            ..
+        } => {
+            valid_extensions(extensions, 8)
+                && valid_extensions(extra_extensions, 16)
+                && !extra_extensions.iter().any(|v| extensions.contains(v))
+        }
+        WireMessage::ClipboardFiles { batch_id, files } => {
+            valid_request_id(batch_id)
+                && files.len() <= MAX_CLIPBOARD_FILES
+                && files.iter().enumerate().all(|(i, file)| {
+                    (1..=255).contains(&file.file_name.chars().count())
+                        && !file
+                            .file_name
+                            .chars()
+                            .any(|c| c.is_control() || matches!(c, '/' | '\\'))
+                        && !files[..i].iter().any(|other| other.item_id == file.item_id)
+                })
+        }
+        WireMessage::FilePullRequest {
+            transfer_id,
+            batch_id,
+            ..
+        } => valid_request_id(transfer_id) && valid_request_id(batch_id),
+        WireMessage::DesktopStateChanged {
+            desktop,
+            controllable,
+            uipi_blocked,
+            ..
+        } => {
+            !controllable
+                || (matches!(*desktop, DesktopKind::Default | DesktopKind::Winlogon)
+                    && !uipi_blocked)
+        }
+        WireMessage::MonitorLayoutChanged {
+            monitors,
+            active_ids,
+            managed_ids,
+            availability,
+            vdd_unavailable_reason,
+            ..
+        } => {
+            monitors.len() <= 64
+                && vdd_unavailable_reason.as_deref().is_none_or(|reason| {
+                    matches!(
+                        reason,
+                        "notInstalled"
+                            | "policyDisabled"
+                            | "noFreeSlot"
+                            | "restartRequired"
+                            | "enumerationError"
+                    )
+                })
+                && monitors.iter().enumerate().all(|(i, m)| {
+                    m.name.len() <= 512
+                        && m.width > 0
+                        && m.height > 0
+                        && !monitors[..i].iter().any(|prev| prev.id == m.id)
+                })
+                && layout_ids(active_ids, MAX_ACTIVE_MONITORS, monitors)
+                && layout_ids(managed_ids, 8, monitors)
+                && match availability {
+                    DisplayAvailability::Ready => !active_ids.is_empty(),
+                    DisplayAvailability::WaitingDisplay => {
+                        monitors.is_empty() && active_ids.is_empty()
+                    }
+                    DisplayAvailability::DesktopHeld => true,
+                }
+        }
+        WireMessage::AddVirtualMonitor {
+            request_id,
+            width,
+            height,
+            refresh_hz,
+            ..
+        } => {
+            valid_request_id(request_id)
+                && (640..=7680).contains(width)
+                && (480..=4320).contains(height)
+                && (24..=240).contains(refresh_hz)
+        }
+        WireMessage::RemoveVirtualMonitor { request_id, .. } => valid_request_id(request_id),
+        WireMessage::VirtualDisplayResult {
+            request_id, code, ..
+        } => {
+            valid_request_id(request_id)
+                && code
+                    .as_ref()
+                    .is_none_or(|s| s.chars().count() <= 64 && !s.chars().any(char::is_control))
+        }
+        WireMessage::Input(InputEvent::KeyChord { steps }) => !is_forbidden_key_chord(steps),
+        WireMessage::SessionControl(ControlCommand::SetActiveMonitors { monitor_ids })
+        | WireMessage::ActiveMonitors { monitor_ids, .. } => {
+            (1..=MAX_ACTIVE_MONITORS).contains(&monitor_ids.len())
+                && monitor_ids
+                    .iter()
+                    .enumerate()
+                    .all(|(i, id)| !monitor_ids[..i].contains(id))
+        }
+        _ => true,
+    };
+    if !valid {
+        return Err(ProtocolError::Serialization(
+            "invalid handshake, input or display control".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub fn decode_pre_auth_wire_message(bytes: &[u8]) -> Result<(WireMessage, usize), ProtocolError> {
+    let h = decode_frame_header(bytes)?;
+    check_len(h.payload_len as usize, MAX_PRE_AUTH_PAYLOAD_BYTES)?;
+    if !matches!(h.kind, FrameKind::Control | FrameKind::Error) {
+        return Err(ProtocolError::InvalidFrameKind(h.kind as u8));
+    }
+    let (msg, n) = decode_wire_message(bytes)?;
+    let allowed = match &msg {
+        WireMessage::Hello {
+            protocol_version,
+            client_name,
+            peer_id,
+            capabilities,
+            ..
+        } => {
+            *protocol_version == PROTOCOL_VERSION
+                && client_name.len() <= 256
+                && peer_id.len() <= 256
+                && capabilities.len() <= 32
+        }
+        WireMessage::HelloAck {
+            protocol_version,
+            host_name,
+            host_fingerprint_sha256,
+            auth_modes,
+            monitors,
+            extensions,
+            ..
+        } => {
+            *protocol_version == PROTOCOL_VERSION
+                && host_name.len() <= 256
+                && host_fingerprint_sha256.len() <= 128
+                && auth_modes.len() <= 8
+                && (!auth_modes.contains(&AuthMode::SessionResume)
+                    || extensions.iter().any(|ext| ext == EXT_SESSION_RESUME))
+                && monitors.len() <= 64
+                && monitors.iter().all(|m| m.name.len() <= 512)
+        }
+        WireMessage::AuthRequest {
+            pin_or_token,
+            requester_label,
+            ..
+        } => {
+            pin_or_token.as_ref().is_none_or(|s| s.len() <= 1024)
+                && requester_label.chars().count() <= 64
+                && !requester_label.chars().any(|c| {
+                    c.is_control() || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
+                })
+        }
+        WireMessage::AuthResponse {
+            session_id,
+            reason,
+            status,
+            resume_token,
+            ..
+        } => {
+            session_id.as_ref().is_none_or(|s| s.len() <= 256)
+                && reason.as_ref().is_none_or(|s| s.len() <= 1024)
+                && resume_token.as_ref().is_none_or(|token| {
+                    *status == AuthStatus::Accepted && (1..=1024).contains(&token.len())
+                })
+        }
+        // This validates framing only. The owner of the auxiliary TLS stream
+        // must bind the one-use token to the authenticated session and peer.
+        WireMessage::FileStreamAttach {
+            session_id,
+            transfer_id,
+            token,
+        } => [session_id, transfer_id, token]
+            .iter()
+            .all(|s| (1..=256).contains(&s.len()) && s.bytes().all(|v| v.is_ascii_graphic())),
+        WireMessage::Error { message, .. } => message.len() <= 1024,
+        _ => false,
+    };
+    if !allowed {
+        return Err(ProtocolError::Serialization(
+            "invalid pre-authentication message".into(),
+        ));
+    }
+    Ok((msg, n))
+}
+
+// V1 video: sequence, monitor, width, height, timestamp, codec, keyframe,
+// rect count (u32), six big-endian u32s per rect, then the remaining bytes.
+pub(super) const VIDEO_HEADER: usize = 34;
+pub(super) const RECT_SIZE: usize = 24;
+
+pub(super) fn check_rect(
+    rect: &DirtyRect,
+    width: u32,
+    height: u32,
+    data_len: usize,
+) -> Result<(), ProtocolError> {
+    if rect.x.checked_add(rect.width).is_none_or(|v| v > width)
+        || rect.y.checked_add(rect.height).is_none_or(|v| v > height)
+        || rect
+            .data_offset
+            .checked_add(rect.data_len)
+            .is_none_or(|v| v as usize > data_len)
+    {
+        return Err(ProtocolError::Serialization(
+            "invalid video rectangle".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub fn encode_encoded_frame(frame: &EncodedFrame) -> Result<Vec<u8>, ProtocolError> {
+    let mut out = encode_video(frame, MAX_FRAME_PAYLOAD_BYTES)?;
+    header(&mut out, FrameKind::Video);
+    Ok(out)
+}
+
+// Viewer IPC carries the reassembled 34-byte header, table and data without TNDK.
+pub fn encode_video_payload(frame: &EncodedFrame) -> Result<Vec<u8>, ProtocolError> {
+    let mut out = encode_video(frame, MAX_ASSEMBLED_BYTES)?;
+    out.drain(..FRAME_HEADER_LEN);
+    Ok(out)
+}
+pub(super) fn encode_video(frame: &EncodedFrame, max: usize) -> Result<Vec<u8>, ProtocolError> {
+    let len = VIDEO_HEADER
+        .saturating_add(frame.rects.len().saturating_mul(RECT_SIZE))
+        .saturating_add(frame.payload.len());
+    check_len(len, max)?;
+    let mut out = Vec::with_capacity(FRAME_HEADER_LEN + len);
+    out.resize(FRAME_HEADER_LEN, 0);
+    out.put_u64(frame.sequence);
+    out.put_u32(frame.monitor_id);
+    out.put_u32(frame.width);
+    out.put_u32(frame.height);
+    out.put_u64(frame.timestamp_ms);
+    out.put_u8(match frame.codec {
+        VideoCodec::DirtyRectBgraRaw => 1,
+        VideoCodec::DirtyRectBgraZlib => 2,
+        VideoCodec::H264AnnexB => 3,
+    });
+    out.put_u8(frame.is_keyframe.into());
+    out.put_u32(frame.rects.len() as u32);
+    for r in &frame.rects {
+        check_rect(r, frame.width, frame.height, frame.payload.len())?;
+        for value in [r.x, r.y, r.width, r.height, r.data_offset, r.data_len] {
+            out.put_u32(value);
+        }
+    }
+    out.extend_from_slice(&frame.payload);
+    Ok(out)
+}
+
+pub fn decode_encoded_frame(bytes: &[u8]) -> Result<(EncodedFrame, usize), ProtocolError> {
+    let (h, input) = split(bytes)?;
+    if h.flags != 0 {
+        return Err(ProtocolError::Serialization(
+            "video chunk requires assembler".into(),
+        ));
+    }
+    if h.kind != FrameKind::Video {
+        return Err(ProtocolError::InvalidFrameKind(h.kind as u8));
+    }
+    Ok((decode_video_payload(input)?, FRAME_HEADER_LEN + input.len()))
+}
+
+pub fn decode_video_payload(input: &[u8]) -> Result<EncodedFrame, ProtocolError> {
+    let mut decoder = VideoDecoder::new(input.len())?;
+    decoder.append(input)?;
+    decoder.finish()
+}
+
+// Read directly into the final vectors. Only a partial header or rectangle
+// needs scratch space, even if a chunk ends in the middle of a field.
+pub(super) struct VideoDecoder {
+    total: usize,
+    scratch: [u8; VIDEO_HEADER],
+    used: usize,
+    count: usize,
+    data_len: usize,
+    frame: Option<EncodedFrame>,
+}
+
+impl VideoDecoder {
+    pub(super) fn new(total: usize) -> Result<Self, ProtocolError> {
+        check_len(total, MAX_ASSEMBLED_BYTES)?;
+        if total < VIDEO_HEADER {
+            return Err(ProtocolError::TruncatedFrame);
+        }
+        Ok(Self {
+            total,
+            scratch: [0; VIDEO_HEADER],
+            used: 0,
+            count: 0,
+            data_len: 0,
+            frame: None,
+        })
+    }
+
+    pub(super) fn append(&mut self, mut input: &[u8]) -> Result<(), ProtocolError> {
+        while !input.is_empty() {
+            let size = match &mut self.frame {
+                None => VIDEO_HEADER,
+                Some(frame) if frame.rects.len() < self.count => RECT_SIZE,
+                Some(frame) => {
+                    check_len(
+                        frame.payload.len().saturating_add(input.len()),
+                        self.data_len,
+                    )?;
+                    if frame.payload.is_empty() {
+                        frame
+                            .payload
+                            .try_reserve_exact(self.data_len)
+                            .map_err(|_| {
+                                ProtocolError::Serialization("payload allocation failed".into())
+                            })?;
+                    }
+                    frame.payload.extend_from_slice(input);
+                    break;
+                }
+            };
+            let take = input.len().min(size - self.used);
+            self.scratch[self.used..self.used + take].copy_from_slice(&input[..take]);
+            self.used += take;
+            input = &input[take..];
+            if self.used != size {
+                break;
+            }
+            self.used = 0;
+            let mut field = &self.scratch[..size];
+            if let Some(frame) = &mut self.frame {
+                let r = DirtyRect {
+                    x: field.get_u32(),
+                    y: field.get_u32(),
+                    width: field.get_u32(),
+                    height: field.get_u32(),
+                    data_offset: field.get_u32(),
+                    data_len: field.get_u32(),
+                };
+                check_rect(&r, frame.width, frame.height, self.data_len)?;
+                frame.rects.push(r);
+            } else {
+                let (frame, count, data_len) = parse_header(field, self.total)?;
+                self.count = count;
+                self.data_len = data_len;
+                self.frame = Some(frame);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish(self) -> Result<EncodedFrame, ProtocolError> {
+        self.frame
+            .filter(|f| {
+                f.rects.len() == self.count && f.payload.len() == self.data_len && self.used == 0
+            })
+            .ok_or(ProtocolError::TruncatedFrame)
+    }
+}
+
+fn parse_header(
+    mut input: &[u8],
+    total: usize,
+) -> Result<(EncodedFrame, usize, usize), ProtocolError> {
+    let sequence = input.get_u64();
+    let monitor_id = input.get_u32();
+    let width = input.get_u32();
+    let height = input.get_u32();
+    let timestamp_ms = input.get_u64();
+    let codec = match input.get_u8() {
+        1 => VideoCodec::DirtyRectBgraRaw,
+        2 => VideoCodec::DirtyRectBgraZlib,
+        3 => VideoCodec::H264AnnexB,
+        _ => return Err(ProtocolError::Serialization("invalid video codec".into())),
+    };
+    let is_keyframe = match input.get_u8() {
+        0 => false,
+        1 => true,
+        _ => return Err(ProtocolError::Serialization("invalid keyframe flag".into())),
+    };
+    let count = input.get_u32() as usize;
+    if count > (total - VIDEO_HEADER) / RECT_SIZE {
+        return Err(ProtocolError::TruncatedFrame);
+    }
+    let data_len = total - VIDEO_HEADER - count * RECT_SIZE;
+    let mut rects = Vec::new();
+    rects
+        .try_reserve_exact(count)
+        .map_err(|_| ProtocolError::Serialization("rectangle allocation failed".into()))?;
+    Ok((
+        EncodedFrame {
+            sequence,
+            monitor_id,
+            width,
+            height,
+            timestamp_ms,
+            codec,
+            is_keyframe,
+            rects,
+            payload: Vec::new(),
+        },
+        count,
+        data_len,
+    ))
+}

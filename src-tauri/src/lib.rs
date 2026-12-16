@@ -1,0 +1,242 @@
+mod actions;
+mod autostart;
+mod clipboard;
+mod commands;
+mod display;
+mod files;
+pub mod state;
+mod viewer;
+mod window_icon;
+
+mod host;
+mod storage;
+mod transport;
+use state::AppState;
+use tauri::{
+    menu::{Menu, MenuItem},
+    tray::{TrayIcon, TrayIconBuilder},
+    AppHandle, Manager, RunEvent, Wry,
+};
+
+pub(crate) fn apply_window_icon(window: &tauri::WebviewWindow) {
+    let target = window.clone();
+    let _ = window.run_on_main_thread(move || {
+        if let Ok(hwnd) = target.hwnd() {
+            window_icon::apply(windows::Win32::Foundation::HWND(hwnd.0));
+        }
+    });
+}
+
+struct HostStatus {
+    item: MenuItem<Wry>,
+    icon: TrayIcon<Wry>,
+}
+
+fn tray_text(peer: Option<&str>, enabled: bool, waiting: bool) -> (String, String) {
+    if let Some(name) = peer {
+        // Windows treats '&' as a menu accelerator and limits tooltip length.
+        let name: String = name.chars().filter(|c| !c.is_control()).take(50).collect();
+        let status = if waiting {
+            "재연결 대기"
+        } else {
+            "원격 제어 중"
+        };
+        let label = format!("{status} ({name})");
+        return (
+            format!("TailnetDesk · {label}"),
+            format!("{} · 끊기", label.replace('&', "&&")),
+        );
+    }
+    let label = if enabled {
+        "원격 허용 켜짐 · 끄기"
+    } else {
+        "원격 허용 꺼짐"
+    };
+    ("TailnetDesk".into(), label.into())
+}
+
+fn shutdown(app: &AppHandle) {
+    app.state::<AppState>().shutdown_all_sessions();
+    app.exit(0);
+}
+
+fn update_tray(app: &AppHandle) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let state = handle.state::<AppState>();
+        let (mut tooltip, label, hosting) = match state.lock() {
+            Ok(s) => {
+                let (peer, waiting, enabled) = if let Some(snapshot) = &s.service_host {
+                    let session = snapshot.session.as_ref();
+                    (
+                        session.map(|v| v.peer_name.as_str()),
+                        session.is_some_and(|v| v.state == "reconnecting"),
+                        snapshot.config.enabled,
+                    )
+                } else {
+                    let session = s.host_session();
+                    (
+                        session.map(|v| v.peer_name.as_str()),
+                        session.is_some_and(|v| v.state == "reconnecting"),
+                        s.host.is_some(),
+                    )
+                };
+                let (tooltip, label) = tray_text(peer, enabled, waiting);
+                (tooltip, label, peer.is_some())
+            }
+            Err(_) => return,
+        };
+        if hosting && state.transfers.has_active_receive() {
+            tooltip.push_str(" · 파일 수신 중");
+        }
+        if let Some(status) = handle.try_state::<HostStatus>() {
+            let _ = status.item.set_text(label);
+            let _ = status.icon.set_tooltip(Some(tooltip));
+        }
+    });
+}
+
+fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
+    let open = MenuItem::with_id(app, "open", "창 열기", true, None::<&str>)?;
+    let status = MenuItem::with_id(app, "host", "원격 허용 꺼짐", true, None::<&str>)?;
+    let exit = MenuItem::with_id(app, "exit", "종료", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&open, &status, &exit])?;
+    let mut tray = TrayIconBuilder::new().menu(&menu).tooltip("TailnetDesk");
+    if let Some(icon) = app.default_window_icon() {
+        tray = tray.icon(icon.clone());
+    }
+    let icon = tray
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "open" => {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.show();
+                    let _ = window.unminimize();
+                    let _ = window.set_focus();
+                }
+            }
+            "host" => {
+                let handle = app.clone();
+                tauri::async_runtime::spawn_blocking(move || host::bridge::tray_action(&handle));
+            }
+            "exit" => shutdown(app),
+            _ => {}
+        })
+        .build(app)?;
+    app.manage(HostStatus { item: status, icon });
+    Ok(())
+}
+
+pub fn run() {
+    let mut context = tauri::generate_context!();
+    // Set visibility before Tauri creates the window, avoiding a flash at sign-in.
+    if std::env::args_os().any(|a| a == autostart::MINIMIZED) {
+        if let Some(main) = context
+            .config_mut()
+            .app
+            .windows
+            .iter_mut()
+            .find(|w| w.label == "main")
+        {
+            main.visible = false;
+            main.focus = false;
+        }
+    }
+    tauri::Builder::default()
+        .manage(AppState::default())
+        .setup(|app| {
+            let mut prefs = storage::preferences(&storage::directory(app.handle())?);
+            prefs.auto_start_with_windows = autostart::is_auto_start_enabled();
+            viewer::magnet::MAGNETIC_SNAP
+                .store(prefs.magnetic_snap, std::sync::atomic::Ordering::Release);
+            app.state::<AppState>().lock()?.prefs = prefs;
+            if let Some(main) = app.get_webview_window("main") {
+                apply_window_icon(&main);
+            }
+            setup_tray(app)?;
+            host::bridge::start(app.handle().clone());
+            Ok(())
+        })
+        .on_window_event(|window, event| match event {
+            tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) => {
+                files::record_drop(&window.state::<AppState>(), window.label(), paths);
+            }
+            tauri::WindowEvent::Focused(true) if window.label().starts_with("viewer-") => {
+                viewer::focused(window.app_handle(), window.label());
+            }
+            tauri::WindowEvent::Focused(false) if window.label().starts_with("viewer-") => {
+                viewer::blur(window.app_handle(), window.label());
+            }
+            tauri::WindowEvent::Destroyed if window.label().starts_with("viewer-") => {
+                viewer::destroyed(window.app_handle(), window.label());
+            }
+            tauri::WindowEvent::CloseRequested { api, .. } if window.label() == "main" => {
+                let state = window.state::<AppState>();
+                if state.lock().is_ok_and(|s| s.prefs.close_to_tray) {
+                    api.prevent_close();
+                    let _ = window.hide();
+                } else {
+                    shutdown(window.app_handle());
+                }
+            }
+            _ => {}
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::get_app_state,
+            commands::cancel_connect,
+            commands::get_pending_approvals,
+            commands::set_peer_alias,
+            commands::set_magnetic_snap,
+            commands::set_toolbar_click_only,
+            commands::set_auto_start,
+            display::install_virtual_display,
+            display::add_virtual_monitor,
+            display::remove_virtual_monitor,
+            files::pick_file_receive_dir,
+            files::set_file_receive_dir,
+            files::pick_and_send_files,
+            files::list_session_transfers,
+            commands::refresh_peers,
+            commands::ping_peer,
+            commands::set_host_enabled,
+            commands::set_unattended_pin,
+            commands::respond_approval,
+            commands::connect_peer,
+            commands::disconnect_session,
+            commands::disconnect_host_session,
+            commands::send_session_control,
+            commands::send_session_input,
+            commands::sync_clipboard,
+            clipboard::clipboard_push,
+            clipboard::clipboard_pull,
+            clipboard::set_clipboard_sync,
+            commands::get_service_status,
+            commands::get_virtual_display_status,
+            viewer::open_viewer_window,
+            viewer::close_viewer_window,
+            viewer::get_session_info,
+            viewer::poll_viewer_frame,
+            viewer::set_session_monitors,
+            viewer::set_window_monitors,
+            actions::get_quick_actions,
+            actions::save_quick_actions,
+            actions::run_quick_action,
+            storage::trust_peer_fingerprint,
+            storage::revoke_peer_fingerprint,
+            files::send_file_to_peer,
+            files::cancel_file_transfer,
+            files::open_downloads_folder,
+            files::open_transfer_folder,
+            files::copy_transfer_path,
+            commands::set_host_firewall,
+            commands::get_ui_preferences,
+            commands::update_ui_preferences,
+            commands::update_viewer_toolbar,
+        ])
+        .build(context)
+        .expect("Failed to initialize TailnetDesk")
+        .run(|app, event| {
+            if let RunEvent::Exit = event {
+                app.state::<AppState>().shutdown_all_sessions();
+            }
+        });
+}

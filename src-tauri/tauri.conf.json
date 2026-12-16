@@ -1,0 +1,62 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "TailnetDesk",
+  "version": "1.0.0",
+  "identifier": "win.shrimpdev.tailnetdesk",
+  "build": {
+    "beforeBuildCommand": "cargo build --release --locked -p tailnet-desk-service --bin tailnet-desk-svc",
+    "frontendDist": "../ui"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "label": "main",
+        "title": "TailnetDesk",
+        "width": 840,
+        "height": 540,
+        "minWidth": 720,
+        "minHeight": 440,
+        "decorations": false,
+        "shadow": true,
+        "backgroundColor": "#0b0b0d"
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self' ipc: http://ipc.localhost"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "publisher": "shrimpdev-win",
+    "copyright": "Copyright © 2026 shrimpdev",
+    "shortDescription": "Tailscale 전용 Windows 원격 데스크톱",
+    "longDescription": "같은 Tailscale 테일넷에 연결된 Windows PC의 화면을 보고 키보드와 마우스로 제어합니다.",
+    "licenseFile": "../LICENSE",
+    "resources": {
+      "../LICENSE": "LICENSE",
+      "../THIRD_PARTY_NOTICES.md": "THIRD_PARTY_NOTICES.md"
+    },
+    "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.ico", "icons/icon.png"],
+    "windows": {
+      "allowDowngrades": false,
+      "nsis": {
+        "installMode": "perMachine",
+        "languages": ["Korean", "English", "SimpChinese", "Japanese"],
+        "customLanguageFiles": {
+          "Korean": "nsis/Korean.nsh",
+          "English": "nsis/English.nsh",
+          "SimpChinese": "nsis/SimpChinese.nsh",
+          "Japanese": "nsis/Japanese.nsh"
+        },
+        "displayLanguageSelector": false,
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico",
+        "headerImage": "installer/header.bmp",
+        "sidebarImage": "installer/sidebar.bmp",
+        "installerHooks": "nsis/hooks.nsh"
+      }
+    }
+  }
+}

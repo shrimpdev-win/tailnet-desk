@@ -1,0 +1,757 @@
+//! A viewer keeps the logical session and native windows while replacing its socket.
+//! Resume credentials live only in this task and never cross the webview boundary.
+use super::*;
+use tokio::time::sleep;
+
+const BACKOFF_MS: [u64; 5] = [500, 1000, 2000, 4000, 8000];
+const RETRY_BUDGET: Duration = Duration::from_secs(25);
+type Ticket = Zeroizing<String>;
+
+pub(super) struct ViewerLink {
+    pub stream: TailnetTlsStream,
+    pub rx: mpsc::Receiver<WireMessage>,
+    pub clip_rx: clipboard::Frames,
+    pub verified: VerifiedPeer,
+    pub ticket: Option<Ticket>,
+    pub tagged: MultiMonitorChunkAssembler,
+    pub requested: oneshot::Receiver<()>,
+}
+
+pub(super) fn accepted(
+    response: WireMessage,
+    negotiated: &[String],
+) -> R<(String, Option<Ticket>)> {
+    let WireMessage::AuthResponse {
+        status,
+        session_id,
+        retry_after_secs,
+        resume_token,
+        ..
+    } = handshake_response(response)?
+    else {
+        return Err("Connection declined".into());
+    };
+    let ticket = resume_token.map(Zeroizing::new);
+    if status == AuthStatus::RateLimited {
+        return Err(format!("Rate limited: {}s", retry_after_secs.unwrap_or(60)));
+    }
+    if status != AuthStatus::Accepted {
+        return Err("Connection declined".into());
+    }
+    let remote = session_id
+        .filter(|v| !v.is_empty() && v.len() <= 256)
+        .ok_or("Invalid session")?;
+    if ticket.is_some() && !negotiated.iter().any(|v| v == EXT_SESSION_RESUME) {
+        return Err("Unexpected resume credential".into());
+    }
+    if ticket.as_ref().is_some_and(|t| {
+        t.len() != 43
+            || !t
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    }) {
+        return Err("Invalid resume credential".into());
+    }
+    Ok((remote, ticket))
+}
+
+pub(super) async fn supervise(
+    app: AppHandle,
+    id: String,
+    mut link: ViewerLink,
+    capabilities: Vec<Capability>,
+    mut stopped: oneshot::Receiver<()>,
+) {
+    loop {
+        let ViewerLink {
+            stream,
+            rx,
+            clip_rx,
+            verified,
+            ticket,
+            tagged,
+            mut requested,
+        } = link;
+        let (mut reader, mut writer) = tokio::io::split(stream);
+        let result = tokio::select! {
+            biased;
+            _=&mut stopped=> {
+                shutdown(&mut writer).await;
+                crate::commands::finish(&app,&id);
+                return;
+            }
+            Ok(())=&mut requested=>Err(crate::viewer::SUBSCRIPTION_TIMEOUT.into()),
+            _=reverify(verified)=>Err("Peer identity changed".into()),
+            r=retry_keyframes(&app,&id)=>r,
+            r=viewer_read(&app,&id,&mut reader,tagged)=>r,
+            r=viewer_write(rx,clip_rx,&mut writer)=>r,
+            _=async {
+                let _=clipboard::watch(&app,&id,false).await;
+                std::future::pending::<()>().await
+            }=>unreachable!(),
+        };
+        let retryable = result.as_ref().err().is_some_and(|error| transient(error));
+        if !retryable {
+            shutdown(&mut writer).await;
+        }
+        // Never append Disconnect to a partially written frame on a broken socket.
+        drop((reader, writer));
+        let Some(ticket) = ticket.filter(|_| retryable) else {
+            break;
+        };
+        let next = tokio::select! {
+            biased;
+            _=&mut stopped=>{crate::commands::finish(&app,&id);return;}
+            result=timeout(RETRY_BUDGET,retry(&app,&id,&capabilities,ticket))=>result
+        };
+        match next {
+            Ok(Ok(fresh)) => link = fresh,
+            _ => break,
+        }
+    }
+    if pause(&app, &id, 0).is_ok() && !has_windows(&app, &id) {
+        crate::commands::finish(&app, &id);
+    }
+}
+fn has_windows(app: &AppHandle, id: &str) -> bool {
+    app.state::<AppState>()
+        .lock()
+        .is_ok_and(|s| s.viewer(id).is_ok_and(|v| !v.window_monitors.is_empty()))
+}
+
+fn pause(app: &AppHandle, id: &str, attempt: u8) -> R<SessionInfoDto> {
+    let state = app.state::<AppState>();
+    let info = {
+        let mut inner = state.lock()?;
+        let s = inner.session(id)?;
+        s.suspend_viewer(attempt);
+        s.info.clone()
+    };
+    if attempt <= 1 {
+        state.transfers.stop_session(id);
+    }
+    session_changed(app, &info);
+    Ok(info)
+}
+
+async fn retry(
+    app: &AppHandle,
+    id: &str,
+    caps: &[Capability],
+    mut ticket: Ticket,
+) -> R<ViewerLink> {
+    for (index, ms) in BACKOFF_MS.into_iter().enumerate() {
+        pause(app, id, index as u8 + 1)?;
+        if !has_windows(app, id) {
+            return Err("No viewer windows".into());
+        }
+        sleep(Duration::from_millis(ms)).await;
+        let attempt = timeout(Duration::from_secs(5), resume(app, id, caps, &mut ticket)).await;
+        match attempt {
+            Ok(Ok(fresh)) => return Ok(fresh),
+            Ok(Err(error)) if !transient(&error) => return Err(error),
+            // Once transmitted, this credential cannot be presented again.
+            _ if ticket.is_empty() => return Err("Resume request interrupted".into()),
+            _ => continue,
+        }
+    }
+    Err("Reconnect attempts exhausted".into())
+}
+
+// Own the stream only at write boundaries. Cancellation during a partial write
+// must close the socket without appending a second command to the broken frame.
+struct Restoring<S: AsyncWrite + Unpin + Send + 'static>(Option<S>);
+
+impl<S: AsyncWrite + Unpin + Send + 'static> Restoring<S> {
+    fn stream(&mut self) -> R<&mut S> {
+        self.0
+            .as_mut()
+            .ok_or_else(|| "Recovery socket unavailable".into())
+    }
+
+    async fn send(&mut self, command: ControlCommand) -> R<()> {
+        let mut socket = self.0.take().ok_or("Recovery socket unavailable")?;
+        write(&mut socket, WireMessage::SessionControl(command)).await?;
+        self.0 = Some(socket);
+        Ok(())
+    }
+}
+
+impl<S: AsyncWrite + Unpin + Send + 'static> Drop for Restoring<S> {
+    fn drop(&mut self) {
+        // A cancelled post-authentication restore or a rejected subscription
+        // must relinquish the single host slot instead of starting a new grace.
+        if let Some(mut stream) = self.0.take() {
+            tokio::spawn(async move {
+                shutdown(&mut stream).await;
+            });
+        }
+    }
+}
+
+async fn resume(
+    app: &AppHandle,
+    id: &str,
+    caps: &[Capability],
+    ticket: &mut Ticket,
+) -> R<ViewerLink> {
+    let state = app.state::<AppState>();
+    let (prior, (address, expected), remote_id, old) = {
+        let inner = state.lock()?;
+        let s = inner.viewer(id)?;
+        (
+            s.peer.clone().ok_or("Missing peer")?,
+            s.endpoint.clone().ok_or("Missing endpoint")?,
+            s.remote_id.clone(),
+            s.info.clone(),
+        )
+    };
+    let path = storage::pin_path(&storage::directory(app)?, &prior);
+    storage::remember(&path, &expected, false)?;
+    let ip = prior.tailscale_ip;
+    let (mut stream, verified) =
+        match TailnetTlsClient::connect_verified(address, Some(expected.clone())).await {
+            Ok(s) => s,
+            Err(TailnetError::Tls(e)) if e.contains("certificate fingerprint mismatch") => {
+                let handle = app.clone();
+                // Reporting may involve a separate probe. Do not allow that probe to
+                // time out the attempt and accidentally retry a known pin mismatch.
+                tokio::task::spawn_blocking(move || {
+                    let _ = storage::report_mismatch(&handle, &path, address, &prior, &expected);
+                });
+                return Err("[td:tofu.mismatch] TLS fingerprint mismatch".into());
+            }
+            Err(TailnetError::PeerNotVerified(_) | TailnetError::VerificationExpired) => {
+                return Err("Peer identity changed".into())
+            }
+            Err(_) => return Err("Connection closed".into()),
+        };
+    if verified.peer_id != prior.peer_id
+        || verified.tailnet_name != prior.tailnet_name
+        || verified.tailscale_ip != ip
+        || verified.is_expired(now_unix()?)
+    {
+        return Err("Peer identity changed".into());
+    }
+    let mut capabilities = caps.to_vec();
+    capabilities.retain(|c| *c != Capability::ViewOnly);
+    if old.view_only {
+        capabilities.push(Capability::ViewOnly);
+    }
+    let (extensions, extra_extensions) = split_extensions(&old.capabilities);
+    write(
+        &mut stream,
+        WireMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_name: "TailnetDesk".into(),
+            peer_id: String::new(),
+            capabilities,
+            extensions: extensions.clone(),
+            extra_extensions: extra_extensions.clone(),
+        },
+    )
+    .await?;
+    let WireMessage::HelloAck {
+        protocol_version,
+        host_fingerprint_sha256,
+        auth_modes,
+        active_desktop,
+        monitors,
+        extensions: offered,
+        extra_extensions: extra,
+        ..
+    } = handshake_response(auth_read(&mut stream).await?)?
+    else {
+        return Err("Resume hello rejected".into());
+    };
+    if protocol_version != PROTOCOL_VERSION
+        || expected != host_fingerprint_sha256
+        || active_desktop != DesktopKind::Default
+        || !auth_modes.contains(&AuthMode::SessionResume)
+        || offered != extensions
+        || extra != extra_extensions
+        || !offered.iter().any(|c| c == EXT_SESSION_RESUME)
+    {
+        return Err("Resume binding changed".into());
+    }
+    let mut fresh = info(
+        id.into(),
+        &verified,
+        monitors,
+        active_desktop,
+        old.view_only,
+        old.quality,
+    )?;
+    storage::remember(&path, &expected, false)?;
+    write(
+        &mut stream,
+        WireMessage::AuthRequest {
+            mode: AuthMode::SessionResume,
+            pin_or_token: Some(std::mem::take(&mut **ticket)),
+            requester_label: String::new(),
+        },
+    )
+    .await?;
+    let mut socket = Restoring(Some(stream));
+    let (remote, rotated) = accepted(auth_read(socket.stream()?).await?, &offered)?;
+    if remote != remote_id {
+        return Err("Host session changed".into());
+    }
+    let rotated = rotated.ok_or("Missing rotated credential")?;
+    let prior_ids = state.lock()?.viewer(id)?.info.open_monitor_ids.clone();
+    let dynamic = offered.iter().any(|e| e == EXT_VIRTUAL_DISPLAY);
+    let mut ids = prior_ids.clone();
+    ids.retain(|mid| fresh.monitors.iter().any(|m| m.id == *mid));
+    if !dynamic && (ids.is_empty() || ids != prior_ids) {
+        return Err("Monitor layout unavailable".into());
+    }
+    if ids.is_empty() && !fresh.monitors.is_empty() {
+        ids.push(fresh.active_monitor_id);
+    }
+    fresh.capabilities.clone_from(&old.capabilities);
+    let mut staged = Session::new(fresh, None, oneshot::channel().0);
+    let restoration = async {
+        socket
+            .send(ControlCommand::SetQuality {
+                profile: old.quality,
+                target_fps: old.target_fps,
+            })
+            .await?;
+        let mut tagged = MultiMonitorChunkAssembler::default();
+        if ids.is_empty() {
+            return Ok(tagged);
+        }
+        if offered.iter().any(|s| s == EXT_MULTI_MONITOR_STREAM) {
+            socket
+                .send(ControlCommand::SetActiveMonitors {
+                    monitor_ids: ids.clone(),
+                })
+                .await?;
+            // Retained tagged video can span the subscription boundary.
+            await_subscription(socket.stream()?, &ids, &mut tagged, &mut staged).await?;
+            if !ids.contains(&staged.info.active_monitor_id) {
+                tagged.remove_monitor(staged.info.active_monitor_id);
+            }
+        } else {
+            socket
+                .send(ControlCommand::SelectMonitor { monitor_id: ids[0] })
+                .await?;
+        }
+        socket.send(ControlCommand::RequestKeyframe).await?;
+        Ok::<_, String>(tagged)
+    }
+    .await;
+    let tagged = match restoration {
+        Ok(tagged) => tagged,
+        Err(e) if transient(&e) => {
+            socket.0.take();
+            *ticket = rotated;
+            return Err(e);
+        }
+        Err(e) => return Err(e),
+    };
+    storage::remember(&path, &expected, false)?;
+    let (tx, rx) = mpsc::channel(64);
+    let (clip_tx, clip_rx) = clipboard::channel();
+    let (request, requested) = oneshot::channel();
+    let (updated, closed) = {
+        let mut inner = state.lock()?;
+        let s = inner.session(id)?;
+        if s.info.state != "reconnecting" || s.window_monitors.is_empty() {
+            return Err("Session ended".into());
+        }
+        if s.info.open_monitor_ids != prior_ids {
+            // A window closed during restore. Preserve the freshly rotated
+            // credential and retry the remaining layout without Disconnect.
+            socket.0.take();
+            *ticket = rotated;
+            return Err("Connection closed".into());
+        }
+        s.info.monitors = staged.info.monitors;
+        s.info.active_desktop = staged.info.active_desktop;
+        s.info.display_state = staged.info.display_state;
+        s.info.uipi_blocked = staged.info.uipi_blocked;
+        s.info.managed_virtual_ids = staged.info.managed_virtual_ids;
+        s.info.can_add_virtual_display = staged.info.can_add_virtual_display;
+        s.info.vdd_unavailable_reason = staged.info.vdd_unavailable_reason;
+        s.winlogon_control = staged.winlogon_control;
+        s.info.can_remove_virtual_display = staged.info.can_remove_virtual_display;
+        s.display_epoch = staged.display_epoch;
+        s.desktop_held = staged.desktop_held;
+        s.reset_display();
+        let closed = crate::viewer::reconcile_layout(s, &ids);
+        s.peer = Some(verified.clone());
+        s.sender = Some(tx);
+        s.clipboard = Some(clip_tx);
+        s.request_reconnect = Some(request);
+        s.info.state = "connected".into();
+        s.info.reconnect_attempt = 0;
+        (s.info.clone(), closed)
+    };
+    for label in closed {
+        crate::viewer::destroy(app, &label);
+    }
+    session_changed(app, &updated);
+    Ok(ViewerLink {
+        stream: socket.0.take().ok_or("Recovery socket unavailable")?,
+        rx,
+        clip_rx,
+        verified,
+        tagged,
+        ticket: Some(rotated),
+        requested,
+    })
+}
+
+async fn await_subscription(
+    reader: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    ids: &[u32],
+    tagged: &mut MultiMonitorChunkAssembler,
+    staged: &mut Session,
+) -> R<()> {
+    const MAX_REPLAYS: u8 = 3;
+    let mut rejected = false;
+    let mut acknowledged = None;
+    let mut replayed_epoch = None;
+    let mut replays = 0;
+    loop {
+        let Some(bytes) = session_packet(reader, MAX_FRAME_PAYLOAD_BYTES).await? else {
+            continue;
+        };
+        if bytes[6] == FrameKind::Video as u8 {
+            tagged
+                .push_wire_frame(&bytes)
+                .map_err(|_| "Invalid recovery frame")?;
+            continue;
+        }
+        if bytes[6] == FrameKind::Clipboard as u8 {
+            continue;
+        }
+        match decode_wire_message(&bytes)
+            .map_err(|_| "Invalid resume response")?
+            .0
+        {
+            WireMessage::Pong { .. } => continue,
+            msg @ (WireMessage::DesktopStateChanged { .. }
+            | WireMessage::MonitorLayoutChanged { .. }
+            | WireMessage::StateBarrier { .. }) => {
+                if let Some(update) = display::transition(staged, msg)? {
+                    if update.reset {
+                        *tagged = MultiMonitorChunkAssembler::default();
+                        acknowledged = None;
+                    }
+                    if let Some(ack) = update.ack {
+                        write(reader, ack).await?;
+                        acknowledged = Some(staged.display_epoch);
+                    }
+                }
+            }
+            WireMessage::ActiveMonitors {
+                cause: MonitorChangeCause::Rejected,
+                code: Some(ErrorCode::Unauthorized),
+                ..
+            } if replays < MAX_REPLAYS
+                && !rejected
+                && staged
+                    .info
+                    .capabilities
+                    .iter()
+                    .any(|e| e == EXT_DESKTOP_STATE) =>
+            {
+                rejected = true;
+            }
+            WireMessage::ActiveMonitors {
+                monitor_ids,
+                cause: MonitorChangeCause::Applied,
+                ..
+            } if monitor_ids == ids => return Ok(()),
+            _ => return Err("Monitor restore rejected".into()),
+        }
+        // Rejections can precede or follow the barrier. Consume each ACK epoch once.
+        if rejected
+            && acknowledged == Some(staged.display_epoch)
+            && replayed_epoch != acknowledged
+            && !staged.desktop_held
+        {
+            write(
+                reader,
+                WireMessage::SessionControl(ControlCommand::SetActiveMonitors {
+                    monitor_ids: ids.to_vec(),
+                }),
+            )
+            .await?;
+            replayed_epoch = acknowledged;
+            replays += 1;
+            rejected = false;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_transport_losses_are_retryable_and_credentials_require_negotiation() {
+        for message in [
+            "Heartbeat lost",
+            "Connection closed",
+            "Truncated frame",
+            "Send timeout",
+            "Send failed",
+        ] {
+            assert!(transient(message));
+        }
+        for message in [
+            "Invalid frame",
+            "Peer identity changed",
+            "TLS fingerprint mismatch",
+            "Session ended",
+            "Connection declined",
+        ] {
+            assert!(!transient(message));
+        }
+        let response = |status, token| WireMessage::AuthResponse {
+            status,
+            session_id: Some("remote".into()),
+            retry_after_secs: None,
+            reason: None,
+            resume_token: token,
+        };
+        let offered = extensions();
+        let valid = || Some("a".repeat(43));
+        assert!(accepted(response(AuthStatus::Rejected, valid()), &offered).is_err());
+        assert!(accepted(response(AuthStatus::Accepted, valid()), &[]).is_err());
+        assert!(accepted(response(AuthStatus::Accepted, None), &[])
+            .unwrap()
+            .1
+            .is_none());
+        assert!(accepted(
+            response(AuthStatus::Accepted, Some("!".repeat(43))),
+            &offered
+        )
+        .is_err());
+        assert!(accepted(response(AuthStatus::Accepted, valid()), &offered)
+            .unwrap()
+            .1
+            .is_some());
+        assert_eq!(BACKOFF_MS, [500, 1000, 2000, 4000, 8000]);
+    }
+
+    #[tokio::test]
+    async fn cancelled_restore_disconnects_instead_of_arming_host_grace() {
+        let (tx, mut rx) = tokio::io::duplex(2048);
+        let mut socket = Restoring(Some(tx));
+        socket.send(ControlCommand::RequestKeyframe).await.unwrap();
+        drop(socket);
+        let mut frames = Vec::new();
+        for _ in 0..3 {
+            let bytes = packet(&mut rx, 1024).await.unwrap();
+            frames.push(decode_wire_message(&bytes).unwrap().0);
+        }
+        assert!(matches!(
+            frames.as_slice(),
+            [
+                WireMessage::SessionControl(ControlCommand::RequestKeyframe),
+                WireMessage::Input(InputEvent::ReleaseAllKeys),
+                WireMessage::SessionControl(ControlCommand::Disconnect { .. })
+            ]
+        ));
+    }
+
+    #[test]
+    fn initial_and_resumed_auth_preserve_desktop_denial_without_peer_text() {
+        for negotiated in [vec![], vec![EXT_SESSION_RESUME.to_owned()]] {
+            let error = accepted(
+                WireMessage::Error {
+                    code: ErrorCode::DesktopAccessDenied,
+                    message: "private".into(),
+                },
+                &negotiated,
+            )
+            .unwrap_err();
+            assert!(error.starts_with("[td:desktop.unavailable]") && !error.contains("private"));
+            assert!(!transient(&error));
+        }
+    }
+
+    #[tokio::test]
+    async fn resume_replays_only_on_fresh_ack_epochs_with_a_total_limit() {
+        for epochs in [2, 4] {
+            let (mut host, mut viewer) = tokio::io::duplex(16384);
+            let mut staged = test_session();
+            let mid = staged.info.active_monitor_id;
+            let reject = || WireMessage::ActiveMonitors {
+                monitor_ids: vec![mid],
+                cause: MonitorChangeCause::Rejected,
+                code: Some(ErrorCode::Unauthorized),
+            };
+            for epoch in 1..=epochs {
+                write(
+                    &mut host,
+                    WireMessage::DesktopStateChanged {
+                        epoch,
+                        desktop: DesktopKind::Default,
+                        controllable: true,
+                        uipi_blocked: false,
+                    },
+                )
+                .await
+                .unwrap();
+                if epoch == 1 {
+                    write(&mut host, reject()).await.unwrap();
+                }
+                write(&mut host, WireMessage::StateBarrier { epoch })
+                    .await
+                    .unwrap();
+                if epoch > 2 {
+                    write(&mut host, reject()).await.unwrap();
+                }
+                if epoch == 1 {
+                    // The next rejection races a duplicate barrier from the old epoch.
+                    write(&mut host, reject()).await.unwrap();
+                    write(&mut host, WireMessage::StateBarrier { epoch })
+                        .await
+                        .unwrap();
+                }
+            }
+            write(
+                &mut host,
+                WireMessage::ActiveMonitors {
+                    monitor_ids: vec![mid],
+                    cause: MonitorChangeCause::Applied,
+                    code: None,
+                },
+            )
+            .await
+            .unwrap();
+            host.shutdown().await.unwrap();
+            let result = await_subscription(
+                &mut viewer,
+                &[mid],
+                &mut MultiMonitorChunkAssembler::default(),
+                &mut staged,
+            )
+            .await;
+            assert_eq!(result.is_ok(), epochs == 2);
+            drop(viewer);
+            let mut retries = vec![];
+            let mut ack = 0;
+            while let Ok(bytes) = packet(&mut host, 1024).await {
+                match decode_wire_message(&bytes).unwrap().0 {
+                    WireMessage::AckState { epoch } => ack = epoch,
+                    WireMessage::SessionControl(ControlCommand::SetActiveMonitors {
+                        monitor_ids,
+                    }) => {
+                        assert_eq!(monitor_ids, [mid]);
+                        retries.push(ack);
+                    }
+                    _ => panic!("unexpected recovery message"),
+                }
+            }
+            assert_eq!(retries, (1..=epochs.min(3)).collect::<Vec<_>>());
+        }
+    }
+
+    #[tokio::test]
+    async fn resume_acknowledges_winlogon_before_retrying_subscription() {
+        let (mut host, mut viewer) = tokio::io::duplex(4096);
+        let mut staged = test_session();
+        let mid = staged.info.active_monitor_id;
+        for msg in [
+            WireMessage::DesktopStateChanged {
+                epoch: 1,
+                desktop: DesktopKind::Winlogon,
+                controllable: true,
+                uipi_blocked: false,
+            },
+            WireMessage::MonitorLayoutChanged {
+                epoch: 1,
+                monitors: staged.info.monitors.clone(),
+                active_ids: vec![mid],
+                availability: DisplayAvailability::Ready,
+                managed_ids: vec![],
+                can_add_virtual: false,
+                can_remove_virtual: false,
+                vdd_unavailable_reason: Some("policyDisabled".into()),
+            },
+            WireMessage::ActiveMonitors {
+                monitor_ids: vec![mid],
+                cause: MonitorChangeCause::Rejected,
+                code: Some(ErrorCode::Unauthorized),
+            },
+            WireMessage::StateBarrier { epoch: 1 },
+            WireMessage::ActiveMonitors {
+                monitor_ids: vec![mid],
+                cause: MonitorChangeCause::Applied,
+                code: None,
+            },
+        ] {
+            write(&mut host, msg).await.unwrap();
+        }
+        let mut tagged = MultiMonitorChunkAssembler::default();
+        await_subscription(&mut viewer, &[mid], &mut tagged, &mut staged)
+            .await
+            .unwrap();
+        assert!(staged.allows_input() && staged.winlogon_control);
+        drop(viewer);
+        let ack = packet(&mut host, 1024).await.unwrap();
+        assert!(matches!(
+            decode_wire_message(&ack).unwrap().0,
+            WireMessage::AckState { epoch: 1 }
+        ));
+        let retry = packet(&mut host, 1024).await.unwrap();
+        assert!(
+            matches!(decode_wire_message(&retry).unwrap().0, WireMessage::SessionControl(ControlCommand::SetActiveMonitors { monitor_ids }) if monitor_ids == [mid])
+        );
+    }
+
+    #[tokio::test]
+    async fn recovery_ack_preserves_an_inflight_tagged_frame() {
+        let frame = EncodedFrame {
+            sequence: 1,
+            monitor_id: 0,
+            width: 16,
+            height: 16,
+            timestamp_ms: 1,
+            codec: VideoCodec::DirtyRectBgraRaw,
+            is_keyframe: true,
+            rects: vec![DirtyRect {
+                x: 0,
+                y: 0,
+                width: 16,
+                height: 16,
+                data_offset: 0,
+                data_len: 1024,
+            }],
+            payload: vec![4; 1024],
+        };
+        let parts = split_encoded_frame_chunks_tagged(&frame, 256).unwrap();
+        assert!(parts.len() > 1);
+        let (mut tx, mut rx) = tokio::io::duplex(4096);
+        tx.write_all(&parts[0]).await.unwrap();
+        write(&mut tx, WireMessage::Pong { timestamp_ms: 42 })
+            .await
+            .unwrap();
+        let ack = || WireMessage::ActiveMonitors {
+            monitor_ids: vec![0, 2],
+            cause: MonitorChangeCause::Applied,
+            code: None,
+        };
+        write(&mut tx, ack()).await.unwrap();
+        let mut tagged = MultiMonitorChunkAssembler::default();
+        let mut staged = super::super::test_session();
+        await_subscription(&mut rx, &[0, 2], &mut tagged, &mut staged)
+            .await
+            .unwrap();
+        let mut decoded = None;
+        for part in &parts[1..] {
+            decoded = tagged.push_wire_frame(part).unwrap();
+        }
+        assert_eq!(decoded.unwrap().payload, frame.payload);
+        write(&mut tx, ack()).await.unwrap();
+        assert!(await_subscription(&mut rx, &[2], &mut tagged, &mut staged)
+            .await
+            .is_err());
+    }
+}

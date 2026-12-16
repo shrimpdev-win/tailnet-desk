@@ -1,0 +1,21 @@
+{
+  "name": "tailnet-desk",
+  "version": "1.0.0",
+  "private": true,
+  "license": "GPL-3.0-only",
+  "author": "shrimpdev-win <shrimpdev001@gmail.com>",
+  "homepage": "https://shrimpdev.win/en/programs/tailnet-desk/",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/shrimpdev-win/tailnet-desk.git"
+  },
+  "description": "Remote desktop for Windows PCs on the same Tailscale tailnet",
+  "scripts": {
+    "dev": "tauri dev",
+    "build": "tauri build",
+    "tauri": "tauri"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.13.1"
+  }
+}

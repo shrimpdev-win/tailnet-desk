@@ -1,0 +1,160 @@
+/* 아이콘 — 시안 4 (24×24 · 1.6 round 선 / 활성 · 선택 · 호버 30% 소프트 채움).
+ * 생성: docs/design/icons-buttons-v3/_src/shared.js 의 P · FILL 기하 → assets/icons/<name>.svg · <name>-fill.svg
+ * CSP: 외부 SVG 를 CSS mask 로만 사용 (인라인 <svg> 0개). 색은 currentColor 상속.
+ * ::before = 선 마스크, ::after = 채움 마스크(opacity 0 → .3, 120ms). */
+.ico {
+  position: relative;
+  display: inline-block;
+  flex: none;
+  width: 16px;
+  height: 16px;
+  vertical-align: middle;
+  color: inherit;
+}
+.ico.sm { width: 14px; height: 14px; }
+.ico.lg { width: 20px; height: 20px; }
+.ico::before,
+.ico::after {
+  position: absolute;
+  inset: 0;
+  background-color: currentColor;
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+  -webkit-mask-position: center;
+  mask-position: center;
+  -webkit-mask-size: 100% 100%;
+  mask-size: 100% 100%;
+  pointer-events: none;
+}
+.ico::before {
+  content: "";
+  -webkit-mask-image: var(--ic);
+  mask-image: var(--ic);
+}
+.ico::after {
+  opacity: 0;
+  transition: opacity var(--m-enter, 120ms) var(--ease-out, ease-out);
+}
+/* 소프트 채움: 호버 · 눌림 · 선택 · 펼침 · 켜짐 */
+:is(.ib, .btn, .seg > button, .set-nav button, .pal-it, .tbtn):is(:hover, [aria-pressed="true"], [aria-checked="true"], [aria-selected="true"], [aria-expanded="true"], .on) .ico::after,
+.ico.on::after {
+  opacity: 0.3;
+}
+:is(.ib, .btn)[aria-disabled="true"]:hover .ico::after,
+:is(.ib, .btn):disabled:hover .ico::after {
+  opacity: 0;
+}
+.i-connect { --ic: url("../assets/icons/connect.svg"); --icf: url("../assets/icons/connect-fill.svg"); }
+.i-eye { --ic: url("../assets/icons/eye.svg"); --icf: url("../assets/icons/eye-fill.svg"); }
+.i-eye-off { --ic: url("../assets/icons/eye-off.svg"); }
+.i-window { --ic: url("../assets/icons/window.svg"); --icf: url("../assets/icons/window-fill.svg"); }
+.i-disconnect { --ic: url("../assets/icons/disconnect.svg"); }
+.i-retry { --ic: url("../assets/icons/retry.svg"); }
+.i-search { --ic: url("../assets/icons/search.svg"); --icf: url("../assets/icons/search-fill.svg"); }
+.i-settings { --ic: url("../assets/icons/settings.svg"); --icf: url("../assets/icons/settings-fill.svg"); }
+.i-help { --ic: url("../assets/icons/help.svg"); --icf: url("../assets/icons/help-fill.svg"); }
+.i-info { --ic: url("../assets/icons/info.svg"); --icf: url("../assets/icons/info-fill.svg"); }
+.i-warn { --ic: url("../assets/icons/warn.svg"); --icf: url("../assets/icons/warn-fill.svg"); }
+.i-check { --ic: url("../assets/icons/check.svg"); }
+.i-close { --ic: url("../assets/icons/close.svg"); }
+.i-win-min { --ic: url("../assets/icons/win-min.svg"); }
+.i-win-max { --ic: url("../assets/icons/win-max.svg"); }
+.i-win-restore { --ic: url("../assets/icons/win-restore.svg"); }
+.i-win-close { --ic: url("../assets/icons/win-close.svg"); }
+.i-monitor { --ic: url("../assets/icons/monitor.svg"); --icf: url("../assets/icons/monitor-fill.svg"); }
+.i-popout { --ic: url("../assets/icons/popout.svg"); --icf: url("../assets/icons/popout-fill.svg"); }
+.i-quality { --ic: url("../assets/icons/quality.svg"); --icf: url("../assets/icons/quality-fill.svg"); }
+.i-scale-fit { --ic: url("../assets/icons/scale-fit.svg"); --icf: url("../assets/icons/scale-fit-fill.svg"); }
+.i-scale-actual { --ic: url("../assets/icons/scale-actual.svg"); --icf: url("../assets/icons/scale-actual-fill.svg"); }
+.i-clipboard { --ic: url("../assets/icons/clipboard.svg"); --icf: url("../assets/icons/clipboard-fill.svg"); }
+.i-file-send { --ic: url("../assets/icons/file-send.svg"); --icf: url("../assets/icons/file-send-fill.svg"); }
+.i-fullscreen { --ic: url("../assets/icons/fullscreen.svg"); }
+.i-fullscreen-exit { --ic: url("../assets/icons/fullscreen-exit.svg"); }
+.i-keyframe { --ic: url("../assets/icons/keyframe.svg"); --icf: url("../assets/icons/keyframe-fill.svg"); }
+.i-lock { --ic: url("../assets/icons/lock.svg"); --icf: url("../assets/icons/lock-fill.svg"); }
+.i-key { --ic: url("../assets/icons/key.svg"); --icf: url("../assets/icons/key-fill.svg"); }
+.i-more { --ic: url("../assets/icons/more.svg"); }
+.i-folder { --ic: url("../assets/icons/folder.svg"); --icf: url("../assets/icons/folder-fill.svg"); }
+.i-download { --ic: url("../assets/icons/download.svg"); }
+.i-split { --ic: url("../assets/icons/split.svg"); --icf: url("../assets/icons/split-fill.svg"); }
+.i-sync { --ic: url("../assets/icons/sync.svg"); --icf: url("../assets/icons/sync-fill.svg"); }
+.i-upload { --ic: url("../assets/icons/upload.svg"); }
+.i-image { --ic: url("../assets/icons/image.svg"); --icf: url("../assets/icons/image-fill.svg"); }
+.i-globe { --ic: url("../assets/icons/globe.svg"); --icf: url("../assets/icons/globe-fill.svg"); }
+.i-sliders { --ic: url("../assets/icons/sliders.svg"); }
+.i-desktop { --ic: url("../assets/icons/desktop.svg"); --icf: url("../assets/icons/desktop-fill.svg"); }
+.i-switch { --ic: url("../assets/icons/switch.svg"); --icf: url("../assets/icons/switch-fill.svg"); }
+.i-activity { --ic: url("../assets/icons/activity.svg"); --icf: url("../assets/icons/activity-fill.svg"); }
+.i-history { --ic: url("../assets/icons/history.svg"); --icf: url("../assets/icons/history-fill.svg"); }
+.i-capture { --ic: url("../assets/icons/capture.svg"); --icf: url("../assets/icons/capture-fill.svg"); }
+.i-window-close { --ic: url("../assets/icons/window-close.svg"); --icf: url("../assets/icons/window-close-fill.svg"); }
+.i-copy { --ic: url("../assets/icons/copy.svg"); --icf: url("../assets/icons/copy-fill.svg"); }
+.i-paste { --ic: url("../assets/icons/paste.svg"); --icf: url("../assets/icons/paste-fill.svg"); }
+.i-play { --ic: url("../assets/icons/play.svg"); --icf: url("../assets/icons/play-fill.svg"); }
+.i-volume { --ic: url("../assets/icons/volume.svg"); --icf: url("../assets/icons/volume-fill.svg"); }
+.i-keyboard { --ic: url("../assets/icons/keyboard.svg"); --icf: url("../assets/icons/keyboard-fill.svg"); }
+.i-terminal { --ic: url("../assets/icons/terminal.svg"); --icf: url("../assets/icons/terminal-fill.svg"); }
+.i-star { --ic: url("../assets/icons/star.svg"); --icf: url("../assets/icons/star-fill.svg"); }
+.i-zap { --ic: url("../assets/icons/zap.svg"); --icf: url("../assets/icons/zap-fill.svg"); }
+.i-sparkle { --ic: url("../assets/icons/sparkle.svg"); --icf: url("../assets/icons/sparkle-fill.svg"); }
+.i-trash { --ic: url("../assets/icons/trash.svg"); --icf: url("../assets/icons/trash-fill.svg"); }
+.i-plus { --ic: url("../assets/icons/plus.svg"); }
+.i-edit { --ic: url("../assets/icons/edit.svg"); --icf: url("../assets/icons/edit-fill.svg"); }
+.i-drawer { --ic: url("../assets/icons/drawer.svg"); --icf: url("../assets/icons/drawer-fill.svg"); }
+.i-pin { --ic: url("../assets/icons/pin.svg"); --icf: url("../assets/icons/pin-fill.svg"); }
+.i-layout { --ic: url("../assets/icons/layout.svg"); --icf: url("../assets/icons/layout-fill.svg"); }
+.i-side { --ic: url("../assets/icons/side.svg"); }
+.i-arrow-up { --ic: url("../assets/icons/arrow-up.svg"); }
+.i-arrow-down { --ic: url("../assets/icons/arrow-down.svg"); }
+.i-shield { --ic: url("../assets/icons/shield.svg"); --icf: url("../assets/icons/shield-fill.svg"); }
+.i-grip { --ic: url("../assets/icons/grip.svg"); }
+.i-magnet { --ic: url("../assets/icons/magnet.svg"); --icf: url("../assets/icons/magnet-fill.svg"); }
+.i-connect::after,
+.i-eye::after,
+.i-window::after,
+.i-search::after,
+.i-settings::after,
+.i-help::after,
+.i-info::after,
+.i-warn::after,
+.i-monitor::after,
+.i-popout::after,
+.i-quality::after,
+.i-scale-fit::after,
+.i-scale-actual::after,
+.i-clipboard::after,
+.i-file-send::after,
+.i-keyframe::after,
+.i-lock::after,
+.i-key::after,
+.i-folder::after,
+.i-desktop::after,
+.i-switch::after,
+.i-activity::after,
+.i-history::after,
+.i-capture::after,
+.i-window-close::after,
+.i-copy::after,
+.i-paste::after,
+.i-play::after,
+.i-volume::after,
+.i-keyboard::after,
+.i-terminal::after,
+.i-star::after,
+.i-zap::after,
+.i-sparkle::after,
+.i-trash::after,
+.i-edit::after,
+.i-drawer::after,
+.i-pin::after,
+.i-layout::after,
+.i-split::after,
+.i-sync::after,
+.i-image::after,
+.i-globe::after,
+.i-shield::after,
+.i-magnet::after {
+  content: "";
+  -webkit-mask-image: var(--icf);
+  mask-image: var(--icf);
+}

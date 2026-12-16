@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="ko" data-theme="dark">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light dark">
+    <link rel="icon" href="assets/icon.svg" type="image/svg+xml">
+    <title>TailnetDesk</title>
+    <script src="scripts/theme-boot.js"></script>
+    <script src="scripts/i18n.js"></script>
+    <script src="scripts/i18n/ko.js"></script>
+    <script src="scripts/i18n/en.js"></script>
+    <script src="scripts/i18n/zh.js"></script>
+    <script src="scripts/i18n/ja.js"></script>
+    <link rel="stylesheet" href="styles/tokens.css">
+    <link rel="stylesheet" href="styles/base.css">
+    <link rel="stylesheet" href="styles/icons.css">
+    <link rel="stylesheet" href="styles/launcher.css">
+    <script defer src="scripts/dom.js"></script>
+    <script defer src="scripts/tooltip.js"></script>
+    <script defer src="scripts/mock.js"></script>
+    <script defer src="scripts/ipc.js"></script>
+    <script defer src="scripts/help-content.js"></script>
+    <script defer src="scripts/settings.js"></script>
+    <script defer src="scripts/palette.js"></script>
+    <script defer src="scripts/launcher.js"></script>
+  </head>
+  <body class="launcher is-loading">
+    <header class="td-title" aria-label="TailnetDesk" data-tauri-drag-region>
+      <div class="td-brand" data-tauri-drag-region><img src="assets/icon.svg" alt="" width="18" height="18"><span>TailnetDesk</span></div>
+      <span id="self" class="ipchip" tabindex="0" data-tip="내 Tailscale IP 확인 중" aria-label="내 Tailscale IP 확인 중" data-i18n-attr="data-tip aria-label"><span id="self-dot" class="dot" aria-hidden="true"></span><span id="self-ip" class="mono">100.—.—.—</span></span>
+      <div class="td-drag" data-tauri-drag-region></div>
+      <div class="td-tools">
+        <label class="td-find" data-tip="PC 검색 · 별칭 · 이름 · IP · /" data-i18n-attr="data-tip"><span class="ico sm i-search" aria-hidden="true"></span><input id="q" type="search" placeholder="PC 검색" aria-label="PC 검색 · 별칭 · 이름 · IP (/)" autocomplete="off" spellcheck="false" data-i18n-attr="placeholder aria-label"></label>
+        <button id="refresh" class="ib" type="button" aria-label="새로고침" data-tip="새로고침" data-i18n-attr="aria-label data-tip"><span class="ico i-retry" aria-hidden="true"></span></button>
+        <span class="td-vline" aria-hidden="true"></span>
+        <button id="settings-btn" class="ib" type="button" aria-label="설정 (Ctrl+,)" aria-haspopup="dialog" data-tip="설정 · Ctrl+," data-i18n-attr="aria-label"><span class="ico i-settings" aria-hidden="true"></span></button>
+        <button id="help-btn" class="ib" type="button" aria-label="도움말 (F1)" aria-haspopup="dialog" data-tip="도움말 · F1" data-i18n-attr="aria-label data-tip"><span class="ico i-help" aria-hidden="true"></span></button>
+      </div>
+      <div class="td-win" role="group" aria-label="창 제어" data-i18n-attr="aria-label">
+        <button type="button" id="win-min" aria-label="최소화" data-i18n-attr="aria-label"><span aria-hidden="true"></span></button>
+        <button type="button" id="win-max" aria-label="최대화"><span aria-hidden="true"></span></button>
+        <button type="button" id="win-close" aria-label="닫기" data-i18n-attr="aria-label"><span aria-hidden="true"></span></button>
+      </div>
+    </header>
+    <main class="main" id="main">
+      <div class="table">
+        <div class="thead" aria-hidden="true">
+          <span data-i18n>이름</span><span>Tailscale IP</span><span data-i18n>경로</span><span data-i18n>상태</span><span id="count" class="count" aria-live="polite">— / —</span>
+        </div>
+        <ul id="list" class="plist" aria-label="테일넷 PC 목록" aria-busy="true" data-i18n-attr="aria-label">
+          <li class="prow sk" aria-hidden="true"><span class="cell-name"><span class="skb dotb"></span><span class="pname"><span class="skb w1"></span><span class="skb w2"></span></span></span><span class="skb w3"></span><span class="skb w4"></span><span class="skb w5"></span><span class="acts"><span class="skb btnb"></span><span class="skb btnb"></span></span></li>
+          <li class="prow sk" aria-hidden="true"><span class="cell-name"><span class="skb dotb"></span><span class="pname"><span class="skb w1"></span><span class="skb w2"></span></span></span><span class="skb w3"></span><span class="skb w4"></span><span class="skb w5"></span><span class="acts"><span class="skb btnb"></span><span class="skb btnb"></span></span></li>
+          <li class="prow sk" aria-hidden="true"><span class="cell-name"><span class="skb dotb"></span><span class="pname"><span class="skb w1"></span><span class="skb w2"></span></span></span><span class="skb w3"></span><span class="skb w4"></span><span class="skb w5"></span><span class="acts"><span class="skb btnb"></span><span class="skb btnb"></span></span></li>
+          <li class="prow sk" aria-hidden="true"><span class="cell-name"><span class="skb dotb"></span><span class="pname"><span class="skb w1"></span><span class="skb w2"></span></span></span><span class="skb w3"></span><span class="skb w4"></span><span class="skb w5"></span><span class="acts"><span class="skb btnb"></span><span class="skb btnb"></span></span></li>
+          <li class="prow sk" aria-hidden="true"><span class="cell-name"><span class="skb dotb"></span><span class="pname"><span class="skb w1"></span><span class="skb w2"></span></span></span><span class="skb w3"></span><span class="skb w4"></span><span class="skb w5"></span><span class="acts"><span class="skb btnb"></span><span class="skb btnb"></span></span></li>
+          <li class="prow sk" aria-hidden="true"><span class="cell-name"><span class="skb dotb"></span><span class="pname"><span class="skb w1"></span><span class="skb w2"></span></span></span><span class="skb w3"></span><span class="skb w4"></span><span class="skb w5"></span><span class="acts"><span class="skb btnb"></span><span class="skb btnb"></span></span></li>
+        </ul>
+        <div id="empty" class="emptyst" hidden>
+          <span class="ico lg i-monitor empty-ico" aria-hidden="true"></span>
+          <strong id="empty-title" class="empty-title">연결할 PC가 없습니다</strong>
+          <ol id="empty-steps" class="empty-steps">
+            <li data-i18n>원격 PC에 Tailscale 설치 · 같은 계정으로 로그인</li>
+            <li data-i18n>원격 PC에 TailnetDesk 설치 · 설정 › 호스트 보안에서 원격 허용</li>
+            <li data-i18n>새로고침</li>
+          </ol>
+          <button id="empty-refresh" class="btn" type="button">새로고침</button>
+        </div>
+      </div>
+      <div id="notice" class="notice" role="alert" hidden></div>
+    </main>
+    <script src="scripts/i18n-apply.js"></script>
+  </body>
+</html>

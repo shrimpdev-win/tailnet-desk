@@ -1,0 +1,9 @@
+{
+  "identifier": "launcher-chrome",
+  "description": "Title bar dragging and double-click maximize for the frameless launcher",
+  "windows": ["main"],
+  "permissions": [
+    "core:window:allow-start-dragging",
+    "core:window:allow-internal-toggle-maximize"
+  ]
+}

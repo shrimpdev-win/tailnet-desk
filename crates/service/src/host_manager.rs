@@ -1,0 +1,928 @@
+//! Session 0 host controller and active-console `--host-worker` supervisor.
+use super::{
+    current_session, is_running_as_system, live_console, query_active_console_session_id,
+    store::{self, HostConfig, HostStore},
+    worker_ipc::{
+        accept_worker_pipe, create_worker_pipe, exchange_worker, worker_pipe_name, WorkerCommand,
+        WorkerReply, WORKER_PIPE_SDDL,
+    },
+    ServiceError,
+};
+use rand::{rngs::OsRng, RngCore};
+use std::{
+    fs::File,
+    net::Ipv4Addr,
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Condvar, Mutex, OnceLock,
+    },
+    time::{Duration, Instant},
+};
+use tailnet_desk_protocol::{
+    ErrorCode, ServiceHostOptions, ServiceIpcResponse as Response, DEFAULT_PORT,
+};
+use tailnet_desk_tailnet::{
+    validate_tailscale_ip, CliTailscaleClient, PinCredential, TailscaleClient,
+};
+use windows::{
+    core::{w, HSTRING, PCWSTR, PWSTR},
+    Win32::{
+        Foundation::{GetLastError, ERROR_NOT_ALL_ASSIGNED, HANDLE, LUID, WAIT_TIMEOUT},
+        Security::{
+            AdjustTokenPrivileges, DuplicateTokenEx, LookupPrivilegeValueW, SecurityImpersonation,
+            SetTokenInformation, TokenPrimary, TokenSessionId, LUID_AND_ATTRIBUTES,
+            SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_PRIVILEGES,
+            TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_PRIVILEGES,
+            TOKEN_QUERY,
+        },
+        System::{
+            Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock},
+            JobObjects::{
+                AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+                SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            },
+            Threading::{
+                CreateProcessAsUserW, GetCurrentProcess, OpenProcessToken, ResumeThread,
+                TerminateProcess, WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED,
+                CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION, STARTUPINFOW,
+            },
+        },
+    },
+};
+
+static GLOBAL_HOST_MANAGER: OnceLock<Arc<HostManager>> = OnceLock::new();
+
+pub fn install_global_manager(manager: Arc<HostManager>) {
+    let _ = GLOBAL_HOST_MANAGER.set(manager);
+}
+
+pub(crate) fn global_manager() -> Option<&'static Arc<HostManager>> {
+    GLOBAL_HOST_MANAGER.get()
+}
+
+fn raw_handle(h: &OwnedHandle) -> HANDLE {
+    HANDLE(h.as_raw_handle())
+}
+
+fn random_nonce_hex() -> Result<String, ServiceError> {
+    let mut bytes = [0u8; 16];
+    OsRng
+        .try_fill_bytes(&mut bytes)
+        .map_err(|e| ServiceError::Win32(e.to_string()))?;
+    let mut out = String::with_capacity(32);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    Ok(out)
+}
+
+struct LaunchPrivilege<'a> {
+    token: &'a OwnedHandle,
+    previous: TOKEN_PRIVILEGES,
+}
+
+impl Drop for LaunchPrivilege<'_> {
+    fn drop(&mut self) {
+        if self.previous.PrivilegeCount != 0 {
+            // SAFETY: The token outlives this guard and previous holds the single saved entry.
+            let restored = unsafe {
+                AdjustTokenPrivileges(
+                    raw_handle(self.token),
+                    false,
+                    Some(&self.previous),
+                    0,
+                    None,
+                    None,
+                )
+                .is_ok()
+                    && GetLastError() != ERROR_NOT_ALL_ASSIGNED
+            };
+            if !restored {
+                tracing::warn!("worker launch privilege restoration failed");
+            }
+        }
+    }
+}
+
+fn enable_privilege(
+    token: &OwnedHandle,
+    name: PCWSTR,
+) -> Result<LaunchPrivilege<'_>, ServiceError> {
+    let mut luid = LUID::default();
+    let mut guard = LaunchPrivilege {
+        token,
+        previous: TOKEN_PRIVILEGES::default(),
+    };
+    let mut returned = 0;
+    // SAFETY: name is static and both privilege buffers contain one entry.
+    unsafe {
+        LookupPrivilegeValueW(None, name, &mut luid)?;
+        let privs = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            Privileges: [LUID_AND_ATTRIBUTES {
+                Luid: luid,
+                Attributes: SE_PRIVILEGE_ENABLED,
+            }],
+        };
+        AdjustTokenPrivileges(
+            raw_handle(token),
+            false,
+            Some(&privs),
+            size_of_val(&guard.previous) as u32,
+            Some(&mut guard.previous),
+            Some(&mut returned),
+        )?;
+        if GetLastError() == ERROR_NOT_ALL_ASSIGNED {
+            return Err(ServiceError::AccessDenied(
+                "required worker launch privilege unavailable".into(),
+            ));
+        }
+    }
+    Ok(guard)
+}
+
+struct RunningWorker {
+    _job: OwnedHandle,
+    process: OwnedHandle,
+    pipe: File,
+    session_id: u32,
+    consecutive_failures: u8,
+    seq: u64,
+}
+
+impl RunningWorker {
+    fn is_alive(&self) -> bool {
+        // SAFETY: process handle is owned for the lifetime of RunningWorker.
+        unsafe { WaitForSingleObject(raw_handle(&self.process), 0) == WAIT_TIMEOUT }
+    }
+}
+
+fn launch_host_worker(session: u32, stop: &AtomicBool) -> Result<RunningWorker, ServiceError> {
+    launch_on_desktop(session, stop, r"winsta0\default").or_else(|err| {
+        if stop.load(Ordering::Acquire) || query_active_console_session_id() != session {
+            return Err(err);
+        }
+        launch_on_desktop(session, stop, r"winsta0\winlogon")
+    })
+}
+
+fn launch_on_desktop(
+    session: u32,
+    stop: &AtomicBool,
+    desktop_name: &str,
+) -> Result<RunningWorker, ServiceError> {
+    let denied = || ServiceError::AccessDenied("host worker launch unavailable".into());
+    if !is_running_as_system() || current_session() != Some(0) || !live_console(session) {
+        return Err(denied());
+    }
+    let exe = tailnet_desk_tailnet::installed_service_path().map_err(|_| denied())?;
+    let path = exe.to_str().ok_or_else(denied)?;
+    if !std::env::current_exe()
+        .map_err(|_| denied())?
+        .to_string_lossy()
+        .eq_ignore_ascii_case(path)
+    {
+        return Err(denied());
+    }
+
+    let nonce = random_nonce_hex()?;
+    let pipe_name = worker_pipe_name(&nonce)?;
+    let pipe = create_worker_pipe(&pipe_name, WORKER_PIPE_SDDL)?;
+
+    let mut command: Vec<u16> = format!("\"{path}\" --host-worker {nonce}")
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    let mut desktop: Vec<u16> = desktop_name.encode_utf16().chain([0]).collect();
+    let start = STARTUPINFOW {
+        cb: size_of::<STARTUPINFOW>() as u32,
+        lpDesktop: PWSTR(desktop.as_mut_ptr()),
+        ..Default::default()
+    };
+    let dir = HSTRING::from(exe.parent().ok_or_else(denied)?.as_os_str());
+    let mut info = PROCESS_INFORMATION::default();
+    let mut env = std::ptr::null_mut();
+
+    // SAFETY: Duplicates the LocalSystem token into the target active console session,
+    // starts the child suspended inside a kill-on-close Job Object, and verifies its PID
+    // on the SYSTEM-only control pipe.
+    let (job, child, child_pid) = unsafe {
+        let mut proc_token_raw = HANDLE::default();
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ADJUST_PRIVILEGES,
+            &mut proc_token_raw,
+        )?;
+        let proc_token = OwnedHandle::from_raw_handle(proc_token_raw.0);
+
+        let _tcb = enable_privilege(&proc_token, w!("SeTcbPrivilege"))?;
+        let _assign = enable_privilege(&proc_token, w!("SeAssignPrimaryTokenPrivilege"))?;
+        let _quota = enable_privilege(&proc_token, w!("SeIncreaseQuotaPrivilege"))?;
+
+        let mut primary_raw = HANDLE::default();
+        DuplicateTokenEx(
+            raw_handle(&proc_token),
+            TOKEN_QUERY
+                | TOKEN_DUPLICATE
+                | TOKEN_ASSIGN_PRIMARY
+                | TOKEN_ADJUST_DEFAULT
+                | TOKEN_ADJUST_SESSIONID,
+            None,
+            SecurityImpersonation,
+            TokenPrimary,
+            &mut primary_raw,
+        )?;
+        let primary = OwnedHandle::from_raw_handle(primary_raw.0);
+
+        SetTokenInformation(
+            raw_handle(&primary),
+            TokenSessionId,
+            std::ptr::addr_of!(session).cast(),
+            size_of::<u32>() as u32,
+        )?;
+
+        let job = OwnedHandle::from_raw_handle(CreateJobObjectW(None, None)?.0);
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(
+            raw_handle(&job),
+            JobObjectExtendedLimitInformation,
+            std::ptr::addr_of!(limits).cast(),
+            size_of_val(&limits) as u32,
+        )?;
+
+        if session != query_active_console_session_id() {
+            return Err(denied());
+        }
+
+        CreateEnvironmentBlock(&mut env, raw_handle(&primary), false)?;
+        let spawned = CreateProcessAsUserW(
+            raw_handle(&primary),
+            &HSTRING::from(path),
+            PWSTR(command.as_mut_ptr()),
+            None,
+            None,
+            false,
+            CREATE_NO_WINDOW | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT,
+            Some(env),
+            &dir,
+            &start,
+            &mut info,
+        );
+        let _ = DestroyEnvironmentBlock(env);
+        spawned?;
+
+        let child = OwnedHandle::from_raw_handle(info.hProcess.0);
+        let thread = OwnedHandle::from_raw_handle(info.hThread.0);
+        if let Err(err) = AssignProcessToJobObject(raw_handle(&job), raw_handle(&child)) {
+            let _ = TerminateProcess(raw_handle(&child), 1);
+            return Err(err.into());
+        }
+        if ResumeThread(raw_handle(&thread)) == u32::MAX {
+            let _ = TerminateProcess(raw_handle(&child), 1);
+            return Err(denied());
+        }
+        (job, child, info.dwProcessId)
+    };
+
+    accept_worker_pipe(
+        &pipe,
+        Some(raw_handle(&child)),
+        Some(child_pid),
+        stop,
+        Duration::from_secs(10),
+    )?;
+
+    Ok(RunningWorker {
+        _job: job,
+        process: child,
+        pipe,
+        session_id: session,
+        consecutive_failures: 0,
+        seq: 0,
+    })
+}
+
+fn valid_approval_id(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn verify_tailscale_ready() -> Result<(String, Ipv4Addr), ServiceError> {
+    let status = CliTailscaleClient::new()
+        .status()
+        .map_err(|_| ServiceError::Win32("Tailscale is unavailable".into()))?;
+    if !status.installed || !status.running {
+        return Err(ServiceError::Win32("Tailscale is offline".into()));
+    }
+    let ip_text = status
+        .self_ip
+        .as_deref()
+        .ok_or_else(|| ServiceError::Win32("Tailscale IPv4 address unavailable".into()))?;
+    let ip: Ipv4Addr = ip_text
+        .parse()
+        .map_err(|_| ServiceError::Win32("invalid Tailscale IPv4 address".into()))?;
+    validate_tailscale_ip(ip)
+        .map_err(|_| ServiceError::Win32("Tailscale IPv4 validation failed".into()))?;
+    let host_name = status
+        .self_host_name
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "tailnet-desk".into());
+    Ok((host_name, ip))
+}
+
+pub struct HostManager {
+    store: HostStore,
+    config: Mutex<HostConfig>,
+    worker: Mutex<Option<RunningWorker>>,
+    lifecycle: Mutex<()>,
+    wake_lock: Mutex<u64>,
+    wake_cv: Condvar,
+    stop_flag: AtomicBool,
+}
+
+impl HostManager {
+    pub fn new(store: HostStore) -> Self {
+        let config = store.load_config().unwrap_or_default();
+        Self {
+            store,
+            config: Mutex::new(config),
+            worker: Mutex::new(None),
+            lifecycle: Mutex::new(()),
+            wake_lock: Mutex::new(0),
+            wake_cv: Condvar::new(),
+            stop_flag: AtomicBool::new(false),
+        }
+    }
+
+    pub fn system_default() -> Result<Self, ServiceError> {
+        Ok(Self::new(HostStore::system_default()?))
+    }
+
+    pub fn store(&self) -> &HostStore {
+        &self.store
+    }
+
+    pub fn wake(&self) {
+        if let Ok(mut seq) = self.wake_lock.lock() {
+            *seq = seq.wrapping_add(1);
+            self.wake_cv.notify_all();
+        }
+    }
+
+    pub(super) fn has_live_worker(&self) -> bool {
+        // Never block the SCM callback on an in-flight pipe exchange.
+        self.worker
+            .try_lock()
+            .is_ok_and(|g| g.as_ref().is_some_and(RunningWorker::is_alive))
+    }
+
+    fn is_enabled(&self) -> bool {
+        self.config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .enabled
+    }
+
+    fn worker_exchange(&self, cmd: &WorkerCommand, timeout: Duration) -> Option<WorkerReply> {
+        let mut guard = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+        let worker = guard.as_mut()?;
+        if !worker.is_alive() {
+            guard.take();
+            drop(guard);
+            self.wake();
+            return None;
+        }
+        let result = exchange_worker(&worker.pipe, &self.stop_flag, &mut worker.seq, cmd, timeout);
+        match result {
+            Ok(reply) => {
+                worker.consecutive_failures = 0;
+                Some(reply)
+            }
+            Err(_) => {
+                worker.consecutive_failures += 1;
+                if worker.consecutive_failures >= 3 || !worker.is_alive() {
+                    guard.take();
+                    drop(guard);
+                    self.wake();
+                }
+                None
+            }
+        }
+    }
+
+    // Called under lifecycle, covering both the disk write and the live update.
+    fn sync_security(&self, command: WorkerCommand, detail: &str) -> Response {
+        let mut guard = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(worker) = guard.as_mut() {
+            if !worker.is_alive() {
+                guard.take();
+                self.wake();
+            } else if matches!(
+                exchange_worker(
+                    &worker.pipe,
+                    &self.stop_flag,
+                    &mut worker.seq,
+                    &command,
+                    Duration::from_secs(3)
+                ),
+                Ok(WorkerReply::Ack { ok: true, .. })
+            ) {
+                worker.consecutive_failures = 0;
+            } else {
+                // Close the kill-on-close job immediately, without waiting for another IPC reply.
+                let failed = guard.take();
+                drop(guard);
+                drop(failed);
+                self.wake();
+                return Response::Error {
+                    code: ErrorCode::Internal,
+                    message:
+                        "Settings saved but worker update unconfirmed. Worker stopped for reload."
+                            .into(),
+                };
+            }
+        }
+        Response::Ack {
+            ok: true,
+            detail: detail.into(),
+        }
+    }
+
+    fn stop_worker(&self) {
+        let worker = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(mut worker) = worker {
+            let _ = exchange_worker(
+                &worker.pipe,
+                &AtomicBool::new(false),
+                &mut worker.seq,
+                &WorkerCommand::Shutdown,
+                Duration::from_millis(800),
+            );
+            // SAFETY: Wait briefly for graceful worker teardown before Job Object drop.
+            unsafe {
+                let _ = WaitForSingleObject(raw_handle(&worker.process), 800);
+            }
+        }
+    }
+
+    fn ensure_worker_running(&self, stop: &AtomicBool) -> Result<(), ServiceError> {
+        if !is_running_as_system() || current_session() != Some(0) {
+            return Ok(());
+        }
+        let _guard = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.is_enabled() || stop.load(Ordering::Acquire) {
+            self.stop_worker();
+            return Ok(());
+        }
+        let active_session = query_active_console_session_id();
+        let needs_restart = {
+            let guard = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+            !matches!(
+                guard.as_ref(),
+                Some(w) if w.is_alive() && w.session_id == active_session
+            )
+        };
+        if !needs_restart {
+            return Ok(());
+        }
+        if !live_console(active_session) {
+            self.stop_worker();
+            return Err(ServiceError::AccessDenied(
+                "no active console session".into(),
+            ));
+        }
+        self.stop_worker();
+        let launched = launch_host_worker(active_session, stop)?;
+        {
+            let mut guard = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(launched);
+        }
+        Ok(())
+    }
+
+    /// Supervises `--host-worker` in Session 0 until `stop` becomes true.
+    pub fn monitor(&self, stop: &AtomicBool) {
+        if !is_running_as_system() || current_session() != Some(0) {
+            return;
+        }
+        let mut backoff_ms = 500u64;
+        let mut last_session = query_active_console_session_id();
+        while !stop.load(Ordering::Acquire) {
+            let before = *self.wake_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let session = query_active_console_session_id();
+            if session != last_session {
+                backoff_ms = 500;
+                last_session = session;
+            }
+            let wait_for = if self.is_enabled() {
+                match self.ensure_worker_running(stop) {
+                    Ok(()) => {
+                        backoff_ms = 500;
+                        Duration::from_millis(300)
+                    }
+                    Err(_) => {
+                        let d = Duration::from_millis(backoff_ms);
+                        backoff_ms = (backoff_ms * 2).min(5_000);
+                        d
+                    }
+                }
+            } else {
+                let _guard = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+                self.stop_worker();
+                backoff_ms = 500;
+                Duration::from_millis(300)
+            };
+            let seq_guard = self.wake_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = self.wake_cv.wait_timeout_while(seq_guard, wait_for, |seq| {
+                *seq == before && !stop.load(Ordering::Acquire)
+            });
+        }
+        self.stop_flag.store(true, Ordering::Release);
+        let _guard = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        self.stop_worker();
+    }
+
+    pub fn get_host_snapshot(&self) -> Response {
+        let enabled = self.is_enabled();
+        let allow_uac_control = store::check_uac_control_policy();
+        if enabled {
+            if let Some(WorkerReply::Snapshot {
+                bind_ip,
+                port,
+                unattended_pin_configured,
+                host_fingerprint_sha256,
+                active_session,
+                pending_approvals,
+                ..
+            }) = self.worker_exchange(&WorkerCommand::GetSnapshot, Duration::from_secs(3))
+            {
+                return Response::HostSnapshot {
+                    enabled: true,
+                    bind_ip,
+                    port,
+                    unattended_pin_configured,
+                    host_fingerprint_sha256,
+                    allow_uac_control,
+                    active_session,
+                    pending_approvals,
+                };
+            }
+        }
+        Response::HostSnapshot {
+            enabled,
+            bind_ip: None,
+            port: DEFAULT_PORT,
+            unattended_pin_configured: self.store.has_pin(),
+            host_fingerprint_sha256: self.store.load_fingerprint(),
+            allow_uac_control,
+            active_session: None,
+            pending_approvals: Vec::new(),
+        }
+    }
+
+    pub fn set_host_enabled(&self, enabled: bool) -> Response {
+        if enabled && is_running_as_system() && current_session() == Some(0) {
+            let (host_name, ip) = match verify_tailscale_ready() {
+                Ok(pair) => pair,
+                Err(_) => {
+                    return Response::Error {
+                        code: ErrorCode::Internal,
+                        message: "Tailscale is offline or unavailable".into(),
+                    };
+                }
+            };
+            if self.store.load_or_create_identity(&host_name, ip).is_err() {
+                return Response::Error {
+                    code: ErrorCode::Internal,
+                    message: "failed to prepare host key".into(),
+                };
+            }
+        }
+
+        let updated = {
+            let mut cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
+            let mut next = cfg.clone();
+            next.enabled = enabled;
+            if self.store.save_config(&next).is_err() {
+                return Response::Error {
+                    code: ErrorCode::Internal,
+                    message: "failed to persist host configuration".into(),
+                };
+            }
+            *cfg = next;
+            cfg.enabled
+        };
+
+        if updated {
+            if is_running_as_system() && current_session() == Some(0) {
+                if self.ensure_worker_running(&self.stop_flag).is_err() {
+                    tracing::warn!("host worker start deferred to supervisor");
+                } else {
+                    // Wait briefly for the worker listener to report bind_ip ready.
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    while Instant::now() < deadline {
+                        if let Some(WorkerReply::Snapshot {
+                            bind_ip: Some(_), ..
+                        }) = self
+                            .worker_exchange(&WorkerCommand::GetSnapshot, Duration::from_secs(2))
+                        {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(60));
+                    }
+                }
+            }
+            self.wake();
+            Response::Ack {
+                ok: true,
+                detail: "host enabled".into(),
+            }
+        } else {
+            {
+                let _guard = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+                self.stop_worker();
+            }
+            self.wake();
+            Response::Ack {
+                ok: true,
+                detail: "host disabled".into(),
+            }
+        }
+    }
+
+    pub fn set_unattended_pin(&self, enabled: bool, pin: Option<&str>) -> Response {
+        let _guard = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        if enabled {
+            let Some(raw) = pin.filter(|p| (6..=64).contains(&p.len())) else {
+                return Response::Error {
+                    code: ErrorCode::Unauthorized,
+                    message: "invalid PIN policy".into(),
+                };
+            };
+            let Ok(cred) = PinCredential::from_pin(raw) else {
+                return Response::Error {
+                    code: ErrorCode::Unauthorized,
+                    message: "invalid PIN policy".into(),
+                };
+            };
+            if self.store.save_pin(&cred).is_err() {
+                return Response::Error {
+                    code: ErrorCode::Internal,
+                    message: "failed to persist PIN configuration".into(),
+                };
+            }
+        } else if self.store.clear_pin().is_err() {
+            return Response::Error {
+                code: ErrorCode::Internal,
+                message: "failed to clear PIN configuration".into(),
+            };
+        }
+
+        self.sync_security(WorkerCommand::ReloadPin, "unattended access updated")
+    }
+
+    pub fn respond_approval(&self, request_id: &str, allow: bool) -> Response {
+        if !valid_approval_id(request_id) {
+            return Response::Ack {
+                ok: false,
+                detail: "invalid approval identifier".into(),
+            };
+        }
+        match self.worker_exchange(
+            &WorkerCommand::RespondApproval {
+                request_id: request_id.to_owned(),
+                allow,
+            },
+            Duration::from_secs(3),
+        ) {
+            Some(WorkerReply::Ack { ok, detail }) => Response::Ack { ok, detail },
+            Some(WorkerReply::Error { message }) => Response::Error {
+                code: ErrorCode::Internal,
+                message,
+            },
+            _ => Response::Ack {
+                ok: false,
+                detail: "no pending approval".into(),
+            },
+        }
+    }
+
+    pub fn disconnect_host_session(&self) -> Response {
+        match self.worker_exchange(&WorkerCommand::Disconnect, Duration::from_secs(3)) {
+            Some(WorkerReply::Ack { ok, detail }) => Response::Ack { ok, detail },
+            Some(WorkerReply::Error { message }) => Response::Error {
+                code: ErrorCode::Internal,
+                message,
+            },
+            _ => Response::Ack {
+                ok: false,
+                detail: "no active session".into(),
+            },
+        }
+    }
+
+    pub fn set_host_options(&self, options: ServiceHostOptions) -> Response {
+        let _guard = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
+            let mut next = cfg.clone();
+            next.options = options.clone();
+            if self.store.save_config(&next).is_err() {
+                return Response::Error {
+                    code: ErrorCode::Internal,
+                    message: "failed to persist host options".into(),
+                };
+            }
+            *cfg = next;
+        }
+        self.sync_security(
+            WorkerCommand::UpdateOptions { options },
+            "host options updated",
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn temp_manager(tag: &str) -> (PathBuf, HostManager) {
+        let dir =
+            std::env::temp_dir().join(format!("tnd-svc-mgr-{tag}-{:016x}", rand::random::<u64>()));
+        let store = HostStore::for_dir(dir.clone(), false);
+        (dir, HostManager::new(store))
+    }
+
+    #[test]
+    fn late_ack_and_negative_security_ack_retire_worker_and_wake_supervisor() {
+        use crate::worker_ipc::{
+            connect_worker_pipe, recv_worker_message, send_worker_message, Envelope,
+        };
+        use windows::Win32::System::Threading::CreateEventW;
+
+        let (dir, manager) = temp_manager("delayed");
+        let name = worker_pipe_name(&random_nonce_hex().unwrap()).unwrap();
+        let pipe = create_worker_pipe(&name, "D:P(A;;GA;;;OW)").unwrap();
+        let wait = Duration::from_secs(3);
+        let client = connect_worker_pipe(&name, false, wait).unwrap();
+        accept_worker_pipe(
+            &pipe,
+            None,
+            Some(std::process::id()),
+            &manager.stop_flag,
+            wait,
+        )
+        .unwrap();
+        // SAFETY: Two owned, unsignalled test events stand in for job and live process handles.
+        let event = || unsafe {
+            OwnedHandle::from_raw_handle(CreateEventW(None, true, false, None).unwrap().0)
+        };
+        *manager.worker.lock().unwrap() = Some(RunningWorker {
+            _job: event(),
+            process: event(),
+            pipe,
+            session_id: 1,
+            consecutive_failures: 1,
+            seq: 1,
+        });
+        let stop = &manager.stop_flag;
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let request: Envelope<WorkerCommand> =
+                    recv_worker_message(&client, stop, Some(wait)).unwrap();
+                assert_eq!(request.seq, 2);
+                assert_eq!(request.body, WorkerCommand::ReloadPin);
+                for (seq, ok) in [(1, true), (2, false)] {
+                    let body = WorkerReply::Ack {
+                        ok,
+                        detail: String::new(),
+                    };
+                    send_worker_message(&client, stop, &Envelope { seq, body }, wait).unwrap();
+                }
+            });
+            assert!(matches!(
+                manager.set_unattended_pin(false, None),
+                Response::Error { .. }
+            ));
+        });
+        assert!(manager.worker.lock().unwrap().is_none());
+        assert_eq!(*manager.wake_lock.lock().unwrap(), 1);
+        assert!(!manager.store.has_pin());
+        assert!(matches!(
+            manager.set_host_options(store::default_host_options()),
+            Response::Ack { ok: true, .. }
+        ));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn host_manager_persists_state_pin_and_options_cleanly() {
+        let (dir, mgr) = temp_manager("state");
+        assert!(matches!(
+            mgr.get_host_snapshot(),
+            Response::HostSnapshot {
+                enabled: false,
+                unattended_pin_configured: false,
+                active_session: None,
+                ..
+            }
+        ));
+
+        // Weak PINs must be rejected before persistence.
+        assert!(matches!(
+            mgr.set_unattended_pin(true, Some("123456")),
+            Response::Error {
+                code: ErrorCode::Unauthorized,
+                ..
+            }
+        ));
+        assert!(matches!(
+            mgr.set_unattended_pin(true, Some("111111")),
+            Response::Error {
+                code: ErrorCode::Unauthorized,
+                ..
+            }
+        ));
+        assert!(matches!(
+            mgr.set_unattended_pin(true, None),
+            Response::Error {
+                code: ErrorCode::Unauthorized,
+                ..
+            }
+        ));
+
+        // Strong PIN persists and reflects in snapshot.
+        assert!(matches!(
+            mgr.set_unattended_pin(true, Some("739154")),
+            Response::Ack { ok: true, .. }
+        ));
+        assert!(matches!(
+            mgr.get_host_snapshot(),
+            Response::HostSnapshot {
+                unattended_pin_configured: true,
+                ..
+            }
+        ));
+
+        // Disabling PIN removes pin.json.
+        assert!(matches!(
+            mgr.set_unattended_pin(false, None),
+            Response::Ack { ok: true, .. }
+        ));
+        assert!(matches!(
+            mgr.get_host_snapshot(),
+            Response::HostSnapshot {
+                unattended_pin_configured: false,
+                ..
+            }
+        ));
+
+        // Options persist across manager reload.
+        let opts = ServiceHostOptions {
+            share_clipboard_to_viewer: false,
+            auto_create_vdd_on_headless: true,
+            allow_remote_vdd_control: true,
+            cleanup_temp_vdd_on_disconnect: true,
+        };
+        assert!(matches!(
+            mgr.set_host_options(opts.clone()),
+            Response::Ack { ok: true, .. }
+        ));
+        assert!(matches!(
+            mgr.set_host_enabled(true),
+            Response::Ack { ok: true, .. }
+        ));
+
+        let reloaded = HostManager::new(HostStore::for_dir(dir.clone(), false));
+        assert_eq!(reloaded.store().load_config().unwrap().options, opts);
+        assert!(reloaded.store().load_config().unwrap().enabled);
+
+        assert!(matches!(
+            reloaded.set_host_enabled(false),
+            Response::Ack { ok: true, .. }
+        ));
+        assert!(!reloaded.store().load_config().unwrap().enabled);
+
+        // Without a live worker, approval and disconnect cleanly return Ack { ok: false }.
+        assert!(matches!(
+            reloaded.respond_approval("req-1", true),
+            Response::Ack { ok: false, .. }
+        ));
+        assert!(matches!(
+            reloaded.respond_approval("../bad", true),
+            Response::Ack { ok: false, .. }
+        ));
+        assert!(matches!(
+            reloaded.disconnect_host_session(),
+            Response::Ack { ok: false, .. }
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

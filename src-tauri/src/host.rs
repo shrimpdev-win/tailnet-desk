@@ -1,0 +1,1368 @@
+//! Interactive desktop bridge. Never switch to another user's or a secure desktop.
+use crate::{
+    commands::{finish, session_changed},
+    state::*,
+    storage,
+    transport::*,
+};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tailnet_desk_capture::MultiMonitorCaptureManager;
+use tailnet_desk_input::{
+    ClipboardImageData, ClipboardPayload, InputError, InputInjector, PendingReleaseQueue,
+    VirtualDesktopBounds, Win32InputInjector,
+};
+use tailnet_desk_protocol::*;
+use tailnet_desk_service::query_active_input_desktop;
+use tailnet_desk_tailnet::{
+    CliTailscaleClient, TailnetTlsListener, TailnetTlsStream, TailscaleClient, VerifiedPeer,
+};
+use tauri::{AppHandle, Emitter, Manager};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt},
+    sync::{mpsc, oneshot, watch, Semaphore},
+    task::JoinSet,
+    time::{timeout, timeout_at, Instant},
+};
+use zeroize::Zeroizing;
+
+pub(crate) mod bridge;
+mod desktop;
+mod video;
+use desktop::{apply_subscription, SessionSnapshot};
+
+pub async fn enable(app: AppHandle, state: AppState, g: u64) -> R<HostConfigDto> {
+    let _gate = state.host_gate.lock().await;
+    let scope = blocking(|| {
+        Scope::new(
+            &CliTailscaleClient::new()
+                .status()
+                .map_err(|e| e.to_string())?,
+        )
+    })
+    .await?;
+    {
+        let mut s = state.lock()?;
+        if s.host_generation != g {
+            return Err("Host request superseded".into());
+        }
+        if s.host.as_ref().is_some_and(|h| h.scope == scope) {
+            return Ok(s.config());
+        }
+        s.stop_host();
+        s.reconcile(Some(&scope));
+    }
+    let dir = storage::directory(&app)?;
+    let copy = scope.clone();
+    let identity = blocking(move || storage::identity(&dir, &copy)).await?;
+    let fingerprint = identity.fingerprint_sha256.clone();
+    if blocking(bridge::service_running).await? || state.lock()?.host_generation != g {
+        return Err("Host request superseded".into());
+    }
+    let listener = TailnetTlsListener::bind((scope.ip, DEFAULT_PORT).into(), identity)
+        .await
+        .map_err(|e| e.to_string())?;
+    let (stop, mut stopped) = oneshot::channel();
+    let config = state.lock()?.commit_host(
+        g,
+        Host {
+            scope: scope.clone(),
+            generation: g,
+            fingerprint: fingerprint.clone(),
+            _stop: stop,
+        },
+    )?;
+    tokio::spawn(async move {
+        let listener = Arc::new(listener);
+        let preauth = Arc::new(Semaphore::new(4));
+        let mut clients = JoinSet::new();
+        let monitor = monitor_scope(&scope);
+        tokio::pin!(monitor);
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut stopped => break,
+                _ = &mut monitor => break,
+                _ = clients.join_next(), if !clients.is_empty() => {},
+                accepted = listener.accept_tcp() => {
+                    let Ok((socket, local, remote)) = accepted else {
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                        continue;
+                    };
+                    // Never queue unlimited handshakes behind a stalled client.
+                    let Ok(permit) = preauth.clone().try_acquire_owned() else { continue };
+                    let listener = listener.clone();
+                    let network = scope.network.clone();
+                    let app = app.clone();
+                    let fingerprint = fingerprint.clone();
+                    clients.spawn(async move {
+                        let (mut stream, peer) = listener.finish_accept(socket, local, remote).await
+                            .map_err(|_| "TLS handshake failed")?;
+                        drop(listener);
+                        if peer.tailnet_name != network || peer.is_expired(now_unix()?) {
+                            return Err("Invalid peer".into());
+                        }
+                        let first = timeout(Duration::from_secs(5), auth_read(&mut stream))
+                            .await.map_err(|_| "Hello timeout")??;
+                        if matches!(first, WireMessage::FileStreamAttach { .. }) {
+                            drop(permit);
+                            return crate::files::attach(&app, stream, peer, first).await;
+                        }
+                        incoming(&app, g, stream, peer, &fingerprint, first, permit).await
+                    });
+                }
+            }
+        }
+        // Abort attached streams too. The incoming guard unwinds held input.
+        clients.shutdown().await;
+        let state = app.state::<AppState>();
+        if let Ok(mut s) = state.lock() {
+            if s.host.as_ref().is_some_and(|h| h.generation == g) {
+                s.reconcile(None);
+            }
+        }
+        crate::commands::host_changed(&app);
+    });
+    Ok(config)
+}
+
+async fn monitor_scope(scope: &Scope) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        for delay in [0, 1, 2, 5] {
+            if delay != 0 {
+                tokio::time::sleep(Duration::from_secs(delay)).await;
+            }
+            let result = blocking(move || {
+                let client = CliTailscaleClient::new();
+                let observed = Scope::new(&client.status().map_err(|e| e.to_string())?)?;
+                client
+                    .validate_local_ip(observed.ip)
+                    .map_err(|e| e.to_string())?;
+                Ok(observed)
+            })
+            .await;
+            match result {
+                Ok(observed) if observed == *scope => break,
+                Ok(_) => return,
+                Err(_) if delay == 5 => return,
+                Err(_) => continue,
+            }
+        }
+    }
+}
+
+async fn approval_reply(
+    reader: &mut (impl AsyncRead + Unpin),
+    reply: oneshot::Receiver<bool>,
+) -> R<bool> {
+    // No further wire data is legal until the AuthResponse. EOF and early data revoke the request.
+    let mut byte = [0];
+    tokio::select! {
+        biased;
+        _=reader.read(&mut byte)=>Err("Connection closed".into()),
+        result=reply=>Ok(result.unwrap_or(false))
+    }
+}
+
+async fn authorize(
+    app: &AppHandle,
+    peer: &VerifiedPeer,
+    g: u64,
+    mode: AuthMode,
+    pin: Option<Zeroizing<String>>,
+    stream: &mut TailnetTlsStream,
+    retry_after: &mut Option<u32>,
+) -> R<AuthStatus> {
+    let state = app.state::<AppState>();
+    if mode == AuthMode::HostApprovalPopup {
+        let (dto, reply) = state.approval(peer.clone(), g)?;
+        if let Some(w) = app.get_webview_window("main") {
+            let _ = w.show();
+            let _ = w.unminimize();
+            let _ = w.set_focus();
+        }
+        let result = match app.emit_to("main", "tailnet://approval-requested", &dto) {
+            Ok(()) => approval_reply(stream, reply).await,
+            Err(_) => Err("Approval unavailable".into()),
+        };
+        if result.is_err() {
+            let _ = state.respond_approval(&dto.request_id, false);
+        }
+        return Ok(if result? {
+            AuthStatus::Accepted
+        } else {
+            AuthStatus::Rejected
+        });
+    }
+    if mode != AuthMode::UnattendedPin {
+        return Ok(AuthStatus::Rejected);
+    }
+    let Some(pin) = pin.filter(|s| s.len() <= 64) else {
+        return Ok(AuthStatus::Rejected);
+    };
+    let (version, credential) = {
+        let s = state.lock()?;
+        let Some((scope, value)) = &s.credential else {
+            return Ok(AuthStatus::Rejected);
+        };
+        if !s
+            .host
+            .as_ref()
+            .is_some_and(|h| h.scope == *scope && h.generation == g)
+        {
+            return Ok(AuthStatus::Rejected);
+        }
+        (s.pin_generation, value.clone())
+    };
+    let original = credential.clone();
+    let limiter = state.limiter.clone();
+    let verified = peer.clone();
+    let permit = state
+        .pin_gate
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| "PIN verification busy")?;
+    let result = blocking(move || {
+        let _permit = permit;
+        Ok(limiter
+            .lock()
+            .map_err(|_| "Limiter unavailable")?
+            .verify_peer_pin(&verified, &credential, &pin, now_unix()?))
+    })
+    .await?;
+    let current = state.lock()?;
+    Ok(match result {
+        Ok(true)
+            if current.pin_generation == version
+                && current
+                    .credential
+                    .as_ref()
+                    .is_some_and(|(_, value)| Arc::ptr_eq(value, &original)) =>
+        {
+            AuthStatus::Accepted
+        }
+        Err(delay) => {
+            *retry_after = Some(u32::try_from(delay).unwrap_or(u32::MAX));
+            AuthStatus::RateLimited
+        }
+        _ => AuthStatus::Rejected,
+    })
+}
+
+// The outer listener can cancel this future during any await. Keep the slot
+// occupied until the input guard has released the previous session's keys.
+struct IncomingSession<'a>(&'a AppHandle, Option<String>);
+impl Drop for IncomingSession<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.1.take() {
+            finish(self.0, &id);
+        }
+    }
+}
+
+impl IncomingSession<'_> {
+    fn disconnected(&mut self, generation: u64) -> R<()> {
+        let Some(id) = self.1.as_deref() else {
+            return Ok(());
+        };
+        if query_active_input_desktop().ok() != Some(DesktopKind::Default) {
+            return Ok(());
+        }
+        let state = self.0.state::<AppState>();
+        let (slot, info) = {
+            let mut inner = state.lock()?;
+            let Some(waiting) = inner.wait_for_resume(id, generation) else {
+                return Ok(());
+            };
+            state.transfers.stop_session(id);
+            waiting
+        };
+        self.1 = None;
+        let app = self.0.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep_until(slot.deadline).await;
+            let expired = app
+                .state::<AppState>()
+                .lock()
+                .ok()
+                .and_then(|mut s| s.expire_slot(&slot));
+            if let Some(info) = expired {
+                session_changed(&app, &info);
+            }
+        });
+        session_changed(self.0, &info);
+        Ok(())
+    }
+}
+
+async fn incoming(
+    app: &AppHandle,
+    g: u64,
+    mut stream: TailnetTlsStream,
+    peer: VerifiedPeer,
+    fp: &str,
+    first: WireMessage,
+    permit: tokio::sync::OwnedSemaphorePermit,
+) -> R<()> {
+    let state = app.state::<AppState>();
+    let WireMessage::Hello {
+        protocol_version,
+        peer_id,
+        capabilities,
+        extensions: offered,
+        extra_extensions: extra,
+        ..
+    } = first
+    else {
+        return Err("Expected hello".into());
+    };
+    if protocol_version != PROTOCOL_VERSION
+        || (!peer_id.is_empty() && peer_id != peer.peer_id)
+        || peer.is_expired(now_unix()?)
+    {
+        return Err("Invalid peer".into());
+    }
+    let selected = negotiate(&offered, &extra);
+    let can_resume = selected.iter().any(|e| e == EXT_SESSION_RESUME);
+    let offer = state.lock()?.offer_resume(&peer, g, can_resume)?;
+    let (source, monitors) = blocking(|| {
+        let mut source = MultiMonitorCaptureManager::new().map_err(|e| e.to_string())?;
+        let monitors = source.list_monitors().map_err(|e| e.to_string())?;
+        Ok((source, monitors))
+    })
+    .await?;
+    if monitors.is_empty() && !selected.iter().any(|e| e == EXT_VIRTUAL_DISPLAY) {
+        return Err("No monitor".into());
+    }
+    let mut modes = state.lock()?.config().auth_modes;
+    if offer.is_some() {
+        modes.insert(0, AuthMode::SessionResume);
+    }
+    let desktop = query_active_input_desktop().map_err(|e| e.to_string())?;
+    if desktop != DesktopKind::Default {
+        return Err("Interactive desktop unavailable".into());
+    }
+    let viewer_only = capabilities.contains(&Capability::ViewOnly);
+    let mut info = info(
+        String::new(),
+        &peer,
+        monitors,
+        desktop,
+        viewer_only,
+        QualityProfile::Auto,
+    )?;
+    info.capabilities = selected;
+    if !info.monitors.is_empty() {
+        info.open_monitor_ids = vec![info.active_monitor_id];
+    }
+    let (extensions, extra_extensions) = split_extensions(&info.capabilities);
+    write(
+        &mut stream,
+        WireMessage::HelloAck {
+            protocol_version: PROTOCOL_VERSION,
+            host_name: "TailnetDesk".into(),
+            host_fingerprint_sha256: fp.into(),
+            auth_modes: modes,
+            monitors: info.monitors.clone(),
+            active_desktop: desktop,
+            extensions,
+            extra_extensions,
+        },
+    )
+    .await?;
+    let WireMessage::AuthRequest {
+        mode, pin_or_token, ..
+    } = timeout(Duration::from_secs(5), auth_read(&mut stream))
+        .await
+        .map_err(|_| "Authentication timeout")??
+    else {
+        return Err("Expected authentication".into());
+    };
+    let pin = pin_or_token.map(Zeroizing::new);
+    // Neither a partial handshake nor an auxiliary stream can monopolize
+    // the sole desktop reservation. Approval still runs at most once.
+    let mut owner = IncomingSession(app, None);
+    let generation = state.lock()?.pin_generation;
+    let mut reservation = None;
+    let mut retry_after_secs = None;
+    let status = if let Some(slot) = offer {
+        drop(permit);
+        if mode != AuthMode::SessionResume {
+            let status =
+                authorize(app, &peer, g, mode, pin, &mut stream, &mut retry_after_secs).await?;
+            if status == AuthStatus::Accepted
+                && query_active_input_desktop().ok() == Some(DesktopKind::Default)
+                && !peer.is_expired(now_unix()?)
+            {
+                let retired = state.lock()?.retire_waiting(&slot, &peer, g)?;
+                session_changed(app, &retired);
+                let initial = state.reserve()?;
+                info.session_id = initial.id.clone();
+                reservation = Some(initial);
+            }
+            status
+        } else {
+            info.session_id = slot.id.clone();
+            let accepted = state.lock()?.consume_ticket(
+                &slot,
+                &peer,
+                g,
+                &info,
+                &capabilities,
+                pin.as_deref().map(String::as_str),
+            )?;
+            drop(pin);
+            owner.1 = Some(slot.id);
+            if accepted {
+                AuthStatus::Accepted
+            } else {
+                AuthStatus::Rejected
+            }
+        }
+    } else {
+        let initial = state.reserve()?;
+        drop(permit);
+        info.session_id = initial.id.clone();
+        reservation = Some(initial);
+        authorize(app, &peer, g, mode, pin, &mut stream, &mut retry_after_secs).await?
+    };
+    let valid = status == AuthStatus::Accepted
+        && query_active_input_desktop().ok() == Some(DesktopKind::Default)
+        && !peer.is_expired(now_unix()?)
+        && state
+            .lock()?
+            .host
+            .as_ref()
+            .is_some_and(|h| h.generation == g);
+    if !valid {
+        write(
+            &mut stream,
+            WireMessage::AuthResponse {
+                status: if status == AuthStatus::RateLimited {
+                    status
+                } else {
+                    AuthStatus::Rejected
+                },
+                session_id: None,
+                retry_after_secs,
+                resume_token: None,
+                reason: None,
+            },
+        )
+        .await?;
+        return Ok(());
+    }
+    let queue = PendingReleaseQueue::for_process();
+    queue.retry_pending().map_err(|e| e.to_string())?;
+    queue.set_desktop_epoch(0);
+    let input = HostSessionGuard::new(Win32InputInjector::with_release_queue(queue));
+    let (cancel, stopped) = oneshot::channel();
+    let (responses, messages) = mpsc::channel(32);
+    let (outbound, frames) = crate::clipboard::channel();
+    let mut session = Session::new(info.clone(), Some(responses.clone()), cancel);
+    session.peer = Some(peer.clone());
+    session.host_input = Some(input.clone());
+    session.clipboard = Some(outbound);
+    let id = info.session_id.clone();
+    if let Some(initial) = reservation {
+        initial.activate_host(
+            session,
+            g,
+            (mode == AuthMode::UnattendedPin).then_some(generation),
+        )?;
+        owner.1 = Some(id.clone());
+    } else {
+        state.lock()?.replace_waiting(session, g, generation)?;
+    }
+    if state.info(&id)?.is_none() || peer.is_expired(now_unix()?) {
+        return Err("Session cancelled".into());
+    }
+    let mut token = can_resume
+        .then(|| {
+            state
+                .lock()?
+                .issue_ticket(&id, g, generation, &capabilities)
+        })
+        .transpose()?;
+    session_changed(app, &info);
+    write(
+        &mut stream,
+        WireMessage::AuthResponse {
+            status: AuthStatus::Accepted,
+            session_id: Some(id.clone()),
+            retry_after_secs: None,
+            resume_token: token.as_mut().map(|t| std::mem::take(&mut **t)),
+            reason: None,
+        },
+    )
+    .await?;
+    tailnet_desk_input::wake_console_display(false);
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let (ctl, commands) = mpsc::channel(16);
+    let (clipboard, requests) = mpsc::channel(2);
+    let (tx, rx) = video::channel();
+    let (snapshot, current) = watch::channel(Arc::new(SessionSnapshot::initial(&info)));
+    let (layouts, live) = watch::channel(info.monitors.clone());
+    let (inventory, status) = watch::channel(None);
+    // Do not race the resume reader's subscription ACK with initial VDD policy updates.
+    let mut restored = snapshot.subscribe();
+    let wait_for_restore = mode == AuthMode::SessionResume && !info.monitors.is_empty();
+    let (vdd, changes) = mpsc::channel(1);
+    let refresh = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let bridge = video::Bridge {
+        refresh: refresh.clone(),
+        snapshot: snapshot.clone(),
+        layouts,
+    };
+    let capture_info = info.clone();
+    let video = capabilities.contains(&Capability::H264AnnexB);
+    let capture_bridge = bridge.clone();
+    tokio::task::spawn_blocking(move || {
+        video::capture(source, capture_info, commands, tx, video, capture_bridge)
+    });
+    let connection = ControlContext {
+        app,
+        responses: responses.clone(),
+        current,
+        clipboard,
+        vdd,
+    };
+    let guard = input.clone();
+    let supervisor = desktop::Supervisor {
+        app,
+        info: &info,
+        input: &guard,
+        responses: responses.clone(),
+        snapshot,
+        layouts: live,
+        inventory: status,
+    };
+    let result = tokio::select! {
+        biased;
+        _ = stopped => Ok(()),
+        r = reverify(peer) => return r,
+        r = supervisor.run(), if negotiated(&info,EXT_DESKTOP_STATE)=>r,
+        r = async {
+            if wait_for_restore {
+                let _=timeout(Duration::from_secs(3),restored.changed()).await;
+            }
+            desktop::manage(app,&info,changes,inventory,responses,refresh).await
+        },if negotiated(&info,EXT_VIRTUAL_DISPLAY)=>r,
+        r = read_session_controls(&mut reader, &info, ctl, input,
+            || query_active_input_desktop().ok() == Some(DesktopKind::Default), Some(connection)) => r,
+        r = video::host_write(&mut writer, rx, messages, bridge, app, &info, frames) => r,
+        _ = clipboard_requests(app, requests) => Ok(()),
+        _ = watch_clipboard(app, &id), if negotiated(&info, EXT_CLIPBOARD_SYNC) => Ok(()),
+    };
+    if result.as_ref().is_err_and(|e| transient(e)) {
+        owner.disconnected(g)?;
+    }
+    result
+}
+
+async fn watch_clipboard(app: &AppHandle, id: &str) {
+    let _ = crate::clipboard::watch(app, id, true).await;
+    std::future::pending::<()>().await;
+}
+
+enum ClipboardRequest {
+    Pull(crate::clipboard::Pull),
+    Receive(crate::clipboard::Incoming),
+}
+
+// A busy clipboard must not stall heartbeats or spawn an unbounded number of
+// decoders. Work is serialized and cancelled along with this transport.
+async fn clipboard_requests(app: &AppHandle, mut requests: mpsc::Receiver<ClipboardRequest>) {
+    while let Some(request) = requests.recv().await {
+        match request {
+            ClipboardRequest::Pull(pull) => crate::clipboard::serve_pull(app, pull).await,
+            ClipboardRequest::Receive(payload) => {
+                let _ = crate::clipboard::receive(app, payload).await;
+            }
+        }
+    }
+}
+
+// Either the session owner or the reader may end first. Taking the injector
+// synchronously prevents a late packet from pressing a key after teardown.
+#[derive(Clone)]
+pub(crate) struct HostSessionGuard(Arc<Mutex<Option<Box<dyn InputInjector>>>>);
+impl HostSessionGuard {
+    pub fn new(injector: impl InputInjector + 'static) -> Self {
+        Self(Arc::new(Mutex::new(Some(Box::new(injector)))))
+    }
+
+    // A failed UP remains owned by the scoped queue. A short desktop switch can
+    // begin and end between supervisor ticks, so the queue is authoritative too.
+    fn release_or_defer(&self, can_hold: bool, interactive: impl FnOnce() -> bool) -> R<bool> {
+        match self.with_input(|i| i.release_all_stuck_keys()) {
+            Ok(_) => Ok(true),
+            Err(_)
+                if can_hold
+                    && (!interactive() || !PendingReleaseQueue::for_process().is_empty()) =>
+            {
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn with_input<T>(
+        &self,
+        action: impl FnOnce(&mut dyn InputInjector) -> Result<T, InputError>,
+    ) -> R<T> {
+        let mut slot = self.0.lock().map_err(|_| "Input unavailable")?;
+        let injector = slot.as_mut().ok_or("Session ended")?;
+        action(injector.as_mut()).map_err(|e| e.to_string())
+    }
+}
+impl Drop for HostSessionGuard {
+    fn drop(&mut self) {
+        let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(mut injector) = slot.take() {
+            let _ = injector.release_all_stuck_keys();
+        }
+    }
+}
+
+const HOST_SOFT_IDLE: Duration = Duration::from_secs(3);
+const HOST_IDLE: Duration = Duration::from_secs(30);
+
+async fn read_control_frame(
+    reader: &mut (impl AsyncRead + Unpin),
+    input: &HostSessionGuard,
+    last: Instant,
+    released: &mut bool,
+) -> R<Option<Zeroizing<Vec<u8>>>> {
+    let frame = session_packet(reader, 2_500_000);
+    tokio::pin!(frame);
+    // The pinned packet future owns any partially read header or body. Dropping
+    // it at soft idle would parse the remaining payload as the next header.
+    if !*released {
+        let soft = last + HOST_SOFT_IDLE;
+        if Instant::now() < soft {
+            if let Ok(result) = timeout_at(soft, &mut frame).await {
+                return result;
+            }
+        }
+        input.release_or_defer(true, || {
+            query_active_input_desktop().ok() == Some(DesktopKind::Default)
+        })?;
+        *released = true;
+    }
+    let hard = last + HOST_IDLE;
+    if Instant::now() >= hard {
+        return Err("Heartbeat lost".into());
+    }
+    timeout_at(hard, frame)
+        .await
+        .map_err(|_| "Heartbeat lost")?
+}
+
+async fn pong(responses: &mpsc::Sender<WireMessage>, timestamp_ms: u64) -> R<()> {
+    // The writer runs alongside the reader, including during a display barrier.
+    responses
+        .send(WireMessage::Pong { timestamp_ms })
+        .await
+        .map_err(|_| "Session ended".into())
+}
+
+struct ControlContext<'a> {
+    app: &'a AppHandle,
+    responses: mpsc::Sender<WireMessage>,
+    current: watch::Receiver<Arc<SessionSnapshot>>,
+    vdd: mpsc::Sender<crate::display::Request>,
+    clipboard: mpsc::Sender<ClipboardRequest>,
+}
+
+impl ControlContext<'_> {
+    async fn reject_selection(&self, active_ids: &[u32]) -> R<()> {
+        if !active_ids.is_empty() {
+            self.responses
+                .send(WireMessage::ActiveMonitors {
+                    monitor_ids: active_ids.to_vec(),
+                    cause: MonitorChangeCause::Rejected,
+                    code: Some(ErrorCode::Unauthorized),
+                })
+                .await
+                .map_err(|_| "Session ended")?;
+        }
+        Ok(())
+    }
+    async fn request_display(
+        &self,
+        id: &str,
+        held: bool,
+        request: crate::display::Request,
+    ) -> R<()> {
+        let state = self.app.state::<AppState>();
+        let denied =
+            held || !crate::display::can_probe(&state, id, &self.responses, Some(&request));
+        let (request, code) = if denied {
+            let code = if !state.lock()?.prefs.allow_remote_vdd_control {
+                "policyDisabled"
+            } else {
+                "displayUnavailable"
+            };
+            (request, code)
+        } else if let Err(e) = self.vdd.try_send(request) {
+            (e.into_inner(), "busy")
+        } else {
+            return Ok(());
+        };
+        self.responses
+            .send(WireMessage::VirtualDisplayResult {
+                request_id: request.request_id,
+                ok: false,
+                monitor_id: None,
+                code: Some(code.into()),
+            })
+            .await
+            .map_err(|_| "Session ended".into())
+    }
+    fn receive_clipboard(&self, id: &str, payload: ClipboardPayload) {
+        let state = self.app.state::<AppState>();
+        if let Ok(item) = crate::clipboard::Incoming::admit(&state, id, true, payload) {
+            let _ = self.clipboard.try_send(ClipboardRequest::Receive(item));
+        }
+    }
+
+    fn reject_action(&self, code: ErrorCode) -> R<()> {
+        self.responses
+            .try_send(WireMessage::Error {
+                code,
+                message: "Quick action rejected".into(),
+            })
+            .map_err(|_| "Response queue full".into())
+    }
+
+    fn update_view(&self, id: &str, view_only: bool) -> R<()> {
+        let state = self.app.state::<AppState>();
+        let info = {
+            let mut s = state.lock()?;
+            s.ticket_view(id, view_only);
+            let session = s.session(id)?;
+            if session.info.view_only != view_only {
+                session.revoke_clipboard();
+            }
+            session.info.view_only = view_only;
+            session.info.clone()
+        };
+        if view_only {
+            state.transfers.stop_session(id);
+        }
+        session_changed(self.app, &info);
+        Ok(())
+    }
+}
+
+fn negotiated(info: &SessionInfoDto, name: &str) -> bool {
+    info.capabilities.iter().any(|cap| cap == name)
+}
+
+pub(crate) fn valid_action(steps: &[KeyChordStep]) -> bool {
+    if steps.len() < 4 || is_forbidden_key_chord(steps) {
+        return false;
+    }
+    let down = &steps[..steps.len() / 2];
+    let win = down.iter().any(|s| {
+        matches!(s.scancode & 0xff, 0x5b | 0x5c) || matches!(s.virtual_key, Some(0x5b | 0x5c))
+    });
+    if win
+        && down
+            .iter()
+            .any(|s| s.scancode & 0xff == 0x26 || s.virtual_key == Some(0x4c))
+    {
+        return false;
+    }
+    down.iter().enumerate().all(|(i, key)| {
+        let modifier = matches!(key.scancode, 0x1d | 0x38 | 0x2a | 0x36 | 0x5b | 0x5c);
+        modifier == (i + 1 < down.len())
+    })
+}
+
+#[cfg(test)]
+pub(crate) async fn read_controls(
+    reader: &mut (impl AsyncRead + Unpin),
+    info: &SessionInfoDto,
+    ctl: mpsc::Sender<ControlCommand>,
+    input: HostSessionGuard,
+    interactive: impl Fn() -> bool,
+) -> R<()> {
+    read_session_controls(reader, info, ctl, input, interactive, None).await
+}
+
+async fn read_session_controls(
+    reader: &mut (impl AsyncRead + Unpin),
+    info: &SessionInfoDto,
+    ctl: mpsc::Sender<ControlCommand>,
+    input: HostSessionGuard,
+    interactive: impl Fn() -> bool,
+    mut context: Option<ControlContext<'_>>,
+) -> R<()> {
+    let mut current = Arc::new(SessionSnapshot::initial(info));
+    let mut bounds = VirtualDesktopBounds::from_monitors(&current.monitors).ok();
+    let desktop_state = negotiated(info, EXT_DESKTOP_STATE);
+    let vdd = negotiated(info, EXT_VIRTUAL_DISPLAY);
+    let mut view = info.view_only;
+    let multi = negotiated(info, EXT_MULTI_MONITOR_STREAM);
+    let mut actions = std::collections::VecDeque::new();
+    let mut images = negotiated(info, EXT_CLIPBOARD_IMAGE).then(ClipboardImageAssembler::new);
+    let mut last = Instant::now();
+    let mut released = false;
+    loop {
+        let Some(bytes) = read_control_frame(reader, &input, last, &mut released).await? else {
+            continue;
+        };
+        let default = interactive();
+        if !default && !desktop_state {
+            break;
+        }
+        let mut held =
+            !default || (desktop_state && !PendingReleaseQueue::for_process().is_empty());
+        let mut elevated = false;
+        if let Some(cx) = &mut context {
+            let snapshot = cx.current.borrow_and_update().clone();
+            if !Arc::ptr_eq(&current, &snapshot) {
+                if current.epoch != snapshot.epoch {
+                    if let Some(images) = images.as_mut() {
+                        images.clear();
+                    }
+                    bounds = VirtualDesktopBounds::from_monitors(&snapshot.monitors).ok();
+                }
+                current = snapshot;
+            }
+            let state = cx.app.state::<AppState>();
+            let mut inner = state.lock()?;
+            let session = inner.session(&info.session_id)?;
+            held |= session.desktop_held || current.desktop != DesktopKind::Default;
+            elevated = session.info.uipi_blocked;
+        }
+        let monitors = &current.monitors;
+        if is_clipboard_image_frame(&bytes) {
+            let Some(assembler) = images.as_mut() else {
+                continue;
+            };
+            if view || held {
+                assembler.clear();
+                continue;
+            }
+            match assembler.push_wire_frame(&bytes) {
+                Ok(Some(img)) => {
+                    if let Some(cx) = &context {
+                        cx.receive_clipboard(
+                            &info.session_id,
+                            ClipboardPayload::Image(ClipboardImageData {
+                                width: img.width,
+                                height: img.height,
+                                png_bytes: img.png_bytes,
+                            }),
+                        );
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    assembler.clear();
+                    continue;
+                }
+            }
+            last = Instant::now();
+            released = false;
+            continue;
+        }
+        let Some(message) = session_message(&bytes)? else {
+            continue;
+        };
+        last = Instant::now();
+        released = false;
+        match message {
+            WireMessage::Ping { timestamp_ms } => {
+                if let Some(cx) = &context {
+                    pong(&cx.responses, timestamp_ms).await?;
+                }
+            }
+            WireMessage::AckState { epoch } if desktop_state => {
+                if default && current.desktop == DesktopKind::Default && epoch == current.epoch {
+                    let cx = context.as_ref().ok_or("Missing session")?;
+                    let state = cx.app.state::<AppState>();
+                    let mut inner = state.lock()?;
+                    let s = inner.session(&info.session_id)?;
+                    if s.display_epoch == epoch {
+                        s.desktop_held = false;
+                    }
+                }
+            }
+            WireMessage::SessionControl(ControlCommand::Disconnect { .. }) => break,
+            WireMessage::AddVirtualMonitor {
+                request_id,
+                expected_epoch,
+                width,
+                height,
+                refresh_hz,
+            } if vdd => {
+                context
+                    .as_ref()
+                    .ok_or("Missing session")?
+                    .request_display(
+                        &info.session_id,
+                        held,
+                        crate::display::Request {
+                            request_id,
+                            epoch: expected_epoch,
+                            change: crate::display::Change::Add(width, height, refresh_hz),
+                        },
+                    )
+                    .await?;
+            }
+            WireMessage::RemoveVirtualMonitor {
+                request_id,
+                expected_epoch,
+                monitor_id,
+            } if vdd => {
+                context
+                    .as_ref()
+                    .ok_or("Missing session")?
+                    .request_display(
+                        &info.session_id,
+                        held,
+                        crate::display::Request {
+                            request_id,
+                            epoch: expected_epoch,
+                            change: crate::display::Change::Remove(monitor_id),
+                        },
+                    )
+                    .await?;
+            }
+            WireMessage::SessionControl(ControlCommand::SetActiveMonitors { .. })
+                if held && multi =>
+            {
+                if let Some(cx) = &context {
+                    cx.reject_selection(&current.active_ids).await?;
+                }
+            }
+            WireMessage::SessionControl(ControlCommand::SetViewOnly { view_only: true })
+                if held =>
+            {
+                view = true;
+                if let Some(cx) = &context {
+                    cx.update_view(&info.session_id, true)?;
+                }
+                ctl.try_send(ControlCommand::SetViewOnly { view_only: true })
+                    .map_err(|_| "Control busy")?;
+            }
+            WireMessage::FilePullRequest { transfer_id, .. } => {
+                if let Some(cx) = &context {
+                    cx.responses
+                        .send(WireMessage::FileCancel {
+                            transfer_id,
+                            reason: "File unavailable".into(),
+                        })
+                        .await
+                        .map_err(|_| "Session ended")?;
+                }
+            }
+            _ if held => continue,
+            WireMessage::Input(InputEvent::ReleaseAllKeys) => {
+                input.release_or_defer(desktop_state, &interactive)?;
+            }
+            WireMessage::Input(_) if elevated || bounds.is_none() || view => continue,
+            WireMessage::Input(InputEvent::KeyChord { steps }) => {
+                let cx = context.as_ref().ok_or("Missing session")?;
+                if !negotiated(info, EXT_QUICK_ACTION_CHORD) {
+                    return Err("Unnegotiated action".into());
+                }
+                let now = Instant::now();
+                actions.retain(|&sent| now.duration_since(sent) < Duration::from_secs(1));
+                if actions.len() >= 5 {
+                    cx.reject_action(ErrorCode::RateLimited)?;
+                    continue;
+                }
+                actions.push_back(now);
+                if view {
+                    cx.reject_action(ErrorCode::Unauthorized)?;
+                    continue;
+                }
+                if bytes.len() > 2048 + FRAME_HEADER_LEN || !valid_action(&steps) {
+                    cx.reject_action(ErrorCode::ProtocolMismatch)?;
+                    continue;
+                }
+                let chord = InputEvent::KeyChord { steps };
+                let Some(bounds) = &bounds else { continue };
+                if input
+                    .with_input(|i| i.inject(&chord, monitors, bounds))
+                    .is_err()
+                {
+                    cx.reject_action(ErrorCode::Internal)?;
+                }
+            }
+            WireMessage::Input(event) => {
+                if let InputEvent::MouseMove {
+                    monitor_id,
+                    norm_x,
+                    norm_y,
+                } = &event
+                {
+                    let allowed = current.active_ids.contains(monitor_id);
+                    if !allowed
+                        || !monitors.iter().any(|m| m.id == *monitor_id)
+                        || !(0.0..=1.0).contains(norm_x)
+                        || !(0.0..=1.0).contains(norm_y)
+                    {
+                        continue;
+                    }
+                }
+                let Some(bounds) = &bounds else { continue };
+                if let Err(e) = input.with_input(|i| i.inject(&event, monitors, bounds)) {
+                    if !desktop_state
+                        || (interactive()
+                            && PendingReleaseQueue::for_process().is_empty()
+                            && !tailnet_desk_input::is_foreground_elevated())
+                    {
+                        return Err(e);
+                    }
+                }
+            }
+            WireMessage::SessionControl(ControlCommand::SetViewOnly { view_only }) => {
+                if view_only {
+                    if let Some(assembler) = images.as_mut() {
+                        assembler.clear();
+                    }
+                    // Restrict the session immediately even if the native releases must wait.
+                    input.release_or_defer(desktop_state, &interactive)?;
+                }
+                view = view_only;
+                if let Some(cx) = &context {
+                    cx.update_view(&info.session_id, view)?;
+                }
+                ctl.try_send(ControlCommand::SetViewOnly { view_only })
+                    .map_err(|_| "Control busy")?;
+            }
+            WireMessage::SessionControl(cmd @ ControlCommand::SetActiveMonitors { .. })
+                if multi =>
+            {
+                if !input.release_or_defer(desktop_state, &interactive)? {
+                    if let Some(cx) = &context {
+                        cx.reject_selection(&current.active_ids).await?;
+                    }
+                    continue;
+                }
+                ctl.try_send(cmd).map_err(|_| "Control busy")?;
+            }
+            WireMessage::SessionControl(cmd @ ControlCommand::SelectMonitor { monitor_id }) => {
+                if !multi && !info.monitors.iter().any(|m| m.id == monitor_id) {
+                    return Err("Unknown monitor".into());
+                }
+                if !input.release_or_defer(desktop_state, &interactive)? {
+                    continue;
+                }
+                ctl.try_send(cmd).map_err(|_| "Control busy")?;
+            }
+            WireMessage::SessionControl(
+                cmd @ (ControlCommand::SetQuality { .. } | ControlCommand::RequestKeyframe),
+            ) => ctl.try_send(cmd).map_err(|_| "Control busy")?,
+            WireMessage::ClipboardText { text, .. } => {
+                if !view
+                    && text.len() <= 1024 * 1024
+                    && bytes.len() <= MAX_CLIPBOARD_TEXT_WIRE_BYTES
+                {
+                    if let Some(cx) = &context {
+                        cx.receive_clipboard(&info.session_id, ClipboardPayload::Text(text));
+                    }
+                }
+            }
+            WireMessage::SessionControl(ControlCommand::RequestClipboard) => {
+                if let Some(cx) = context
+                    .as_ref()
+                    .filter(|_| negotiated(info, EXT_CLIPBOARD_SYNC))
+                {
+                    if let Ok(pull) =
+                        crate::clipboard::Pull::admit(&cx.app.state::<AppState>(), &info.session_id)
+                    {
+                        let _ = cx.clipboard.try_send(ClipboardRequest::Pull(pull));
+                    }
+                }
+            }
+            WireMessage::SessionControl(ControlCommand::SendSas) if desktop_state => {
+                // Only the service can generate SAS. Keep the GUI session alive.
+                if let Some(cx) = &context {
+                    cx.reject_action(ErrorCode::DesktopAccessDenied)?;
+                }
+            }
+            msg @ (WireMessage::FileOffer { .. }
+            | WireMessage::FileCancel { .. }
+            | WireMessage::FileComplete { .. })
+                if negotiated(info, EXT_FILE_TRANSFER) =>
+            {
+                let cx = context.as_ref().ok_or("Missing session")?;
+                if crate::files::handle(cx.app, &info.session_id, msg).is_err() {
+                    tracing::warn!("File transfer control rejected");
+                }
+            }
+            _ => return Err("Unsupported or unauthorized command".into()),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn approval_is_revoked_on_client_eof_before_reply() {
+        let (client, mut server) = tokio::io::duplex(32);
+        let (send, reply) = oneshot::channel();
+        drop(client);
+        assert_eq!(
+            approval_reply(&mut server, reply).await.unwrap_err(),
+            "Connection closed"
+        );
+        assert!(send.send(true).is_err());
+    }
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test(start_paused = true)]
+    async fn pong_survives_a_full_state_queue() {
+        let (responses, mut rx) = mpsc::channel(1);
+        responses
+            .try_send(WireMessage::StateBarrier { epoch: 9 })
+            .unwrap();
+        let ping = pong(&responses, 42);
+        tokio::pin!(ping);
+        assert!(timeout(Duration::from_millis(100), &mut ping)
+            .await
+            .is_err());
+        assert_eq!(
+            rx.recv().await,
+            Some(WireMessage::StateBarrier { epoch: 9 })
+        );
+        ping.await.unwrap();
+        assert_eq!(
+            rx.recv().await,
+            Some(WireMessage::Pong { timestamp_ms: 42 })
+        );
+    }
+
+    struct CountReleases(Arc<AtomicUsize>);
+    impl InputInjector for CountReleases {
+        fn inject(
+            &mut self,
+            _: &InputEvent,
+            _: &[MonitorInfo],
+            _: &VirtualDesktopBounds,
+        ) -> Result<(), InputError> {
+            Ok(())
+        }
+        fn release_all_stuck_keys(&mut self) -> Result<usize, InputError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(0)
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn soft_release_keeps_partial_headers_and_payloads_then_echoes_ping() {
+        let timestamp_ms = 1_234_567_891;
+        let wire = encode_wire_message(&WireMessage::Ping { timestamp_ms }).unwrap();
+        for cut in [4, FRAME_HEADER_LEN + 1] {
+            let (mut tx, mut rx) = tokio::io::duplex(1024);
+            let count = Arc::new(AtomicUsize::new(0));
+            let input = HostSessionGuard::new(CountReleases(count.clone()));
+            tx.write_all(&wire[..cut]).await.unwrap();
+            let start = Instant::now();
+            let mut released = false;
+            let read = read_control_frame(&mut rx, &input, start, &mut released);
+            tokio::pin!(read);
+            assert!(timeout(Duration::from_millis(2999), &mut read)
+                .await
+                .is_err());
+            assert_eq!(count.load(Ordering::SeqCst), 0);
+            assert!(timeout(Duration::from_millis(2), &mut read).await.is_err());
+            assert_eq!(count.load(Ordering::SeqCst), 1);
+            tx.write_all(&wire[cut..]).await.unwrap();
+            let frame = read.await.unwrap().unwrap();
+            let WireMessage::Ping {
+                timestamp_ms: received,
+            } = decode_wire_message(&frame).unwrap().0
+            else {
+                panic!("Missing ping")
+            };
+            let (responses, mut reply) = mpsc::channel(1);
+            pong(&responses, received).await.unwrap();
+            assert_eq!(
+                reply.try_recv().unwrap(),
+                WireMessage::Pong { timestamp_ms }
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hard_idle_is_transient_after_one_soft_release() {
+        let (_tx, mut rx) = tokio::io::duplex(32);
+        let count = Arc::new(AtomicUsize::new(0));
+        let input = HostSessionGuard::new(CountReleases(count.clone()));
+        let start = Instant::now();
+        let err = read_control_frame(&mut rx, &input, start, &mut false)
+            .await
+            .unwrap_err();
+        assert_eq!(start.elapsed(), Duration::from_secs(30));
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert_eq!(err, "Heartbeat lost");
+        assert!(transient(&err));
+        assert!(!transient("Peer identity changed"));
+    }
+
+    pub(super) fn sample_info() -> SessionInfoDto {
+        use tailnet_desk_capture::{FrameSource, MockFrameSource};
+        SessionInfoDto {
+            session_id: "host".into(),
+            peer_id: "viewer".into(),
+            peer_name: "viewer".into(),
+            peer_ip: "100.65.2.3".into(),
+            state: "connected".into(),
+            view_only: false,
+            quality: QualityProfile::Auto,
+            target_fps: 60,
+            active_monitor_id: 0,
+            monitors: MockFrameSource::new(8, 8).list_monitors().unwrap(),
+            active_desktop: DesktopKind::Default,
+            capabilities: vec![EXT_CLIPBOARD_IMAGE.into()],
+            open_monitor_ids: vec![0],
+            window_monitors: Vec::new(),
+            reconnect_attempt: 0,
+            reconnect_max: 5,
+            display_state: "ready".into(),
+            uipi_blocked: false,
+            can_add_virtual_display: false,
+            can_remove_virtual_display: false,
+            managed_virtual_ids: vec![],
+            vdd_unavailable_reason: None,
+        }
+    }
+
+    struct DeferredRelease;
+    impl InputInjector for DeferredRelease {
+        fn inject(
+            &mut self,
+            _: &InputEvent,
+            _: &[MonitorInfo],
+            _: &VirtualDesktopBounds,
+        ) -> Result<(), InputError> {
+            panic!("no input may be injected during a deferred release")
+        }
+        fn release_all_stuck_keys(&mut self) -> Result<usize, InputError> {
+            Err(InputError::Win32("scope unavailable".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn deferred_release_keeps_view_only_and_control_loop_alive() {
+        let mut info = sample_info();
+        info.capabilities = extensions();
+        let (mut tx, mut rx) = tokio::io::duplex(8192);
+        for command in [
+            ControlCommand::SetViewOnly { view_only: true },
+            ControlCommand::SetActiveMonitors {
+                monitor_ids: vec![0],
+            },
+            ControlCommand::SelectMonitor { monitor_id: 0 },
+            ControlCommand::RequestKeyframe,
+            ControlCommand::Disconnect {
+                reason: "done".into(),
+            },
+        ] {
+            write(&mut tx, WireMessage::SessionControl(command))
+                .await
+                .unwrap();
+        }
+        let (ctl, mut commands) = mpsc::channel(4);
+        let guard = HostSessionGuard::new(DeferredRelease);
+        assert!(guard.release_or_defer(false, || false).is_err());
+        // Each command initially sees Default. UP fails on the immediate recheck.
+        let calls = AtomicUsize::new(0);
+        read_controls(&mut rx, &info, ctl, guard, || {
+            let n = calls.fetch_add(1, Ordering::SeqCst);
+            n >= 6 || n.is_multiple_of(2)
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            commands.try_recv().unwrap(),
+            ControlCommand::SetViewOnly { view_only: true }
+        );
+        assert_eq!(
+            commands.try_recv().unwrap(),
+            ControlCommand::RequestKeyframe
+        );
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn clipboard_error_still_allows_the_next_control() {
+        let info = sample_info();
+        let (mut tx, mut rx) = tokio::io::duplex(7 * 1024 * 1024);
+        let (ctl, mut commands) = mpsc::channel(1);
+        // JSON escaping can put a legacy 1 MiB message above the host read limit.
+        let text = "\"\n\u{0001}\u{0002}".repeat(256 * 1024);
+        let frame = encode_wire_message(&WireMessage::ClipboardText { text, sequence: 0 }).unwrap();
+        assert!(frame.len() > 2_500_000 + FRAME_HEADER_LEN);
+        tx.write_all(&frame).await.unwrap();
+        let mut invalid = frame[..FRAME_HEADER_LEN].to_vec();
+        invalid[8..12].copy_from_slice(&1u32.to_be_bytes());
+        invalid.push(b'{');
+        tx.write_all(&invalid).await.unwrap();
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.resize(CLIPBOARD_IMAGE_CHUNK_BYTES + 1, 0);
+        let chunks = encode_clipboard_image_chunks(1, 4, 4, &png).unwrap();
+        let mut broken = chunks[1].clone();
+        *broken.last_mut().unwrap() ^= 1;
+        for frame in [&chunks[0], &broken, &chunks[0], &chunks[1]] {
+            tx.write_all(frame).await.unwrap();
+        }
+        for message in [
+            WireMessage::ClipboardText {
+                text: "invalid\0text".into(),
+                sequence: 1,
+            },
+            WireMessage::SessionControl(ControlCommand::RequestKeyframe),
+            WireMessage::SessionControl(ControlCommand::Disconnect {
+                reason: "done".into(),
+            }),
+        ] {
+            write(&mut tx, message).await.unwrap();
+        }
+        let input = HostSessionGuard::new(tailnet_desk_input::MockInputInjector::new());
+        read_controls(&mut rx, &info, ctl, input, || true)
+            .await
+            .unwrap();
+        assert_eq!(
+            commands.try_recv().unwrap(),
+            ControlCommand::RequestKeyframe
+        );
+    }
+
+    #[test]
+    fn actions_must_be_balanced_and_non_locking() {
+        let step = |scancode, pressed| KeyChordStep {
+            scancode,
+            extended: scancode == 0x5b,
+            pressed,
+            virtual_key: None,
+        };
+        let mut steps = vec![
+            step(0x5b, true),
+            step(0x20, true),
+            step(0x20, false),
+            step(0x5b, false),
+        ];
+        assert!(valid_action(&steps));
+        steps[2].pressed = true;
+        assert!(!valid_action(&steps));
+        steps[2] = step(0x26, false);
+        steps[1] = step(0x26, true);
+        assert!(!valid_action(&steps));
+    }
+}

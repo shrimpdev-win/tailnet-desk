@@ -1,0 +1,636 @@
+//! Keep directory handles open without delete sharing through publication.
+mod policy;
+pub(super) use policy::{known_folder, Root, UNAVAILABLE};
+
+use crate::state::R;
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{ErrorKind, Write},
+    os::windows::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt},
+        io::AsRawHandle,
+    },
+    path::{Component, Path, PathBuf},
+    sync::Mutex,
+};
+use tailnet_desk_protocol::{sanitize_transfer_filename, MAX_FILE_TRANSFER_BYTES};
+use windows::core::PCWSTR;
+use windows::Win32::{
+    Foundation::{BOOLEAN, HANDLE},
+    Storage::FileSystem::{
+        FileDispositionInfo, FileRenameInfo, GetDriveTypeW, SetFileInformationByHandle, DELETE,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO,
+        FILE_SHARE_READ, FILE_SHARE_WRITE,
+    },
+};
+
+fn is_link(metadata: &fs::Metadata) -> bool {
+    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+}
+
+fn local_path(path: &Path) -> R<()> {
+    let mut parts = path.components();
+    if !matches!(parts.next(), Some(Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)))
+        || parts.next() != Some(Component::RootDir)
+        || !parts.all(
+            |item| matches!(item, Component::Normal(name) if !name.to_string_lossy().contains(':')),
+        )
+    {
+        return Err("Local file path required".into());
+    }
+    Ok(())
+}
+
+fn lock_directory(path: &Path) -> R<File> {
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES.0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+        .open(path)
+        .map_err(|_| "Cannot open directory")?;
+    let meta = file.metadata().map_err(|_| "Cannot inspect directory")?;
+    if !meta.is_dir() || is_link(&meta) {
+        return Err("Directory links are not allowed".into());
+    }
+    Ok(file)
+}
+
+fn lock_tree(path: &Path) -> R<Vec<File>> {
+    local_path(path)?;
+    let mut parents: Vec<_> = path.ancestors().collect();
+    parents.reverse();
+    parents.into_iter().map(lock_directory).collect()
+}
+
+// Keep every directory and the optional file pinned until Explorer or the
+// clipboard bridge has consumed the path. No missing directory is recreated.
+pub(super) struct RevealTarget {
+    pub path: PathBuf,
+    pub select: bool,
+    _locks: Vec<File>,
+}
+
+pub(super) fn recheck(path: &Path, downloads: Option<&Root>) -> R<RevealTarget> {
+    local_path(path)?;
+    let parent = path.parent().ok_or("Missing parent directory")?;
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or("Invalid file name")?;
+    sanitize_transfer_filename(name).map_err(|_| "Unsafe file name")?;
+    let mut locks = match downloads {
+        Some(root) if parent == root.path => root.recheck()?,
+        Some(_) => return Err("Download outside destination folder".into()),
+        None => lock_tree(parent)?,
+    };
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0 | FILE_FLAG_BACKUP_SEMANTICS.0)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+        .open(path);
+    match file {
+        Ok(file) => {
+            let info = file
+                .metadata()
+                .map_err(|_| "Cannot inspect transfer file")?;
+            if !info.is_file() || is_link(&info) {
+                return Err("Unsafe transfer file".into());
+            }
+            locks.push(file);
+            if let Some(root) = downloads {
+                let root = fs::canonicalize(&root.path)
+                    .map_err(|_| "Cannot validate download directory")?;
+                let file = fs::canonicalize(path).map_err(|_| "Cannot validate download")?;
+                if file.parent() != Some(root.as_path()) {
+                    return Err("Download outside destination folder".into());
+                }
+            }
+            Ok(RevealTarget {
+                path: path.to_owned(),
+                select: true,
+                _locks: locks,
+            })
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(RevealTarget {
+            path: parent.to_owned(),
+            select: false,
+            _locks: locks,
+        }),
+        Err(_) => Err("Cannot inspect transfer file".into()),
+    }
+}
+
+fn source_drive(path: &Path, drive_type: impl FnOnce(&[u16; 4]) -> u32) -> R<()> {
+    local_path(path)?;
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return Err("Local file path required".into());
+    };
+    let letter = match prefix.kind() {
+        std::path::Prefix::Disk(c) | std::path::Prefix::VerbatimDisk(c) => c,
+        _ => return Err("Local file path required".into()),
+    };
+    const DRIVE_REMOVABLE: u32 = 2;
+    const DRIVE_FIXED: u32 = 3;
+    match drive_type(&[letter.into(), b':'.into(), b'\\'.into(), 0]) {
+        DRIVE_FIXED | DRIVE_REMOVABLE => Ok(()),
+        _ => Err("Local file path required".into()),
+    }
+}
+
+fn local_source(path: &Path) -> R<()> {
+    // SAFETY: The drive root includes the trailing slash and NUL terminator.
+    source_drive(path, |root| unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) })
+}
+
+pub(super) fn source(path: &Path) -> R<(File, String, u64)> {
+    local_source(path)?;
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or("Invalid file name")?;
+    let name = sanitize_transfer_filename(name).map_err(|_| "Unsafe file name")?;
+    let _locks = lock_tree(path.parent().ok_or("Missing parent")?)?;
+    // Hold one read-only handle for both passes. Deny replacement or modification.
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .share_mode(FILE_SHARE_READ.0)
+        .open(path)
+        .map_err(|_| "Cannot open dropped file")?;
+    let meta = file.metadata().map_err(|_| "Cannot inspect dropped file")?;
+    if !meta.is_file() || is_link(&meta) || meta.len() > MAX_FILE_TRANSFER_BYTES {
+        return Err("Expected a regular file up to 10 GiB".into());
+    }
+    Ok((file, name, meta.len()))
+}
+
+pub(super) struct Downloads {
+    pub root: Root,
+    _locks: Vec<File>,
+}
+
+impl Downloads {
+    pub fn open_configured(custom: Option<&Path>) -> R<Self> {
+        if let Some(path) = custom {
+            return Self::existing(path);
+        }
+        let profile = std::env::var_os("USERPROFILE").ok_or(UNAVAILABLE)?;
+        Self::under(PathBuf::from(profile))
+    }
+
+    fn existing(path: &Path) -> R<Self> {
+        let (root, locks) = Root::open(path)?;
+        Ok(Self {
+            root,
+            _locks: locks,
+        })
+    }
+
+    fn under(mut path: PathBuf) -> R<Self> {
+        let (_, mut locks) = Root::open(&path)?;
+        for part in ["Downloads", "TailnetDesk"] {
+            path.push(part);
+            match fs::create_dir(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+                Err(_) => return Err("Cannot create downloads directory".into()),
+            }
+            locks.push(lock_directory(&path)?);
+        }
+        Self::existing(&path)
+    }
+
+    fn available(&self, original: &str) -> R<String> {
+        let safe = sanitize_transfer_filename(original).map_err(|_| "Unsafe file name")?;
+        let path = Path::new(&safe);
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .ok_or("Invalid file name")?;
+        let ext = &safe[stem.len()..];
+        for n in 0..=9999 {
+            let candidate = if n == 0 {
+                safe.clone()
+            } else {
+                let suffix = format!(" ({n}){ext}");
+                let mut utf16 = suffix.encode_utf16().count();
+                let count = 200usize.saturating_sub(suffix.chars().count());
+                let base: String = stem
+                    .chars()
+                    .take(count)
+                    .take_while(|ch| {
+                        utf16 += ch.len_utf16();
+                        utf16 <= 255
+                    })
+                    .collect();
+                let candidate = format!("{base}{suffix}");
+                sanitize_transfer_filename(&candidate).map_err(|_| "Invalid collision name")?
+            };
+            match fs::symlink_metadata(self.root.path.join(&candidate)) {
+                Ok(_) => continue,
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(candidate),
+                Err(_) => return Err("Cannot inspect destination".into()),
+            }
+        }
+        Err("Too many files with this name".into())
+    }
+}
+
+pub(super) struct Partial {
+    dir: Downloads,
+    path: PathBuf,
+    file: Option<File>,
+    hash: Sha256,
+    written: u64,
+    expected: u64,
+    published: bool,
+}
+
+impl Partial {
+    pub fn root(&self) -> &Root {
+        &self.dir.root
+    }
+
+    pub fn create(dir: Downloads, name: &str, expected: u64) -> R<(Self, String)> {
+        if expected > MAX_FILE_TRANSFER_BYTES {
+            return Err("File too large".into());
+        }
+        let saved = dir.available(name)?;
+        let path = dir.root.path.join(format!("{}.part", super::random_hex()));
+        let file = OpenOptions::new()
+            .write(true)
+            .access_mode(FILE_GENERIC_WRITE.0 | FILE_READ_ATTRIBUTES.0 | DELETE.0)
+            .create_new(true)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(&path)
+            .map_err(|_| UNAVAILABLE)?;
+        Ok((
+            Self {
+                dir,
+                path,
+                file: Some(file),
+                hash: Sha256::new(),
+                written: 0,
+                expected,
+                published: false,
+            },
+            saved,
+        ))
+    }
+
+    pub fn append(&mut self, offset: u64, data: &[u8]) -> R<()> {
+        if data.is_empty()
+            || offset != self.written
+            || data.len() as u64 > self.expected - self.written
+        {
+            return Err("Invalid file chunk".into());
+        }
+        self.file
+            .as_mut()
+            .ok_or("File closed")?
+            .write_all(data)
+            .map_err(|_| "Cannot write download")?;
+        self.hash.update(data);
+        self.written += data.len() as u64;
+        Ok(())
+    }
+
+    pub fn verify(&self, expected_hash: &str) -> R<()> {
+        let actual = format!("{:x}", self.hash.clone().finalize());
+        if self.written != self.expected || !actual.eq_ignore_ascii_case(expected_hash) {
+            return Err("File size or SHA-256 mismatch".into());
+        }
+        self.file
+            .as_ref()
+            .ok_or("File closed")?
+            .sync_all()
+            .map_err(|_| "Cannot flush download".into())
+    }
+
+    pub fn publish(mut self, name: &str, begin_commit: impl FnOnce() -> R<()>) -> R<String> {
+        // A pair of simultaneous transfers can both have offered the original
+        // name. Serialize the final choice, and still reject external races.
+        static PUBLISH: Mutex<()> = Mutex::new(());
+        let _guard = PUBLISH.lock().map_err(|_| "Downloads unavailable")?;
+        let saved = self.dir.available(name)?;
+        let dest = self.dir.root.path.join(&saved);
+        let file = self.file.as_ref().ok_or("File closed")?;
+        let wide: Vec<u16> = dest.as_os_str().encode_wide().collect();
+        let name_len = wide.len() * size_of::<u16>();
+        let size = size_of::<FILE_RENAME_INFO>() + name_len;
+        // Preserve the alignment of the variable-length Win32 record. The zeroed
+        // fields use an absolute path and prohibit replacing an existing file.
+        let mut record =
+            vec![FILE_RENAME_INFO::default(); size.div_ceil(size_of::<FILE_RENAME_INFO>())];
+        record[0].FileNameLength = name_len as u32;
+        let base = record.as_mut_ptr().cast::<u8>();
+        self.dir.root.check_partial(file)?;
+        // Waiting for the lock and searching for a free name remain cancellable.
+        begin_commit()?;
+        // SAFETY: The buffer includes room for the UTF-16 suffix and terminator.
+        // The exclusive, verified file and the record both outlive this call.
+        unsafe {
+            let target = base
+                .add(std::mem::offset_of!(FILE_RENAME_INFO, FileName))
+                .cast::<u16>();
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), target, wide.len());
+            target.add(wide.len()).write(0);
+            SetFileInformationByHandle(
+                HANDLE(file.as_raw_handle()),
+                FileRenameInfo,
+                base.cast(),
+                size as u32,
+            )
+        }
+        .map_err(|_| "Cannot publish download")?;
+        self.published = true;
+        Ok(saved)
+    }
+}
+
+impl Drop for Partial {
+    fn drop(&mut self) {
+        if !self.published {
+            if let Some(file) = self.file.as_ref() {
+                let info = FILE_DISPOSITION_INFO {
+                    DeleteFile: BOOLEAN(1),
+                };
+                // SAFETY: The owned file grants DELETE and the synchronous call borrows info.
+                let removed = unsafe {
+                    SetFileInformationByHandle(
+                        HANDLE(file.as_raw_handle()),
+                        FileDispositionInfo,
+                        std::ptr::from_ref(&info).cast(),
+                        size_of::<FILE_DISPOSITION_INFO>() as u32,
+                    )
+                };
+                if removed.is_ok() {
+                    return;
+                }
+            }
+            drop(self.file.take());
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::files::random_hex;
+
+    struct Profile(PathBuf);
+    impl Profile {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!("tnd-files-{}", random_hex()));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+        fn downloads(&self) -> Downloads {
+            Downloads::under(self.0.clone()).unwrap()
+        }
+    }
+    impl Drop for Profile {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn source_rejects_mapped_network_and_unknown_drives_before_open() {
+        for kind in 0..=6 {
+            let result = source_drive(Path::new(r"Z:\drop.txt"), |root| {
+                assert_eq!(*root, [90, 58, 92, 0]);
+                kind
+            });
+            assert_eq!(result.is_ok(), matches!(kind, 2 | 3));
+        }
+    }
+
+    #[test]
+    fn upload_requires_a_stable_handle() {
+        let home = Profile::new();
+        let path = home.0.join("open.txt");
+        fs::write(&path, b"data").unwrap();
+        let writer = OpenOptions::new()
+            .write(true)
+            .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+            .open(&path)
+            .unwrap();
+        assert!(source(&path).is_err());
+        drop(writer);
+        assert!(source(&path).is_ok());
+    }
+
+    #[test]
+    fn refuses_paths_devices_streams_and_oversized_offers() {
+        let home = Profile::new();
+        for name in [
+            "../outside",
+            r"..\outside",
+            r"C:\foo",
+            "CON.txt",
+            "doc.txt:stream",
+            "doc.",
+        ] {
+            assert!(Partial::create(home.downloads(), name, 1).is_err());
+        }
+        assert!(Partial::create(home.downloads(), "x.txt", MAX_FILE_TRANSFER_BYTES + 1).is_err());
+        assert!(source(&home.0).is_err());
+        assert!(local_path(Path::new(r"\\server\share\x")).is_err());
+        assert!(local_path(Path::new(r"C:\file:stream")).is_err());
+        assert!(local_path(Path::new(r"C:\a\..\b")).is_err());
+    }
+
+    #[tokio::test]
+    async fn full_and_short_chunks_publish_only_after_hash_verification() {
+        use tailnet_desk_protocol::{encode_file_chunk, FILE_CHUNK_SIZE};
+        use tokio::io::AsyncWriteExt;
+        let home = Profile::new();
+        let mut payload = vec![42u8; FILE_CHUNK_SIZE];
+        payload.extend_from_slice(b"last partial chunk");
+        let (mut partial, name) =
+            Partial::create(home.downloads(), "transfer.bin", payload.len() as u64).unwrap();
+        let destination = partial.dir.root.path.join(&name);
+        let (mut tx, mut rx) = tokio::io::duplex(4096);
+        let sender = async {
+            for (i, data) in payload.chunks(FILE_CHUNK_SIZE).enumerate() {
+                let packet = encode_file_chunk((i * FILE_CHUNK_SIZE) as u64, data).unwrap();
+                tx.write_all(&packet).await.unwrap();
+            }
+        };
+        let receiver = async {
+            for _ in 0..2 {
+                let (offset, data) = crate::files::read_chunk(&mut rx).await.unwrap();
+                partial.append(offset, &data).unwrap();
+                assert!(!destination.exists());
+            }
+        };
+        tokio::join!(sender, receiver);
+        partial
+            .verify(&format!("{:x}", Sha256::digest(&payload)))
+            .unwrap();
+        partial.publish(&name, || Ok(())).unwrap();
+        assert_eq!(fs::read(destination).unwrap(), payload);
+    }
+
+    #[test]
+    fn sha256_and_collisions_preserve_both_files() {
+        let home = Profile::new();
+        let (mut partial, saved) = Partial::create(home.downloads(), "파일.bin", 3).unwrap();
+        let dir = partial.dir.root.path.clone();
+        assert_eq!(saved, "파일.bin");
+        fs::write(dir.join(&saved), b"first").unwrap();
+        partial.append(0, b"ab").unwrap();
+        partial.append(2, b"c").unwrap();
+        partial
+            .verify("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+            .unwrap();
+        let second = partial.publish(&saved, || Ok(())).unwrap();
+        assert_eq!(second, "파일 (1).bin");
+        assert_eq!(fs::read(dir.join(saved)).unwrap(), b"first");
+        assert_eq!(fs::read(dir.join(&second)).unwrap(), b"abc");
+        assert_eq!(source(&dir.join(second)).unwrap().2, 3);
+    }
+
+    #[test]
+    fn failed_hash_wrong_offset_and_cancellation_remove_part() {
+        let home = Profile::new();
+        let (mut partial, _) = Partial::create(home.downloads(), "download", 2).unwrap();
+        assert!(partial.append(1, b"a").is_err());
+        assert!(partial.append(0, b"abc").is_err());
+        assert!(partial.append(0, b"").is_err());
+        partial.append(0, b"ab").unwrap();
+        assert!(partial.verify(&"0".repeat(64)).is_err());
+        let path = partial.path.clone();
+        assert!(path.exists());
+        drop(partial);
+        assert!(!path.exists());
+        let (partial, _) = Partial::create(home.downloads(), "cancelled", 100).unwrap();
+        let path = partial.path.clone();
+        drop(partial);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn empty_download_is_verified_and_published() {
+        let home = Profile::new();
+        let (partial, name) = Partial::create(home.downloads(), "empty", 0).unwrap();
+        partial
+            .verify(&format!("{:x}", Sha256::digest([])))
+            .unwrap();
+        assert_eq!(partial.publish(&name, || Ok(())).unwrap(), "empty");
+        assert_eq!(
+            fs::metadata(home.downloads().root.path.join(name))
+                .unwrap()
+                .len(),
+            0
+        );
+    }
+
+    #[test]
+    fn cancellation_at_commit_preserves_destination_and_cleans_up() {
+        let home = Profile::new();
+        let (partial, name) = Partial::create(home.downloads(), "report.txt", 0).unwrap();
+        let dir = partial.dir.root.path.clone();
+        fs::write(dir.join(&name), b"existing").unwrap();
+        let path = partial.path.clone();
+        assert!(partial.publish(&name, || Err("Cancelled".into())).is_err());
+        assert!(!path.exists());
+        assert_eq!(fs::read(dir.join(&name)).unwrap(), b"existing");
+        assert!(!dir.join("report (1).txt").exists());
+    }
+
+    #[test]
+    fn download_directory_cannot_be_a_file_or_link() {
+        let home = Profile::new();
+        let path = home.0.join("Downloads");
+        fs::write(&path, []).unwrap();
+        assert!(Downloads::under(home.0.clone()).is_err());
+        fs::remove_file(&path).unwrap();
+        let other = Profile::new();
+        match std::os::windows::fs::symlink_dir(&other.0, &path) {
+            Ok(()) => {
+                assert!(Downloads::under(home.0.clone()).is_err());
+                assert!(!other.0.join("TailnetDesk").exists());
+            }
+            // Windows may require developer mode or SeCreateSymbolicLinkPrivilege.
+            Err(e) if e.raw_os_error() == Some(1314) || e.kind() == ErrorKind::PermissionDenied => {
+            }
+            Err(e) => panic!("Cannot create link fixture: {e}"),
+        }
+    }
+
+    #[test]
+    fn reveal_rechecks_download_boundary_type_and_deletion() {
+        let home = Profile::new();
+        let dir = home.downloads();
+        let file = dir.root.path.join("report (1).txt");
+        fs::write(&file, b"report").unwrap();
+        let selected = recheck(&file, Some(&dir.root)).unwrap();
+        assert!(selected.select);
+        assert_eq!(selected.path, file);
+        drop(selected);
+        assert!(recheck(&file, Some(&Root::open(&home.0).unwrap().0)).is_err());
+        assert!(recheck(&dir.root.path.join(r"..\escape.txt"), None).is_err());
+        fs::remove_file(&file).unwrap();
+        let parent = recheck(&file, Some(&dir.root)).unwrap();
+        assert!(!parent.select);
+        assert_eq!(parent.path, dir.root.path);
+        drop(parent);
+        fs::create_dir(&file).unwrap();
+        assert!(recheck(&file, None).is_err());
+        assert!(recheck(&dir.root.path.join(r"missing\missing.txt"), None).is_err());
+    }
+
+    #[test]
+    fn custom_root_survives_a_setting_change_but_not_path_replacement() {
+        let home = Profile::new();
+        let a = home.0.join("수신 A");
+        let b = home.0.join("수신 B");
+        assert!(Downloads::open_configured(Some(&a)).is_err());
+        assert!(!a.exists());
+        fs::create_dir(&a).unwrap();
+        fs::create_dir(&b).unwrap();
+        let before = Downloads::open_configured(Some(&a)).unwrap();
+        before.root.probe().unwrap();
+        assert_eq!(fs::read_dir(&a).unwrap().count(), 0);
+        let root = before.root.clone();
+        let (partial, name) = Partial::create(before, "report.txt", 0).unwrap();
+        let after = Downloads::open_configured(Some(&b)).unwrap();
+        partial
+            .verify(&format!("{:x}", Sha256::digest([])))
+            .unwrap();
+        partial.publish(&name, || Ok(())).unwrap();
+        assert!(recheck(&a.join(&name), Some(&root)).unwrap().select);
+        assert!(recheck(&a.join(&name), Some(&after.root)).is_err());
+        assert!(!b.join(&name).exists());
+        fs::rename(&a, home.0.join("original")).unwrap();
+        fs::create_dir(&a).unwrap();
+        assert!(recheck(&a.join(&name), Some(&root)).is_err());
+    }
+
+    #[test]
+    fn reveal_refuses_replaced_file_or_parent_symlink() {
+        let home = Profile::new();
+        let target = Profile::new();
+        let secret = target.0.join("secret.txt");
+        fs::write(&secret, b"private").unwrap();
+        let path = home.0.join("file.txt");
+        match std::os::windows::fs::symlink_file(&secret, &path) {
+            Ok(()) => {
+                assert!(recheck(&path, None).is_err());
+                let link = home.0.join("subdir");
+                std::os::windows::fs::symlink_dir(&target.0, &link).unwrap();
+                assert!(recheck(&link.join("secret.txt"), None).is_err());
+            }
+            Err(e) if e.raw_os_error() == Some(1314) || e.kind() == ErrorKind::PermissionDenied => {
+            }
+            Err(e) => panic!("Cannot create link fixture: {e}"),
+        }
+    }
+}

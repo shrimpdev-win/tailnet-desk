@@ -1,0 +1,1881 @@
+//! Active-console headless `SYSTEM` host engine (`tailnet-desk-svc --host-worker <nonce>`).
+mod clipboard;
+mod files;
+mod session;
+mod video;
+
+use crate::{
+    current_session, is_running_as_system, live_console, query_active_console_session_id,
+    query_active_input_desktop,
+    store::{self, HostStore},
+    worker_ipc::{
+        connect_worker_pipe, recv_worker_message, send_worker_message, validate_worker_nonce,
+        worker_pipe_name, Envelope, WorkerCommand, WorkerReply,
+    },
+    ServiceError,
+};
+use rand::{rngs::OsRng, RngCore};
+use session::{
+    is_desktop_controllable, is_transient_error, now_unix, read_pre_auth, run_active_session,
+    validate_monitors, write_wire_message, ActiveSessionArgs, SessionShared,
+};
+use sha2::{Digest, Sha256};
+use std::{
+    net::{Ipv4Addr, SocketAddr},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    thread,
+    time::Duration,
+};
+use tailnet_desk_capture::{CaptureError, MultiMonitorCaptureManager};
+use tailnet_desk_protocol::{
+    AuthMode, AuthStatus, Capability, DesktopKind, ErrorCode, MonitorInfo, ServiceApprovalItem,
+    ServiceHostOptions, ServiceHostSession, WireMessage, DEFAULT_PORT, EXT_CLIPBOARD_IMAGE,
+    EXT_CLIPBOARD_SYNC, EXT_DESKTOP_STATE, EXT_FILE_TRANSFER, EXT_MULTI_MONITOR_STREAM,
+    EXT_QUICK_ACTION_CHORD, EXT_SESSION_RESUME, EXT_VIRTUAL_DISPLAY, PROTOCOL_VERSION,
+};
+use tailnet_desk_tailnet::{
+    validate_tailscale_ip, AuthRateLimiter, CliTailscaleClient, PinCredential, TailnetStatus,
+    TailnetTlsListener, TailnetTlsStream, TailscaleClient, VerifiedPeer,
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt},
+    sync::{oneshot, watch, Semaphore},
+    task::JoinSet,
+    time::{timeout, Instant},
+};
+use zeroize::Zeroizing;
+
+const APPROVAL_TIMEOUT: Duration = Duration::from_secs(30);
+const RESUME_GRACE: Duration = Duration::from_secs(30);
+
+const SUPPORTED_EXTRA_EXTENSIONS: &[&str] = &[];
+
+const SUPPORTED_EXTENSIONS: &[&str] = &[
+    EXT_MULTI_MONITOR_STREAM,
+    EXT_DESKTOP_STATE,
+    EXT_VIRTUAL_DISPLAY,
+    EXT_SESSION_RESUME,
+    EXT_CLIPBOARD_SYNC,
+    EXT_CLIPBOARD_IMAGE,
+    EXT_FILE_TRANSFER,
+    EXT_QUICK_ACTION_CHORD,
+];
+
+pub(crate) fn negotiate_extensions(offered: &[String]) -> Vec<String> {
+    let mut selected: Vec<String> = SUPPORTED_EXTENSIONS
+        .iter()
+        .filter(|&&ext| offered.iter().any(|o| o == ext))
+        .map(|&ext| ext.to_owned())
+        .collect();
+    if !selected.iter().any(|e| e == EXT_DESKTOP_STATE)
+        || !selected.iter().any(|e| e == EXT_MULTI_MONITOR_STREAM)
+    {
+        selected.retain(|e| e != EXT_VIRTUAL_DISPLAY);
+    }
+    selected
+}
+
+fn random_hex_128() -> String {
+    let mut bytes = [0u8; 16];
+    OsRng.fill_bytes(&mut bytes);
+    let mut out = String::with_capacity(32);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+/// Fixed-size 43-character RFC 4648 base64url ticket without padding.
+pub(crate) fn encode_resume_ticket(random: &[u8; 32]) -> Zeroizing<String> {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = Zeroizing::new(String::with_capacity(43));
+    for chunk in random.chunks(3) {
+        let word = u32::from_be_bytes([0, chunk[0], chunk[1], chunk.get(2).copied().unwrap_or(0)]);
+        for shift in [18, 12, 6, 0].into_iter().take(chunk.len() + 1) {
+            out.push(ALPHABET[((word >> shift) & 63) as usize] as char);
+        }
+    }
+    out
+}
+
+/// Constant-time digest comparison.
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn non_view_capabilities(caps: &[Capability]) -> Vec<Capability> {
+    caps.iter()
+        .copied()
+        .filter(|c| *c != Capability::ViewOnly)
+        .collect()
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct HostScope {
+    ip: Ipv4Addr,
+    network: String,
+    self_peer_id: Option<String>,
+    host_name: String,
+}
+
+impl HostScope {
+    fn from_status(status: &TailnetStatus) -> Result<Self, String> {
+        if !status.installed || !status.running {
+            return Err("Tailscale is offline".into());
+        }
+        let ip: Ipv4Addr = status
+            .self_ip
+            .as_deref()
+            .ok_or("Missing local Tailscale IP")?
+            .parse()
+            .map_err(|_| "Invalid local Tailscale IP")?;
+        validate_tailscale_ip(ip).map_err(|e| e.to_string())?;
+        let network = status
+            .tailnet_name
+            .clone()
+            .filter(|s| !s.is_empty())
+            .ok_or("Missing tailnet name")?;
+        let host_name = status
+            .self_host_name
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "tailnet-desk".into());
+        Ok(Self {
+            ip,
+            network,
+            self_peer_id: status.self_peer_id.clone().filter(|id| !id.is_empty()),
+            host_name,
+        })
+    }
+}
+
+struct PendingApproval {
+    item: ServiceApprovalItem,
+    peer_expires: VerifiedPeer,
+    deadline: Instant,
+    reply: oneshot::Sender<bool>,
+}
+
+#[derive(Default)]
+pub(super) struct TemporaryDisplays {
+    closed: bool,
+    ids: Vec<u32>,
+}
+
+impl TemporaryDisplays {
+    fn close(&mut self) -> Vec<u32> {
+        self.closed = true;
+        std::mem::take(&mut self.ids)
+    }
+
+    // Registration and closure share a lock, including across resume grace.
+    fn register(&mut self, id: u32) -> bool {
+        if self.closed {
+            return false;
+        }
+        if !self.ids.contains(&id) {
+            self.ids.push(id);
+        }
+        true
+    }
+}
+
+pub(super) type TempVddList = Arc<Mutex<TemporaryDisplays>>;
+
+fn close_displays(list: &TempVddList) -> Vec<u32> {
+    list.lock().unwrap_or_else(|e| e.into_inner()).close()
+}
+
+struct ResumeTicket {
+    digest: Zeroizing<[u8; 32]>,
+    marker: Arc<()>,
+    peer_id: String,
+    tailnet_name: String,
+    peer_ip: Ipv4Addr,
+    pin_generation: u64,
+    session_id: String,
+    view_only: bool,
+    extensions: Vec<String>,
+    capabilities: Vec<Capability>,
+    expires_at: Option<Instant>,
+    temporary_vdd: TempVddList,
+}
+
+#[derive(Clone)]
+struct ResumeSlot {
+    marker: Arc<()>,
+    session_id: String,
+    deadline: Instant,
+}
+
+struct ActiveSlot {
+    summary: ServiceHostSession,
+    cancel: Option<oneshot::Sender<()>>,
+    temporary_vdd: TempVddList,
+}
+
+struct WorkerInner {
+    bind_ip: Option<String>,
+    fingerprint: Option<String>,
+    options: ServiceHostOptions,
+    credential: Option<Arc<PinCredential>>,
+    pin_generation: u64,
+    attempt_in_flight: Option<String>,
+    active: Option<ActiveSlot>,
+    resume: Option<ResumeTicket>,
+    pending: Vec<PendingApproval>,
+}
+
+pub(crate) struct WorkerState {
+    store: HostStore,
+    inner: Mutex<WorkerInner>,
+    limiter: Arc<Mutex<AuthRateLimiter>>,
+    pin_gate: Arc<Semaphore>,
+    files: files::FileTransferRegistry,
+}
+
+impl WorkerState {
+    pub(crate) fn new(store: HostStore) -> Self {
+        let config = store.load_config().unwrap_or_default();
+        let cred = store.load_pin().ok().flatten().map(Arc::new);
+        let fp = store.load_fingerprint();
+        Self {
+            store,
+            inner: Mutex::new(WorkerInner {
+                bind_ip: None,
+                fingerprint: fp,
+                options: config.options,
+                credential: cred,
+                pin_generation: 0,
+                attempt_in_flight: None,
+                active: None,
+                resume: None,
+                pending: Vec::new(),
+            }),
+            limiter: Arc::new(Mutex::new(AuthRateLimiter::new(5, 600, 900))),
+            pin_gate: Arc::new(Semaphore::new(1)),
+            files: files::FileTransferRegistry::new(),
+        }
+    }
+
+    pub(super) fn files(&self) -> &files::FileTransferRegistry {
+        &self.files
+    }
+
+    pub(crate) fn can_attach_file_stream(&self, session_id: &str, peer: &VerifiedPeer) -> bool {
+        let active_matches = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.active.as_ref().is_some_and(|a| {
+                a.summary.session_id == session_id
+                    && a.summary.state == "connected"
+                    && a.summary.active_desktop == DesktopKind::Default
+                    && !a.summary.view_only
+                    && a.summary.peer_id == peer.peer_id
+                    && a.summary.peer_ip == peer.tailscale_ip.to_string()
+            })
+        };
+        active_matches && query_active_input_desktop().ok() == Some(DesktopKind::Default)
+    }
+
+    pub(super) fn options(&self) -> ServiceHostOptions {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .options
+            .clone()
+    }
+
+    pub(crate) fn set_options(&self, options: ServiceHostOptions) {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).options = options;
+    }
+
+    pub(crate) fn reload_pin(&self) -> bool {
+        let loaded = self.store.load_pin();
+        let ok = loaded.is_ok();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.credential = loaded.ok().flatten().map(Arc::new);
+        inner.pin_generation = inner.pin_generation.wrapping_add(1);
+        Self::invalidate_resume_locked(&mut inner);
+        ok
+    }
+
+    fn set_listener_info(&self, ip: Option<String>, fingerprint: Option<String>) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.bind_ip = ip;
+        if fingerprint.is_some() {
+            inner.fingerprint = fingerprint;
+        }
+    }
+
+    fn has_pin(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .credential
+            .is_some()
+    }
+
+    fn auth_modes(&self, allow_approval_popup: bool) -> Vec<AuthMode> {
+        let has_pin = self.has_pin();
+        let mut modes = Vec::with_capacity(2);
+        if allow_approval_popup {
+            modes.push(AuthMode::HostApprovalPopup);
+        }
+        if has_pin {
+            modes.push(AuthMode::UnattendedPin);
+        }
+        modes
+    }
+
+    fn prune_pending_locked(inner: &mut WorkerInner) {
+        let now = Instant::now();
+        let unix = now_unix();
+        inner.pending.retain(|p| {
+            p.deadline > now && !p.peer_expires.is_expired(unix) && !p.reply.is_closed()
+        });
+    }
+
+    fn invalidate_resume_locked(inner: &mut WorkerInner) {
+        if let Some(ticket) = inner.resume.take() {
+            if inner
+                .active
+                .as_ref()
+                .is_some_and(|a| a.summary.state == "reconnecting")
+            {
+                inner.active.take();
+                let ids = close_displays(&ticket.temporary_vdd);
+                session::cleanup_temporary_vdd(ids);
+            }
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> WorkerReply {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Self::prune_pending_locked(&mut inner);
+        WorkerReply::Snapshot {
+            bind_ip: inner.bind_ip.clone(),
+            port: DEFAULT_PORT,
+            unattended_pin_configured: inner.credential.is_some(),
+            host_fingerprint_sha256: inner.fingerprint.clone(),
+            allow_uac_control: store::check_uac_control_policy(),
+            active_session: inner.active.as_ref().map(|a| a.summary.clone()),
+            pending_approvals: inner.pending.iter().map(|p| p.item.clone()).collect(),
+        }
+    }
+
+    pub(crate) fn create_approval(
+        &self,
+        peer: &VerifiedPeer,
+    ) -> Result<(ServiceApprovalItem, oneshot::Receiver<bool>), String> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Self::prune_pending_locked(&mut inner);
+        if inner.pending.len() >= 4 {
+            return Err("Too many pending approvals".into());
+        }
+        let item = ServiceApprovalItem {
+            request_id: random_hex_128(),
+            peer_id: peer.peer_id.clone(),
+            peer_name: peer.host_name.clone(),
+            peer_ip: peer.tailscale_ip.to_string(),
+            requested_at_unix: now_unix(),
+        };
+        let (tx, rx) = oneshot::channel();
+        inner.pending.push(PendingApproval {
+            item: item.clone(),
+            peer_expires: peer.clone(),
+            deadline: Instant::now() + APPROVAL_TIMEOUT,
+            reply: tx,
+        });
+        Ok((item, rx))
+    }
+
+    pub(crate) fn respond_approval(&self, request_id: &str, allow: bool) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Self::prune_pending_locked(&mut inner);
+        let Some(pos) = inner
+            .pending
+            .iter()
+            .position(|p| p.item.request_id == request_id)
+        else {
+            return false;
+        };
+        let entry = inner.pending.remove(pos);
+        entry.reply.send(allow).is_ok()
+    }
+
+    pub(crate) fn disconnect_active(&self) -> bool {
+        self.files.cancel_all();
+        let (cancel, cleanup_ids) = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.pending.clear();
+            inner.resume.take();
+            let Some(mut active) = inner.active.take() else {
+                return false;
+            };
+            let ids = close_displays(&active.temporary_vdd);
+            (active.cancel.take(), ids)
+        };
+        if let Some(tx) = cancel {
+            let _ = tx.send(());
+        }
+        session::cleanup_temporary_vdd(cleanup_ids);
+        true
+    }
+
+    pub(super) fn update_session_summary(&self, summary: ServiceHostSession) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(active) = inner.active.as_mut() {
+            if active.summary.session_id == summary.session_id {
+                active.summary = summary;
+            }
+        }
+    }
+
+    pub(super) fn update_resume_view_only(&self, session_id: &str, view_only: bool) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = inner
+            .resume
+            .as_mut()
+            .filter(|t| t.session_id == session_id && t.expires_at.is_none())
+        {
+            t.view_only = view_only;
+        }
+    }
+
+    fn offer_resume(&self, peer: &VerifiedPeer) -> Result<Option<ResumeSlot>, String> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if inner
+            .resume
+            .as_ref()
+            .and_then(|t| t.expires_at)
+            .is_some_and(|d| d <= now)
+        {
+            Self::invalidate_resume_locked(&mut inner);
+        }
+        let Some(active) = inner.active.as_ref() else {
+            return Ok(None);
+        };
+        let slot = inner
+            .resume
+            .as_ref()
+            .filter(|t| {
+                t.pin_generation == inner.pin_generation
+                    && t.peer_id == peer.peer_id
+                    && t.tailnet_name == peer.tailnet_name
+                    && t.peer_ip == peer.tailscale_ip
+                    && active.summary.state == "reconnecting"
+                    && active.summary.session_id == t.session_id
+            })
+            .and_then(|t| {
+                let deadline = t.expires_at?;
+                (now < deadline).then(|| ResumeSlot {
+                    marker: t.marker.clone(),
+                    session_id: t.session_id.clone(),
+                    deadline,
+                })
+            })
+            .ok_or_else(|| "Host already connected".to_owned())?;
+        Ok(Some(slot))
+    }
+
+    fn reserve_attempt(&self, replace: Option<&ResumeSlot>) -> Result<String, String> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        // A fresh authentication may replace only the exact grace slot offered
+        // to this verified peer, never a session resumed by a concurrent request.
+        if let Some(slot) = replace {
+            if inner
+                .resume
+                .as_ref()
+                .is_some_and(|t| Arc::ptr_eq(&slot.marker, &t.marker))
+                && inner.active.as_ref().is_some_and(|a| {
+                    a.summary.state == "reconnecting" && a.summary.session_id == slot.session_id
+                })
+            {
+                Self::invalidate_resume_locked(&mut inner);
+            }
+        }
+        if inner.active.is_some() || inner.attempt_in_flight.is_some() {
+            return Err("Host already connected".into());
+        }
+        let id = random_hex_128();
+        inner.attempt_in_flight = Some(id.clone());
+        Ok(id)
+    }
+
+    fn release_attempt(&self, id: &str) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.attempt_in_flight.as_deref() == Some(id) {
+            inner.attempt_in_flight = None;
+        }
+    }
+
+    fn activate_new_session(
+        &self,
+        attempt_id: &str,
+        pin_generation: u64,
+        summary: ServiceHostSession,
+        cancel: oneshot::Sender<()>,
+        temporary_vdd: TempVddList,
+    ) -> Result<(), String> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.pin_generation != pin_generation
+            || inner.attempt_in_flight.as_deref() != Some(attempt_id)
+            || inner.active.is_some()
+        {
+            return Err("Session reservation lost".into());
+        }
+        inner.attempt_in_flight = None;
+        inner.active = Some(ActiveSlot {
+            summary,
+            cancel: Some(cancel),
+            temporary_vdd,
+        });
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn consume_resume_ticket(
+        &self,
+        slot: &ResumeSlot,
+        peer: &VerifiedPeer,
+        view_only: bool,
+        extensions: &[String],
+        capabilities: &[Capability],
+        desktop: DesktopKind,
+        token: Option<&str>,
+    ) -> Result<(bool, TempVddList), String> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(ticket) = inner
+            .resume
+            .take_if(|t| Arc::ptr_eq(&t.marker, &slot.marker))
+        else {
+            return Err("Resume attempt superseded".into());
+        };
+        let supplied = Zeroizing::new(<[u8; 32]>::from(Sha256::digest(
+            token.unwrap_or_default().as_bytes(),
+        )));
+        let ok = constant_time_eq(&ticket.digest[..], &supplied[..])
+            && ticket.expires_at.is_some_and(|d| Instant::now() < d)
+            && ticket.pin_generation == inner.pin_generation
+            && ticket.peer_id == peer.peer_id
+            && ticket.tailnet_name == peer.tailnet_name
+            && ticket.peer_ip == peer.tailscale_ip
+            && ticket.session_id == slot.session_id
+            && ticket.view_only == view_only
+            && ticket.extensions == extensions
+            && ticket.capabilities == non_view_capabilities(capabilities)
+            && is_desktop_controllable(desktop, store::check_uac_control_policy())
+            && inner.active.as_ref().is_some_and(|a| {
+                a.summary.state == "reconnecting" && a.summary.session_id == slot.session_id
+            });
+        Ok((ok, ticket.temporary_vdd))
+    }
+
+    fn activate_resumed_session(
+        &self,
+        summary: ServiceHostSession,
+        cancel: oneshot::Sender<()>,
+        temporary_vdd: TempVddList,
+        expected_pin_gen: u64,
+    ) -> Result<(), String> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.pin_generation != expected_pin_gen
+            || inner.resume.is_some()
+            || !inner.active.as_ref().is_some_and(|a| {
+                a.summary.state == "reconnecting" && a.summary.session_id == summary.session_id
+            })
+        {
+            return Err("Resume cancelled".into());
+        }
+        inner.active = Some(ActiveSlot {
+            summary,
+            cancel: Some(cancel),
+            temporary_vdd,
+        });
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn issue_resume_ticket(
+        &self,
+        session_id: &str,
+        peer: &VerifiedPeer,
+        pin_generation: u64,
+        view_only: bool,
+        extensions: Vec<String>,
+        capabilities: &[Capability],
+        temporary_vdd: TempVddList,
+    ) -> Result<Zeroizing<String>, String> {
+        let mut random = Zeroizing::new([0u8; 32]);
+        OsRng
+            .try_fill_bytes(random.as_mut())
+            .map_err(|_| "Random source unavailable".to_owned())?;
+        let token = encode_resume_ticket(&random);
+        let digest = Zeroizing::new(<[u8; 32]>::from(Sha256::digest(token.as_bytes())));
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.pin_generation != pin_generation
+            || !inner.active.as_ref().is_some_and(|a| {
+                a.summary.session_id == session_id && a.summary.state == "connected"
+            })
+        {
+            return Err("Session cancelled".into());
+        }
+        inner.resume = Some(ResumeTicket {
+            digest,
+            marker: Arc::new(()),
+            peer_id: peer.peer_id.clone(),
+            tailnet_name: peer.tailnet_name.clone(),
+            peer_ip: peer.tailscale_ip,
+            pin_generation,
+            session_id: session_id.to_owned(),
+            view_only,
+            extensions,
+            capabilities: non_view_capabilities(capabilities),
+            expires_at: None,
+            temporary_vdd,
+        });
+        Ok(token)
+    }
+
+    fn enter_resume_grace(&self, session_id: &str) -> Option<ResumeSlot> {
+        self.files.cancel_session(session_id);
+        let allow_uac = store::check_uac_control_policy();
+        if !is_desktop_controllable(query_active_input_desktop().ok()?, allow_uac) {
+            return None;
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let valid_ticket = inner
+            .resume
+            .as_ref()
+            .is_some_and(|t| t.session_id == session_id && t.expires_at.is_none());
+        if !valid_ticket {
+            return None;
+        }
+        let active = inner.active.as_mut()?;
+        if active.summary.session_id != session_id
+            || active.summary.state != "connected"
+            || !is_desktop_controllable(active.summary.active_desktop, allow_uac)
+        {
+            return None;
+        }
+        active.cancel.take();
+        active.summary.state = "reconnecting".into();
+        let deadline = Instant::now() + RESUME_GRACE;
+        let ticket = inner.resume.as_mut()?;
+        ticket.expires_at = Some(deadline);
+        Some(ResumeSlot {
+            marker: ticket.marker.clone(),
+            session_id: ticket.session_id.clone(),
+            deadline,
+        })
+    }
+
+    fn expire_resume_slot(&self, slot: &ResumeSlot) {
+        let ids = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let matches = inner.resume.as_ref().is_some_and(|t| {
+                Arc::ptr_eq(&t.marker, &slot.marker)
+                    && t.expires_at.is_some_and(|d| Instant::now() >= d)
+            });
+            if !matches {
+                return;
+            }
+            let ticket = inner.resume.take();
+            if inner.active.as_ref().is_some_and(|a| {
+                a.summary.session_id == slot.session_id && a.summary.state == "reconnecting"
+            }) {
+                inner.active.take();
+            }
+            ticket
+                .map(|t| close_displays(&t.temporary_vdd))
+                .unwrap_or_default()
+        };
+        session::cleanup_temporary_vdd(ids);
+    }
+
+    fn finish_session(&self, session_id: &str) {
+        self.files.cancel_session(session_id);
+        let ids = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner
+                .resume
+                .as_ref()
+                .is_some_and(|t| t.session_id == session_id)
+            {
+                inner.resume.take();
+            }
+            if inner
+                .active
+                .as_ref()
+                .is_some_and(|a| a.summary.session_id == session_id)
+            {
+                inner
+                    .active
+                    .take()
+                    .map(|a| close_displays(&a.temporary_vdd))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        };
+        session::cleanup_temporary_vdd(ids);
+    }
+
+    pub(crate) fn handle_command(&self, cmd: WorkerCommand) -> (WorkerReply, bool) {
+        match cmd {
+            WorkerCommand::GetSnapshot => (self.snapshot(), false),
+            WorkerCommand::RespondApproval { request_id, allow } => {
+                let ok = self.respond_approval(&request_id, allow);
+                (
+                    WorkerReply::Ack {
+                        ok,
+                        detail: if ok {
+                            "approval updated".into()
+                        } else {
+                            "no pending approval".into()
+                        },
+                    },
+                    false,
+                )
+            }
+            WorkerCommand::Disconnect => {
+                let ok = self.disconnect_active();
+                (
+                    WorkerReply::Ack {
+                        ok,
+                        detail: if ok {
+                            "session disconnected".into()
+                        } else {
+                            "no active session".into()
+                        },
+                    },
+                    false,
+                )
+            }
+            WorkerCommand::ReloadPin => {
+                let ok = self.reload_pin();
+                (
+                    WorkerReply::Ack {
+                        ok,
+                        detail: if ok { "reloaded" } else { "PIN reload failed" }.into(),
+                    },
+                    false,
+                )
+            }
+            WorkerCommand::UpdateOptions { options } => {
+                self.set_options(options);
+                (
+                    WorkerReply::Ack {
+                        ok: true,
+                        detail: "options updated".into(),
+                    },
+                    false,
+                )
+            }
+            WorkerCommand::Shutdown => {
+                self.disconnect_active();
+                (
+                    WorkerReply::Ack {
+                        ok: true,
+                        detail: "shutting down".into(),
+                    },
+                    true,
+                )
+            }
+        }
+    }
+}
+
+struct AttemptGuard<'a> {
+    state: &'a WorkerState,
+    id: Option<String>,
+}
+
+impl Drop for AttemptGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            self.state.release_attempt(&id);
+        }
+    }
+}
+
+struct SessionCleanupGuard<'a> {
+    state: &'a WorkerState,
+    session_id: Option<String>,
+}
+
+impl Drop for SessionCleanupGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.session_id.take() {
+            self.state.finish_session(&id);
+        }
+    }
+}
+
+async fn approval_reply(
+    reader: &mut (impl AsyncRead + Unpin),
+    reply: oneshot::Receiver<bool>,
+) -> Result<bool, String> {
+    approval_reply_with_timeout(reader, reply, APPROVAL_TIMEOUT).await
+}
+
+async fn approval_reply_with_timeout(
+    reader: &mut (impl AsyncRead + Unpin),
+    reply: oneshot::Receiver<bool>,
+    limit: Duration,
+) -> Result<bool, String> {
+    let mut byte = [0u8; 1];
+    tokio::select! {
+        biased;
+        _ = tokio::time::sleep(limit) => Ok(false),
+        _ = reader.read(&mut byte) => Err("Connection closed".into()),
+        res = reply => Ok(res.unwrap_or(false)),
+    }
+}
+
+async fn authorize_peer(
+    state: &Arc<WorkerState>,
+    peer: &VerifiedPeer,
+    mode: AuthMode,
+    allow_approval_popup: bool,
+    pin_value: Option<Zeroizing<String>>,
+    stream: &mut TailnetTlsStream,
+    retry_after: &mut Option<u32>,
+) -> Result<(AuthStatus, u64), String> {
+    let pin_gen = state
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pin_generation;
+    if mode == AuthMode::HostApprovalPopup {
+        if !allow_approval_popup {
+            return Ok((AuthStatus::Rejected, pin_gen));
+        }
+        let (item, reply) = state.create_approval(peer)?;
+        let decision = approval_reply(stream, reply).await;
+        if decision.is_err() {
+            let _ = state.respond_approval(&item.request_id, false);
+        }
+        return Ok((
+            if decision? {
+                AuthStatus::Accepted
+            } else {
+                AuthStatus::Rejected
+            },
+            pin_gen,
+        ));
+    }
+    if mode != AuthMode::UnattendedPin {
+        return Ok((AuthStatus::Rejected, pin_gen));
+    }
+    let Some(candidate) = pin_value.filter(|s| s.len() <= 64) else {
+        return Ok((AuthStatus::Rejected, pin_gen));
+    };
+    let (version, cred) = {
+        let inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(c) = inner.credential.clone() else {
+            return Ok((AuthStatus::Rejected, inner.pin_generation));
+        };
+        (inner.pin_generation, c)
+    };
+    let original = cred.clone();
+    let limiter = state.limiter.clone();
+    let verified = peer.clone();
+    let permit = state
+        .pin_gate
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| "Verification busy".to_owned())?;
+    let outcome = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let mut guard = limiter
+            .lock()
+            .map_err(|_| "Limiter unavailable".to_owned())?;
+        Ok::<_, String>(guard.verify_peer_pin(&verified, &cred, &candidate, now_unix()))
+    })
+    .await
+    .map_err(|_| "Verification task stopped".to_owned())??;
+
+    let inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+    let status = match outcome {
+        Ok(true)
+            if inner.pin_generation == version
+                && inner
+                    .credential
+                    .as_ref()
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &original)) =>
+        {
+            AuthStatus::Accepted
+        }
+        Err(delay) => {
+            *retry_after = Some(u32::try_from(delay).unwrap_or(u32::MAX));
+            AuthStatus::RateLimited
+        }
+        _ => AuthStatus::Rejected,
+    };
+    Ok((status, version))
+}
+
+fn initial_capture(
+    allow_uac: bool,
+) -> Result<(MultiMonitorCaptureManager, Vec<MonitorInfo>), String> {
+    let mut source = MultiMonitorCaptureManager::new().map_err(|e| e.to_string())?;
+    source.set_allow_secure_desktop(allow_uac);
+    for attempt in 0..=3 {
+        match source.list_monitors() {
+            Ok(monitors) if !monitors.is_empty() => return Ok((source, monitors)),
+            Ok(_)
+            | Err(
+                CaptureError::DisplayModeChanged
+                | CaptureError::DesktopSwitchAccessLost
+                | CaptureError::NoActiveOutputs,
+            ) => {
+                if attempt < 3 {
+                    thread::sleep(Duration::from_millis(200));
+                }
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Ok((source, Vec::new()))
+}
+
+async fn handle_incoming(
+    state: Arc<WorkerState>,
+    scope: HostScope,
+    fingerprint: String,
+    mut stream: TailnetTlsStream,
+    peer: VerifiedPeer,
+    first: WireMessage,
+    permit: tokio::sync::OwnedSemaphorePermit,
+) -> Result<(), String> {
+    let WireMessage::Hello {
+        protocol_version,
+        peer_id,
+        capabilities,
+        extensions: offered,
+        extra_extensions,
+        ..
+    } = first
+    else {
+        return Err("Expected hello".into());
+    };
+
+    if protocol_version != PROTOCOL_VERSION
+        || (!peer_id.is_empty() && peer_id != peer.peer_id)
+        || peer.is_expired(now_unix())
+    {
+        return Err("Invalid peer".into());
+    }
+
+    let mut selected = negotiate_extensions(&offered);
+    let extra: Vec<String> = SUPPORTED_EXTRA_EXTENSIONS
+        .iter()
+        .filter(|&&ext| extra_extensions.iter().any(|e| e == ext))
+        .map(|&ext| ext.to_owned())
+        .collect();
+    let can_resume = selected.iter().any(|e| e == EXT_SESSION_RESUME);
+    let resume_offer = state.offer_resume(&peer)?;
+    let allow_uac = store::check_uac_control_policy();
+    session::wake_display(allow_uac).await?;
+    let mut desktop = query_active_input_desktop().unwrap_or(DesktopKind::Unknown);
+    for _ in 0..6 {
+        if desktop != DesktopKind::ScreenSaver {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        desktop = query_active_input_desktop().unwrap_or(DesktopKind::Unknown);
+    }
+    let desktop_state = selected.iter().any(|e| e == EXT_DESKTOP_STATE);
+    if !is_desktop_controllable(desktop, allow_uac)
+        || (desktop == DesktopKind::Winlogon
+            && (!desktop_state || !(state.has_pin() || can_resume && resume_offer.is_some())))
+    {
+        return write_wire_message(
+            &mut stream,
+            WireMessage::Error {
+                code: ErrorCode::DesktopAccessDenied,
+                message: "Interactive desktop unavailable".into(),
+            },
+        )
+        .await;
+    }
+
+    // Enumeration binds its thread to the input desktop. Never reuse a pool thread.
+    let (tx, rx) = oneshot::channel();
+    thread::Builder::new()
+        .name("svc-host-enumerate".into())
+        .spawn(move || {
+            let _ = tx.send(initial_capture(allow_uac));
+        })
+        .map_err(|_| "Capture init failed".to_owned())?;
+    let (source, monitors) = rx.await.map_err(|_| "Capture init stopped".to_owned())??;
+    validate_monitors(&monitors)?;
+    if monitors.is_empty() && !selected.iter().any(|e| e == EXT_VIRTUAL_DISPLAY) {
+        return Err("No monitor".into());
+    }
+
+    let allow_popup = desktop == DesktopKind::Default;
+    let mut auth_modes = state.auth_modes(allow_popup);
+    if can_resume && resume_offer.is_some() {
+        auth_modes.insert(0, AuthMode::SessionResume);
+    }
+    if auth_modes.is_empty() {
+        return Err("No authentication mode available".into());
+    }
+
+    write_wire_message(
+        &mut stream,
+        WireMessage::HelloAck {
+            protocol_version: PROTOCOL_VERSION,
+            host_name: scope.host_name.clone(),
+            host_fingerprint_sha256: fingerprint,
+            auth_modes,
+            monitors: monitors.clone(),
+            // Announce Default on HelloAck so existing v0.5/v0.6 viewers accept the
+            // handshake; when starting on Winlogon with UAC policy enabled, the
+            // supervisor immediately emits DesktopStateChanged(Winlogon, controllable=true).
+            active_desktop: DesktopKind::Default,
+            extensions: selected.clone(),
+            extra_extensions: extra.clone(),
+        },
+    )
+    .await?;
+
+    selected.extend(extra);
+    let WireMessage::AuthRequest {
+        mode, pin_or_token, ..
+    } = timeout(Duration::from_secs(5), read_pre_auth(&mut stream))
+        .await
+        .map_err(|_| "Authentication timeout".to_owned())??
+    else {
+        return Err("Expected authentication".into());
+    };
+    let supplied_secret = pin_or_token.map(Zeroizing::new);
+    let view_only = capabilities.contains(&Capability::ViewOnly);
+
+    let mut attempt_guard = AttemptGuard {
+        state: &state,
+        id: None,
+    };
+    let mut cleanup_guard = SessionCleanupGuard {
+        state: &state,
+        session_id: None,
+    };
+    let mut retry_after_secs = None;
+    let (status, session_id, pin_gen, resumed, temp_vdd) = if mode == AuthMode::SessionResume {
+        let slot = resume_offer
+            .filter(|_| can_resume)
+            .ok_or_else(|| "Resume unavailable".to_owned())?;
+        drop(permit);
+        let cur_pin_gen = state
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pin_generation;
+        {
+            let now_desktop = query_active_input_desktop().unwrap_or(DesktopKind::Unknown);
+            let (ok, vdd) = state.consume_resume_ticket(
+                &slot,
+                &peer,
+                view_only,
+                &selected,
+                &capabilities,
+                now_desktop,
+                supplied_secret.as_deref().map(String::as_str),
+            )?;
+            drop(supplied_secret);
+            cleanup_guard.session_id = Some(slot.session_id.clone());
+            (
+                if ok {
+                    AuthStatus::Accepted
+                } else {
+                    AuthStatus::Rejected
+                },
+                slot.session_id,
+                cur_pin_gen,
+                true,
+                vdd,
+            )
+        }
+    } else {
+        if !(mode == AuthMode::UnattendedPin && state.has_pin()
+            || mode == AuthMode::HostApprovalPopup && allow_popup)
+        {
+            return Err("Authentication mode unavailable".into());
+        }
+        let reserved = state.reserve_attempt(resume_offer.as_ref())?;
+        drop(permit);
+        attempt_guard.id = Some(reserved.clone());
+        let (st, pgen) = authorize_peer(
+            &state,
+            &peer,
+            mode,
+            allow_popup,
+            supplied_secret,
+            &mut stream,
+            &mut retry_after_secs,
+        )
+        .await?;
+        (st, reserved, pgen, false, Arc::default())
+    };
+
+    let post_desktop = query_active_input_desktop().unwrap_or(DesktopKind::Unknown);
+    let post_uac = store::check_uac_control_policy();
+    let desktop_still_ok = is_desktop_controllable(post_desktop, post_uac)
+        && (post_desktop == DesktopKind::Default
+            || (desktop_state && (resumed || mode == AuthMode::UnattendedPin)));
+    if !desktop_still_ok && post_desktop == DesktopKind::Winlogon {
+        return write_wire_message(
+            &mut stream,
+            WireMessage::Error {
+                code: ErrorCode::DesktopAccessDenied,
+                message: "Interactive desktop unavailable".into(),
+            },
+        )
+        .await;
+    }
+
+    if status != AuthStatus::Accepted || !desktop_still_ok || peer.is_expired(now_unix()) {
+        write_wire_message(
+            &mut stream,
+            WireMessage::AuthResponse {
+                status: if status == AuthStatus::RateLimited {
+                    AuthStatus::RateLimited
+                } else {
+                    AuthStatus::Rejected
+                },
+                session_id: None,
+                retry_after_secs,
+                reason: None,
+                resume_token: None,
+            },
+        )
+        .await?;
+        return Ok(());
+    }
+
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    let shared = Arc::new(SessionShared::new(
+        session_id.clone(),
+        peer.clone(),
+        selected.clone(),
+        view_only,
+        state.clone(),
+        temp_vdd.clone(),
+    ));
+    let summary = shared.summary();
+    if resumed {
+        state.activate_resumed_session(summary, cancel_tx, temp_vdd.clone(), pin_gen)?;
+    } else {
+        state.activate_new_session(&session_id, pin_gen, summary, cancel_tx, temp_vdd.clone())?;
+        attempt_guard.id = None;
+        cleanup_guard.session_id = Some(session_id.clone());
+    }
+
+    let mut next_ticket = can_resume
+        .then(|| {
+            state.issue_resume_ticket(
+                &session_id,
+                &peer,
+                pin_gen,
+                view_only,
+                selected.clone(),
+                &capabilities,
+                temp_vdd,
+            )
+        })
+        .transpose()?;
+
+    write_wire_message(
+        &mut stream,
+        WireMessage::AuthResponse {
+            status: AuthStatus::Accepted,
+            session_id: Some(session_id.clone()),
+            retry_after_secs: None,
+            reason: None,
+            resume_token: next_ticket.as_mut().map(|t| std::mem::take(&mut **t)),
+        },
+    )
+    .await?;
+
+    let result = run_active_session(ActiveSessionArgs {
+        stream,
+        source,
+        monitors,
+        capabilities,
+        resumed,
+        shared,
+        cancel_rx,
+    })
+    .await;
+
+    if result.as_ref().is_err_and(|e| is_transient_error(e)) {
+        if let Some(slot) = state.enter_resume_grace(&session_id) {
+            cleanup_guard.session_id = None;
+            let state_c = state.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep_until(slot.deadline).await;
+                state_c.expire_resume_slot(&slot);
+            });
+        }
+    }
+
+    result
+}
+
+async fn monitor_tailnet_scope(scope: HostScope) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        for delay in [0u64, 1, 2, 5] {
+            if delay != 0 {
+                tokio::time::sleep(Duration::from_secs(delay)).await;
+            }
+            let res = tokio::task::spawn_blocking(|| {
+                let client = CliTailscaleClient::new();
+                let status = client.status().map_err(|e| e.to_string())?;
+                let observed = HostScope::from_status(&status)?;
+                client
+                    .validate_local_ip(observed.ip)
+                    .map_err(|e| e.to_string())?;
+                Ok::<_, String>(observed)
+            })
+            .await
+            .map_err(|_| "Scope monitor stopped".to_owned())
+            .and_then(|r| r);
+            match res {
+                Ok(observed) if observed == scope => break,
+                Ok(_) => return,
+                Err(_) if delay == 5 => return,
+                Err(_) => continue,
+            }
+        }
+    }
+}
+
+async fn console_session_watchdog(expected_session: u32) {
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tick.tick().await;
+        if query_active_console_session_id() != expected_session {
+            return;
+        }
+    }
+}
+
+// Keep the four-handshake cap and at most one accepted socket waiting outside it.
+async fn wait_for_preauth(slots: &Arc<Semaphore>) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    timeout(Duration::from_millis(300), slots.clone().acquire_owned())
+        .await
+        .ok()?
+        .ok()
+}
+
+async fn run_listener_supervisor(
+    state: Arc<WorkerState>,
+    expected_session: u32,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    while !*shutdown_rx.borrow() {
+        if query_active_console_session_id() != expected_session {
+            break;
+        }
+        let store = state.store.clone();
+        let setup = tokio::task::spawn_blocking(move || {
+            let status = CliTailscaleClient::new()
+                .status()
+                .map_err(|e| e.to_string())?;
+            let scope = HostScope::from_status(&status)?;
+            let id = store
+                .load_or_create_identity(&scope.host_name, scope.ip)
+                .map_err(|e| e.to_string())?;
+            Ok::<_, String>((scope, id))
+        })
+        .await;
+
+        let Ok(Ok((scope, id))) = setup else {
+            state.set_listener_info(None, None);
+            tokio::select! {
+                _ = shutdown_rx.changed() => break,
+                _ = tokio::time::sleep(Duration::from_secs(2)) => continue,
+            }
+        };
+
+        let fingerprint = id.fingerprint_sha256.clone();
+        let bind_addr = SocketAddr::from((scope.ip, DEFAULT_PORT));
+        let listener = match TailnetTlsListener::bind(bind_addr, &id).await {
+            Ok(l) => Arc::new(l),
+            Err(_) => {
+                state.set_listener_info(None, Some(fingerprint));
+                tokio::select! {
+                    _ = shutdown_rx.changed() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => continue,
+                }
+            }
+        };
+
+        state.set_listener_info(Some(scope.ip.to_string()), Some(fingerprint.clone()));
+        let preauth = Arc::new(Semaphore::new(4));
+        let mut clients = JoinSet::new();
+        let scope_watch = monitor_tailnet_scope(scope.clone());
+        let session_watch = console_session_watchdog(expected_session);
+        tokio::pin!(scope_watch);
+        tokio::pin!(session_watch);
+
+        loop {
+            tokio::select! {
+                biased;
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = &mut session_watch => {
+                    state.disconnect_active();
+                    clients.shutdown().await;
+                    state.set_listener_info(None, None);
+                    return;
+                }
+                _ = &mut scope_watch => break,
+                _ = clients.join_next(), if !clients.is_empty() => {}
+                accepted = listener.accept_tcp() => {
+                    let Ok((socket, local, remote)) = accepted else {
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                        continue;
+                    };
+                    let Some(permit) = wait_for_preauth(&preauth).await else {
+                        continue;
+                    };
+                    let listener_c = listener.clone();
+                    let state_c = state.clone();
+                    let scope_c = scope.clone();
+                    let fp_c = fingerprint.clone();
+                    clients.spawn(async move {
+                        let Ok((mut stream, peer)) =
+                            listener_c.finish_accept(socket, local, remote).await
+                        else {
+                            return;
+                        };
+                        drop(listener_c);
+                        // Reject self-connections and cross-tailnet peers before any protocol parsing.
+                        if peer.tailnet_name != scope_c.network
+                            || peer.tailscale_ip == scope_c.ip
+                            || scope_c.self_peer_id.as_deref() == Some(peer.peer_id.as_str())
+                            || peer.is_expired(now_unix())
+                        {
+                            return;
+                        }
+                        let Ok(Ok(first)) =
+                            timeout(Duration::from_secs(5), read_pre_auth(&mut stream)).await
+                        else {
+                            return;
+                        };
+                        if let WireMessage::FileStreamAttach {
+                            session_id,
+                            transfer_id,
+                            token,
+                        } = first
+                        {
+                            drop(permit);
+                            let token = Zeroizing::new(token);
+                            let allowed = state_c.can_attach_file_stream(&session_id, &peer);
+                            let _ = state_c.files().attach_stream(
+                                &session_id,
+                                &transfer_id,
+                                &token,
+                                &peer,
+                                allowed,
+                                stream,
+                            );
+                            return;
+                        }
+                        let _ =
+                            handle_incoming(state_c, scope_c, fp_c, stream, peer, first, permit)
+                                .await;
+                    });
+                }
+            }
+        }
+
+        state.disconnect_active();
+        clients.shutdown().await;
+        state.set_listener_info(None, None);
+    }
+}
+
+/// Entry point for `tailnet-desk-svc.exe --host-worker <32-hex-nonce>`.
+pub fn run_host_worker(nonce: &str) -> Result<(), ServiceError> {
+    let denied = || ServiceError::AccessDenied("host worker context denied".into());
+    let clean = validate_worker_nonce(nonce)?;
+    if !is_running_as_system() {
+        return Err(denied());
+    }
+    let session = current_session().ok_or_else(denied)?;
+    let active = query_active_console_session_id();
+    if session == 0 || session == u32::MAX || session != active || !live_console(session) {
+        return Err(denied());
+    }
+
+    let pipe_name = worker_pipe_name(&clean)?;
+    let pipe = connect_worker_pipe(&pipe_name, true, Duration::from_secs(10))?;
+    let store = HostStore::system_default()?;
+    let state = Arc::new(WorkerState::new(store));
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let pipe_state = state.clone();
+    let pipe_stop = stop_flag.clone();
+    let pipe_shutdown = shutdown_tx.clone();
+    let control_thread = thread::Builder::new()
+        .name("svc-worker-pipe".into())
+        .spawn(move || {
+            let mut last_seq = 0;
+            while !pipe_stop.load(Ordering::Acquire) {
+                let Ok(Envelope { seq, body }) =
+                    recv_worker_message::<Envelope<WorkerCommand>>(&pipe, &pipe_stop, None)
+                else {
+                    break;
+                };
+                if seq <= last_seq {
+                    break;
+                }
+                last_seq = seq;
+                let (reply, should_exit) = pipe_state.handle_command(body);
+                if send_worker_message(
+                    &pipe,
+                    &pipe_stop,
+                    &Envelope { seq, body: reply },
+                    Duration::from_secs(3),
+                )
+                .is_err()
+                    || should_exit
+                {
+                    break;
+                }
+            }
+            pipe_stop.store(true, Ordering::Release);
+            let _ = pipe_shutdown.send(true);
+        })
+        .map_err(|e| ServiceError::Win32(e.to_string()))?;
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(4)
+        .build()
+        .map_err(|e| ServiceError::Win32(e.to_string()))?;
+
+    runtime.block_on(run_listener_supervisor(state.clone(), session, shutdown_rx));
+
+    stop_flag.store(true, Ordering::Release);
+    let _ = shutdown_tx.send(true);
+    state.disconnect_active();
+    let _ = control_thread.join();
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn temp_worker_state(tag: &str) -> (PathBuf, Arc<WorkerState>) {
+        let dir = std::env::temp_dir().join(format!(
+            "tnd-svc-worker-{tag}-{:016x}",
+            rand::random::<u64>()
+        ));
+        let store = HostStore::for_dir(dir.clone(), false);
+        (dir, Arc::new(WorkerState::new(store)))
+    }
+
+    fn sample_peer() -> VerifiedPeer {
+        VerifiedPeer {
+            peer_id: "node-viewer".into(),
+            tailnet_name: "office.ts.net".into(),
+            tailscale_ip: Ipv4Addr::new(100, 64, 0, 22),
+            host_name: "laptop".into(),
+            dns_name: "laptop.office.ts.net".into(),
+            verified_at_unix: now_unix(),
+            ttl_secs: 300,
+        }
+    }
+
+    #[test]
+    fn closed_temporary_display_list_rejects_late_additions() {
+        let mut list = TemporaryDisplays::default();
+        assert!(list.register(7));
+        assert_eq!(list.close(), [7]);
+        assert!(!list.register(8));
+        assert!(list.close().is_empty());
+    }
+
+    #[test]
+    fn worker_rejects_invalid_nonce_or_non_system_caller() {
+        for bad in ["", "short", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz", "0000"] {
+            assert!(matches!(
+                run_host_worker(bad),
+                Err(ServiceError::AccessDenied(_))
+            ));
+        }
+        // Valid 32-hex nonce still fails when not running as LocalSystem.
+        if !is_running_as_system() {
+            assert!(matches!(
+                run_host_worker("0123456789abcdef0123456789abcdef"),
+                Err(ServiceError::AccessDenied(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn extension_negotiation_requires_desktop_state_and_multi_monitor_for_vdd() {
+        assert_eq!(SUPPORTED_EXTENSIONS.len(), 8);
+        assert_eq!(SUPPORTED_EXTRA_EXTENSIONS.len(), 0);
+        assert!(negotiate_extensions(&["filePull".into()]).is_empty());
+        assert!(SUPPORTED_EXTENSIONS.contains(&EXT_FILE_TRANSFER));
+        let all: Vec<String> = SUPPORTED_EXTENSIONS
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        assert_eq!(negotiate_extensions(&all), all);
+
+        let chords = vec![EXT_QUICK_ACTION_CHORD.to_owned()];
+        assert_eq!(negotiate_extensions(&chords), chords);
+        assert!(negotiate_extensions(&[]).is_empty());
+
+        let without_desktop = vec![
+            EXT_MULTI_MONITOR_STREAM.to_owned(),
+            EXT_VIRTUAL_DISPLAY.to_owned(),
+        ];
+        assert_eq!(
+            negotiate_extensions(&without_desktop),
+            vec![EXT_MULTI_MONITOR_STREAM.to_owned()]
+        );
+    }
+
+    #[test]
+    fn file_stream_attach_gate_rejects_winlogon_view_only_and_wrong_peer() {
+        let (dir, state) = temp_worker_state("attach-gate");
+        let peer = sample_peer();
+        let attempt = state.reserve_attempt(None).unwrap();
+        let (cancel_tx, _cancel_rx) = oneshot::channel();
+        let summary = ServiceHostSession {
+            session_id: attempt.clone(),
+            peer_id: peer.peer_id.clone(),
+            peer_name: peer.host_name.clone(),
+            peer_ip: peer.tailscale_ip.to_string(),
+            state: "connected".into(),
+            view_only: false,
+            active_desktop: DesktopKind::Winlogon,
+            uac_control_active: true,
+        };
+        state
+            .activate_new_session(&attempt, 0, summary, cancel_tx, Arc::default())
+            .unwrap();
+        // Winlogon even with UAC control active MUST block file attach!
+        assert!(!state.can_attach_file_stream(&attempt, &peer));
+
+        // Switch to Default + view_only -> still blocked!
+        state.update_session_summary(ServiceHostSession {
+            session_id: attempt.clone(),
+            peer_id: peer.peer_id.clone(),
+            peer_name: peer.host_name.clone(),
+            peer_ip: peer.tailscale_ip.to_string(),
+            state: "connected".into(),
+            view_only: true,
+            active_desktop: DesktopKind::Default,
+            uac_control_active: false,
+        });
+        assert!(!state.can_attach_file_stream(&attempt, &peer));
+
+        // Switch to Default + controllable, but wrong peer -> blocked!
+        state.update_session_summary(ServiceHostSession {
+            session_id: attempt.clone(),
+            peer_id: peer.peer_id.clone(),
+            peer_name: peer.host_name.clone(),
+            peer_ip: peer.tailscale_ip.to_string(),
+            state: "connected".into(),
+            view_only: false,
+            active_desktop: DesktopKind::Default,
+            uac_control_active: false,
+        });
+        let mut wrong = peer.clone();
+        wrong.peer_id = "other-peer".into();
+        assert!(!state.can_attach_file_stream(&attempt, &wrong));
+        assert!(!state.can_attach_file_stream("wrong-session", &peer));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn approval_lifecycle_and_disconnect_and_pin_reload() {
+        let (dir, state) = temp_worker_state("approval");
+        let peer = sample_peer();
+        let (item, rx) = state.create_approval(&peer).unwrap();
+
+        let WorkerReply::Snapshot {
+            pending_approvals, ..
+        } = state.snapshot()
+        else {
+            panic!("expected snapshot");
+        };
+        assert_eq!(pending_approvals.len(), 1);
+        assert_eq!(pending_approvals[0].request_id, item.request_id);
+
+        let (reply, exit) = state.handle_command(WorkerCommand::RespondApproval {
+            request_id: item.request_id.clone(),
+            allow: true,
+        });
+        assert!(!exit);
+        assert!(matches!(reply, WorkerReply::Ack { ok: true, .. }));
+        assert!(rx.await.unwrap());
+
+        // Second response for same approval returns ok=false.
+        let (dup, _) = state.handle_command(WorkerCommand::RespondApproval {
+            request_id: item.request_id,
+            allow: false,
+        });
+        assert!(matches!(dup, WorkerReply::Ack { ok: false, .. }));
+
+        // Save PIN and reload into worker state.
+        let cred = PinCredential::from_pin("849271").unwrap();
+        state.store.save_pin(&cred).unwrap();
+        let (reloaded, _) = state.handle_command(WorkerCommand::ReloadPin);
+        assert!(matches!(reloaded, WorkerReply::Ack { ok: true, .. }));
+        assert!(state.has_pin());
+
+        // A failed reload must revoke stale credentials and must not ACK success.
+        std::fs::write(dir.join("pin.json"), b"invalid").unwrap();
+        let (failed, _) = state.handle_command(WorkerCommand::ReloadPin);
+        assert!(matches!(failed, WorkerReply::Ack { ok: false, .. }));
+        assert!(!state.has_pin());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn fifth_attach_waits_for_a_handshake_slot_without_raising_the_cap() {
+        let slots = Arc::new(Semaphore::new(4));
+        let mut held = Vec::new();
+        for _ in 0..4 {
+            held.push(wait_for_preauth(&slots).await.unwrap());
+        }
+        let mut waiting = std::pin::pin!(wait_for_preauth(&slots));
+        assert!(timeout(Duration::from_millis(5), &mut waiting)
+            .await
+            .is_err());
+        drop(held.pop());
+        let _fifth = waiting.await.unwrap();
+        assert_eq!(slots.available_permits(), 0);
+    }
+
+    #[test]
+    fn only_the_same_verified_peer_can_replace_an_unexpired_grace_slot() {
+        let (dir, state) = temp_worker_state("replace");
+        let peer = sample_peer();
+        let mut other = peer.clone();
+        other.peer_id.push('2');
+        for expired in [false, true] {
+            let id = state.reserve_attempt(None).unwrap();
+            let (tx, _rx) = oneshot::channel();
+            let vdd = TempVddList::default();
+            let summary = ServiceHostSession {
+                session_id: id.clone(),
+                peer_id: peer.peer_id.clone(),
+                peer_name: peer.host_name.clone(),
+                peer_ip: peer.tailscale_ip.to_string(),
+                state: "connected".into(),
+                view_only: false,
+                active_desktop: DesktopKind::Winlogon,
+                uac_control_active: true,
+            };
+            state
+                .activate_new_session(&id, 0, summary, tx, Arc::clone(&vdd))
+                .unwrap();
+            state
+                .issue_resume_ticket(
+                    &id,
+                    &peer,
+                    0,
+                    false,
+                    vec![EXT_FILE_TRANSFER.into()],
+                    &[],
+                    vdd,
+                )
+                .unwrap();
+            assert!(state.offer_resume(&peer).is_err());
+            {
+                let mut inner = state.inner.lock().unwrap();
+                inner.active.as_mut().unwrap().summary.state = "reconnecting".into();
+                inner.resume.as_mut().unwrap().expires_at = Some(if expired {
+                    Instant::now()
+                } else {
+                    Instant::now() + RESUME_GRACE
+                });
+            }
+            let slot = if expired {
+                assert!(state.offer_resume(&other).unwrap().is_none());
+                None
+            } else {
+                assert!(state.offer_resume(&other).is_err());
+                let slot = state.offer_resume(&peer).unwrap().unwrap();
+                let mut stale = slot.clone();
+                stale.marker = Arc::new(());
+                assert!(state.reserve_attempt(Some(&stale)).is_err());
+                Some(slot)
+            };
+            let replacement = state.reserve_attempt(slot.as_ref()).unwrap();
+            assert!(state.inner.lock().unwrap().resume.is_none());
+            assert!(state.reserve_attempt(slot.as_ref()).is_err());
+            state.release_attempt(&replacement);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn resume_ticket_is_single_use_and_invalidated_on_pin_change() {
+        exercise_ticket(false);
+        exercise_ticket(true);
+    }
+
+    fn exercise_ticket(revoke: bool) {
+        let (dir, state) = temp_worker_state("resume");
+        if revoke {
+            let credential = tailnet_desk_tailnet::PinCredential::from_pin("849271").unwrap();
+            state.store.save_pin(&credential).unwrap();
+            state.inner.lock().unwrap().credential = Some(Arc::new(credential));
+        }
+        let peer = sample_peer();
+        let attempt = state.reserve_attempt(None).unwrap();
+        let (cancel_tx, _cancel_rx) = oneshot::channel();
+        let vdd = TempVddList::default();
+        let summary = ServiceHostSession {
+            session_id: attempt.clone(),
+            peer_id: peer.peer_id.clone(),
+            peer_name: peer.host_name.clone(),
+            peer_ip: peer.tailscale_ip.to_string(),
+            state: "connected".into(),
+            view_only: false,
+            active_desktop: DesktopKind::Default,
+            uac_control_active: false,
+        };
+        state
+            .activate_new_session(&attempt, 0, summary, cancel_tx, vdd.clone())
+            .unwrap();
+
+        let exts = vec![EXT_SESSION_RESUME.to_owned()];
+        let caps = vec![Capability::DirtyRectBgra];
+        let token = state
+            .issue_resume_ticket(&attempt, &peer, 0, false, exts.clone(), &caps, vdd)
+            .unwrap();
+        assert_eq!(token.len(), 43);
+
+        // Manually enter grace without OS desktop dependency.
+        let slot = {
+            let mut inner = state.inner.lock().unwrap();
+            inner.active.as_mut().unwrap().summary.state = "reconnecting".into();
+            let deadline = Instant::now() + RESUME_GRACE;
+            let t = inner.resume.as_mut().unwrap();
+            t.expires_at = Some(deadline);
+            ResumeSlot {
+                marker: t.marker.clone(),
+                session_id: t.session_id.clone(),
+                deadline,
+            }
+        };
+
+        assert!(state.offer_resume(&peer).unwrap().is_some());
+        if revoke {
+            assert!(state.has_pin());
+            state.store.clear_pin().unwrap();
+            let (reply, _) = state.handle_command(WorkerCommand::ReloadPin);
+            assert!(matches!(reply, WorkerReply::Ack { ok: true, .. }));
+            assert!(!state.has_pin());
+            assert!(state
+                .consume_resume_ticket(
+                    &slot,
+                    &peer,
+                    false,
+                    &exts,
+                    &caps,
+                    DesktopKind::Default,
+                    Some(&token)
+                )
+                .is_err());
+            assert!(state.offer_resume(&peer).unwrap().is_none());
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let (ok, _) = state
+            .consume_resume_ticket(
+                &slot,
+                &peer,
+                false,
+                &exts,
+                &caps,
+                DesktopKind::Default,
+                Some(&token),
+            )
+            .unwrap();
+        assert!(ok);
+        // Single-use: second consume fails.
+        assert!(state
+            .consume_resume_ticket(
+                &slot,
+                &peer,
+                false,
+                &exts,
+                &caps,
+                DesktopKind::Default,
+                Some(&token),
+            )
+            .is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn base64url_ticket_has_exact_43_chars_and_constant_time_compare_works() {
+        let raw = std::array::from_fn(|i| i as u8);
+        assert_eq!(
+            encode_resume_ticket(&raw).as_str(),
+            "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+        );
+        assert!(constant_time_eq(b"abcdef", b"abcdef"));
+        assert!(!constant_time_eq(b"abcdef", b"abcdeg"));
+        assert!(!constant_time_eq(b"abc", b"abcd"));
+    }
+
+    #[tokio::test]
+    async fn approval_reply_cancels_on_client_eof_and_enforces_timeout() {
+        assert_eq!(APPROVAL_TIMEOUT, Duration::from_secs(30));
+        let (client, mut server) = tokio::io::duplex(32);
+        let (_tx, rx) = oneshot::channel();
+        drop(client);
+        assert_eq!(
+            approval_reply(&mut server, rx).await.unwrap_err(),
+            "Connection closed"
+        );
+
+        let (_keep, mut server2) = tokio::io::duplex(32);
+        let (_tx2, rx2) = oneshot::channel();
+        let start = Instant::now();
+        assert!(
+            !approval_reply_with_timeout(&mut server2, rx2, Duration::from_millis(50))
+                .await
+                .unwrap()
+        );
+        assert!(start.elapsed() >= Duration::from_millis(40));
+    }
+}

@@ -1,0 +1,915 @@
+/* 메인 런처 v0.4.0 — 40px 프레임리스 타이틀바 + 44px 행 목록 + 글래스 시트.
+ * 첫 페인트는 정적 HTML(머리행 · 스켈레톤 6행) → 이벤트 구독 완료 → load() → body.is-loading 해제.
+ * 연결 대기: 행 배경 --sel-bg + 14px 링 + 실제 단계 문구(tailnet://connect-stage: 연결 중 → 호스트 지문 확인 중 → 인증 중
+ *            → 승인 대기 · 0:27 / PIN 확인 중 → 화면 여는 중) + 승인 축소 막대 + [취소](Esc = cancel_connect).
+ * v0.4: #filters 제거(검색 중심) · PC 별칭(peerAliases: 목록 · 검색 · 팔레트 · 대화상자 · 토스트 · 뷰어 제목) ·
+ *       승인 재동기화(get_pending_approvals · 창 복귀) · respond_approval=false 는 만료 안내 · host-state-changed 즉시 반영 ·
+ *       지문 불일치는 [td:tofu.mismatch] 만 · 창을 하나도 못 열면 live 로 표시하지 않고 세션을 정리. */
+(function () {
+  'use strict';
+  const TD = window.TD;
+  const { $, h } = TD;
+  const t = TD.t;
+  const ipc = TD.ipc;
+  const PRESETS = [
+    { value: 'primary', label: '기본', tip: '주 모니터 1개를 창 하나로' },
+    { value: 'split', label: '스플릿', tip: '모니터 최대 4개를 창 하나에 나란히' },
+    { value: 'allWindows', label: '모니터별 창', tip: '모니터를 최대 4대까지 각각 새 창으로 엽니다' },
+    { value: 'last', label: '마지막', tip: '이 PC에서 마지막으로 쓴 배치' },
+  ];
+  const LAST_LAYOUT_KEY = 'td.lastLayout';
+  const RECONNECT_KEY = 'td.reconnect';
+  const MAX_VIEWER_PCS = 4; // 다중 PC 동시 발신 최대 4대
+  const APPROVAL_MS = 30000;
+  const S = { app: null, peers: [], q: '', rows: new Map(), approvals: [], approvalOpen: null, approvalReq: null, answered: new Set(), notice: null, tofuOpen: null, loaded: false };
+  const liveRows = () => Array.from(S.rows.values()).filter((r) => r.phase === 'live');
+  const row = (id) => { if (!S.rows.has(id)) S.rows.set(id, { phase: 'idle' }); return S.rows.get(id); };
+  const prefs = () => (S.app && S.app.uiPreferences) || {};
+  /* §11.4 별칭: 있으면 굵은 제목 · 대화상자 · 토스트 · 팔레트 · 뷰어 제목 모두 별칭 우선 */
+  const aliasOf = (peerId) => { const a = (prefs().peerAliases || {})[peerId]; return typeof a === 'string' && a.trim() ? a.trim() : null; };
+  const nameOf = (p) => TD.safeDisplay(p ? aliasOf(p.peerId) || p.hostName : '');
+  const nameById = (peerId, fallback) => { const p = S.peers.find((x) => x.peerId === peerId); return TD.safeDisplay(aliasOf(peerId) || (p ? p.hostName : fallback || '')); };
+
+  /* ---------- 셀 ---------- */
+  function pathEl(p) {
+    if (!p.online) return h('span', { class: 'path', attrs: { 'data-tip': t('테일넷에서 오프라인') } }, [h('span', { class: 'dot', attrs: { 'aria-hidden': 'true' } }), t('오프라인')]);
+    const kind = p.connectionKind === 'direct' ? 'Direct' : p.connectionKind === 'derp' ? 'DERP' : t('확인 중');
+    const ms = p.latencyMs != null ? ' ' + p.latencyMs + 'ms' : '';
+    const hi = p.latencyMs != null && p.latencyMs >= 300;
+    const tone = hi ? 'err' : p.connectionKind === 'direct' ? 'ok' : p.connectionKind === 'derp' ? 'vio' : '';
+    const tip = hi ? t('지연이 큽니다 · 자동 화질이 낮아집니다') : p.connectionKind === 'direct' ? t('P2P 직접 경로') : p.connectionKind === 'derp' ? t('Tailscale DERP 중계 경로') : t('경로 확인 중');
+    return h('span', { class: 'path' + (hi ? ' hi' : ''), attrs: { 'data-tip': tip } }, [h('span', { class: 'dot ' + tone, attrs: { 'aria-hidden': 'true' } }), h('span', { class: 'ell', text: kind + ms })]);
+  }
+  const mmss = (ms) => { const s = Math.max(0, Math.ceil(ms / 1000)); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); };
+  /* §11.2 tailnet://connect-stage → 행 단계 (이벤트가 없는 구버전 백엔드는 "연결 중" 그대로 — 가짜 타이머 없음) */
+  const STAGES = { dialing: 'dial', fingerprint: 'fp', handshaking: 'auth', approvalSent: 'approval', pinVerifying: 'pin', opening: 'open' };
+  function stageText(r) {
+    if (r.stage === 'approval') return t('승인 대기 · {time}', { time: mmss(r.deadline - Date.now()) });
+    if (r.stage === 'fp') return t('호스트 지문 확인 중');
+    if (r.stage === 'auth') return t('인증 중');
+    if (r.stage === 'pin') return t('PIN 확인 중');
+    if (r.stage === 'open') return t('화면 여는 중');
+    return t('연결 중');
+  }
+  function onStage(ev) {
+    if (!ev || !ev.peerId || !STAGES[ev.stage]) return;
+    const r = S.rows.get(ev.peerId);
+    if (!r || r.phase !== 'connecting') return;
+    const st = STAGES[ev.stage];
+    if (st === 'approval') {
+      const secs = Number.isFinite(ev.timeoutSecs) && ev.timeoutSecs > 0 ? ev.timeoutSecs : APPROVAL_MS / 1000;
+      r.total = secs * 1000; r.deadline = Date.now() + r.total;
+    }
+    r.stage = st;
+    tickBusy();
+  }
+  function stateEl(p, r) {
+    const st = (cls, iconName, text, tip) => h('span', { class: 'state ' + cls, attrs: tip ? { 'data-tip': tip } : null }, [iconName ? TD.icon(iconName, true) : null, h('span', { class: 'ell st-t', text })]);
+    if (r.phase === 'connecting') {
+      return h('span', { class: 'state busy', attrs: { role: 'status' } }, [h('span', { class: 'ring', attrs: { 'aria-hidden': 'true' } }), h('span', { class: 'ell st-t', text: stageText(r) })]);
+    }
+    if (r.phase === 'live') {
+      const n = (r.openIds || []).length;
+      return st('live', n > 1 ? 'window' : 'check', n > 1 ? t('모니터 {n}개', { n }) : t('연결됨'), n > 1 ? t('모니터 {n}개를 보는 중', { n }) : t('뷰어 창에서 원격 제어 중'));
+    }
+    if (r.phase === 'failed') return st('fail', 'warn', t('실패'), r.error || t('연결 실패'));
+    if (!p.online) return st('', null, '');
+    if (p.screenLocked) return st('lock', 'lock', t('잠금'), t('잠금 · 로그인 화면') + (p.unattendedReady ? ' · ' + t('무인 PIN 연결 가능') : ''));
+    if (p.unattendedReady) return st('key', 'key', t('무인'), t('무인 PIN으로 바로 연결 가능'));
+    return st('', null, '');
+  }
+  function rowActions(p, r) {
+    if (r.phase === 'live') return [
+      { icon: 'window', label: '뷰어 창 열기', aria: '{name} 뷰어 창 열기', run: () => openViewer(r.sessionId), cls: 'accent' },
+      { icon: 'disconnect', label: '연결 끊기', aria: '{name} 연결 끊기', run: () => disconnect(p), cls: 'danger' },
+    ];
+    if (r.phase === 'connecting') return [];
+    return [
+      r.phase === 'failed' && p.online
+        ? { icon: 'retry', label: '다시 연결', aria: '{name} 다시 연결', run: () => begin(p, r.viewOnly) }
+        : { icon: 'connect', label: '원격 연결', aria: '{name} 원격 연결', run: () => begin(p, false), tip: '원격 연결 · 더블클릭', disabled: !p.online },
+      { icon: 'eye', label: '보기 전용 연결', aria: '{name} 보기 전용 연결', run: () => begin(p, true), disabled: !p.online },
+    ];
+  }
+  function actButtons(p, r) {
+    const name = nameOf(p);
+    if (r.phase === 'connecting') return [h('button', { class: 'btn ghost sm', type: 'button', text: t('취소'), data: { fk: p.peerId + ':cancel' }, attrs: { 'aria-label': t('{name} 연결 취소', { name }), 'data-tip': t('연결 취소 · Esc') }, on: { click: () => cancel(p) } })];
+    return rowActions(p, r).map((a) => TD.ib(a.icon, t(a.aria, { name }), a.run, {
+      cls: a.cls, disabled: a.disabled, data: { fk: p.peerId + ':' + a.icon },
+      tip: t(a.disabled ? '오프라인' : a.tip || a.label),
+    }));
+  }
+  function rowPrimary(p) {
+    const r = row(p.peerId);
+    if (!p.online || r.phase === 'connecting') return;
+    if (r.phase === 'live') openViewer(r.sessionId);
+    else begin(p, r.phase === 'failed' ? !!r.viewOnly : false);
+  }
+
+  // Position the single menu via the external stylesheet, keeping the DOM free of inline styles.
+  const menuRule = Array.from($('link[href$="styles/launcher.css"]').sheet.cssRules).find((r) => r.selectorText === '#row-ctx');
+  let rowMenu = null;
+  function closeRowMenu(restore = true) {
+    if (!rowMenu) return;
+    const { menu, origin, li } = rowMenu;
+    rowMenu = null;
+    li.removeAttribute('aria-expanded');
+    menu.remove();
+    if (restore && origin.isConnected) origin.focus({ preventScroll: true });
+  }
+  function openRowMenu(e, p) {
+    e.preventDefault();
+    if (TD.dialogOpen()) return;
+    closeRowMenu(false);
+    TD.tooltip.hide();
+    const li = e.currentTarget;
+    const origin = li.contains(document.activeElement) ? document.activeElement : li;
+    const menu = h('div', { id: 'row-ctx', attrs: { role: 'menu', 'aria-label': nameOf(p) } });
+    const separator = () => menu.append(h('div', { attrs: { role: 'separator' } }));
+    const item = ({ icon, label, run, cls }) => {
+      menu.append(h('button', { type: 'button', class: cls, attrs: { role: 'menuitem', tabindex: '-1' },
+        on: { click: async () => {
+          closeRowMenu();
+          try { await run(); } catch (err) { TD.toast(ipc.errText(err), 'err'); }
+        } },
+      }, [TD.icon(icon, true), t(label)]));
+    };
+    const actions = rowActions(p, row(p.peerId)).filter((a) => !a.disabled);
+    actions.forEach(item);
+    if (actions.length) separator();
+    const alias = aliasOf(p.peerId);
+    item({ icon: 'edit', label: alias ? '별칭 바꾸기…' : '별칭 설정…', run: () => aliasSheet(p) });
+    if (alias) item({ icon: 'retry', label: '원래 이름 복원', run: () => saveAlias(p, null) });
+    separator();
+    item({ icon: 'copy', label: 'IP 복사', run: async () => {
+      try { await navigator.clipboard.writeText(p.tailscaleIp); TD.toast(t('IP를 복사했습니다'), 'ok'); }
+      catch { TD.toast(t('클립보드에 쓸 수 없습니다'), 'err'); }
+    } });
+    const items = TD.$$('button', menu);
+    menu.addEventListener('keydown', (key) => {
+      const i = items.indexOf(document.activeElement);
+      const last = items.length - 1;
+      const next = { ArrowDown: (i + 1) % items.length, ArrowUp: (i + last) % items.length, Home: 0, End: last };
+      if (key.key === 'Tab') { closeRowMenu(); return; }
+      if (key.key === 'Escape') closeRowMenu();
+      else if (Object.hasOwn(next, key.key)) items[next[key.key]].focus();
+      else return; // Native buttons handle Enter and Space.
+      key.preventDefault();
+      key.stopPropagation();
+    });
+    rowMenu = { menu, origin, li };
+    li.setAttribute('aria-expanded', 'true');
+    document.body.append(menu);
+    const anchor = origin.getBoundingClientRect();
+    const keyboard = e.type === 'keydown';
+    const x = keyboard ? anchor.left + 16 : e.clientX;
+    const y = keyboard ? anchor.bottom : e.clientY;
+    menuRule.style.left = Math.max(6, Math.min(x, innerWidth - menu.offsetWidth - 6)) + 'px';
+    menuRule.style.top = Math.max(6, Math.min(y, innerHeight - menu.offsetHeight - 6)) + 'px';
+    items[0].focus({ preventScroll: true });
+  }
+  document.addEventListener('pointerdown', (e) => { if (rowMenu && !rowMenu.menu.contains(e.target)) closeRowMenu(); }, true);
+  document.addEventListener('focusin', (e) => { if (rowMenu && !rowMenu.menu.contains(e.target)) closeRowMenu(false); });
+  window.addEventListener('scroll', (e) => { if (rowMenu && e.target !== rowMenu.menu) closeRowMenu(); }, true);
+  window.addEventListener('resize', () => closeRowMenu());
+  window.addEventListener('blur', () => closeRowMenu());
+
+  /* ---------- 렌더 ---------- */
+  /* 검색(#q): 별칭 · 호스트명 · IP · MagicDNS · OS */
+  const hay = (p) => [aliasOf(p.peerId) || '', p.hostName, p.tailscaleIp, p.dnsName, p.os].join(' ').toLowerCase();
+  function filtered() {
+    const q = S.q.trim().toLowerCase();
+    return S.peers.filter((p) => !q || hay(p).includes(q)).sort((a, b) => (b.online - a.online));
+  }
+  const progVal = (r) => String(Math.round(1000 * Math.max(0, r.deadline - Date.now()) / (r.total || APPROVAL_MS)));
+  const progEl = (r) => h('progress', { class: 'prog', attrs: { max: '1000', value: progVal(r), 'aria-hidden': 'true' } });
+  /* 부제: MagicDNS(예: office-desktop.shrimp-home.ts.net) · IP 열이 숨는 좁은 창에서는 CSS 가 IP 로 바꿔 보여 줌 */
+  function subLine(p) {
+    // 별칭이 있으면 "원래호스트명 · MagicDNS"
+    const dns = (p.dnsName || '').replace(/\.$/, '');
+    const al = aliasOf(p.peerId);
+    const pre = al ? p.hostName + ' · ' : '';
+    return [
+      h('small', { class: 'ell sub-dns', text: pre + (dns || p.tailscaleIp), attrs: { 'data-tip': (al ? t('원래 이름 {host}', { host: p.hostName }) + '\n' : '') + (dns ? dns + '\n' : '') + (p.os || '') } }),
+      h('small', { class: 'ell sub-ip', text: pre + p.tailscaleIp }),
+    ];
+  }
+  function renderList() {
+    if (!S.loaded) return; // 첫 응답 전에는 정적 스켈레톤 유지
+    closeRowMenu();
+    const fk = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.fk : null;
+    const list = filtered();
+    $('#list').replaceChildren(...list.map((p) => {
+      const r = row(p.peerId);
+      const tone = !p.online ? '' : r.phase === 'live' ? 'ok' : r.phase === 'failed' ? 'err' : p.screenLocked ? 'warn' : 'ok';
+      const busy = r.phase === 'connecting';
+      const title = nameOf(p);
+      return h('li', {
+        class: 'prow' + (p.online ? '' : ' off') + (r.phase === 'live' ? ' live' : '') + (busy ? ' busy' : '') + (aliasOf(p.peerId) ? ' aliased' : ''),
+        attrs: { tabindex: '0', 'aria-haspopup': 'menu', 'aria-label': aliasOf(p.peerId) ? title + ' (' + p.hostName + ')' : title, 'aria-busy': busy ? 'true' : null },
+        data: { peer: p.peerId, fk: p.peerId + ':row' },
+        on: {
+          dblclick: (e) => { if (!e.target.closest('button')) rowPrimary(p); },
+          contextmenu: (e) => openRowMenu(e, p),
+          keydown: (e) => {
+            if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) openRowMenu(e, p);
+            else if (e.target === e.currentTarget && e.key === 'Enter') rowPrimary(p);
+          },
+        },
+      }, [
+        h('span', { class: 'cell-name' }, [
+          h('span', { class: 'dot ' + tone, attrs: { 'aria-hidden': 'true' } }),
+          h('span', { class: 'pname' }, [h('strong', { class: 'ell', text: title, attrs: title.length > 18 ? { 'data-tip': title } : null })].concat(subLine(p))),
+        ]),
+        h('span', { class: 'pip ell', text: p.tailscaleIp }),
+        pathEl(p),
+        stateEl(p, r),
+        h('span', { class: 'acts' }, actButtons(p, r)),
+        busy && r.stage === 'approval' ? progEl(r) : null,
+      ]);
+    }));
+    $('#list').setAttribute('aria-busy', 'false');
+    if (fk) { const el = Array.from(document.querySelectorAll('[data-fk]')).find((x) => x.dataset.fk === fk); if (el && !el.disabled) el.focus(); }
+    $('#count').textContent = t('{n} / {total}대', { n: list.length, total: S.peers.length });
+    const none = !S.peers.length || !list.length;
+    $('#empty').hidden = !none;
+    $('#list').hidden = none;
+    $('.thead').hidden = none;
+    if (none) {
+      const noPeers = !S.peers.length;
+      $('#empty-title').textContent = noPeers ? t('연결할 PC가 없습니다') : t('검색 결과 없음');
+      $('#empty-steps').hidden = !noPeers;
+      $('#empty-refresh').textContent = noPeers ? t('새로고침') : t('검색 지우기');
+    }
+  }
+  /* 연결 대기 행: 목록을 다시 그리지 않고 단계 문구 · 막대만 제자리 갱신(포커스 · 버튼 유지) */
+  function tickBusy() {
+    for (const [id, r] of S.rows) {
+      if (r.phase !== 'connecting') continue;
+      const li = document.querySelector(`#list li[data-peer="${CSS.escape(id)}"]`);
+      if (!li) continue;
+      const st = li.querySelector('.st-t');
+      if (st) { const s = stageText(r); if (st.textContent !== s) st.textContent = s; }
+      const bar = li.querySelector('.prog');
+      if (r.stage === 'approval') {
+        if (bar) bar.value = Number(progVal(r));
+        else li.append(progEl(r));
+      } else if (bar) bar.remove();
+    }
+  }
+  setInterval(tickBusy, 250);
+  function renderSelf() {
+    const tn = S.app && S.app.tailnet, host = S.app && S.app.host;
+    const el = $('#self');
+    const ip = (tn && tn.selfIp) || '100.—.—.—';
+    const listening = host && host.enabled;
+    $('#self-dot').className = 'dot ' + (!tn || !tn.running ? 'err' : listening ? 'ok' : '');
+    $('#self-ip').textContent = ip;
+    el.dataset.tip = !tn || !tn.running ? t('Tailscale이 실행 중이 아닙니다')
+      : t('내 PC {host} · {tailnet}', { host: tn.selfHostName || '', tailnet: tn.tailnetName || '' }) + '\n'
+        + (listening ? t('수신 대기 {addr} · LAN 미노출', { addr: (host.bindIp || ip) + ':' + host.port }) + (host.firewallRuleActive ? '' : ' · ' + t('방화벽 규칙 꺼짐'))
+          : host && host.firewallRuleActive ? t('원격 허용 꺼짐 · 방화벽 규칙만 켜져 있어 다른 PC가 연결할 수 없습니다') : t('원격 허용 꺼짐 — 설정 › 호스트 보안'));
+    el.setAttribute('aria-label', t('내 Tailscale IP {ip}', { ip }) + ', ' + (listening ? t('원격 허용 켜짐') : t('원격 허용 꺼짐')));
+    // 설정 경고 = ⚙ 주황 점
+    const w = Object.values(TD.settings.warnings(S.app));
+    const sb = $('#settings-btn');
+    sb.classList.toggle('warn', w.length > 0);
+    sb.dataset.tip = w.length ? t('설정') + ' · ' + w[0] : t('설정 · Ctrl+,');
+  }
+  function renderNotice() {
+    const b = $('#notice');
+    const tn = S.app && S.app.tailnet;
+    let msg = null, detail = null;
+    if (S.notice) { msg = t(S.notice.msg); detail = S.notice.tip; }
+    else if (tn && !tn.installed) { msg = t('Tailscale이 설치되어 있지 않습니다'); detail = t('tailscale.com에서 Windows 클라이언트를 설치하고 로그인하세요.'); }
+    else if (tn && !tn.running) { msg = t('Tailscale이 실행 중이 아닙니다'); detail = tn.warning || t('Tailscale 앱에서 연결을 켜 주세요.'); }
+    else if (tn && tn.warning) { msg = t('Tailscale 경고'); detail = tn.warning; }
+    b.hidden = !msg;
+    if (!msg) return;
+    b.replaceChildren(TD.icon('warn'), h('span', { class: 'n-msg grow' }, [h('strong', { class: 'ell', text: msg }), detail ? h('span', { text: detail }) : null]),
+      h('button', { class: 'btn ghost sm', type: 'button', on: { click: retry } }, [TD.icon('retry', true), t('다시 시도')]));
+  }
+
+  /* ---------- 데이터 ---------- */
+  function applyPrefs(p, fromEvent) {
+    if (!p) return;
+    if (S.app) {
+      const next = Object.assign({}, p);
+      if (fromEvent && next.fileReceiveDir == null && S.app.uiPreferences && S.app.uiPreferences.fileReceiveDir) {
+        next.fileReceiveDir = S.app.uiPreferences.fileReceiveDir;
+      }
+      S.app.uiPreferences = next;
+    }
+    ipc.applyTheme(p.theme);
+    if (p.language && TD.i18n.pref !== p.language) TD.i18n.setPref(p.language);
+  }
+  async function load() {
+    try {
+      S.app = await ipc.getAppState();
+      S.peers = S.app.tailnet.peers || [];
+      if (S.app.uiPreferences) applyPrefs(S.app.uiPreferences);
+      adoptViewerSessions();
+      syncApprovals(S.app.pendingApprovals || []);
+    } catch (e) {
+      S.notice = { msg: '앱 상태를 불러오지 못했습니다', tip: ipc.errText(e) };
+    }
+    S.loaded = true;
+    document.body.classList.remove('is-loading');
+    renderAll();
+  }
+  async function refresh(quiet) {
+    try {
+      const tn = await ipc.refreshPeers();
+      applyTailnet(tn);
+      S.notice = null;
+      if (!quiet) TD.toast(t('목록 갱신 · {n}대', { n: S.peers.length }), 'ok', { key: 'refresh' });
+    } catch (e) {
+      S.notice = { msg: 'Tailscale 응답 없음', tip: ipc.errText(e) };
+    }
+    renderNotice();
+  }
+  function applyTailnet(tn) {
+    if (!tn) return;
+    if (S.app) S.app.tailnet = tn;
+    S.peers = tn.peers || [];
+    renderSelf(); renderNotice(); renderList();
+  }
+  async function retry() {
+    if (!ipc.isTauri && TD.mock) TD.mock.recover();
+    await refresh(false);
+  }
+  /* 발신(뷰어) 세션만 행에 반영 */
+  function viewerSessionsOf(app) {
+    if (!app) return [];
+    if (Array.isArray(app.viewerSessions)) return app.viewerSessions;
+    return app.viewerSessions === undefined && app.activeSession ? [app.activeSession] : [];
+  }
+  function adoptViewerSessions() { for (const info of viewerSessionsOf(S.app)) if (info && (info.state === 'connected' || info.state === 'reconnecting')) markLive(info); }
+  const isHostSession = (info) => !!(S.app && S.app.hostSession && info && S.app.hostSession.sessionId === info.sessionId);
+  async function syncSessions() {
+    try {
+      const app = await ipc.getAppState();
+      if (S.app) Object.assign(S.app, { hostSession: app.hostSession, viewerSessions: app.viewerSessions, activeSession: app.activeSession });
+      else S.app = app;
+      adoptViewerSessions();
+      renderList();
+    } catch (e) { /* 다음 이벤트 · 새로고침에서 복구 */ }
+  }
+  function markLive(info) {
+    const r = row(info.peerId);
+    r.phase = 'live'; r.sessionId = info.sessionId; r.stage = null;
+    if (Array.isArray(info.openMonitorIds)) r.openIds = info.openMonitorIds.slice();
+    return r;
+  }
+  function renderAll() { renderSelf(); renderNotice(); renderList(); }
+
+  /* ---------- #13 화면 배치 프리셋 ---------- */
+  function readLastLayout(peerId) {
+    const saved = TD.peerSetting(LAST_LAYOUT_KEY, peerId);
+    const mode = typeof saved === 'string' ? saved : saved?.mode;
+    if (!['primary', 'split', 'allWindows'].includes(mode)) return null;
+    const ids = Array.isArray(saved.ids) ? [...new Set(saved.ids.filter(Number.isInteger))] : [];
+    return { mode, ids };
+  }
+  function presetOf(p) { const v = (prefs().peerConnectPresets || {})[p.peerId]; return PRESETS.some((x) => x.value === v) ? v : 'primary'; }
+  async function savePreset(p, v) {
+    const cur = prefs();
+    const map = Object.assign({}, cur.peerConnectPresets || {});
+    if (map[p.peerId] === v || (!map[p.peerId] && v === 'primary')) return;
+    delete map[p.peerId];
+    map[p.peerId] = v;
+    const keys = Object.keys(map);
+    while (keys.length > 64) delete map[keys.shift()]; // state.rs 상한 64건 — 오래된 것부터
+    try { const r = await ipc.updateUiPreferences(Object.assign({}, cur, { peerConnectPresets: map })); if (r && S.app) S.app.uiPreferences = r; }
+    catch (e) { /* 프리셋 저장 실패는 연결을 막지 않음 */ }
+  }
+  /* 연결 뒤 배치 적용: 기본 = 주 모니터 1창 · 스플릿 = 최대 4개 1창 · 모니터별 창 = 모니터마다 창 · 마지막 = 이 PC 의 마지막 배치 */
+  /* 반환: 실제로 연 창 수 (0 이면 예외 · 부분 성공은 성공으로 · 모니터 0개면 대기 창 하나) */
+  async function openLayout(info, preset, peerId, alive) {
+    const mons = (info.monitors || []).slice().sort((a, b) => (b.isPrimary - a.isPrimary) || (a.originX - b.originX));
+    const last = preset === 'last' ? readLastLayout(peerId) : null;
+    let kind = last?.mode || preset;
+    const available = mons.map(m => m.id);
+    const restored = last?.ids.filter(id => available.includes(id)) || [];
+    const ids = (restored.length ? restored : available).slice(0, 4);
+    if (last?.ids.length && !restored.length) kind = 'primary';
+    if (ids.length < 2 && kind !== 'primary') kind = 'primary';
+    if (kind === 'split') { await ipc.openViewerWindow(info.sessionId, null, ids); return 1; }
+    if (kind === 'allWindows') {
+      let n = 0, last = null;
+      for (const mid of ids) {
+        if (!alive()) return n;
+        try { await ipc.openViewerWindow(info.sessionId, mid); n += 1; } catch (e) { last = e; }
+      }
+      if (!n && last) throw last;
+      if (last) TD.toast(t('일부 모니터 창을 열지 못했습니다') + ' · ' + ipc.errText(last), 'warn', { key: 'open-partial' });
+      return n;
+    }
+    await ipc.openViewerWindow(info.sessionId, ids.length ? ids[0] : null);
+    return 1;
+  }
+
+  /* ---------- 연결 대화상자: 승인 요청 우선 · [무인 PIN으로 연결] 스위치가 PIN 입력을 펼침 · [화면 배치] 한 줄 ---------- */
+  function begin(p, viewOnly, pinRequired = false, layout = null) {
+    if (!pinRequired && TD.dialogOpen()) return;
+    if (row(p.peerId).phase !== 'live' && liveRows().length >= MAX_VIEWER_PCS) { TD.toast(t('동시에 최대 {n}대까지 연결할 수 있습니다', { n: MAX_VIEWER_PCS }), 'warn'); return; }
+    let usePin = pinRequired || !!p.unattendedReady;
+    let preset = layout || presetOf(p);
+    const noteId = 'pin-hint-' + p.peerId;
+    const input = h('input', { class: 'field', type: 'password', attrs: { inputmode: 'numeric', autocomplete: 'off', maxlength: '12', placeholder: t('숫자 6~12자리'), 'aria-label': t('{name} 무인 PIN', { name: nameOf(p) }), 'aria-describedby': noteId } });
+    const err = h('div', { class: 'err-msg', attrs: { 'aria-live': 'polite' } });
+    const pinBox = h('div', { class: 'conn-pin', hidden: !usePin }, [input, h('span', { class: 'note', id: noteId, text: t('상대 PC에 설정된 PIN · 5회 틀리면 잠깁니다') })]);
+    const goBtn = h('button', { class: 'btn dlg primary', type: 'button', on: { click: () => go() } });
+    const lede = h('p', { class: 'lede' });
+    const sync = () => {
+      pinBox.hidden = !usePin;
+      goBtn.textContent = usePin ? t('PIN으로 연결') : t('승인 요청');
+      lede.textContent = pinRequired ? t(TD.i18n.CODES['auth.pinRequired']) : usePin ? t('PIN이 맞으면 승인 없이 바로 연결합니다.') : t('상대 PC 앞 사용자가 30초 안에 허용하면 연결됩니다.');
+    };
+    const sw = TD.switchBtn(usePin, t('무인 PIN으로 연결'), (on) => { input.value = ''; usePin = on; sw.setAttribute('aria-checked', String(on)); err.textContent = ''; sync(); if (on) input.focus(); }, { disabled: pinRequired });
+    const segWrap = h('span', { class: 'conn-seg' });
+    const renderSeg = () => {
+      const last = readLastLayout(p.peerId);
+      const lastLabel = last ? (PRESETS.find((y) => y.value === last.mode) || PRESETS[0]).label : null;
+      const g = TD.seg(t('화면 배치'), PRESETS.map((x) => ({ value: x.value, label: t(x.label), tip: x.value === 'last' && lastLabel ? t(x.tip) + ' · ' + t(lastLabel) : t(x.tip) })), preset, (v) => {
+        preset = v; renderSeg(); const b = segWrap.querySelector(`[data-v="${v}"]`); if (b) b.focus();
+      });
+      g.id = 'conn-layout-seg';
+      segWrap.replaceChildren(g);
+    };
+    renderSeg();
+    const go = () => {
+      const pin = input.value.trim();
+      if (usePin && !/^\d{6,12}$/.test(pin)) { err.textContent = t('PIN은 숫자 6~12자리입니다'); input.focus(); return; }
+      d.close('submit');
+      savePreset(p, preset);
+      connect(p, viewOnly, usePin ? 'unattendedPin' : 'hostApprovalPopup', usePin ? pin : null, preset);
+    };
+    input.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
+    sync();
+    const pathText = p.connectionKind === 'direct' ? 'Direct' : p.connectionKind === 'derp' ? 'DERP' : t('경로 확인 중');
+    const d = TD.dialog({
+      onClose: () => { input.value = ''; },
+      title: viewOnly ? t('{name} · 보기 전용', { name: nameOf(p) }) : t('{name} 연결', { name: nameOf(p) }), size: 'sm', class: 'connect',
+      body: h('div', { class: 'dlg-b' }, [
+        h('div', { class: 'conn-peer' }, [h('span', { class: 'dot ' + (p.connectionKind === 'derp' ? 'vio' : 'ok'), attrs: { 'aria-hidden': 'true' } }), h('span', { class: 'mono', text: p.tailscaleIp }), h('span', { text: '· ' + (aliasOf(p.peerId) ? p.hostName + ' · ' : '') + pathText + (p.unattendedReady ? ' · ' + t('무인 PIN 설정됨') : '') })]),
+        lede,
+        h('div', { class: 'conn-mode' }, [h('span', { class: 'lbl', text: t('무인 PIN으로 연결') }), sw]),
+        pinBox,
+        h('div', { class: 'conn-layout' }, [h('span', { class: 'lbl', text: t('화면 배치') }), segWrap]),
+        err,
+      ]),
+      foot: h('div', { class: 'dlg-f' }, [h('button', { class: 'btn dlg ghost', type: 'button', text: t('취소'), on: { click: () => d.close('cancel') } }), goBtn]),
+      initialFocus: usePin ? input : goBtn,
+    });
+  }
+  async function connect(p, viewOnly, mode, pin, preset) {
+    const r = row(p.peerId);
+    if (r.phase === 'connecting') return;
+    // 단계는 tailnet://connect-stage 가 정함(onStage) — 클릭 직후는 "연결 중" (가짜 450ms 승인 대기 타이머 제거)
+    Object.assign(r, { phase: 'connecting', stage: 'dial', mode, viewOnly, preset: preset || 'primary', error: null, cancelledAt: 0, startedAt: Date.now(), deadline: 0, total: APPROVAL_MS, sessionId: null, token: (r.token || 0) + 1 });
+    const token = r.token;
+    const alive = () => r.token === token && r.phase === 'connecting';
+    if (!ipc.isTauri && TD.mock) TD.mock.pendingWindow = window.open('about:blank', '_blank');
+    renderList();
+    let info = null;
+    try {
+      const h264Supported = await ipc.detectH264();
+      if (!alive()) return;
+      info = await ipc.connectPeer({ peerId: p.peerId, peerIp: p.tailscaleIp, port: null, mode, pin, viewOnly, h264Supported });
+      if (!alive()) { ipc.disconnectSession(info.sessionId).catch(() => {}); return; }
+      r.stage = 'open'; r.sessionId = info.sessionId; tickBusy();
+    } catch (e) {
+      if (!alive()) return;
+      dropPendingWindow();
+      // 지문 불일치는 백엔드 전용 코드만 (취소 · 탐색 실패 · 저장 오류를 불일치로 덮지 않음)
+      const raw = ipc.rawErr(e);
+      if (TD.i18n.code(raw) === 'auth.pinRequired') {
+        Object.assign(r, { phase: 'idle', stage: null, error: null });
+        renderList();
+        begin(p, viewOnly, true, r.preset);
+        return;
+      }
+      const tofu = TD.i18n.code(raw) === 'tofu.mismatch' || /^tofu mismatch/i.test(raw);
+      Object.assign(r, { phase: 'failed', stage: null, error: tofu ? t('인증서 지문 불일치 · 확인 필요') : ipc.errText(e) });
+      if (!tofu) TD.toast(t('{name} 연결 실패', { name: nameOf(p) }) + ' · ' + ipc.errText(e), 'err', { key: 'connect-fail:' + p.peerId, action: { label: t('다시 시도'), run: () => begin(p, viewOnly) } });
+      renderList();
+      return;
+    }
+    let opened = 0, openErr = null;
+    try { opened = await openLayout(info, r.preset, p.peerId, alive); } catch (e) { openErr = e; }
+    if (!alive()) { if (!opened) ipc.disconnectSession(info.sessionId).catch(() => {}); return; }
+    if (!opened) {
+      // 창이 하나도 없으면 live 가 아님 → 세션 정리 + 실패 · [다시 시도]
+      dropPendingWindow();
+      ipc.disconnectSession(info.sessionId).catch(() => {});
+      const msg = t('뷰어 창을 열 수 없습니다') + (openErr ? ' · ' + ipc.errText(openErr) : '');
+      Object.assign(r, { phase: 'failed', stage: null, sessionId: null, error: msg });
+      TD.toast(msg, 'err', { key: 'connect-fail:' + p.peerId, action: { label: t('다시 시도'), run: () => begin(p, viewOnly) } });
+      renderList();
+      return;
+    }
+    markLive(info);
+    renderList();
+  }
+  function dropPendingWindow() { if (TD.mock && TD.mock.pendingWindow) { TD.mock.pendingWindow.close(); TD.mock.pendingWindow = null; } }
+  function cancel(p) {
+    const r = row(p.peerId);
+    const sid = r.sessionId;
+    r.token = (r.token || 0) + 1;
+    r.phase = 'idle'; r.stage = null; r.sessionId = null;
+    r.cancelledAt = Date.now();
+    // §11.2 실제 시도 취소(화면만 지우고 연결이 남던 문제) — 이미 세션이 생겼으면 그 세션만 정리
+    ipc.cancelConnect(p.peerId).catch(() => {});
+    if (sid) ipc.disconnectSession(sid).catch(() => {});
+    dropPendingWindow();
+    renderList();
+    const btn = document.querySelector(`[data-fk="${CSS.escape(p.peerId + ':connect')}"]`);
+    if (btn) btn.focus();
+    TD.toast(t('{name} 연결을 취소했습니다', { name: nameOf(p) }));
+  }
+  function cancelLatest() {
+    let best = null;
+    for (const [id, r] of S.rows) if (r.phase === 'connecting' && (!best || r.startedAt > best.r.startedAt)) best = { id, r };
+    if (!best) return false;
+    const p = S.peers.find((x) => x.peerId === best.id);
+    if (p) cancel(p);
+    return true;
+  }
+  async function openViewer(sessionId) {
+    try { await ipc.openViewerWindow(sessionId); } catch (e) { TD.toast(t('뷰어 창을 열 수 없습니다') + ' · ' + ipc.errText(e), 'err'); }
+  }
+  async function disconnect(p) {
+    const r = row(p.peerId);
+    const ids = (r.openIds || []).slice();
+    try { await ipc.disconnectSession(r.sessionId); } catch (e) { /* 이미 종료 */ }
+    for (const mid of ids.length ? ids : [null]) { try { await ipc.closeViewerWindow(r.sessionId, mid); } catch (e) { /* 이미 닫힘 */ } }
+    r.phase = 'idle'; r.sessionId = null; r.openIds = [];
+    renderList();
+    TD.toast(t('{name} 연결 종료', { name: nameOf(p) }), 'ok');
+  }
+
+  /* ---------- §11.4 PC 별칭 미니 시트 ---------- */
+  async function saveAlias(p, next) {
+    const prefs = await ipc.setPeerAlias(p.peerId, next);
+    if (prefs && S.app) S.app.uiPreferences = prefs;
+    renderList();
+    TD.toast(next ? t('별칭 저장 · {alias}', { alias: next }) : t('원래 이름으로 복원 · {host}', { host: p.hostName }), 'ok', { key: 'alias' });
+  }
+  function aliasSheet(p) {
+    if (TD.dialogOpen()) return;
+    const cur = aliasOf(p.peerId);
+    const noteId = 'alias-note-' + p.peerId;
+    const input = h('input', { class: 'field', id: 'alias-input', type: 'text', attrs: { maxlength: '48', autocomplete: 'off', spellcheck: 'false', placeholder: p.hostName, 'aria-label': t('{host} 별칭', { host: p.hostName }), 'aria-describedby': noteId } });
+    input.value = cur || '';
+    const err = h('div', { class: 'err-msg', attrs: { 'aria-live': 'polite' } });
+    const saveBtn = h('button', { class: 'btn dlg primary', type: 'button', text: t('저장'), on: { click: () => save(input.value) } });
+    const resetBtn = h('button', { class: 'btn dlg ghost alias-reset', type: 'button', text: t('원래 이름 복원'), disabled: !cur, on: { click: () => save(null) } });
+    let busy = false;
+    async function save(v) {
+      if (busy) return;
+      const val = v == null ? null : v.trim();
+      if (val && (val.length > 48 || /[\u0000-\u001f\u007f]/.test(val))) { err.textContent = t('별칭은 1~48자로 입력하세요 · 제어 문자는 쓸 수 없습니다'); input.focus(); return; }
+      const next = val && val !== p.hostName ? val : null; // 빈 값 · 원래 이름과 같음 = 별칭 삭제
+      if (next === cur) { d.close('same'); return; }
+      busy = true; saveBtn.disabled = true; resetBtn.disabled = true; saveBtn.setAttribute('aria-busy', 'true'); err.textContent = '';
+      try {
+        await saveAlias(p, next);
+        d.close('saved');
+        $('#list li[data-peer="' + CSS.escape(p.peerId) + '"]')?.focus({ preventScroll: true });
+      } catch (e) {
+        busy = false; saveBtn.disabled = false; resetBtn.disabled = !cur; saveBtn.removeAttribute('aria-busy');
+        err.textContent = ipc.errText(e);
+        input.focus();
+      }
+    }
+    input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); save(input.value); } });
+    const d = TD.dialog({
+      title: t('PC 별칭 설정'), size: 'sm', class: 'alias',
+      body: h('div', { class: 'dlg-b' }, [
+        h('div', { class: 'conn-peer' }, [h('span', { class: 'dot ' + (p.online ? 'ok' : ''), attrs: { 'aria-hidden': 'true' } }), h('strong', { class: 'ell', text: p.hostName }), h('span', { class: 'mono muted', text: p.tailscaleIp })]),
+        input,
+        h('p', { class: 'note', id: noteId, text: t('목록 · 검색 · 연결 창 · 뷰어 제목에 원래 이름 대신 표시됩니다 · 비우면 원래 이름') }),
+        err,
+      ]),
+      foot: h('div', { class: 'dlg-f' }, [resetBtn, h('span', { class: 'grow' }), h('button', { class: 'btn dlg ghost', type: 'button', text: t('취소'), on: { click: () => d.close('cancel') } }), saveBtn]),
+      initialFocus: input,
+    });
+    input.select();
+  }
+
+  /* ---------- 수신 승인 시트 (요청 발생 시에만) ---------- */
+  /* 활성 · 대기 · 응답 완료 ID 를 함께 중복 제거 */
+  function queueApproval(req) {
+    if (!req || !req.requestId || S.answered.has(req.requestId) || (S.approvalReq && S.approvalReq.requestId === req.requestId) || S.approvals.some((a) => a.requestId === req.requestId)) return;
+    S.approvals.push(req);
+    nextApproval();
+  }
+  /* §11.2 get_pending_approvals 스냅숏 = 진실: 사라진 요청은 닫고(만료 · 취소) 새 요청은 큐에 */
+  function syncApprovals(list) {
+    if (!Array.isArray(list)) return;
+    const ids = new Set(list.map((x) => x.requestId));
+    S.approvals = S.approvals.filter((a) => ids.has(a.requestId));
+    if (S.approvalReq && !ids.has(S.approvalReq.requestId) && S.approvalOpen) {
+      const gone = S.approvalReq;
+      S.answered.add(gone.requestId);
+      S.approvalOpen.close('gone');
+      TD.toast(t('{name} 연결 요청이 만료되었거나 취소되었습니다', { name: nameById(gone.peerId, gone.peerName) }), 'warn', { key: 'approval-gone' });
+    }
+    list.forEach(queueApproval);
+  }
+  let resyncAt = 0;
+  async function resyncApprovals() {
+    const now = performance.now();
+    if (now - resyncAt < 400 || !S.loaded) return;
+    resyncAt = now;
+    try { syncApprovals(await ipc.getPendingApprovals()); } catch (e) { /* 구버전 백엔드: 이벤트에만 의존 */ }
+  }
+  function nextApproval() {
+    if (S.approvalOpen || !S.approvals.length) return;
+    const req = S.approvals.shift();
+    // 단조 시계: 받은 순간의 잔여 시간에서 차감 (벽시계 변경 · 초 절삭 영향 최소)
+    const remain0 = Math.min(APPROVAL_MS, Math.max(0, req.requestedAtUnix ? req.requestedAtUnix * 1000 + APPROVAL_MS - Date.now() : APPROVAL_MS));
+    const t0 = performance.now();
+    const left = () => Math.max(0, remain0 - (performance.now() - t0));
+    if (left() <= 500) { S.answered.add(req.requestId); nextApproval(); return; }
+    const who = nameById(req.peerId, req.peerName);
+    const cd = h('span', { class: 'countdown mono', text: mmss(left()) });
+    let answered = false;
+    const answer = async (allow) => {
+      if (answered) return;
+      answered = true;
+      S.answered.add(req.requestId);
+      clearInterval(timer);
+      d.close('answer');
+      try {
+        const ok = await ipc.respondApproval(req.requestId, allow);
+        // false = 누락 · 중복 · 만료 · 취소 → "허용됨"으로 오해하지 않게
+        if (ok === false) { TD.toast(t('이미 만료되었거나 취소된 요청입니다'), 'warn', { key: 'approval-gone' }); resyncApprovals(); }
+        else TD.toast(allow ? t('{name} 연결 허용 (이번 1회)', { name: who }) : t('{name} 연결 거부', { name: who }), allow ? 'ok' : 'info');
+      } catch (e) { TD.toast(ipc.errText(e), 'err'); }
+    };
+    const kv = (label, value, mono) => h('div', { class: 'kv' }, [h('span', { class: 'lbl', text: label }), h('span', { class: 'val' }, [value instanceof Node ? value : h('span', { class: (mono ? 'mono ' : '') + 'val-text ell', text: value })])]);
+    // 오클릭 방지 — "허용"은 1.5초 동안 비활성(기본 포커스는 "거부")
+    const allowBtn = h('button', { class: 'btn dlg primary', type: 'button', text: t('허용'), disabled: true, on: { click: () => answer(true) } });
+    setTimeout(() => { if (allowBtn.isConnected) allowBtn.disabled = false; }, 1500);
+    const d = TD.dialog({
+      class: 'approval', size: 'sm', role: 'alertdialog', noBackdropClose: true,
+      title: t('원격 연결 요청'), closeLabel: t('거부하고 닫기'), closeTip: t('거부 · Esc'),
+      body: h('div', { class: 'dlg-b' }, [
+        h('p', { class: 'lede', text: t('같은 테일넷의 PC가 이 PC 화면을 보거나 제어하려고 합니다. 허용은 이번 1회만 적용됩니다.') }),
+        kv(t('요청 PC'), who !== TD.safeDisplay(req.peerName) ? who + ' · ' + TD.safeDisplay(req.peerName) : TD.safeDisplay(req.peerName)), kv('Tailscale IP', req.peerIp, true), kv(t('남은 시간'), cd),
+        h('p', { class: 'guard', text: t('잘못 누르지 않도록 [허용]은 1.5초 뒤에 눌립니다.') }),
+      ]),
+      foot: h('div', { class: 'dlg-f' }, [
+        h('button', { class: 'btn dlg ghost', type: 'button', text: t('거부'), attrs: { 'data-autofocus': '' }, on: { click: () => answer(false) } }),
+        allowBtn,
+      ]),
+      onClose: (why) => {
+        clearInterval(timer);
+        S.approvalOpen = null; S.approvalReq = null;
+        S.answered.add(req.requestId);
+        if (!answered && why !== 'timeout' && why !== 'gone') { answered = true; ipc.respondApproval(req.requestId, false).catch(() => {}); TD.toast(t('{name} 연결 거부', { name: who })); }
+        setTimeout(nextApproval, 150);
+      },
+    });
+    S.approvalOpen = d; S.approvalReq = req;
+    const timer = setInterval(() => {
+      const l = left();
+      cd.textContent = mmss(l);
+      if (l <= 0) { clearInterval(timer); answered = true; d.close('timeout'); TD.toast(t('응답 시간 초과 · 자동 거부'), 'warn'); }
+    }, 500);
+  }
+
+  /* ---------- 받는 파일 칩: 글래스 알약 · 완료 8초 뒤 자동 제거 · 3개 초과 시 완료부터 정리 ---------- */
+  const RX = new Map(); // transferId → { el, kind, at, t, gone }
+  let rxBox = null;
+  const fmtSize = (b) => (b >= 1073741824 ? (b / 1073741824).toFixed(1) + ' GB' : b >= 1048576 ? Math.round(b / 1048576) + ' MB' : Math.max(1, Math.round(b / 1024)) + ' KB');
+  const rxKind = (st) => (st === 'done' || st === 'completed' ? 'done' : st === 'failed' ? 'failed' : st === 'cancelled' ? 'cancelled' : 'active');
+  function dropRx(id) { const rec = RX.get(id); if (!rec) return; clearTimeout(rec.t); rec.gone = true; rec.el.remove(); }
+  function evictRx() {
+    const shown = Array.from(RX.entries()).filter(([, v]) => !v.gone);
+    if (shown.length <= 3) return;
+    const order = ['done', 'cancelled', 'failed', 'active'];
+    shown.sort((a, b) => order.indexOf(a[1].kind) - order.indexOf(b[1].kind) || a[1].at - b[1].at);
+    for (const [id] of shown.slice(0, shown.length - 3)) dropRx(id);
+  }
+  function upsertRx(p) {
+    if (!rxBox || !rxBox.isConnected) { rxBox = h('div', { class: 'rxchips', attrs: { 'aria-live': 'polite', 'aria-label': t('받는 파일') } }); document.body.append(rxBox); }
+    let rec = RX.get(p.transferId);
+    if (rec && rec.gone) return;
+    if (!rec) {
+      rec = { el: h('div', { class: 'rxchip' }), at: Date.now() };
+      RX.set(p.transferId, rec);
+      rxBox.prepend(rec.el);
+    }
+    const kind = rxKind(p.state);
+    const pct = p.totalBytes ? Math.min(100, Math.floor((p.bytesSent / p.totalBytes) * 100)) : 0;
+    const meta = () => `${pct}% · ${p.bytesPerSec ? fmtSize(p.bytesPerSec) + '/s' : p.state === 'hashing' ? t('확인 중') : p.state === 'queued' ? t('대기') : '…'}`;
+    // 진행 틱은 글자 · 막대만 제자리 갱신 → [취소] 누르는 도중 버튼이 바뀌지 않음
+    if (rec.kind === 'active' && kind === 'active') {
+      rec.el.querySelector('.rx-meta').textContent = meta();
+      const bar = rec.el.querySelector('.fbar');
+      bar.value = pct;
+      bar.setAttribute('aria-label', `${TD.safeDisplay(p.fileName)} ${pct}%`);
+      return;
+    }
+    if (rec.kind === kind) return;
+    rec.kind = kind;
+    const x = TD.ib('close', t('닫기'), () => dropRx(p.transferId), { tip: t('닫기') });
+    const name = (nm) => h('span', { class: 'rx-name ell', text: nm, attrs: { 'data-tip': `${nm} · ${fmtSize(p.totalBytes)}` } });
+    let kids;
+    if (kind === 'active') {
+      kids = [TD.icon('download', true), name(p.fileName), h('span', { class: 'rx-meta', text: meta() }),
+        h('button', { class: 'btn ghost sm', type: 'button', text: t('취소'), attrs: { 'aria-label': t('{file} 받기 취소', { file: p.fileName }) }, on: { click: () => ipc.cancelFileTransfer(p.transferId).catch((e) => TD.toast(ipc.errText(e), 'err')) } }),
+        h('progress', { class: 'fbar', attrs: { max: '100', value: String(pct), 'aria-label': `${p.fileName} ${pct}%` } })];
+    } else if (kind === 'done') {
+      kids = [TD.icon('check', true), name(p.savedName || p.fileName), h('span', { class: 'rx-meta', text: t('받음') }),
+        h('button', { class: 'btn ghost sm', type: 'button', text: t('폴더 열기'), on: { click: () => ipc.openTransferFolder(p.transferId).catch((e) => TD.toast(t('폴더를 열 수 없습니다') + ' · ' + ipc.errText(e), 'err', { key: 'rx-open', action: { label: t('받은 파일 폴더'), run: () => ipc.openDownloadsFolder().catch((e2) => TD.toast(ipc.errText(e2), 'err')) } })) } }), x];
+      rec.t = setTimeout(() => dropRx(p.transferId), 8000);
+    } else {
+      kids = [TD.icon('warn', true), name(p.fileName), h('span', { class: 'rx-meta', text: kind === 'failed' ? t('실패') + (p.error ? ' · ' + ipc.errText(p.error, '파일 전송이 중단되었습니다 · 다시 시도하세요') : '') : t('취소됨') }), x];
+    }
+    rec.el.className = 'rxchip ' + kind;
+    rec.el.replaceChildren(...kids);
+    evictRx();
+  }
+
+  /* ---------- TOFU 지문 불일치 시트 ---------- */
+  function fpGroups(fp) {
+    const hex = String(fp || '').replace(/[^0-9a-fA-F]/g, '').toUpperCase();
+    const out = [];
+    for (let i = 0; i < hex.length; i += 4) out.push(hex.slice(i, i + 4));
+    return out;
+  }
+  function fpBlock(label, fp, other, tone) {
+    const a = fpGroups(fp), b = fpGroups(other);
+    return h('div', { class: 'fp ' + tone }, [
+      h('span', { class: 'fp-lbl', text: label }),
+      h('code', { class: 'fp-hex', attrs: { 'aria-label': label + ' ' + a.join(' ') } }, a.map((g, i) => h('span', { class: g !== b[i] ? 'diff' : '', text: g }))),
+    ]);
+  }
+  function showTofu(m) {
+    if (!m || !m.peerId) return;
+    if (S.tofuOpen) S.tofuOpen.close('replace');
+    const r = row(m.peerId);
+    Object.assign(r, { phase: 'failed', stage: null, error: t('인증서 지문 불일치 · 확인 필요') });
+    renderList();
+    const trustBtn = h('button', { class: 'btn dlg danger', type: 'button', text: t('새 지문 신뢰'), disabled: true, on: { click: async () => {
+      trustBtn.disabled = true;
+      try {
+        await ipc.trustPeerFingerprint(m.peerId, m.actualFingerprint);
+        d.close('trust');
+        r.error = t('새 지문 신뢰됨 · 다시 연결하세요');
+        renderList();
+        TD.toast(t('{name} 새 지문을 신뢰합니다 · 다시 연결하세요', { name: m.peerName }), 'ok');
+      } catch (e) { trustBtn.disabled = false; err.textContent = ipc.errText(e); }
+    } } });
+    setTimeout(() => { if (trustBtn.isConnected) trustBtn.disabled = false; }, 1500); // 오클릭 방지 1.5초
+    const err = h('div', { class: 'err-msg', attrs: { 'aria-live': 'polite' } });
+    const d = TD.dialog({
+      class: 'tofu', size: 'md', role: 'alertdialog', noBackdropClose: true,
+      title: t('인증서 지문이 바뀌었습니다'), closeLabel: t('취소'), closeTip: t('취소 · Esc'), closeReason: 'cancel',
+      body: h('div', { class: 'dlg-b' }, [
+        h('div', { class: 'tofu-pc' }, [TD.icon('warn'), h('strong', { class: 'ell', text: m.peerName || m.peerId }), h('span', { class: 'mono muted', text: m.peerIp || '' })]),
+        h('p', { class: 'lede', text: t('처음 연결할 때 저장한 지문과 다릅니다. 상대 PC에서 TailnetDesk를 다시 설치하거나 인증서를 새로 만들지 않았다면 연결하지 마세요.') }),
+        h('div', { class: 'fp-grid' }, [fpBlock(t('저장된 지문'), m.expectedFingerprint, m.actualFingerprint, 'old'), fpBlock(t('새 지문 · 달라진 부분 밑줄'), m.actualFingerprint, m.expectedFingerprint, 'new')]),
+        h('p', { class: 'guard', text: t('상대 PC의 설정 › 호스트 보안 › 호스트 지문과 직접 비교하세요. [새 지문 신뢰]는 1.5초 뒤에 눌립니다.') }),
+        err,
+      ]),
+      foot: h('div', { class: 'dlg-f' }, [h('button', { class: 'btn dlg ghost', type: 'button', text: t('취소'), attrs: { 'data-autofocus': '' }, on: { click: () => d.close('cancel') } }), trustBtn]),
+      onClose: () => { S.tofuOpen = null; },
+    });
+    S.tofuOpen = d;
+  }
+
+  /* ---------- 팔레트 ---------- */
+  function paletteItems(q) {
+    const qq = q.trim().toLowerCase();
+    const pcs = S.peers.filter((p) => !qq || hay(p).includes(qq))
+      .sort((a, b) => b.online - a.online)
+      .map((p) => ({ label: nameOf(p), sub: (aliasOf(p.peerId) ? p.hostName + ' · ' : '') + p.tailscaleIp + ' · ' + (p.dnsName || p.os), dot: !p.online ? '' : p.screenLocked ? 'warn' : p.connectionKind === 'derp' ? 'vio' : 'ok', badge: pathEl(p), run: (shift) => (p.online ? begin(p, shift) : TD.toast(t('{name} 오프라인', { name: nameOf(p) }), 'warn')) }));
+    const cmds = [
+      { label: t('설정 · 호스트 보안'), sub: t('원격 허용 · 방화벽 · 무인 PIN'), run: () => TD.settings.open('host') },
+      { label: t('설정 · 시스템 · VDD'), sub: t('TailnetDeskSvc · Ctrl+Alt+Del 정책 · 가상 모니터'), run: () => TD.settings.open('system') },
+      { label: t('설정 · 화면 · 언어'), sub: t('테마 · 언어 · 기본 화질 · 클립보드 · 트레이'), run: () => TD.settings.open('display') },
+      { label: t('설정 · 정보'), sub: t('버전 · GPL-3.0 · 소스 코드'), run: () => TD.settings.open('about') },
+      { label: t('도움말'), sub: t('상태 아이콘 · 연결 방식 · 단축키'), run: () => TD.guide.openSheet() },
+      { label: t('목록 새로고침'), sub: 'tailscale status', run: () => retry() },
+    ];
+    if (!ipc.isTauri && TD.mock) {
+      cmds.push({ label: t('미리보기 · 수신 요청 시뮬레이션'), sub: 'tailnet://approval-requested', run: () => TD.mock.simulateApproval() });
+      cmds.push({ label: t('미리보기 · 지문 불일치 시뮬레이션'), sub: 'tailnet://tofu-mismatch', run: () => TD.mock.simulateTofu() });
+      cmds.push({ label: t('미리보기 · 파일 받기 시뮬레이션'), sub: 'tailnet://file-progress (receive)', run: () => TD.mock.simulateReceive() });
+      cmds.push({ label: t('미리보기 · 원격 허용 중단 시뮬레이션'), sub: 'tailnet://host-state-changed', run: () => TD.mock.simulateHostStop() });
+    }
+    const fc = cmds.filter((c) => !qq || (c.label + ' ' + c.sub).toLowerCase().includes(qq));
+    return [{ name: 'PC', items: pcs, limit: 30 }, { name: t('명령'), items: fc }];
+  }
+
+  /* ---------- 프레임리스 창 버튼 (Tauri 창에서만 · 브라우저 미리보기는 CSS 로 숨김) ---------- */
+  let maxOn = false;
+  function labelMax() { $('#win-max').setAttribute('aria-label', maxOn ? t('이전 크기로') : t('최대화')); }
+  function initWindowControls() {
+    labelMax();
+    if (!ipc.isTauri) return;
+    const max = $('#win-max');
+    const fail = () => TD.toast(t('창 제어를 완료하지 못했습니다'), 'err');
+    let rev = 0;
+    async function sync() {
+      const n = ++rev;
+      const on = await ipc.win.isMaximized();
+      if (n !== rev) return;
+      maxOn = on;
+      max.classList.toggle('is-max', on);
+      labelMax();
+    }
+    $('#win-min').addEventListener('click', () => ipc.win.minimize().catch(fail));
+    max.addEventListener('click', () => ipc.win.toggleMaximize().then(sync).catch(fail));
+    $('#win-close').addEventListener('click', () => ipc.win.close().catch(fail));
+    ipc.win.onResized(() => { sync().catch(() => {}); }).then(() => sync()).catch(() => {});
+  }
+
+  /* ---------- 뷰어의 [다시 연결] (connect_peer 는 런처 전용 → localStorage 로 넘겨받음) ---------- */
+  function takeReconnect(raw) {
+    let m = null;
+    try { m = TD.parseJSON(raw || 'null'); } catch (e) { return; }
+    if (!m || !m.peerId || Date.now() - (m.at || 0) > 15000) return;
+    try { localStorage.removeItem(RECONNECT_KEY); } catch (e) { /* 무시 */ }
+    const p = S.peers.find((x) => x.peerId === m.peerId);
+    if (!p) return;
+    ipc.win.focus().catch(() => {});
+    const r = row(p.peerId);
+    if (r.phase === 'live' && r.sessionId && r.sessionId !== m.sessionId) { openViewer(r.sessionId); return; }
+    if (r.phase === 'live') { r.phase = 'idle'; r.sessionId = null; r.openIds = []; renderList(); }
+    while (TD.dialogOpen()) TD.closeTopDialog();
+    begin(p, !!m.viewOnly);
+  }
+  window.addEventListener('storage', (e) => { if (e.key === RECONNECT_KEY && e.newValue) takeReconnect(e.newValue); });
+
+  /* ---------- 바인딩 ---------- */
+  const q = $('#q');
+  const syncFind = () => q.parentElement.classList.toggle('has-q', !!S.q);
+  q.addEventListener('input', (e) => { S.q = e.target.value; syncFind(); renderList(); });
+  q.addEventListener('keydown', (e) => { if (e.key === 'Escape' && e.target.value) { e.preventDefault(); e.stopPropagation(); e.target.value = ''; S.q = ''; syncFind(); renderList(); } });
+  $('#refresh').addEventListener('click', () => refresh(false));
+  $('#empty-refresh').addEventListener('click', () => { if (S.peers.length) { S.q = ''; q.value = ''; syncFind(); renderList(); q.focus(); } else retry(); });
+  $('#settings-btn').addEventListener('click', () => TD.settings.open());
+  $('#help-btn').addEventListener('click', () => TD.guide.openSheet());
+  document.addEventListener('keydown', (e) => {
+    const typing = document.activeElement && /^(INPUT|TEXTAREA)$/.test(document.activeElement.tagName);
+    if ((e.ctrlKey || e.metaKey) && (e.key === 'k' || e.key === 'K')) { e.preventDefault(); if (!TD.dialogOpen()) TD.palette.open(paletteItems); }
+    else if ((e.ctrlKey || e.metaKey) && e.key === ',') { e.preventDefault(); if (!TD.dialogOpen()) TD.settings.open(); }
+    else if (e.key === 'F1') { e.preventDefault(); if (!TD.dialogOpen() || document.querySelector('.guide-sheet')) TD.guide.openSheet(); }
+    else if (e.key === '/' && !TD.dialogOpen() && !typing) { e.preventDefault(); q.focus(); }
+    else if (e.key === 'Escape' && !TD.dialogOpen() && !e.defaultPrevented) { if (cancelLatest()) e.preventDefault(); }
+  });
+  TD.settings.init({ getApp: () => S.app, onChange: () => { renderSelf(); renderNotice(); renderList(); } });
+  initWindowControls();
+  TD.i18n.onChange(() => { renderAll(); labelMax(); if (rxBox) rxBox.setAttribute('aria-label', t('받는 파일')); });
+
+  /* 이벤트 구독을 모두 마친 뒤 load() — 웹뷰 재로드 때 등록 공백 0 */
+  const subs = [];
+  const on = (ev, fn) => subs.push(ipc.listen(ev, fn).catch(() => null));
+  on(ipc.EVENTS.peersUpdated, applyTailnet);
+  on(ipc.EVENTS.approvalRequested, queueApproval);
+  on(ipc.EVENTS.connectStage, onStage);
+  on(ipc.EVENTS.hostStateChanged, (hc) => {
+    if (!hc || !S.app) return;
+    const was = S.app.host && S.app.host.enabled;
+    S.app.host = hc;
+    renderSelf(); TD.settings.render();
+    if (was && !hc.enabled) TD.toast(t('원격 허용이 꺼졌습니다 · 설정 › 호스트 보안에서 다시 켜세요'), 'warn', { key: 'host-stop', action: { label: t('설정'), run: () => TD.settings.open('host') } });
+  });
+  on(ipc.EVENTS.uiPreferencesChanged, (p) => { if (p) { applyPrefs(p, true); TD.settings.render(); renderList(); } });
+  on(ipc.EVENTS.sessionState, (info) => {
+    if (!info) return;
+    if (isHostSession(info)) { if (info.state === 'disconnected') S.app.hostSession = null; return; } // 나를 제어 중인 PC — 발신 행과 무관
+    const r = row(info.peerId);
+    if (info.state === 'connected' || info.state === 'reconnecting') {
+      if (r.phase !== 'connecting' && r.phase !== 'live' && r.cancelledAt) return;
+      if (r.phase !== 'connecting' && r.sessionId !== info.sessionId) { syncSessions(); return; }
+      if (r.phase === 'connecting') { r.sessionId = info.sessionId; return; } // 연결 흐름이 '화면 여는 중' 뒤 live 로 전환
+      markLive(info);
+    } else if (r.sessionId === info.sessionId && r.phase === 'live') { r.phase = 'idle'; r.sessionId = null; r.openIds = []; TD.toast(t('{name} 연결 종료', { name: nameById(info.peerId, info.peerName) })); }
+    renderList();
+  });
+  on(ipc.EVENTS.serviceAlert, (a) => { if (a && a.message) TD.toast(ipc.errText(a.message), a.level === 'error' ? 'err' : 'warn'); });
+  on(ipc.EVENTS.activeMonitors, (p) => {
+    if (!p || !Array.isArray(p.monitorIds)) return;
+    const r = Array.from(S.rows.values()).find((x) => x.sessionId === p.sessionId);
+    if (!r) return;
+    r.openIds = p.monitorIds.slice();
+    renderList();
+  });
+  on(ipc.EVENTS.tofuMismatch, showTofu);
+  on(ipc.EVENTS.fileProgress, (p) => { if (p && p.direction === 'receive') upsertRx(p); });
+  // 창 포커스 · 표시 복귀(트레이에서 돌아옴) → 가벼운 로컬 승인 스냅숏으로 재동기화
+  window.addEventListener('focus', resyncApprovals);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) resyncApprovals(); });
+  setInterval(() => { if (!document.hidden && !S.notice && S.loaded && !rowMenu) refresh(true); }, 15000);
+  ipc.detectH264();
+  Promise.all(subs).then(load);
+  /* QA 진단용 읽기 전용 상태 */
+  TD.launcherState = () => ({ rows: Array.from(S.rows.entries()).map(([id, r]) => ({ id, phase: r.phase, stage: r.stage, sessionId: r.sessionId || null, error: r.error || null })), approvals: S.approvals.map((a) => a.requestId), approvalOpen: S.approvalReq ? S.approvalReq.requestId : null });
+})();

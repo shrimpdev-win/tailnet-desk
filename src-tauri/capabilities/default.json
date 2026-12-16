@@ -1,0 +1,9 @@
+{
+  "identifier": "default",
+  "description": "Local launcher and session viewers",
+  "windows": ["main", "viewer-*"],
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten"
+  ]
+}

@@ -1,0 +1,107 @@
+* { box-sizing: border-box }
+[hidden] { display: none !important }
+:root {
+  color-scheme: light dark;
+  --base: #f7f8fa; --paper: #fff; --soft: #eceef2; --edge: #dfe2e8;
+  --ink: #111827; --muted: #555e6d; --switch: #828997; --focus: #174fc9; --error: #ac3329;
+  font: 13px/1.45 "Segoe UI Variable", "Segoe UI", "Malgun Gothic", "Yu Gothic UI", "Microsoft YaHei", sans-serif;
+  font-variant-numeric: tabular-nums;
+  background: var(--base); color: var(--ink);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --base: #14161a; --paper: #1c1e24; --soft: #282b33; --edge: #353942;
+    --ink: #f5f5f7; --muted: #b3b8c4; --switch: #737987; --focus: #98b7ff; --error: #ffa095;
+  }
+}
+
+/* The WebView may expose physical pixels. syncDpi scales this logical grid once. */
+body {
+  width: 480px; height: 336px; margin: 0; display: grid;
+  grid-template-rows: 76px 176px 84px; grid-template-columns: minmax(0, 1fr);
+  user-select: none;
+}
+h1, h2, p { margin: 0 }
+button, input { font: inherit; color: inherit; background: none; border: 0; margin: 0; padding: 0; cursor: pointer }
+button { font-weight: 550; border-radius: 5px }
+button:disabled { opacity: .45; cursor: default }
+button:focus-visible, label:has(:focus-visible) { outline: 2px solid var(--focus); outline-offset: 2px }
+button:enabled:active { transform: translateY(1px) }
+.icon { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round }
+header, footer, .brand, .name, .tools, #languages, #dismiss, label, .caption, .path, #fixed, #meta, #req-chip, #track {
+  display: flex; align-items: center;
+}
+header, main, footer { padding-inline: 20px }
+header, label, .path { justify-content: space-between }
+header { padding-top: 10px }
+.brand { gap: 11px }
+#logo, .tools { flex: none }
+.name { gap: 8px }
+h1 { font-size: 19px; line-height: 26px; font-weight: 680; letter-spacing: -.65px }
+#ver-chip, code, #percent { font: 12px/16px Consolas, monospace }
+#ver-chip, #fixed {
+  font-size: 11px; border: 1px solid var(--edge); border-radius: 4px; padding: 0 5px;
+  color: var(--muted); background: var(--paper);
+}
+#subtitle { margin-top: 2px; color: var(--muted); font-size: 12px }
+.tools { gap: 12px }
+#languages { padding: 2px; background: var(--soft); border-radius: 14px }
+#languages button { color: var(--muted); font-size: 11px; font-weight: 600; width: 27px; height: 23px; border-radius: 12px }
+#languages button:hover { color: var(--ink) }
+#languages [aria-pressed=true] { background: var(--paper); color: var(--ink); box-shadow: 0 1px 3px #11182720 }
+#dismiss { justify-content: center; width: 25px; height: 26px; color: var(--muted) }
+#dismiss:enabled:hover { background: var(--soft); color: var(--ink) }
+
+main { display: grid; align-items: center }
+section { min-width: 0; border: 1px solid var(--edge); border-radius: 10px; background: var(--paper) }
+label { height: 48px; padding-inline: 15px; cursor: pointer }
+label:first-child { border-radius: 9px 9px 0 0 }
+label:hover { background: var(--base) }
+label + label, .path { border-top: 1px solid var(--edge) }
+.caption { gap: 7px; font-weight: 600; line-height: 20px; letter-spacing: -.25px }
+b { font-size: 10px; line-height: 16px; font-weight: 600; letter-spacing: 0; padding-inline: 5px; border-radius: 4px; background: var(--soft); color: var(--muted) }
+input {
+  appearance: none; flex: none; order: 2; width: 32px; height: 19px; border-radius: 11px;
+  padding: 2px; background: var(--switch); transition: background .16s;
+}
+input::after {
+  content: ""; display: block; width: 15px; height: 15px; border-radius: 50%; background: #fff;
+  box-shadow: 0 1px 2px #0003; transition: transform .16s;
+}
+input:checked { background: var(--ink) }
+input:checked::after { transform: translateX(13px); background: var(--paper) }
+.path { height: 44px; padding-inline: 15px; gap: 10px; background: var(--base); color: var(--muted); border-radius: 0 0 9px 9px }
+code { min-width: 0; overflow-wrap: anywhere; user-select: text }
+#fixed { gap: 4px; padding: 2px 6px; white-space: nowrap; cursor: help }
+#fixed .icon, #req-chip .icon { width: 14px; height: 14px }
+
+#license, #status { min-height: 142px; display: grid; align-content: center; gap: 9px; padding: 14px 16px }
+h2 { font-size: 17px; letter-spacing: -.45px; line-height: 23px }
+section p { color: var(--muted); text-wrap: pretty }
+#license p { font-size: 12px; line-height: 18px }
+[data-mood=error] h2 { color: var(--error) }
+footer { border-top: 1px solid var(--edge); gap: 12px; justify-content: flex-end }
+#meta { flex: 1; position: relative; gap: 12px; color: var(--muted) }
+#meta button { font-size: 12px; min-height: 26px }
+#meta button:hover { color: var(--ink); text-decoration: underline; text-underline-offset: 3px }
+#req-chip { gap: 5px; padding-left: 13px; position: relative }
+#req-chip::before { content: ""; position: absolute; left: 0; height: 12px; width: 1px; background: var(--edge) }
+#guide {
+  position: absolute; bottom: 32px; left: 0; width: 278px; background: var(--ink); color: var(--paper);
+  border-radius: 6px; padding: 9px 12px; font-size: 12px; line-height: 17px; pointer-events: none;
+}
+#primary, #back, #close { height: 40px; padding-inline: 18px; font-size: 14px; font-weight: 650; border-radius: 7px }
+#primary, #back { background: var(--ink); color: var(--paper); min-width: 132px }
+#close { color: var(--muted); min-width: 92px; border: 1px solid var(--edge); background: var(--paper) }
+#primary:hover, #back:hover, #close:hover { filter: brightness(.92) }
+#track { width: 100%; gap: 16px }
+.bar { flex: 1; background: var(--edge); border-radius: 4px }
+#fill { height: 6px; background: var(--ink); border-radius: inherit; transition: width .25s }
+@media (prefers-reduced-motion: reduce) {
+  input, input::after, #fill { transition: none }
+}
+@media (forced-colors: active) {
+  input { appearance: auto }
+  input::after { display: none }
+  #languages [aria-pressed=true] { outline: 1px solid Highlight }
+}
