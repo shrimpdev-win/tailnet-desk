@@ -34,6 +34,8 @@ window.addEventListener('DOMContentLoaded', async () => {
     const { ipc, viewerState } = TD;
     const state = viewerState();
     if (!ipc.isTauri || state.canInput || state.activeMid !== 2 || state.winIds.join() !== '0,2') throw Error();
+    phase = 'monitor removed after first subscription ACK';
+    await invoke('check_startup_race');
     phase = 'ownership';
     const initial = await ipc.getSessionInfo('s', 2);
     if (initial.epoch !== 11 || initial.controllable || initial.windowMonitors.join() !== '2,0') throw Error();
@@ -174,6 +176,55 @@ fn resume_fixture(app: AppHandle, state: State<'_, AppState>, view_only: bool) {
     session_changed(&app, &info);
 }
 
+#[tauri::command]
+async fn check_startup_race(app: AppHandle, state: State<'_, AppState>) -> R<()> {
+    let mut startup = session();
+    let (sender, mut peer) = tokio::sync::mpsc::channel(8);
+    startup.info.session_id = "race".into();
+    startup.sender = Some(sender);
+    startup.viewer_desktop(DesktopKind::Default, true, false);
+    state.lock()?.viewers.insert("race".into(), startup);
+
+    let acknowledge = async {
+        while let Some(message) = peer.recv().await {
+            if let WireMessage::SessionControl(ControlCommand::SetActiveMonitors { monitor_ids }) =
+                message
+            {
+                // Reproduce the packet reader receiving a topology change before
+                // the window task can acquire the lock to commit its first layout.
+                let mut inner = state.lock()?;
+                let s = inner.session("race")?;
+                s.apply_subscription(monitor_ids.clone())?;
+                s.change
+                    .take()
+                    .ok_or("No pending layout")?
+                    .send(Ok(monitor_ids))
+                    .map_err(|_| "Lost layout response")?;
+                s.info.monitors.retain(|m| m.id == 0);
+                reconcile_layout(s, &[0]);
+                return Ok::<_, String>(());
+            }
+        }
+        Err("Missing subscription".into())
+    };
+    let (result, ack) = tokio::join!(
+        change(&app, "main", "race", Change::Open(Some(vec![0, 1]))),
+        tokio::time::timeout(Duration::from_secs(5), acknowledge)
+    );
+    ack.map_err(|_| "Missing subscription")??;
+    let mut inner = state.lock()?;
+    let s = inner.session("race")?;
+    if result.is_ok() || s.info.state != "connected" || !s.window_monitors.is_empty() {
+        return Err("Stale layout must leave the first viewer available for retry".into());
+    }
+    let retry = plan(s, "main", Change::Open(None))?;
+    if retry.windows.len() != 1 || !retry.windows.values().any(|ids| ids.as_slice() == [0]) {
+        return Err("Default monitor unavailable".into());
+    }
+    inner.viewers.remove("race");
+    Ok(())
+}
+
 struct DropFixture {
     file: PathBuf,
     peer: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<WireMessage>>,
@@ -272,6 +323,7 @@ fn isolated_viewer_webview_uses_native_snapshots() {
             crate::files::list_session_transfers,
             crate::files::send_file_to_peer,
             crate::files::cancel_file_transfer,
+            check_startup_race,
             drag_fixture,
             set_fixture_theme,
             read_fixture_caption,

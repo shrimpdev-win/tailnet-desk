@@ -374,6 +374,7 @@ pub(crate) async fn change(app: &AppHandle, label: &str, id: &str, change: Chang
     let gate = state.lock()?.viewer(id)?.window_gate.clone();
     let _guard = gate.lock().await;
     let in_place = matches!(change, Change::SetWindow { .. });
+    let launcher_open = label == "main" && matches!(change, Change::Open(_));
     let (old, next, ids, initial) = {
         let mut inner = state.lock()?;
         authorize(&inner, label, id)?;
@@ -401,6 +402,10 @@ pub(crate) async fn change(app: &AppHandle, label: &str, id: &str, change: Chang
         (old, next, ids, initial)
     };
     if old != next.windows {
+        // No window has been closed on a first launch. A stale saved layout
+        // can fail after the ACK, before registration. The launcher retries
+        // the default display and disconnects if it cannot open a viewer.
+        let first_launch = launcher_open && old.is_empty();
         if !initial {
             subscribe(app, id, &ids).await?;
             // ACKs race native closes, monitor removal and other sessions opening windows.
@@ -423,7 +428,9 @@ pub(crate) async fn change(app: &AppHandle, label: &str, id: &str, change: Chang
                 Ok(())
             })();
             if let Err(e) = commit {
-                restore(app, id).await;
+                if !first_launch {
+                    restore(app, id).await;
+                }
                 return Err(e);
             }
         }
@@ -481,7 +488,9 @@ pub(crate) async fn change(app: &AppHandle, label: &str, id: &str, change: Chang
             for key in cleanup.keys() {
                 destroy(app, key);
             }
-            restore(app, id).await;
+            if !first_launch {
+                restore(app, id).await;
+            }
             return Err(error);
         }
         for key in old.keys().filter(|k| !next.windows.contains_key(*k)) {
