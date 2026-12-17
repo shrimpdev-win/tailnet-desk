@@ -143,7 +143,7 @@
     tb.inert = !open;
     toolbarTools.refresh();
     if (!open) {
-      if (S.pop) setPop(null);
+      if (S.pop && S.pop !== 'files') setPop(null);
       OV.kb = false;
       if (OV.leaveAt) { stats.lastRetractMs = Math.round(performance.now() - OV.leaveAt); OV.leaveAt = 0; }
       if (ov.contains(document.activeElement)) focusCanvas();
@@ -151,7 +151,7 @@
   }
   function ovEnter() { clearTimeout(OV.t); OV.t = null; OV.leaveAt = 0; if (!OV.open) setOv(true); }
   function ovLeave() { if (S.clickOnly || toolbarTools.pinned() || !OV.open || OV.t) return; OV.leaveAt = performance.now(); OV.t = setTimeout(ovTry, RETRACT_MS); }
-  const ovHeld = () => TD.monitorMenu.active() || !!S.pop || !!ov.querySelector(':focus-visible') || (OV.kb && ov.contains(document.activeElement)) || TD.dialogOpen();
+  const ovHeld = () => TD.monitorMenu.active() || (!!S.pop && S.pop !== 'files') || !!ov.querySelector(':focus-visible') || (OV.kb && ov.contains(document.activeElement)) || TD.dialogOpen();
   function ovTry() {
     OV.t = null;
     if (S.clickOnly || toolbarTools.pinned() || toolbarTools.dragging() || OV.inside || ovHeld()) { OV.leaveAt = 0; return; }
@@ -212,10 +212,11 @@
     else if (kind === 'split') renderSplit();
     else if (kind === 'popout') renderPopout();
     else if (kind === 'vdd') renderVdd();
-    ovEnter();
+    if (kind === 'files') ovRecheck();
+    else ovEnter();
     toolbarTools.refresh();
     const first = kind === 'files' ? $('#file-sent') : $(POPS[kind][1]).querySelector('[aria-checked="true"], button:not(:disabled)');
-    if (first && byUser && (OV.kb || !ov.contains(document.activeElement))) first.focus({ preventScroll: true });
+    if (first && byUser && (kind === 'files' || kind === 'help' || OV.kb || !ov.contains(document.activeElement))) first.focus({ preventScroll: true });
   }
   const togglePop = (k) => () => setPop(S.pop === k ? null : k);
   $('#b-q').addEventListener('click', togglePop('q'));
@@ -234,6 +235,7 @@
   }
   document.addEventListener('pointerdown', (e) => {
     if (!S.pop) return;
+    if (S.pop === 'files' && ov.contains(e.target)) return;
     if (!popButton(S.pop).contains(e.target) && !$(POPS[S.pop][1]).contains(e.target)) setPop(null);
   });
   ov.addEventListener('keydown', (e) => {
@@ -744,7 +746,7 @@
       const back = popButton(S.pop);
       const auto = S.pop === 'files' && !fileManager.manual();
       setPop(null);
-      if (auto) focusCanvas();
+      if (auto || !OV.open) focusCanvas();
       else back.focus({ preventScroll: true });
     } else if (OV.open && !drag && (S.clickOnly || ov.contains(e.target)) && !$('#qa-dock').contains(e.target) &&
       !$('#qa-dock.open[data-mode="drawer"]') && $('#rail-pop').hidden) ovSnapClose();
@@ -1548,7 +1550,7 @@
   }
   $('#b-move').addEventListener('click', () => showWindowMove());
   const toolbarTools = TD.viewerTools.create({
-    toggle: toggleToolbar, open: () => OV.open, reveal: ovEnter, closePop: () => setPop(null), focus: focusCanvas,
+    toggle: toggleToolbar, open: () => OV.open, reveal: ovEnter, closePop: () => { if (S.pop !== 'files') setPop(null); }, focus: focusCanvas,
     canDrag: () => !S.buttons.size && !paneDrag && !drag && !picker.active() && !TD.monitorMenu.active() && !TD.dialogOpen(),
     prepare() {
       clearTimeout(OV.peek); clearTimeout(OV.t); OV.t = null; OV.leaveAt = 0;
@@ -1694,7 +1696,7 @@
     sendBlock: () => S.info?.viewOnly ? t('파일 보내기 · 보기 전용') :
       S.ended || S.reconnecting || !canTransfer() ? transferHint('파일 보내기 · 원격 화면 대기 중') :
         t('파일 보내기 · 이 PC 미지원'),
-    open: () => { if (!S.pop) setPop('files', false); },
+    open: () => setPop('files', false),
     close: refocus => {
       if (S.pop !== 'files') return;
       setPop(null);

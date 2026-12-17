@@ -50,7 +50,7 @@ async function open(browser, { width = 1280, height = 800, theme = 'dark', langu
 async function geometry(p) {
   const issues = await p.evaluate(() => {
     const invalid = [];
-    for (const el of TD.$$('#tb, #ov > .pop, #qa-dock.open #rail, #perf-panel, .pane-badge, .cp-row, .fc-tabs, .fc-foot')) {
+    for (const el of TD.$$('#tb, #ov > .pop, #fcard, #qa-dock.open #rail, #perf-panel, .pane-badge, .cp-row, .fc-tabs, .fc-foot')) {
       if (!el.offsetWidth || getComputedStyle(el).visibility === 'hidden') continue;
       const r = el.getBoundingClientRect();
       const child = el.matches('.cp-row,.fc-tabs,.fc-foot');
@@ -107,6 +107,7 @@ async function commands(browser) {
   await p.click('#b-custom');
   await p.click(row('help'));
   await p.waitForSelector('#hpop');
+  assert.equal(await p.evaluate(() => TD.$('#hpop').contains(document.activeElement)), true);
   assert.match(await p.innerText('#hpop'), /F8/);
   await shot(p, 'shortcuts');
   await p.keyboard.press('Escape');
@@ -225,6 +226,78 @@ async function files(browser) {
   assert.equal(await p.locator('#received-list li').count(), 0);
   await p.context().close();
   console.log('Files: empty tabs, scoped local inbox, delayed replies, error recovery, selection, cancellation, retry and dismissal passed.');
+}
+
+async function fileDrop(browser) {
+  const p = await open(browser, { width: 960, height: 640, monitors: 1 });
+  const client = await p.context().newCDPSession(p);
+  const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'td-drop-'));
+  const fixture = path.join(dir, '전송 확인.txt');
+  fs.writeFileSync(fixture, 'TailnetDesk drag-and-drop test');
+  const drag = (type, x, y) => client.send('Input.dispatchDragEvent',
+    { type, x, y, data: { items: [], files: [fixture], dragOperationsMask: 1 } });
+  try {
+    await p.click('#b-file');
+    await p.waitForSelector('#fcard');
+    await p.evaluate(() => {
+      const card = TD.$('#fcard');
+      window.hiddenCount = 0;
+      new MutationObserver(changes => {
+        for (const event of changes) if (event.oldValue === null) ++window.hiddenCount;
+      }).observe(card, { attributes: true, attributeFilter: ['hidden'], attributeOldValue: true });
+    });
+    const anchored = async () => {
+      const box = await p.locator('#fcard').boundingBox();
+      assert.ok(box && Math.abs(box.x - 10) <= 1 && Math.abs(640 - box.y - box.height - 10) <= 1, JSON.stringify(box));
+    };
+    await anchored();
+    await p.click('#b-collapse');
+    await p.waitForSelector('#tb[inert]', { state: 'attached' });
+    await anchored();
+    await p.click('#file-received');
+    await p.waitForSelector('#received-panel[aria-busy=false]');
+    await p.evaluate(() => window.dispatchEvent(new Event('blur')));
+    await drag('dragEnter', 700, 300);
+    await drag('dragOver', 152, 544);
+    await p.waitForSelector('#fcard.drop-ready');
+    assert.equal(await p.isVisible('#drop'), false);
+    await shot(p, 'drop-ready');
+    await drag('dragCancel', 152, 544);
+    await p.mouse.move(152, 544);
+    await p.waitForSelector('#fcard:not(.drop-ready)');
+    assert.equal(await p.isVisible('#received-panel'), true);
+    await drag('dragEnter', 690, 300);
+    await drag('dragOver', 152, 544);
+    await drag('drop', 152, 544);
+    await p.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await p.waitForSelector('#sent-panel .fbar');
+    await shot(p, 'drop-progress');
+    await p.waitForSelector('#sent-list .frow.done:has-text("전송 확인.txt")');
+    await p.mouse.move(790, 280);
+    await p.waitForTimeout(3500);
+    await anchored();
+    assert.deepEqual(await p.evaluate(() => [hiddenCount, calls.filter(c => c === 'send_file_to_peer').length]), [0, 1]);
+    assert.equal(await p.locator('#fcard.drop-ready, #drop:visible').count(), 0);
+    await shot(p, 'drop-sent');
+    await p.keyboard.press('Escape');
+    assert.equal(await p.isVisible('#fcard'), false);
+    await drag('dragEnter', 680, 300);
+    await drag('dragOver', 690, 290);
+    await p.waitForSelector('#drop');
+    await drag('drop', 690, 290);
+    await p.waitForFunction(() => TD.$$('#sent-list .frow.done').length === 2);
+    await p.waitForTimeout(3500);
+    await anchored();
+    assert.equal(await p.evaluate(() => calls.filter(c => c === 'send_file_to_peer').length), 2);
+    assert.equal(await p.locator('#tb').evaluate(el => el.inert), true);
+    await p.click('#bd-hide');
+    await p.waitForSelector('#fcard', { state: 'hidden' });
+  } finally {
+    await p.context().close();
+    fs.unlinkSync(fixture);
+    fs.rmdirSync(dir);
+  }
+  console.log('File drop: browser file, blur and focus, cancel, sent tab, progress, persistent bottom left and exactly one send per drop passed.');
 }
 
 async function surfaces(browser) {
@@ -424,7 +497,7 @@ async function matrix(browser) {
 (async () => {
   const browser = await launch();
   try {
-    for (const run of [commands, files, surfaces, preferences, matrix]) {
+    for (const run of [commands, files, fileDrop, surfaces, preferences, matrix]) {
       if (!process.env.TND_CONTROLS || process.env.TND_CONTROLS === run.name) await run(browser);
       assert.deepEqual(errors, []);
     }

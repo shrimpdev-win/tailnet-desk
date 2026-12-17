@@ -707,9 +707,15 @@ body.viewer {
   font-size: 13px;
   font-weight: 600;
 }
-/* Sent transfers and the local inbox share one stable toolbar popover. */
+/* Keep the drop destination in the viewer, independent of the movable toolbar. */
 .fcard {
-  width: min(370px, calc(100vw - 16px));
+  position: fixed;
+  inset: auto auto 10px 10px;
+  z-index: 13;
+  width: min(370px, calc(100vw - 20px));
+  max-height: calc(100vh - 20px);
+  overflow: auto;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
   align-items: stretch;
@@ -719,6 +725,8 @@ body.viewer {
   font-size: 12.5px;
   font-variant-numeric: tabular-nums;
 }
+.fcard.drop-ready { outline: 2px solid var(--accent); outline-offset: 2px; }
+.fcard.drop-ready.deny { outline-color: var(--bad); }
 .fc-h {
   display: flex;
   flex: none;
@@ -894,7 +902,7 @@ body.viewer {
   transition: opacity 120ms, transform 150ms ease, visibility 0s linear 150ms;
 }
 .ov.snap .tb { transition-duration: 90ms; transition-delay: 0s, 0s, 90ms; }
-.ov .pop:not([hidden]), .monitor-menu { animation: viewer-pop-in 170ms var(--ease-out); }
+.ov .pop:not([hidden]), .fcard:not([hidden]), .monitor-menu { animation: viewer-pop-in 170ms var(--ease-out); }
 .ov.above { --pop-offset: 5px; }
 @keyframes viewer-pop-in {
   from { opacity: 0; transform: translateY(var(--pop-offset, -5px)); }

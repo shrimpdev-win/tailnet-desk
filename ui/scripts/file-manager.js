@@ -10,7 +10,7 @@
     const sentTab = $('#file-sent'), receivedTab = $('#file-received');
     const records = new Map(), dismissed = new Set();
     let inbox = null, reading = false, readError = false, request = 0, snapshot = 0;
-    let picking = false, manual = false, hideTimer;
+    let picking = false, manual = false;
     const isInbox = () => !$('#received-panel').hidden;
     const sentItems = () => Array.from(records.values()).reverse();
     const activeCount = () => sentItems().filter(r => activeState(r.state)).length;
@@ -49,7 +49,6 @@
       if (old && old.state === r.state && activeState(r.state)) tickRow(r);
       else renderSent();
       refresh();
-      scheduleHide();
     }
 
     async function sync() {
@@ -65,7 +64,6 @@
         for (const r of newer) { records.delete(r.id); records.set(r.id, r); }
         renderSent();
         refresh();
-        scheduleHide();
       } catch { /* Older hosts can still report live progress. */ }
     }
 
@@ -175,19 +173,14 @@
       received.replaceChildren();
       reading = readError = false;
     }
-    function scheduleHide() {
-      clearTimeout(hideTimer);
-      if (manual || fcard.hidden || fcard.matches(':hover, :focus-within') || activeCount()) return;
-      hideTimer = setTimeout(() => close(false), 3200);
-    }
+    // A drop is an explicit send. Keep its result available until the user dismisses it.
     function opened(byUser) {
-      clearTimeout(hideTimer);
       manual = byUser;
       switchTab(false, false);
       sync();
     }
     function closed() {
-      clearTimeout(hideTimer);
+      showDrop(false);
       clearInbox();
       manual = false;
       refresh();
@@ -204,10 +197,8 @@
       e.preventDefault(); e.stopPropagation();
       switchTab(e.key === 'End' || (e.key !== 'Home' && !isInbox()));
     });
-    fcard.addEventListener('pointerenter', () => clearTimeout(hideTimer));
-    fcard.addEventListener('pointerleave', scheduleHide);
     fcard.addEventListener('pointerdown', () => { manual = true; });
-    fcard.addEventListener('focusin', () => { manual = true; clearTimeout(hideTimer); });
+    fcard.addEventListener('focusin', () => { manual = true; });
     $('#bd-hide').addEventListener('click', () => close(true));
     $('#file-refresh').addEventListener('click', readInbox);
     $('#file-inbox').addEventListener('click', async () => {
@@ -224,7 +215,7 @@
       if (!paths.length || denied()) return;
       if (paths.length > 8) { TD.toast(t('한 번에 최대 8개 파일까지 보낼 수 있습니다 · 다시 고르세요'), 'warn'); return; }
       if (fcard.hidden) open();
-      else if (isInbox()) switchTab(false, false);
+      else if (isInbox()) switchTab(false, fcard.contains(document.activeElement));
       for (const file of paths) {
         if (!canFile()) break;
         try { update(await ipc.sendFileToPeer(sessionId, file)); }
@@ -251,16 +242,28 @@
       input.value = '';
     });
 
-    const showDrop = (on) => { drop.hidden = !on || !acceptsDrops(); drop.classList.toggle('deny', on && !canFile()); };
+    let highlighting = false;
+    function showDrop(on) {
+      const active = on && acceptsDrops();
+      highlighting = active;
+      const blocked = active && !canFile();
+      drop.hidden = !active || !fcard.hidden;
+      drop.classList.toggle('deny', blocked && fcard.hidden);
+      fcard.classList.toggle('drop-ready', active && !fcard.hidden);
+      fcard.classList.toggle('deny', blocked && !fcard.hidden);
+    }
     // Native file drops require a one-time path grant from Tauri.
-    let dragDepth = 0;
     const hasFiles = (e) => !!(e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files'));
-    window.addEventListener('dragenter', (e) => { if (!hasFiles(e)) return; e.preventDefault(); dragDepth += 1; showDrop(true); });
-    window.addEventListener('dragover', (e) => { if (!hasFiles(e)) return; e.preventDefault(); e.dataTransfer.dropEffect = acceptsDrops() && canFile() ? 'copy' : 'none'; });
-    window.addEventListener('dragleave', (e) => { if (!hasFiles(e)) return; dragDepth = Math.max(0, dragDepth - 1); if (!dragDepth) showDrop(false); });
+    window.addEventListener('dragenter', (e) => { if (!hasFiles(e)) return; e.preventDefault(); showDrop(true); });
+    window.addEventListener('dragover', (e) => { if (!hasFiles(e)) return; e.preventDefault(); showDrop(true); e.dataTransfer.dropEffect = acceptsDrops() && canFile() ? 'copy' : 'none'; });
+    // A cancelled external drag may arrive without a Files data type.
+    window.addEventListener('dragleave', (e) => { if (!e.relatedTarget) showDrop(false); });
+    window.addEventListener('dragend', () => showDrop(false));
+    // External cancellation does not always send dragleave. A normal pointer has returned.
+    window.addEventListener('pointermove', e => { if (highlighting && !e.buttons) showDrop(false); }, { passive: true });
     window.addEventListener('drop', (e) => {
       if (!hasFiles(e)) return;
-      e.preventDefault(); dragDepth = 0; showDrop(false);
+      e.preventDefault(); showDrop(false);
       if (ipc.isTauri || !acceptsDrops()) return;
       sendFiles(Array.from(e.dataTransfer.files || []).map((f) => f.path || f.name));
     });
