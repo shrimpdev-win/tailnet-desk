@@ -25,7 +25,9 @@ const ready = async page => {
 };
 const untilOrder = (page, expected) => page.waitForFunction(order => TD.viewerState().winIds.join(',') === order, expected.join(','));
 const toolbar = async page => {
-  // The folded handle is intentionally absent while the toolbar is open.
+  // Enter the activation zone before looking up the chip. The initial peek can
+  // expire while the browser is waiting for a stable pointer target.
+  await page.mouse.move(page.viewportSize().width / 2, 3);
   if (await page.locator('#tb').evaluate(e => e.inert)) await page.keyboard.press('Control+Alt+Home');
   await page.locator('#tb:not([inert]) #chip').hover();
 };
