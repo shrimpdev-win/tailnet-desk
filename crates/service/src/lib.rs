@@ -13,6 +13,7 @@ pub use host_worker::run_host_worker;
 mod pipe;
 mod requests;
 mod store;
+pub mod user_picker;
 pub mod window_move;
 mod worker_ipc;
 pub use desktop::*;
