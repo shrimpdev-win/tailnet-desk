@@ -25,6 +25,9 @@ const ready = async page => {
 };
 const untilOrder = (page, expected) => page.waitForFunction(order => TD.viewerState().winIds.join(',') === order, expected.join(','));
 const toolbar = async page => {
+  // Keep the pointer over the handle while the first-use preview expires.
+  // The keyboard route still opens a toolbar in click-only mode.
+  await page.locator('#handle').hover();
   if (await page.locator('#tb').evaluate(e => e.inert)) await page.keyboard.press('Control+Alt+Home');
   await page.locator('#tb:not([inert])').waitFor();
 };
