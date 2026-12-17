@@ -16,9 +16,10 @@ use std::{
 };
 use tailnet_desk_protocol::MonitorInfo;
 use windows::Win32::{
-    Foundation::{HWND, RECT},
+    Foundation::{HWND, POINT, RECT},
     UI::WindowsAndMessaging::{
-        SetWindowPos, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER,
+        SetWindowPlacement, SetWindowPos, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
+        SWP_NOZORDER, SW_SHOWNA, WINDOWPLACEMENT, WPF_ASYNCWINDOWPLACEMENT,
     },
 };
 
@@ -281,13 +282,7 @@ impl Location {
         if Screen::resolve(&original.display)? != original.screen {
             return Err(Unavailable);
         }
-        self.apply(
-            window,
-            original.screen,
-            original.placement.rect,
-            true,
-            permit,
-        )?;
+        self.apply(window, original.screen, original.placement, true, permit)?;
         original.verify(window, false).map_err(|_| Unknown)
     }
 
@@ -295,7 +290,7 @@ impl Location {
         &self,
         window: &Candidate,
         screen: Screen,
-        target: RECT,
+        target: Placement,
         restoring: bool,
         permit: &Permit,
     ) -> Result<Placement> {
@@ -305,14 +300,16 @@ impl Location {
         if Placement::read(window.hwnd)? != self.placement {
             return Err(Changed);
         }
-        window.before_write(!restoring)?;
+        window.before_write(false, !restoring)?;
         permit.before_write()?;
-        position(window.hwnd, target)?;
-        // A posted request is not a successful move. Verify the actual settled
-        // rectangle after any DPI/layout changes, with no repeat writes.
+        position(window.hwnd, target.rect)?;
+        // A posted request is not a successful move. A maximized frame has
+        // two independent positions, each written at most once.
         let stop = Instant::now() + Duration::from_millis(550);
         let mut last = None;
         let mut since = Instant::now();
+        let mut restore_posted = false;
+        let settle = Duration::from_millis(if target.restore.is_some() { 120 } else { 45 });
         while Instant::now() < stop {
             window.poll(true, false).map_err(|_| Unknown)?;
             let now = Placement::read(window.hwnd).map_err(|_| Unknown)?;
@@ -321,20 +318,50 @@ impl Location {
                 since = Instant::now();
             }
             if screen.contains(window.hwnd)
-                && now.maximized == self.placement.maximized
+                && now.restore.is_some() == target.restore.is_some()
                 && (if restoring {
-                    now.rect == target
+                    now.rect == target.rect
                 } else {
                     screen.fits(now)
                 })
-                && since.elapsed() >= Duration::from_millis(45)
             {
-                return Ok(now);
+                if now.restore != target.restore
+                    && !restore_posted
+                    && since.elapsed() >= Duration::from_millis(20)
+                {
+                    // SetWindowPos can leave the saved normal rectangle on the
+                    // old monitor. Update it only after the target frame exists
+                    // and every live guard still permits a second native call.
+                    window.validate(true, !restoring).map_err(|_| Unknown)?;
+                    if Placement::read(window.hwnd).map_err(|_| Unknown)? != now {
+                        return Err(Unknown);
+                    }
+                    permit.before_write().map_err(|_| Unknown)?;
+                    save_restore_position(window.hwnd, target.restore.ok_or(Unknown)?)?;
+                    restore_posted = true;
+                } else if now.restore == target.restore && since.elapsed() >= settle {
+                    return Ok(now);
+                }
             }
             thread::sleep(Duration::from_millis(10));
         }
         Err(Unknown)
     }
+}
+
+fn save_restore_position(hwnd: HWND, normal: RECT) -> Result<()> {
+    let saved = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        flags: WPF_ASYNCWINDOWPLACEMENT,
+        showCmd: SW_SHOWNA.0 as u32,
+        ptMinPosition: POINT { x: -1, y: -1 },
+        ptMaxPosition: POINT { x: -1, y: -1 },
+        rcNormalPosition: normal,
+    };
+    // SAFETY: Same verified top-level window. SW_SHOWNA keeps its existing
+    // maximized state without activating it or issuing a minimize/restore.
+    // Windows copies the workspace placement before posting to the owner.
+    unsafe { SetWindowPlacement(hwnd, &saved).map_err(|_| Unknown) }
 }
 
 fn position(hwnd: HWND, rect: RECT) -> Result<()> {
