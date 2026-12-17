@@ -7,6 +7,11 @@ use std::{
     time::Duration,
 };
 use tailnet_desk_protocol::DesktopKind;
+use tauri::Emitter;
+use windows::Win32::{
+    Foundation::HWND,
+    Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE},
+};
 
 const LABEL: &str = "viewer-s-w1";
 const SCRIPT: &str = r#"
@@ -37,6 +42,31 @@ window.addEventListener('DOMContentLoaded', async () => {
     await wait(() => viewerState().display === 'ready' && viewerState().winIds.join() === '0');
     const next = await ipc.getSessionInfo('s', 0);
     if (!next.viewOnly || next.epoch !== 12 || viewerState().activeMid !== 0 || viewerState().canInput) throw Error();
+    phase = 'toolbar commands';
+    if (TD.$('.pane-badge:not([hidden])') || TD.$('#b-help')) throw Error();
+    if (TD.$('#tb').inert) TD.$('#handle').click();
+    TD.$('#b-custom').click();
+    if (TD.$('#cpop').hidden || !TD.$('#handle').inert || TD.$('#cpop [role="checkbox"]')) throw Error();
+    if (!TD.$('.cp-row[data-item="file"] .cp-visibility')) throw Error();
+    TD.$('.cp-it[data-v="file"]').click();
+    if (TD.$('#fcard').hidden || TD.$('#file-sent').hidden || TD.$('#file-received').hidden ||
+        !TD.$('#file-send').disabled) throw Error();
+    TD.$('#bd-hide').click();
+    TD.$('#b-custom').click();
+    TD.$('.cp-help').click();
+    if (TD.$('#hpop').hidden) throw Error();
+    phase = 'dark and light captions';
+    const root = document.documentElement;
+    await wait(() => root.dataset.theme === 'dark');
+    for (const theme of ['dark', 'light', 'dark', 'system']) {
+      phase = 'native title ' + theme;
+      await invoke('set_fixture_theme', { theme });
+      await wait(() => root.dataset.themePref === theme && (theme === 'system' || root.dataset.theme === theme));
+      const [nativeDark, immersive] = await invoke('read_fixture_caption');
+      if (theme !== 'system' && !matchMedia('(forced-colors: active)').matches) {
+        if (nativeDark !== (theme === 'dark') || (immersive !== null && nativeDark !== immersive)) throw Error();
+      }
+    }
     phase = 'passed';
   } finally {
     await invoke('finish_fixture', { phase });
@@ -52,6 +82,37 @@ fn finish_fixture(window: WebviewWindow, verdict: State<'_, Verdict>, phase: Str
     // Destroy the last window before leaving the event loop so WebView2
     // releases its data directory even when no page was ever shown.
     window.destroy().unwrap();
+}
+
+#[tauri::command]
+fn set_fixture_theme(app: AppHandle, state: State<'_, AppState>, theme: String) {
+    // No settings are written. Broadcast the same event as the launcher.
+    let prefs = {
+        let mut inner = state.lock().unwrap();
+        inner.prefs.theme = theme;
+        inner.window_preferences(LABEL)
+    };
+    crate::native_theme::refresh(&app).unwrap();
+    app.emit("tailnet://ui-preferences-changed", prefs).unwrap();
+}
+
+#[tauri::command]
+fn read_fixture_caption(window: WebviewWindow) -> (bool, Option<bool>) {
+    let native_dark = window.theme().unwrap() == tauri::Theme::Dark;
+    let hwnd = window.hwnd().unwrap();
+    let mut dark = 0_u32;
+    // SAFETY: The window is alive and the output is a writable Win32 BOOL.
+    let result = unsafe {
+        DwmGetWindowAttribute(
+            HWND(hwnd.0),
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            std::ptr::from_mut(&mut dark).cast(),
+            size_of::<u32>() as u32,
+        )
+    };
+    let immersive = result.is_ok().then_some(dark != 0);
+    println!("WebView2 dark title bar: native={native_dark}, DWM={immersive:?}");
+    (native_dark, immersive)
 }
 
 #[tauri::command]
@@ -81,6 +142,7 @@ fn isolated_viewer_webview_uses_native_snapshots() {
         WindowMonitors::from([(LABEL.into(), vec![2, 0])]),
         vec![2, 0],
     );
+    state.lock().unwrap().prefs.theme = "dark".into();
     state.lock().unwrap().viewers.insert("s".into(), s);
 
     let root = std::env::temp_dir().canonicalize().unwrap();
@@ -100,6 +162,9 @@ fn isolated_viewer_webview_uses_native_snapshots() {
             crate::viewer::get_session_info,
             crate::viewer::poll_viewer_frame,
             crate::window_move::window_move,
+            crate::files::list_session_transfers,
+            set_fixture_theme,
+            read_fixture_caption,
             resume_fixture,
             finish_fixture
         ])
@@ -109,6 +174,7 @@ fn isolated_viewer_webview_uses_native_snapshots() {
                 LABEL,
                 WebviewUrl::App("viewer.html?sessionId=s&monitorId=2".into()),
             )
+            .theme(crate::native_theme::preferred("dark"))
             .data_directory(profile)
             .visible(false)
             .focused(false)
@@ -116,6 +182,7 @@ fn isolated_viewer_webview_uses_native_snapshots() {
             .inner_size(960., 640.)
             .initialization_script(SCRIPT)
             .build()?;
+            crate::native_theme::refresh(app.handle())?;
             Ok(())
         })
         .build(context)
@@ -131,18 +198,20 @@ fn isolated_viewer_webview_uses_native_snapshots() {
     let _ = stop.send(());
     timer.join().unwrap();
     // WebView2 can briefly retain handles after the event loop has exited.
-    for _ in 0..100 {
+    let mut last_error = None;
+    for _ in 0..450 {
         let path = folder.canonicalize().unwrap();
         assert_eq!(path, folder);
         assert_eq!(path.parent(), Some(root.as_path()));
-        if fs::remove_dir_all(path).is_ok() {
-            break;
+        match fs::remove_dir_all(path) {
+            Ok(()) => break,
+            Err(e) => last_error = Some(e),
         }
         std::thread::sleep(Duration::from_millis(100));
     }
     assert!(
         !folder.exists(),
-        "Temporary WebView2 profile still in use, last phase {:?}",
+        "Temporary WebView2 profile still in use ({last_error:?}), last phase {:?}",
         verdict.lock().unwrap()
     );
     assert_eq!(status, 0, "WebView2 did not report the fixture result");
