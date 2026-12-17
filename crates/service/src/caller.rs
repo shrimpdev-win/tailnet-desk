@@ -1,7 +1,8 @@
 use super::{
-    desktop::inspect_token, query_active_console_session_id, PipeSecurityConfig, ServiceError,
+    desktop::inspect_token, query_active_console_session_id, store::SettingsScope,
+    PipeSecurityConfig, ServiceError,
 };
-use tailnet_desk_protocol::{ServiceIpcRequest, DEFAULT_PORT};
+use tailnet_desk_protocol::ServiceIpcRequest;
 use windows::{
     core::PWSTR,
     Win32::{
@@ -35,15 +36,15 @@ impl Caller {
         security: &PipeSecurityConfig,
         active: u32,
         req: &ServiceIpcRequest,
-    ) -> Result<(), ServiceError> {
+    ) -> Result<SettingsScope, ServiceError> {
         if self.sid == "S-1-5-18" && security.allow_system {
-            return Ok(());
+            return Ok(SettingsScope::Admin);
         }
         if self.session != active || active == 0 || active == u32::MAX {
             return Err(denied());
         }
         if self.admin && security.allow_administrators {
-            return Ok(());
+            return Ok(SettingsScope::Admin);
         }
         if security.allowed_user_sid.as_ref() == Some(&self.sid)
             && matches!(
@@ -58,13 +59,9 @@ impl Caller {
                     | ServiceIpcRequest::RespondApproval { .. }
                     | ServiceIpcRequest::DisconnectHostSession
                     | ServiceIpcRequest::SetHostOptions { .. }
-                    | ServiceIpcRequest::ConfigureFirewall {
-                        port: DEFAULT_PORT,
-                        ..
-                    }
             )
         {
-            return Ok(());
+            return SettingsScope::console(&self.sid).ok_or_else(denied);
         }
         Err(denied())
     }

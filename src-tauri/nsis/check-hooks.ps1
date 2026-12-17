@@ -66,6 +66,24 @@ $hooks = Get-Content -LiteralPath "$PSScriptRoot\hooks.nsh" -Encoding UTF8 -Raw
 if (!$hooks.Contains('${NSD_Uncheck} $TndCheckbox') -or $hooks.Contains('${NSD_Check} $TndCheckbox')) {
     throw 'Service consent must be unchecked by default'
 }
+$manage = [regex]::Match($hooks, '(?ms)^!macro TND_MANAGE\s+(.*?)^!macroend').Groups[1].Value
+if ($manage -match '\$PLUGINSDIR|\$TEMP|InitPluginsDir|nsExec::' -or
+    !$manage.Contains('GetTempFileName $TndStage "$PROGRAMFILES64"') -or
+    !$manage.Contains('O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)') -or
+    !$manage.Contains('SetOutPath "$TndStage.tnd"') -or
+    !$manage.Contains('-File "$TndStage.tnd\tnd-service.ps1"') -or
+    !$manage.Contains('-ExpectedHash ${TND_SERVICE_SHA256}') -or
+    !$manage.Contains('RMDir "$TndStage.tnd"')) {
+    throw 'Service staging must be protected and independent of user TEMP'
+}
+$scriptText = [IO.File]::ReadAllText("$PSScriptRoot\service.ps1")
+$helperStart = $scriptText.IndexOf('Add-Type -TypeDefinition')
+if ($helperStart -lt 0 -or !$scriptText.Substring(0,$helperStart).Contains('$env:TEMP = $env:TMP = $PSScriptRoot') -or
+    !$scriptText.Contains('O:SYG:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)') -or
+    !$scriptText.Contains('BackupSemantics | OpenReparsePoint') -or
+    !$scriptText.Contains('SetSecurityInfo(file, FileObject, Owner | Group | Dacl | ProtectedDacl')) {
+    throw 'Missing protected native compilation or host storage ACL'
+}
 # The stock template sets OUTDIR before PREINSTALL. Changing INSTDIR alone
 # would still extract the executable under the old directory.
 $preInstall = [regex]::Match($hooks, '(?ms)^!macro NSIS_HOOK_PREINSTALL\s+(.*?)^!macroend').Groups[1].Value
@@ -111,6 +129,15 @@ function Assert-HookOrder([string]$Body, [string[]]$Expected) {
         $cursor = $index + $line.Length
     }
 }
+Assert-HookOrder $scriptText @(
+    'Assert-ServiceStage $PSScriptRoot'
+    '$env:TEMP = $env:TMP = $PSScriptRoot'
+    'Add-Type -TypeDefinition'
+    '$source = Open-ServicePayload $payload $ExpectedHash'
+    '[TailnetDesk.HostDirectory]::Secure('
+    'Install-DeskService $priorService'
+    '$source.Dispose()'
+)
 # Check adjacent instructions so another command cannot clobber the error flag.
 $shortcutUpdate = @(
     'ClearErrors'

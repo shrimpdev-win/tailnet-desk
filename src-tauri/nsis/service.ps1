@@ -1,9 +1,56 @@
 # Embedded by NSIS. No paths, service names or shell commands come from the installer UI.
 [CmdletBinding()]
-param([Parameter(Mandatory)][ValidateSet('Install','Remove')][string]$Action, [switch]$OptIn)
+param([Parameter(Mandatory)][ValidateSet('Install','Remove')][string]$Action, [switch]$OptIn,
+    [Parameter(Mandatory)][ValidatePattern('^[a-fA-F0-9]{64}\z')][string]$ExpectedHash)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 if (![Environment]::Is64BitProcess) { throw 'Use native 64-bit Windows PowerShell' }
+# Resolve only inbox modules and compile native helpers exclusively inside
+# the protected stage created by the NSIS transaction.
+$env:PSModulePath = [IO.Path]::Combine($PSHOME, 'Modules')
+function Assert-ServiceStage([string]$Path) {
+    $dir = [IO.DirectoryInfo]::new($Path)
+    if (!$dir.Exists -or $dir.Parent.FullName -ne [Environment]::GetFolderPath('ProgramFiles') -or
+        $dir.Name -notmatch '\.tmp\.tnd\z' -or ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'Unexpected service staging path'
+    }
+    Assert-ServiceStageAcl $dir.GetAccessControl()
+}
+
+function Assert-ServiceStageAcl([Security.AccessControl.DirectorySecurity]$acl) {
+    $admin = 'S-1-5-32-544'
+    $system = 'S-1-5-18'
+    if (!$acl.AreAccessRulesProtected -or $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $admin,$system) {
+        throw 'Unprotected service staging directory'
+    }
+    $rules = $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])
+    if ($rules.Count -ne 2) { throw 'Unexpected staging permissions' }
+    foreach ($rule in $rules) {
+        if ($rule.IdentityReference.Value -notin $admin,$system -or $rule.AccessControlType -ne 'Allow' -or
+            $rule.InheritanceFlags -ne 'ContainerInherit, ObjectInherit' -or $rule.FileSystemRights -ne 'FullControl') {
+            throw 'Invalid service staging permissions'
+        }
+    }
+}
+
+function Open-ServicePayload([string]$Path,[string]$Digest) {
+    if ([IO.File]::GetAttributes($Path) -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Directory)) {
+        throw 'Refusing a redirected service payload'
+    }
+    $file = [IO.File]::Open($Path,'Open','Read','Read')
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $actual = [BitConverter]::ToString($sha.ComputeHash($file)).Replace('-','')
+        if (!$file.Length -or $actual -ne $Digest) { throw 'Service payload digest mismatch' }
+        return $file
+    } catch {
+        $file.Dispose()
+        throw
+    } finally { $sha.Dispose() }
+}
+
+Assert-ServiceStage $PSScriptRoot
+$env:TEMP = $env:TMP = $PSScriptRoot
 $name = 'TailnetDeskSvc'
 $sc = Join-Path ([Environment]::SystemDirectory) 'sc.exe'
 $base = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'TailnetDesk'
@@ -174,7 +221,92 @@ using System;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 
+using System.IO;
+using System.Security.AccessControl;
+using System.Security.Principal;
+using Microsoft.Win32.SafeHandles;
+
 namespace TailnetDesk {
+    public static class HostDirectory {
+        const string Sddl = "O:SYG:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+        const uint ReadControl = 0x20000, WriteDac = 0x40000, WriteOwner = 0x80000;
+        const uint BackupSemantics = 0x02000000, OpenReparsePoint = 0x00200000;
+        const uint Owner = 1, Group = 2, Dacl = 4, ProtectedDacl = 0x80000000;
+        [StructLayout(LayoutKind.Sequential, Pack=4)]
+        struct Privilege { public uint count; public long luid; public uint attributes; }
+        [StructLayout(LayoutKind.Sequential)]
+        struct Tag { public FileAttributes attributes; public uint tag; }
+
+        [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+        static extern SafeFileHandle CreateFile(string path, uint access, uint share, IntPtr sa,
+            uint mode, uint flags, IntPtr template);
+        [DllImport("kernel32.dll", SetLastError=true)]
+        static extern bool GetFileInformationByHandleEx(SafeFileHandle file, int kind, out Tag data, int size);
+        [DllImport("advapi32.dll")]
+        static extern int GetSecurityInfo(SafeFileHandle file, int type, uint fields, out IntPtr owner,
+            IntPtr group, IntPtr dacl, IntPtr sacl, out IntPtr sd);
+        [DllImport("advapi32.dll")]
+        static extern int SetSecurityInfo(SafeFileHandle file, int type, uint fields,
+            byte[] owner, byte[] group, byte[] dacl, IntPtr sacl);
+        [DllImport("kernel32.dll")]
+        static extern IntPtr LocalFree(IntPtr address);
+        [DllImport("advapi32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+        static extern bool LookupPrivilegeValue(string host, string name, out long luid);
+        [DllImport("advapi32.dll", SetLastError=true)]
+        static extern bool AdjustTokenPrivileges(IntPtr token, bool disable, ref Privilege state,
+            int length, out Privilege old, out int needed);
+
+        public static void Secure(string path) {
+            // Create with a private ACL even before enabling SeRestorePrivilege.
+            var initial = new DirectorySecurity();
+            initial.SetSecurityDescriptorSddlForm("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
+            Directory.CreateDirectory(path, initial);
+            using (var file = CreateFile(path, ReadControl | WriteDac | WriteOwner | 0x81, 3,
+                    IntPtr.Zero, 3, BackupSemantics | OpenReparsePoint, IntPtr.Zero)) {
+                Tag info;
+                if (file.IsInvalid || !GetFileInformationByHandleEx(file, 9, out info, Marshal.SizeOf(typeof(Tag))))
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+                if ((info.attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != FileAttributes.Directory)
+                    throw new UnauthorizedAccessException("Redirected host storage");
+                int needed;
+                const int FileObject = 1;
+                IntPtr current, sid;
+                int error = GetSecurityInfo(file, FileObject, Owner, out sid,
+                    IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, out current);
+                if (error != 0) throw new Win32Exception(error);
+                try {
+                    var owner = new SecurityIdentifier(sid);
+                    if (!owner.IsWellKnown(WellKnownSidType.LocalSystemSid) &&
+                        !owner.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid))
+                        throw new UnauthorizedAccessException("Untrusted host storage owner");
+                } finally { LocalFree(current); }
+
+                var target = new RawSecurityDescriptor(Sddl);
+                byte[] system = new byte[target.Owner.BinaryLength];
+                byte[] dacl = new byte[target.DiscretionaryAcl.BinaryLength];
+                target.Owner.GetBinaryForm(system, 0);
+                target.DiscretionaryAcl.GetBinaryForm(dacl, 0);
+                using (var identity = WindowsIdentity.GetCurrent(TokenAccessLevels.AdjustPrivileges | TokenAccessLevels.Query)) {
+                    var privilege = new Privilege { count = 1, attributes = 2 };
+                    Privilege old, ignored;
+                    int size = Marshal.SizeOf(typeof(Privilege));
+                    if (!LookupPrivilegeValue(null, "SeRestorePrivilege", out privilege.luid) ||
+                        !AdjustTokenPrivileges(identity.Token, false, ref privilege, size, out old, out needed) ||
+                        Marshal.GetLastWin32Error() != 0)
+                        throw new Win32Exception(Marshal.GetLastWin32Error());
+                    try {
+                        error = SetSecurityInfo(file, FileObject, Owner | Group | Dacl | ProtectedDacl,
+                            system, system, dacl, IntPtr.Zero);
+                        if (error != 0) throw new Win32Exception(error);
+                    } finally {
+                        if (!AdjustTokenPrivileges(identity.Token, false, ref old, size, out ignored, out needed))
+                            throw new Win32Exception(Marshal.GetLastWin32Error());
+                    }
+                }
+            }
+        }
+    }
+
     public sealed class UpgradeSettings : IDisposable {
         const int FailureActions = 2, RequiredPrivileges = 6;
         const int MaxBytes = 8192;
@@ -348,7 +480,16 @@ try {
     $priorService = Get-ServiceRecord
     if ($Action -eq 'Install') {
         if ($priorService -and !$OptIn -and (Test-LegacyConsent)) { $OptIn = $true }
-        Install-DeskService $priorService
+        $source = Open-ServicePayload $payload $ExpectedHash
+        try {
+            Initialize-ServiceSettings
+            $data = [Environment]::GetFolderPath('CommonApplicationData')
+            if (!$data -or ([IO.File]::GetAttributes($data) -band [IO.FileAttributes]::ReparsePoint)) {
+                throw 'Invalid ProgramData root'
+            }
+            [TailnetDesk.HostDirectory]::Secure([IO.Path]::Combine($data,'TailnetDesk'))
+            Install-DeskService $priorService
+        } finally { $source.Dispose() }
     }
     else {
         if ($priorService) { Stop-DeskService; Remove-DeskService; Write-Output 'TailnetDeskSvc removed' }

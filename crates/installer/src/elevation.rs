@@ -25,16 +25,19 @@ pub fn start(options: Options) -> Result<Option<OwnedHandle>, Failure> {
     let exe = std::env::current_exe().map_err(|_| Failure::Start)?;
     let exe = HSTRING::from(exe.as_os_str());
     let parameters = HSTRING::from(options.worker_args());
+    let directory = crate::platform::system_directory().map_err(|_| Failure::Start)?;
+    let directory = HSTRING::from(directory.as_os_str());
     let mut launch = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
         lpVerb: w!("runas"),
         lpFile: PCWSTR(exe.as_ptr()),
+        lpDirectory: PCWSTR(directory.as_ptr()),
         lpParameters: PCWSTR(parameters.as_ptr()),
         nShow: SW_HIDE.0,
         ..Default::default()
     };
-    // SAFETY: This worker uses a fresh apartment. Both strings outlive the
+    // SAFETY: This worker uses a fresh apartment. All strings outlive the
     // synchronous call. Capture the HRESULT before balancing COM initialization.
     let result = unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)

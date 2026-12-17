@@ -93,7 +93,7 @@ pub fn elevated() -> io::Result<bool> {
     Ok(elevation.TokenIsElevated != 0)
 }
 
-fn system_temp() -> io::Result<PathBuf> {
+fn windows_directory() -> io::Result<PathBuf> {
     // Do not inherit TEMP, TMP, or SystemRoot from the caller.
     let mut buf = [0u16; 32768];
     // SAFETY: The count is in UTF-16 units. Reject failure and truncation.
@@ -101,7 +101,15 @@ fn system_temp() -> io::Result<PathBuf> {
     if n == 0 || n >= buf.len() {
         return Err(unsafe_path());
     }
-    Ok(PathBuf::from(OsString::from_wide(&buf[..n])).join("Temp"))
+    Ok(PathBuf::from(OsString::from_wide(&buf[..n])))
+}
+
+pub fn system_directory() -> io::Result<PathBuf> {
+    Ok(windows_directory()?.join("System32"))
+}
+
+fn system_temp() -> io::Result<PathBuf> {
+    Ok(windows_directory()?.join("Temp"))
 }
 
 // FILE_ID_INFO includes the volume, so IDs on different volumes cannot collide.
@@ -228,22 +236,25 @@ impl TempDir {
     pub fn webview() -> io::Result<Self> {
         // WebView2's sandboxed children need the normal inherited profile ACL,
         // even when the user explicitly started the wizard as administrator.
-        Self::create(std::env::temp_dir(), false)
+        Self::create(std::env::temp_dir(), "TailnetDeskSetup-wv2", false)
     }
 
     pub fn staging() -> io::Result<Self> {
+        Self::protected("TailnetDeskSetup")
+    }
+
+    pub fn runtime() -> io::Result<Self> {
+        Self::protected("TailnetDeskRun")
+    }
+
+    fn protected(prefix: &str) -> io::Result<Self> {
         if !elevated()? {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        Self::create(system_temp()?, true)
+        Self::create(system_temp()?, prefix, true)
     }
 
-    fn create(root: PathBuf, staging: bool) -> io::Result<Self> {
-        let prefix = if staging {
-            "TailnetDeskSetup"
-        } else {
-            "TailnetDeskSetup-wv2"
-        };
+    fn create(root: PathBuf, prefix: &str, staging: bool) -> io::Result<Self> {
         let ancestors = PinnedDir::ancestors(&root)?;
         let mut random = [0; 16];
         OsRng
