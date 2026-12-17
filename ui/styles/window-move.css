@@ -5,7 +5,7 @@
   position: fixed;
   padding: 10px;
   color: var(--fg);
-  background: var(--mat-sheet);
+  background: var(--mat-float);
   border-radius: 17px;
   border: 1px solid var(--edge-c);
   box-shadow: var(--sh-2);

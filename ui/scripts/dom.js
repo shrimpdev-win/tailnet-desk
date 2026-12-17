@@ -19,7 +19,7 @@
     map[peer] = value;
     try { localStorage.setItem(key, JSON.stringify(map)); } catch { /* Storage can be disabled. */ }
   };
-  TD.DEFAULT_HIDDEN = Object.freeze(['scale', 'fileList', 'magnet', 'viewOnly', 'keyframe', 'sas', 'help']);
+  TD.DEFAULT_HIDDEN = Object.freeze(['scale', 'magnet', 'viewOnly', 'keyframe', 'sas']);
   TD.toolbarHidden = (p) => {
     const list = p && p.hiddenToolbarItems;
     return Array.isArray(list) && (list.length || p.toolbarDefaultsV2) ? list : TD.DEFAULT_HIDDEN;
@@ -211,5 +211,27 @@
 
   function params() { return new URLSearchParams(location.search); }
 
-  Object.assign(TD, { h, $, $$, icon, ib, setIcon, badge, setBadgeText, switchBtn, seg, toast, dialog, closeTopDialog, dialogOpen, params });
+  // A hidden cue has no hit area. Observe motion on the existing canvas instead of
+  // reserving an invisible strip that would intercept remote clicks or drags.
+  function edgeCue(button, nearby) {
+    let timer;
+    const hide = () => {
+      clearTimeout(timer);
+      button.classList.remove('cue-visible');
+    };
+    const reveal = () => {
+      clearTimeout(timer);
+      button.classList.add('cue-visible');
+      timer = setTimeout(hide, 1000);
+    };
+    document.addEventListener('pointermove', e => {
+      if (!button.hidden && !button.inert && !e.buttons && nearby(e)) reveal();
+      else if (button.classList.contains('cue-visible')) hide();
+    }, { capture: true, passive: true });
+    document.documentElement.addEventListener('pointerleave', hide);
+    window.addEventListener('blur', hide);
+    return { reveal, hide };
+  }
+
+  Object.assign(TD, { h, $, $$, icon, ib, setIcon, edgeCue, badge, setBadgeText, switchBtn, seg, toast, dialog, closeTopDialog, dialogOpen, params });
 })();

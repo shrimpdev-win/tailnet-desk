@@ -13,7 +13,7 @@ const fixture = '<!doctype html><meta charset="utf-8">' +
   ['tokens', 'base', 'icons', 'viewer', 'viewer-tools'].map(file => '<link rel="stylesheet" href="styles/' + file + '.css">').join('') +
   [...new Set(['i18n', ...dictionaries, 'i18n/tools', 'dom', 'tooltip', 'viewer-tools'])]
     .map(file => '<script defer src="scripts/' + file + '.js"></script>').join('') +
-  '<body class="viewer">' + viewer.slice(viewer.indexOf('<div id="hot"'), viewer.indexOf('<aside id="qa-dock"'));
+  '<body class="viewer">' + viewer.slice(viewer.indexOf('<div id="ov"'), viewer.indexOf('<aside id="qa-dock"'));
 const origin = 'https://tools.test';
 const shots = process.env.TND_TOOL_SHOTS;
 if (shots) fs.mkdirSync(shots, { recursive: true });
@@ -30,9 +30,8 @@ async function setup(context, peer, lang = 'ko') {
     document.documentElement.dataset.theme = 'dark';
     const ov = $('#ov'), tb = $('#tb'), menu = $('#cpop');
     const state = window.state = { open: true, allow: true, prepares: 0 };
-    if (!$('#b-move')) $('#b-pop').after(TD.ib('window', 'Move', () => {}, { id: 'b-move' }));
     $('#b-vadd').hidden = false;
-    $('#b-flist').setAttribute('aria-label', t('파일 목록'));
+    $('#b-file').setAttribute('aria-label', t('파일 관리'));
     $('#c-name').textContent = 'Studio-Workstation-2026';
     $('#c-dot').classList.add('ok');
     $('#c-ms').textContent = '8ms';
@@ -98,14 +97,17 @@ async function geometry(page) {
     const result = [];
     const elements = TD.$$('#handle, #tb, #perf-panel, #ov > .pop, #tb > *, #custom-reset-position');
     for (const el of elements) {
-      if (el.closest('[hidden]')) continue;
+      if (el.closest('[hidden]') || getComputedStyle(el).visibility === 'hidden') continue;
       const r = el.getBoundingClientRect();
       if (!r.width || !r.height || r.left < -.1 || r.top < -.1 || r.right > innerWidth + .1 || r.bottom > innerHeight + .1)
         result.push([el.id || el.className, r.toJSON()]);
-      if (el.scrollWidth > el.clientWidth + 2 && !el.matches('.tsep'))
+      if (el.scrollWidth > el.clientWidth + 2 && !el.matches('.tsep, #perf-panel'))
         result.push([el.id, 'clipped', el.scrollWidth, el.clientWidth]);
     }
-    if (TD.$('[style]')) result.push('Unexpected inline styles');
+    // Chromium can create an empty style attribute when a native range is initialized.
+    for (const el of TD.$$('[style]')) {
+      if (!el.matches('#custom-transparency[type="range"][style=""]')) result.push('Unexpected inline style on ' + el.id);
+    }
     return result;
   });
   if (issues.length) errors.push({ viewport: page.viewportSize(), issues });
@@ -130,33 +132,38 @@ async function interactions(context) {
   await page.click('#b-custom');
   await page.click('#custom-click-only');
   await page.click('#b-custom');
-  for (const [x, y] of [[1, 200], [1279, 796]]) {
-    await drag(page, '#handle', x, y);
+  for (const [x, y] of [[0, 200], [1279, 799]]) {
+    await drag(page, '#chip', x, y);
     assert.equal(await page.evaluate(() => state.open), true);
     assert.equal(await page.evaluate(() => tools.nearTop()), false);
-    const origin = await rect(page, '#handle');
     const body = await rect(page, '#tb');
-    if (x === 1) assert.equal(origin.left, body.left);
-    else assert.equal(origin.right, body.right);
+    if (x === 0) assert.equal(body.left, 0);
+    else assert.equal(body.right, 1280);
     for (let i = 0; i < 20; i++) {
-      await page.mouse.click(origin.x, origin.y);
+      assert.equal(await page.isVisible('#handle'), !!(i % 2));
+      await page.click(i % 2 ? '#handle' : '#b-collapse');
       assert.equal(await page.evaluate(() => state.open), !!(i % 2));
-      assert.deepEqual(await rect(page, '#handle'), origin);
+      if (i % 2) assert.deepEqual(await rect(page, '#tb'), body);
+      else {
+        const thumb = await rect(page, '#handle');
+        if (x === 0) assert.equal(thumb.left, body.left);
+        else assert.equal(thumb.right, body.right);
+      }
     }
     await page.click('#b-custom');
     await geometry(page);
-    assert.deepEqual(await rect(page, '#handle'), origin);
+    assert.deepEqual(await rect(page, '#tb'), body);
     await page.click('#b-custom');
   }
-  const position = await rect(page, '#handle');
+  const position = await rect(page, '#tb');
   await drag(page, '#chip', 450, 260, () => page.keyboard.press('Escape'));
-  assert.deepEqual(await rect(page, '#handle'), position);
-  await drag(page, '#handle', 480, 300, () => page.evaluate(() => window.dispatchEvent(new Event('blur'))));
-  assert.deepEqual(await rect(page, '#handle'), position);
+  assert.deepEqual(await rect(page, '#tb'), position);
+  await drag(page, '#chip', 480, 300, () => page.evaluate(() => window.dispatchEvent(new Event('blur'))));
+  assert.deepEqual(await rect(page, '#tb'), position);
   const chip = await rect(page, '#chip');
   await drag(page, '#chip', chip.x - 80, chip.y - 30);
   assert.equal((await rect(page, '#chip')).x, chip.x - 80);
-  assert.equal((await rect(page, '#handle')).y, position.y - 30);
+  assert.equal((await rect(page, '#tb')).y, position.y - 30);
   assert.equal(await page.evaluate(() => state.open), true);
   await page.keyboard.press('Control+Alt+Home');
   assert.equal(await page.evaluate(() => state.open), false);
@@ -167,12 +174,19 @@ async function interactions(context) {
   await page.click('#b-perf');
   assert.equal(await page.locator('#chip #c-name, #chip #c-dot').count(), 2);
   assert.equal(await page.locator('#perf-panel #c-ms, #perf-panel #c-fps').count(), 2);
-  await drag(page, '.perf-values', 0, 798);
+  assert.equal(await page.locator('#perf-grip').count(), 0);
+  await drag(page, '#perf-panel #c-ms', 1279, 200);
+  assert.equal((await rect(page, '.perf-values')).right, 1280);
+  await page.hover('.perf-values');
+  assert((await rect(page, '#perf-close')).right <= (await rect(page, '.perf-values')).left);
+  await drag(page, '#perf-panel #c-fps', 0, 798);
   const placed = await rect(page, '#perf-panel');
-  await drag(page, '#perf-grip', 590, 260, () => page.keyboard.press('Escape'));
+  assert.equal(placed.left, 0);
+  assert.deepEqual(await rect(page, '.perf-values'), placed);
+  await drag(page, '.perf-values', 590, 260, () => page.keyboard.press('Escape'));
   assert.deepEqual(await rect(page, '#perf-panel'), placed);
-  await page.click('#perf-grip');
-  assert.equal(await page.evaluate(() => document.activeElement.id), 'perf-grip');
+  await page.click('.perf-values');
+  assert.equal(await page.evaluate(() => document.activeElement.matches('.perf-values')), true);
   await page.keyboard.press('ArrowRight');
   assert.equal((await rect(page, '#perf-panel')).left, placed.left + 8);
   await geometry(page);
@@ -192,6 +206,7 @@ async function interactions(context) {
   const reload = await setup(context, 'Studio-A');
   assert.deepEqual(await rect(reload, '#perf-panel'), detached);
   assert.equal(await reload.evaluate(() => tools.pinned()), true);
+  await reload.hover('.perf-values');
   await reload.click('#perf-close');
   assert.equal(await reload.locator('#chip #c-ms, #chip #c-fps').count(), 2);
   await reload.click('#b-custom');

@@ -7,9 +7,7 @@
   const clamp = (value, min, max) => Math.max(min, Math.min(value, max));
   function point(value) {
     if (!value || !Number.isFinite(value.x) || !Number.isFinite(value.y)) return null;
-    const position = { x: clamp(value.x, 0, 1), y: clamp(value.y, 0, 1) };
-    if (Number.isFinite(value.align)) position.align = clamp(value.align, 0, 1);
-    return position;
+    return { x: clamp(value.x, 0, 1), y: clamp(value.y, 0, 1) };
   }
   function create({ toggle, open, reveal, closePop, focus, canDrag, prepare }) {
     const ov = $('#ov'), tb = $('#tb'), handle = $('#handle'), chip = $('#chip');
@@ -17,12 +15,18 @@
     const rules = Array.from($('link[href$="styles/viewer-tools.css"]').sheet.cssRules);
     const barStyle = rules.find(r => r.selectorText === '#ov.tools').style;
     const perfStyle = rules.find(r => r.selectorText === '#perf-panel').style;
+    let editingCenter;
     let peer, pinned = false, detached = false, drag = null, skipClick = false;
-    let options, perfSwitch, reset;
+    const glassStyle = rules.find(r => r.selectorText === 'body.viewer').style;
+    let options, perfSwitch, reset, transparency, readout;
+    let level = 32;
     const positions = { bar: null, perf: null };
     function store(patch) {
       if (peer) TD.savePeerSetting(key, peer, { ...TD.peerSetting(key, peer), ...patch });
     }
+    const collapse = h('button', { type: 'button', id: 'b-collapse', class: 'ib', attrs: {
+      'aria-controls': 'tb', 'aria-keyshortcuts': 'Control+Alt+Home',
+    }, on: { click: e => toggle(!e.detail) } });
     const pin = ib('pin', t('툴바 고정'), () => {
       pinned = !pinned;
       if (pinned) reveal();
@@ -31,18 +35,17 @@
     }, { id: 'b-pin' });
     const detach = ib('activity', t('성능 정보 분리'), e => {
       setDetached(true);
-      if (!e.detail) grip.focus();
+      if (!e.detail) values.focus();
       else focus();
     }, { id: 'b-perf', sm: true });
-    const grip = ib('grip', t('성능 정보 이동'), () => grip.focus(), { id: 'perf-grip', sm: true });
     const close = ib('close', t('성능 정보를 툴바에 합치기'), () => {
       setDetached(false);
       if (open()) detach.focus();
       else focus();
     }, { id: 'perf-close', sm: true });
-    const values = h('span', { class: 'perf-values' });
-    const panel = h('section', { id: 'perf-panel', hidden: true, attrs: { role: 'group' } }, [grip, values, close]);
-    chip.prepend(icon('grip', true));
+    const values = h('span', { class: 'perf-values', attrs: { role: 'group', tabindex: '0' } });
+    const panel = h('section', { id: 'perf-panel', hidden: true, attrs: { role: 'group' } }, [values, close]);
+    chip.before(collapse);
     chip.after(detach);
     $('#b-custom').before(pin);
     document.body.append(panel);
@@ -50,6 +53,8 @@
     handle.removeAttribute('data-i18n-attr');
     handle.setAttribute('aria-keyshortcuts', 'Control+Alt+Home');
     ov.classList.add('tools');
+    let cueX = 0, cueY = 0;
+    const cue = TD.edgeCue(handle, e => Math.abs(e.clientX - cueX) <= 140 && Math.abs(e.clientY - cueY) <= 56 && canDrag());
 
     function setDetached(next, persist = true) {
       if (detached !== next) {
@@ -62,71 +67,66 @@
       refresh();
     }
 
-    // Positions describe the full travel of the handle and panel, independently
-    // of toolbar width. A wide toolbar stops at the edge before its handle does.
-    function travel(kind) {
-      const bar = kind === 'bar';
-      const target = bar ? handle : panel;
-      const minY = bar ? 0 : edge;
-      const rect = target.getBoundingClientRect();
-      const w = Math.max(0, innerWidth - rect.width - edge * 2);
-      const h = Math.max(0, innerHeight - rect.height - (bar ? tb.offsetHeight : 0) - minY - edge);
-      const yDefault = handle.offsetHeight + tb.offsetHeight + edge;
-      const { x, y, align = .5 } = positions[kind] || (bar ? { x: .5, y: 0 } : { x: 1, y: Math.min(1, yDefault / (h || 1)) });
-      return { w, h, left: Math.min(w, Math.round(x * w)), top: Math.min(h, Math.round(y * h)), minY, align };
+    // Persist each surface's normalized travel. Hidden controls never reserve space.
+    function travel(kind, target = kind === 'perf' ? panel : tb) {
+      const box = target === handle ? { width: handle.offsetWidth, height: handle.offsetHeight } : target.getBoundingClientRect();
+      const w = Math.max(0, innerWidth - box.width);
+      const h = Math.max(0, innerHeight - box.height);
+      const saved = positions[kind];
+      const left = saved ? saved.x * w : kind === 'bar' ? Math.round(w / 2) : Math.max(0, w - edge);
+      const top = saved ? saved.y * h : Math.min(h, kind === 'bar' ? edge : tb.offsetHeight + 2 * edge);
+      return { w, h, left, top };
     }
     function px(style, name, value) {
       const property = '--vt-' + name, val = value + 'px';
       if (style.getPropertyValue(property) !== val) style.setProperty(property, val);
     }
     function place() {
-      const bar = travel('bar');
-      const { width, height } = tb.getBoundingClientRect();
-      const x = bar.left + edge;
-      const top = bar.top + handle.offsetHeight;
-      const left = clamp(x + bar.align * (handle.offsetWidth - width), edge, innerWidth - width - edge);
+      const { left, top } = travel('bar');
+      const thumb = travel('bar', handle);
+      cueX = thumb.left + handle.offsetWidth / 2;
+      cueY = thumb.top + handle.offsetHeight / 2;
+      const { height } = tb.getBoundingClientRect();
       px(barStyle, 'left', left);
       px(barStyle, 'top', top);
-      px(barStyle, 'handle', x - left);
-      ov.classList.toggle('moved', !!positions.bar);
+      px(barStyle, 'handle', thumb.left - left);
+      px(barStyle, 'handle-y', thumb.top - top);
       if (detached) {
         const p = travel('perf');
-        px(perfStyle, 'left', p.left + edge);
-        px(perfStyle, 'top', p.top + p.minY);
+        px(perfStyle, 'left', p.left);
+        px(perfStyle, 'top', p.top);
+        panel.classList.toggle('close-left', p.w - p.left < close.offsetWidth + 4);
       }
       const pop = $('.pop:not([hidden])', ov);
+      if (pop?.id !== 'cpop') editingCenter = null;
       if (!pop) return;
-      const button = $('[aria-controls="' + pop.id + '"]', tb);
-      const r = button?.getBoundingClientRect();
-      const center = r ? r.left + r.width / 2 : left + width / 2;
+      const button = $('[aria-controls="' + pop.id + '"]:not([hidden])', tb) || $('#b-custom');
+      const r = button.getBoundingClientRect();
+      // Keep the visibility column under the pointer as toolbar buttons appear or disappear.
+      const center = r.left + r.width / 2;
+      if (pop.id === 'cpop') editingCenter ??= center;
       const w = pop.getBoundingClientRect().width;
-      const above = bar.top - edge - 6, below = innerHeight - top - height - edge - 6;
+      const above = top - edge - 6, below = innerHeight - top - height - edge - 6;
       ov.classList.toggle('above', above > below);
-      px(barStyle, 'pop-x', clamp(center - w / 2, edge, innerWidth - w - edge) - left);
+      px(barStyle, 'pop-x', clamp((editingCenter ?? center) - w / 2, edge, innerWidth - w - edge) - left);
       px(barStyle, 'pop-height', Math.max(48, above, below));
     }
 
     function shift(kind, origin, dx, dy) {
       const x = origin.w ? clamp((origin.left + dx) / origin.w, 0, 1) : 0;
       const y = origin.h ? clamp((origin.top + dy) / origin.h, 0, 1) : 0;
-      positions[kind] = kind === 'bar' ? { x, y, align: origin.align } : { x, y };
+      positions[kind] = { x, y };
       place();
     }
     function start(target, kind, e) {
       if (kind === 'perf') e.stopPropagation();
+      if (target === tb && e.target.closest('button, input, #mseg')) return;
       if (e.button || !e.isPrimary || close.contains(e.target) || drag) return;
       skipClick = false;
       if (!canDrag()) return;
       e.preventDefault();
-      if (grip.contains(e.target)) grip.focus({ preventScroll: true });
       target.setPointerCapture(e.pointerId);
-      const origin = travel(kind);
-      if (target === chip) {
-        // Pulling a toolbar away from an edge should move it immediately,
-        // even if its handle is parked at the far end of the bar.
-        const rect = tb.getBoundingClientRect();
-        origin.align = clamp((handle.getBoundingClientRect().left - rect.left) / Math.max(1, rect.width - handle.offsetWidth), 0, 1);
-      }
+      const origin = travel(kind, target);
       drag = { target, kind, pointer: e.pointerId, x: e.clientX, y: e.clientY, previous: positions[kind],
         origin, moved: false, cancelled: false };
     }
@@ -162,9 +162,10 @@
       target.classList.remove('moving');
       if (target.hasPointerCapture(pointer)) target.releasePointerCapture(pointer);
       if (moved && !cancelled) store({ [kind]: positions[kind] });
+      if (target === panel && !moved && !cancelled) values.focus({ preventScroll: true });
       refresh();
     }
-    for (const [target, kind] of [[handle, 'bar'], [chip, 'bar'], [panel, 'perf']]) {
+    for (const [target, kind] of [[handle, 'bar'], [tb, 'bar'], [panel, 'perf']]) {
       target.addEventListener('pointerdown', e => start(target, kind, e));
       target.addEventListener('lostpointercapture', e => finish(e, false));
     }
@@ -184,13 +185,13 @@
       if (!e.detail || !skipClick) toggle(e.detail === 0);
     });
     const directions = { ArrowUp: [0, -1], ArrowDown: [0, 1], ArrowLeft: [-1, 0], ArrowRight: [1, 0] };
-    for (const [target, kind] of [[handle, 'bar'], [grip, 'perf']]) {
+    for (const [target, kind] of [[handle, 'bar'], [chip, 'bar'], [values, 'perf']]) {
       target.addEventListener('keydown', e => {
         if (!Object.hasOwn(directions, e.key) || e.altKey || e.ctrlKey || e.metaKey || !canDrag()) return;
         e.preventDefault(); e.stopPropagation();
         const [x, y] = directions[e.key], step = e.shiftKey ? 32 : 8;
         closePop();
-        shift(kind, travel(kind), x * step, y * step);
+        shift(kind, travel(kind, target === chip ? tb : target), x * step, y * step);
         store({ [kind]: positions[kind] });
         refresh();
       });
@@ -202,15 +203,21 @@
     }
     function refresh() {
       const hint = t('드래그하거나 방향키로 이동');
-      const handleLabel = t(open() ? '툴바 접기' : '툴바 펼치기') + ' (Ctrl+Alt+Home)';
+      const handleLabel = t('툴바 펼치기') + ' (Ctrl+Alt+Home)';
+      if (open()) cue.hide();
+      else if (handle.inert) cue.reveal();
+      handle.inert = open();
+      handle.setAttribute('aria-expanded', String(open()));
+      label(collapse, t('툴바 접기') + ' (Ctrl+Alt+Home)');
+      chip.setAttribute('aria-description', hint);
       label(handle, handleLabel, handleLabel + ' · ' + hint);
       handle.setAttribute('aria-description', hint);
       label(pin, t(pinned ? '툴바 고정 해제' : '툴바 고정'));
       pin.setAttribute('aria-pressed', String(pinned));
       label(detach, t('성능 정보 분리'));
       panel.setAttribute('aria-label', t('성능 정보'));
-      label(grip, t('성능 정보 이동'), t('성능 정보 이동') + ' · ' + hint);
-      grip.setAttribute('aria-description', hint);
+      values.setAttribute('aria-label', t('성능 정보 이동'));
+      values.setAttribute('aria-description', hint);
       label(close, t('성능 정보를 툴바에 합치기'));
       if (options) {
         perfSwitch.setAttribute('aria-checked', String(detached));
@@ -218,6 +225,18 @@
       }
       place();
     }
+
+    function setLevel(value) {
+      level = Number.isInteger(value) ? clamp(value, 0, 40) : 32;
+      glassStyle.setProperty('--vt-alpha', String((100 - level) / 100));
+      if (!transparency) return;
+      transparency.value = String(level);
+      readout.textContent = level + '%';
+      transparency.setAttribute('aria-valuetext', readout.textContent);
+    }
+    window.addEventListener('storage', e => {
+      if (peer && e.key === key) setLevel(TD.peerSetting(key, peer)?.transparency);
+    });
 
     function settings(cpop) {
       if (!options) {
@@ -229,11 +248,23 @@
             perfSwitch.focus({ preventScroll: true });
             refresh();
           } } }, [icon('sync', true), h('span')]);
-        options = h('div', { class: 'vt-options' }, [h('div', {}, [h('strong'), perfSwitch]), reset]);
+        transparency = h('input', { id: 'custom-transparency', type: 'range',
+          attrs: { min: '0', max: '40', step: '1' }, on: {
+            input: () => setLevel(transparency.valueAsNumber),
+            change: () => store({ transparency: level }),
+          } });
+        readout = h('output', { attrs: { for: transparency.id } });
+        options = h('div', { class: 'vt-options' }, [
+          h('div', {}, [h('strong'), perfSwitch]),
+          h('label', { class: 'vt-transparency' }, [h('span'), transparency, readout]), reset,
+        ]);
+        setLevel(level);
         $('.cp-mode', cpop).after(options);
       }
-      $('#click-only-desc', cpop).textContent = t('마우스를 올려도 열리지 않고 막대를 눌러야 열립니다');
+      $('#click-only-desc', cpop).textContent = t('접힌 위치에 마우스를 대면 화살표가 보입니다');
       $('strong', options).textContent = t('성능 정보 분리');
+      $('.vt-transparency span', options).textContent = t('배경 투명도');
+      transparency.setAttribute('aria-label', t('배경 투명도'));
       perfSwitch.setAttribute('aria-label', t('성능 정보 분리'));
       $('span:last-child', reset).textContent = t('툴바와 성능 정보 위치 복원');
       refresh();
@@ -244,6 +275,7 @@
       peer = peerId;
       const saved = TD.peerSetting(key, peer) || {};
       pinned = saved.pinned === true;
+      setLevel(saved.transparency);
       positions.bar = point(saved.bar);
       positions.perf = point(saved.perf);
       setDetached(saved.detached === true, false);

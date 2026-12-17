@@ -42,7 +42,7 @@
     ['현재', 'Here', '当前', '現在'],
     ['활성 창', 'Active window', '活动窗口', 'アクティブなウィンドウ'],
     ['옮길 다른 모니터가 없습니다', 'No other monitor is connected', '没有其他可用的显示器', '移動先のモニターがありません'],
-    ['이 PC는 창 옮기기를 지원하지 않습니다', 'This PC does not support moving windows', '此电脑不支持移动窗口', 'このPCはウィンドウの移動に対応していません'],
+    ['상대 PC가 창 옮기기를 지원하지 않습니다. TailnetDesk를 업데이트한 뒤 다시 연결하세요', 'The remote PC does not support moving windows. Update TailnetDesk on that PC and reconnect.', '远程电脑不支持移动窗口。请在该电脑上更新 TailnetDesk 后重新连接。', '接続先の PC はウィンドウ移動に対応していません。接続先の TailnetDesk を更新し、再接続してください。'],
     ['진행 중인 조작을 먼저 마치세요', 'Finish your current action first', '请先完成当前操作', '先に現在の操作を完了してください'],
   ];
   for (const [i, lang] of ['en', 'zh', 'ja'].entries()) {

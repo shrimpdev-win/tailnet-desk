@@ -144,6 +144,10 @@
     const dock = $('#qa-dock'), rail = $('#rail'), tab = $('#rail-tab'), pop = $('#rail-pop'), launcher = $('#b-actions');
     let peer, config, sequence = 0, loading = false, saving = false, running = false, armed = null, timer, grace;
     let palette, editor, previous = 'drawer', heldOpen = false, hoverTimer;
+    const cue = TD.edgeCue(tab, e => {
+      const distance = dock.dataset.side === 'left' ? e.clientX : innerWidth - e.clientX;
+      return distance <= 68 && Math.abs(e.clientY - innerHeight / 2) <= 120 && canReveal();
+    });
     const note = (message, tone = 'warn') => TD.toast(t(message), tone, { key: 'actions' });
     const moveShortcut = () => pretty(config?.moveWindow.localShortcut);
     const reason = local => (local ? moveBlock() : t(blocked())) || (loading || saving || running ? t('처리 중…') : '');
@@ -225,6 +229,7 @@
       dock.hidden = false;
       dock.inert = hidden;
       tab.hidden = mode !== 'drawer';
+      if (tab.hidden) cue.hide();
       tab.dataset.tipPos = side === 'right' ? 'left' : 'right';
       const grid = h('div', { class: 'qa-grid pop-scroll' }, ordered(config).map(a => {
         const b = ib(actionIcon(a), tooltip(a), () => execute(a), { cls: 'qa-action', data: actionData(a),
@@ -333,6 +338,15 @@
     }
     async function toggle() {
       if (!config) { await load(); if (!config) return; }
+      closeTop();
+      closePop();
+      if (config.mode === 'drawer') {
+        // A collapsed drawer opens on the first shortcut, without changing the saved mode.
+        const open = rail.inert || !heldOpen;
+        expand(open, open);
+        focusCanvas();
+        return;
+      }
       const mode = config.mode === 'hidden' ? previous : 'hidden';
       if (await save({ ...config, mode })) {
         expand(mode !== 'hidden', true);

@@ -233,11 +233,13 @@ impl UiPreferencesDto {
                 item.as_str(),
                 "split"
                     | "popout"
+                    | "move"
                     | "quality"
                     | "scale"
                     | "clipboard"
                     | "file"
                     | "fileList"
+                    | "actions"
                     | "magnet"
                     | "viewOnly"
                     | "fullscreen"

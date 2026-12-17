@@ -1,13 +1,13 @@
 /* Viewer overlays keep the full canvas available in single and split views. */
 
-/* 원격 화면이 순백 · 순흑이어도 글자 AA 를 지키도록 뷰어의 떠 있는 재질만 조금 더 불투명하게 */
+/* One background opacity for controls floating on top of video. */
 [data-theme="dark"] body.viewer {
-  --mat-float: rgba(28, 30, 36, 0.8);
-  --glass-strong: rgba(28, 30, 36, 0.9);
+  --mat-float: rgba(28, 30, 36, var(--vt-alpha, .68));
+  --fg2: #e7e7eb;
 }
 [data-theme="light"] body.viewer {
-  --mat-float: rgba(250, 250, 252, 0.84);
-  --glass-strong: rgba(250, 250, 252, 0.92);
+  --mat-float: rgba(250, 250, 252, var(--vt-alpha, .68));
+  --fg2: #34343b;
 }
 body.viewer {
   background: #000;
@@ -170,7 +170,7 @@ body.viewer {
   max-width: calc(100% - 16px);
   transition: opacity 120ms;
 }
-.stage:not(.split) .pane-badge:not(:hover,:focus-within) { opacity: .73; }
+.stage:not(.split) .pane-badge { display: none; }
 /* Reserve the same flex slot and gap when the active dot is hidden. */
 .pane:not(.active) .ptag::before { content: ""; flex: 0 0 5px; order: 1; }
 .ptag .ell { order: 2; }
@@ -252,7 +252,7 @@ body.viewer {
   max-height: calc(100vh - 12px);
   overflow-y: auto;
   padding: 6px;
-  background: var(--mat-sheet);
+  background: var(--mat-float);
   backdrop-filter: var(--blur);
   border: 1px solid var(--edge-c);
   box-shadow: 0 8px 30px rgba(0,0,0,.22);
@@ -287,15 +287,6 @@ body.viewer {
 .stage.dim .panes {
   filter: brightness(0.5) saturate(0.6);
 }
-.hot {
-  position: fixed;
-  left: 20%;
-  right: 20%;
-  top: 0;
-  height: 8px;
-  z-index: 9;
-}
-
 /* ---------- 떠 있는 글래스 공통 ---------- */
 .tb,
 .pop,
@@ -318,50 +309,55 @@ body.viewer {
   justify-items: center;
   gap: 6px;
 }
-.handle {
+.ov.idle { pointer-events: none; }
+/* Both edges use the same transient, keyboard-accessible glass control. */
+.edge-cue {
   position: absolute;
-  top: -4px;
-  left: 50%;
-  translate: -50% 0;
-  width: 48px;
-  height: 4px;
+  display: grid;
+  place-items: center;
+  z-index: 1;
   padding: 0;
   border: 0;
-  border-radius: 2px;
-  background: rgba(255, 255, 255, 0.92);
-  box-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.4);
+  border-radius: 99px;
+  background: var(--mat-float);
+  color: var(--primary-fg);
+  backdrop-filter: var(--blur);
+  box-shadow: inset 0 0 0 .5px var(--edge-c), inset 0 0 0 30px var(--primary-bg), var(--specular), var(--sh-1);
   opacity: 0;
   pointer-events: none;
-  cursor: pointer;
-  transition: opacity 140ms ease;
+  transition: opacity 150ms ease, box-shadow 150ms, visibility 0s 150ms;
 }
-.handle::after {
+.edge-cue:not([inert]):is(.cue-visible, :hover, :focus-visible, .moving) {
+  opacity: 1;
+  pointer-events: auto;
+  transition-delay: 0s;
+}
+.edge-cue:is(:hover, :focus-visible) {
+  box-shadow: inset 0 0 0 1px var(--primary-ring), inset 0 0 0 30px var(--primary-hover), var(--specular), var(--sh-2);
+  outline-offset: -2px;
+}
+.edge-cue::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border: solid currentColor;
+  border-width: 0 1.5px 1.5px 0;
+  border-radius: 1px;
+  opacity: .87;
+  transform: translateY(-1.5px) rotate(45deg);
+  transition: transform 150ms var(--ease-out);
+}
+.edge-cue::after {
   content: "";
   position: absolute;
-  inset: -8px -16px;
+  width: 32px;
+  height: 2px;
+  border-radius: 2px;
+  background: linear-gradient(to right, currentColor 23%, transparent 23% 77%, currentColor 77%);
+  opacity: .4;
 }
-.ov.idle .handle {
-  opacity: 0.35;
-  pointer-events: auto;
-}
-.ov.idle .handle:hover,
-.ov.idle .handle:focus-visible {
-  opacity: 0.8;
-}
-.ov.idle { pointer-events: none; }
-body:has(.ov.click-only) #hot { pointer-events: none; }
-.ov.click-only .handle {
-  width: 56px;
-  height: 5px;
-  opacity: .52;
-  pointer-events: auto;
-  z-index: 1;
-  top: -7px;
-}
-.ov.idle.click-only .handle { top: -4px; }
-.ov.click-only .handle::after { inset: -1px -14px; }
-.ov.idle.click-only .handle::after { inset: -6px -14px; }
-.ov.click-only .handle:hover, .ov.click-only .handle:focus-visible { opacity: .95; }
+.edge-cue:is(:hover, :focus-visible)::before { opacity: 1; }
+
 .tb {
   height: 40px;
   display: flex;
@@ -474,10 +470,8 @@ body:has(.ov.click-only) #hot { pointer-events: none; }
   max-width: calc(100vw - 16px);
   padding: 12px 14px 14px;
 }
-.gp-t {
-  font-size: 12.5px;
-  font-weight: 600;
-}
+.guide-pop .pp-h { justify-content: space-between; padding: 0; }
+.guide-pop .ib { width: 24px; height: 24px; }
 .keys {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
@@ -653,49 +647,97 @@ body:has(.ov.click-only) #hot { pointer-events: none; }
   font-size: 13px;
   font-weight: 600;
 }
-/* Transfer card */
+/* Sent transfers and the local inbox share one stable toolbar popover. */
 .fcard {
-  position: fixed;
-  left: 14px;
-  bottom: 14px;
-  z-index: 11;
-  width: min(400px, calc(100vw - 28px));
-  max-height: min(440px, calc(100vh - 108px));
+  width: min(370px, calc(100vw - 16px));
   display: flex;
   flex-direction: column;
-  overflow: hidden;
-  border-radius: 14px;
-  background: var(--mat-solid);
-  box-shadow: 0 0 0 0.5px var(--edge-c), var(--sh-3);
+  align-items: stretch;
+  gap: 0;
+  padding: 8px;
   color: var(--fg);
   font-size: 12.5px;
-  transition: opacity 800ms ease;
-}
-.fcard.leaving {
-  opacity: 0;
+  font-variant-numeric: tabular-nums;
 }
 .fc-h {
   display: flex;
+  flex: none;
   align-items: center;
-  gap: 8px;
-  height: 40px;
-  padding: 0 6px 0 12px;
-  box-shadow: inset 0 -0.5px 0 var(--line);
+  justify-content: space-between;
+  padding: 0 0 6px 6px;
 }
-.fc-h strong {
-  font-size: 12.5px;
+.fc-h strong { font-size: 13.5px; font-weight: 600; }
+.fc-h .ib, .frow .ib { width: 26px; height: 26px; }
+.fc-tabs {
+  display: flex;
+  flex: none;
+  gap: 3px;
+  padding: 3px;
+  background: var(--fill);
+  border-radius: 10px;
+}
+.fc-tabs button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  flex: 1 1 0;
+  border: 0;
+  color: var(--fg2);
+  border-radius: 8px;
+  background: transparent;
+  min-height: 29px;
+  line-height: 1.25;
+  padding: 3px;
+  transition: background-color 120ms ease;
+}
+.fc-tabs button:hover { background: var(--fill-hi); }
+.fc-tabs button[aria-selected="true"] {
+  color: var(--fg);
+  background: var(--sel-bg);
   font-weight: 600;
+  box-shadow: inset 0 0 0 .5px var(--sel-ring), var(--sh-1);
 }
-.fc-h .ib,
-.frow .ib {
-  width: 26px;
-  height: 26px;
+.fc-pane {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  min-width: 0;
+  gap: 3px;
 }
+.fc-empty {
+  display: grid;
+  place-items: center;
+  min-height: 72px;
+  padding: 14px;
+  text-align: center;
+  color: var(--fg2);
+}
+.fc-foot {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  align-items: center;
+  padding: 8px 3px 2px 6px;
+  border-top: 1px solid var(--line);
+}
+.fc-foot p { font-size: 11.5px; color: var(--fg2); text-wrap: pretty; }
+.fc-foot .btn { flex: none; padding-inline: 11px; height: 32px; }
+.fc-inbox-tools { display: flex; align-items: center; gap: 4px; }
 .fc-list {
-  margin: 0;
-  padding: 4px 0;
+  margin: 4px 0 0;
+  padding: 0;
   list-style: none;
+  min-width: 0;
+  max-height: clamp(100px, calc(var(--vt-pop-height, 410px) - 146px), 270px);
   overflow-y: auto;
+  overscroll-behavior: contain;
+}
+#received-list .frow { min-height: 36px; }
+@media (max-width: 410px) {
+  .fc-foot { flex-direction: column; padding: 8px 0 2px; }
+  .fc-foot .btn, .fc-inbox-tools { width: 100%; }
+  .fc-inbox-tools .btn { width: auto; flex: 1; }
 }
 .frow {
   position: relative;
@@ -779,25 +821,23 @@ body:has(.ov.click-only) #hot { pointer-events: none; }
   }
 }
 
-/* ---------- 모션: opacity 만 (위치 보간 0) ---------- */
-.tb,
-.pop {
-  transition: opacity 120ms ease, visibility 0s;
+/* Pointer routing changes immediately, even as the surface fades away. */
+.tb {
+  transform-origin: 50% 0;
+  transition: opacity 145ms ease-out, transform 195ms var(--ease-out), visibility 0s;
 }
-.ov.idle .tb,
-.ov.idle .pop {
+.ov.idle .tb, .ov.idle .pop {
   opacity: 0;
   visibility: hidden;
   pointer-events: none;
+  transform: translateY(-6px);
+  transition: opacity 120ms, transform 150ms ease, visibility 0s linear 150ms;
 }
-.ov.idle .tb,
-.ov.idle .pop {
-  transition: opacity 140ms ease, visibility 0s linear 140ms;
-}
-.ov.snap .tb,
-.ov.snap .pop,
-.ov.snap .handle {
-  transition: none;
+.ov.snap .tb { transition-duration: 90ms; transition-delay: 0s, 0s, 90ms; }
+.ov .pop:not([hidden]), .monitor-menu { animation: viewer-pop-in 170ms var(--ease-out); }
+.ov.above { --pop-offset: 5px; }
+@keyframes viewer-pop-in {
+  from { opacity: 0; transform: translateY(var(--pop-offset, -5px)); }
 }
 
 /* ---------- v0.3 #12 툴바 편집 · #15 클립보드 — 툴바 아래 패널 팝오버 ---------- */
@@ -812,10 +852,11 @@ body:has(.ov.click-only) #hot { pointer-events: none; }
   padding: 10px 10px 12px;
   border-radius: 14px;
 }
-/* Leave room for the click-only switch and reset button on short screens. */
-@media (max-height: 720px) and (min-width: 500px) {
+/* Keep commands and their visibility buttons together on short screens. */
+.custom-pop { width: 320px; gap: 8px; }
+@media (max-height: 790px) and (min-width: 510px) {
   .custom-pop {
-    width: 460px;
+    width: 488px;
   }
   .custom-pop .cp-list {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -831,7 +872,7 @@ body:has(.ov.click-only) #hot { pointer-events: none; }
   justify-self: center;
   width: min(528px, calc(100vw - 24px));
   grid-template-columns: minmax(0, 1fr);
-  background: var(--glass-strong);
+  background: var(--mat-float);
   padding: 12px;
   font-size: 12px;
 }
@@ -894,7 +935,7 @@ body:has(.ov.click-only) #hot { pointer-events: none; }
 .split-choice[aria-pressed="true"] .split-mini > span:first-child { opacity: 1; }
 .split-line { padding-left: 3px; color: var(--fg2); flex-wrap: wrap; }
 .split-footer { flex-wrap: wrap; border-top: 1px solid var(--edge-c); padding-top: 10px; }
-#popout-pop { width: min(396px, calc(100vw - 24px)); left: auto; background: var(--glass-strong); }
+#popout-pop { width: min(396px, calc(100vw - 24px)); left: auto; background: var(--mat-float); }
 #popout-pop .monitor-choice { gap: 12px; text-align: left; }
 #popout-pop .monitor-choice span:last-child { text-align: right; font-size: 11.5px; }
 @media (max-width: 480px) {
@@ -1027,72 +1068,44 @@ body:has(.ov.click-only) #hot { pointer-events: none; }
 .cp-mode strong { font-weight: 600; }
 .cp-mode p { margin: 3px 0 0; font-size: 11.5px; color: var(--fg2); }
 .cp-mode .switch { flex: none; margin-left: auto; }
-.cp-list {
-  display: grid;
-  gap: 1px;
-}
-.cp-it {
+.custom-pop .pp-note { color: var(--fg2); }
+.cp-list { display: grid; gap: 1px 12px; }
+.cp-row { display: flex; align-items: center; gap: 2px; min-width: 0; }
+.cp-it, .cp-visibility {
   display: flex;
   align-items: center;
   gap: 10px;
-  height: 32px;
-  padding: 0 8px;
+  min-height: 32px;
+  padding: 4px 8px;
   border: 0;
   border-radius: 8px;
   background: transparent;
   color: var(--fg);
-  font: 400 12.5px/1 var(--font);
+  font: 400 12.5px/1.25 var(--font);
   text-align: left;
   cursor: pointer;
+  transition: background-color 120ms, color 120ms;
 }
-.cp-it:hover {
-  background: var(--fill);
-}
-.cp-it > .ico {
-  color: var(--fg2);
-}
-.cp-it[aria-checked="false"] {
-  color: var(--fg2);
-}
-/* v0.4 과제 5: 16×16 모노크롬 체크박스 — 꺼짐 = 1px 안쪽 선(--line-2) · 켜짐 = --sw-on 채움 + 12px --sw-on-thumb 체크 */
-.cbox {
-  position: relative;
+.cp-it { flex: 1; min-width: 0; }
+.cp-it .ell { white-space: normal; text-overflow: clip; }
+.cp-it > .ico { color: var(--fg2); }
+.cp-it:hover { background: var(--fill); }
+.cp-visibility {
   flex: none;
-  width: 16px;
-  height: 16px;
-  border-radius: 5px;
-  box-shadow: inset 0 0 0 1px var(--line-2);
+  justify-content: center;
+  width: 34px;
+  color: var(--fg2);
 }
-.cp-it:hover .cbox {
-  box-shadow: inset 0 0 0 1px var(--fg3);
+.cp-visibility[aria-pressed="false"] { color: var(--fg3); }
+.cp-visibility .ico { width: 16px; height: 16px; }
+.cp-visibility:hover, .cp-visibility:focus-visible { color: var(--fg); background: var(--fill); }
+.custom-pop .pp-f {
+  justify-content: space-between;
+  align-items: center;
+  padding-top: 6px;
+  border-top: var(--edge);
 }
-.cp-it[aria-checked="true"] .cbox {
-  background: var(--sw-on);
-  box-shadow: none;
-}
-.cp-it[aria-checked="true"] .cbox::after {
-  content: "";
-  position: absolute;
-  left: 2px;
-  top: 2px;
-  width: 12px;
-  height: 12px;
-  background: var(--sw-on-thumb);
-  -webkit-mask: url("../assets/icons/check.svg") center / 12px 12px no-repeat;
-  mask: url("../assets/icons/check.svg") center / 12px 12px no-repeat;
-}
-@media (forced-colors: active) {
-  .cbox {
-    border: 1px solid CanvasText;
-    box-shadow: none;
-  }
-  .cp-it[aria-checked="true"] .cbox {
-    background: Highlight;
-  }
-  .cp-it[aria-checked="true"] .cbox::after {
-    background: HighlightText;
-  }
-}
+.cp-it.cp-help { flex: 0 1 auto; }
 /* 클립보드 버튼: 자동 동기화 꺼짐이면 사선 점 · 전송 순간 한 번 반짝 */
 .tb .ib.off::after {
   content: "";
@@ -1137,35 +1150,8 @@ body:has(.ov.click-only) #hot { pointer-events: none; }
   font-variant-numeric: tabular-nums;
 }
 
-.cp-it {
-  height: auto;
-  min-height: 32px;
-  padding-block: 4px;
-}
-.cp-it .ell {
-  white-space: normal;
-  text-overflow: clip;
-  line-height: 1.25;
-}
-/* 파일 전송 카드가 보이면 토스트는 카드 오른쪽 공간의 가운데로 (겹침 0) */
-body:has(#fcard:not([hidden])) .toasts {
-  left: calc(50% + 214px);
-  width: min(560px, calc(100vw - 444px));
-  translate: -50% 0;
-}
-@media (max-width: 1000px) {
-  body:has(#fcard:not([hidden])) .toasts {
-    left: auto;
-    right: 16px;
-    translate: none;
-    align-items: flex-end;
-  }
-}
 body:has(.stage.split) {
   --tag-clearance: 42px;
-}
-.fcard {
-  bottom: max(14px, var(--tag-clearance, 0px));
 }
 .toasts {
   bottom: max(20px, var(--tag-clearance, 0px));
@@ -1174,7 +1160,7 @@ body:has(#notice:not([hidden])) .toasts {
   bottom: max(84px, var(--tag-clearance, 0px));
 }
 
-/* ---------- v0.4 과제 3: #b-flist 진행 건수 배지 (1 · 2 · … · 99+) ---------- */
+/* The file manager badge counts active transfers only. */
 .ib .tb-badge {
   position: absolute;
   right: -1px;
@@ -1268,102 +1254,6 @@ body:has(#notice:not([hidden])) .toasts {
 .stage.held .panes {
   visibility: hidden;
 }
-
-/* The dock never participates in the canvas layout. */
-#qa-dock {
-  --qa-edge: 1;
-  --qa-cols: 1;
-  position: fixed;
-  z-index: 9;
-  top: 50%;
-  right: 0;
-  translate: 0 -50%;
-  padding: 8px;
-  pointer-events: none;
-}
-#qa-dock[data-side="left"] { left: 0; right: auto; --qa-edge: -1; }
-#qa-dock[data-columns="2"] { --qa-cols: 2; }
-#rail-hot, #rail-tab {
-  position: absolute;
-  top: 50%;
-  right: 0;
-  translate: 0 -50%;
-  pointer-events: auto;
-  width: 14px;
-}
-#rail-hot { height: min(65vh, 440px); }
-#rail-tab { border: 0; padding: 0; height: 72px; background: transparent; cursor: pointer; }
-#rail-tab::before {
-  content: "";
-  display: block;
-  width: 4px;
-  height: 52px;
-  margin: auto;
-  border-radius: 4px;
-  background: rgba(255,255,255,.66);
-  box-shadow: 0 0 0 .5px rgba(0,0,0,.16), 0 1px 5px rgba(0,0,0,.22);
-}
-#qa-dock[data-side="left"] :is(#rail-hot, #rail-tab) { left: 0; right: auto; }
-#qa-dock.open #rail-tab { opacity: 0; }
-#rail, #rail-pop {
-  border-radius: 15px;
-  background: var(--mat-float);
-  backdrop-filter: var(--blur);
-  box-shadow: 0 0 0 .5px var(--edge-c), var(--specular), var(--sh-2);
-  color: var(--fg);
-}
-#rail {
-  position: relative;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 6px;
-  padding: 5px;
-  max-height: calc(100vh - 108px);
-  translate: calc(var(--qa-edge) * 100%) 0;
-  opacity: 0;
-  visibility: hidden;
-  transition: translate 120ms ease-out, opacity 120ms, visibility 0s 120ms;
-}
-#qa-dock.open #rail {
-  translate: 0 0;
-  pointer-events: auto;
-  opacity: 1;
-  visibility: visible;
-  transition-delay: 0s;
-}
-.qa-grid, .qa-tools {
-  display: grid;
-  grid-template-columns: repeat(var(--qa-cols), 32px);
-  gap: 2px;
-}
-.qa-grid { min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
-.qa-tools { flex: none; }
-.qa-grid:not([hidden]) + .qa-tools { padding-top: 5px; border-top: 1px solid var(--line-2); }
-#rail .ib { width: 32px; height: 32px; border-radius: 9px; }
-#rail .qa-action { color: var(--fg); }
-.qa-action.armed, #rail .qa-action.armed {
-  background: var(--primary-bg);
-  box-shadow: inset 0 0 0 1px var(--accent);
-  color: var(--primary-fg);
-}
-#rail-pop {
-  position: absolute;
-  top: 50%;
-  right: calc(100% + 2px);
-  translate: 0 -50%;
-  width: min(320px, calc(100vw - 110px));
-  max-height: calc(100vh - 24px);
-  overflow: auto;
-  padding: 14px;
-  pointer-events: auto;
-  display: grid;
-  gap: 12px;
-}
-#qa-dock[data-side="left"] #rail-pop { right: auto; left: calc(100% + 2px); }
-.qa-setting { display: grid; gap: 6px; min-width: 0; font-size: 12px; color: var(--fg2); }
-.qa-setting .seg > button { flex: 1 1 auto; padding-inline: 8px; }
-@media (prefers-reduced-motion: reduce) { #rail { transition: none; } }
 
 /* Action editor */
 #qa-ed.dlg { width: min(820px, 100%); }
@@ -1474,25 +1364,3 @@ body:has(#notice:not([hidden])) .toasts {
 }
 
 .ov:has(.pop:not([hidden])) { z-index: 12; }
-.fr-dir {
-  flex: none;
-  font-size: 11px;
-  color: var(--fg2);
-  background: var(--fill);
-  border-radius: var(--r-sm);
-  padding: 2px 6px;
-  font-weight: 600;
-}
-.fcard { font-variant-numeric: tabular-nums; }
-.bd-empty-bar, .fr-top { display: flex; align-items: center; gap: 5px; }
-.cbox { margin: 0; width: 15px; height: 15px; flex: none; accent-color: var(--fg); cursor: inherit; }
-.cbox:disabled { pointer-events: none; }
-.bd-hist { display: flex; flex-direction: column; min-height: 92px; }
-.bd-hist .fc-h { flex: none; height: 36px; }
-.bd-hist-list { max-height: 185px; }
-.bd-empty-bar { padding: 10px 12px; gap: 9px; color: var(--fg2); font-size: 12px; line-height: 1.5; }
-.fr-dir { padding: 1px 5px; }
-@media (max-height: 480px) {
-  .fcard { overflow-y: auto; }
-  .bd-hist { flex: none; }
-}

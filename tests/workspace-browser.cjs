@@ -8,7 +8,7 @@ const { origin, launch, context } = require('./browser-support.cjs');
 const shots = process.env.TND_WORKSPACE_SHOTS;
 if (shots) fs.mkdirSync(shots, { recursive: true });
 const errors = [];
-const hotkey = 'Control+Alt+g';
+const hotkey = 'F8';
 const panel = '.move-panel[aria-busy="false"]';
 const target = id => '.move-screen[data-id="' + id + '"]';
 const pane = id => '.pane[data-mon="' + id + '"]';
@@ -21,15 +21,13 @@ const shot = async (page, name) => {
 };
 const ready = async page => {
   await page.waitForFunction(() => window.TD?.viewerState?.()?.winIds.length && !document.querySelector('.pane.waiting'));
-  await page.waitForFunction(() => document.querySelector('#b-move').getAttribute('aria-label').includes('Ctrl'));
+  await page.waitForFunction(() => document.querySelector('#b-move').getAttribute('aria-label').includes(' · '));
 };
 const untilOrder = (page, expected) => page.waitForFunction(order => TD.viewerState().winIds.join(',') === order, expected.join(','));
 const toolbar = async page => {
-  // Keep the pointer over the handle while the first-use preview expires.
-  // The keyboard route still opens a toolbar in click-only mode.
-  await page.locator('#handle').hover();
+  // The folded handle is intentionally absent while the toolbar is open.
   if (await page.locator('#tb').evaluate(e => e.inert)) await page.keyboard.press('Control+Alt+Home');
-  await page.locator('#tb:not([inert])').waitFor();
+  await page.locator('#tb:not([inert]) #chip').hover();
 };
 
 let seq = 0;
@@ -101,16 +99,12 @@ async function moving(ctx) {
   await p.locator('.toast.ok .btn').nth(1).click();
   await p.waitForFunction(() => TD.mock.windowMoves.length === 2);
   assert.equal((await moves(p))[1].undo, 1);
-  await p.keyboard.down('Control');
-  await p.keyboard.down('Alt');
-  await p.keyboard.down('g');
-  await p.keyboard.down('g');
+  await p.keyboard.down(hotkey);
+  await p.keyboard.down(hotkey);
   await p.locator(panel).waitFor();
   await p.hover(target(3));
   await p.locator(target(3) + '.chosen').waitFor();
-  await p.keyboard.up('g');
-  await p.keyboard.up('Alt');
-  await p.keyboard.up('Control');
+  await p.keyboard.up(hotkey);
   assert.equal((await moves(p)).length, 2);
   await p.click(target(3));
   await p.waitForFunction(() => TD.mock.windowMoves.length === 3);
@@ -178,8 +172,9 @@ async function guard(ctx) {
   await p.keyboard.press('g');
   await p.keyboard.up('AltRight');
   await p.keyboard.up('ControlLeft');
-  await p.locator(panel).waitFor();
-  assert(!await p.evaluate(() => trace.input.some(e => e.kind === 'key')));
+  await p.waitForFunction(() => trace.input.some(e => e.kind === 'key' && !e.pressed));
+  assert.equal(await p.locator('.move-panel').count(), 0);
+  await select(p);
   await p.evaluate(() => TD.mock.simulateDesktop(null, 'desktopHeld'));
   await p.locator('.move-panel').waitFor({ state: 'detached' });
   assert.deepEqual(await moves(p), []);
@@ -300,12 +295,12 @@ async function tools(ctx) {
     await p.mouse.up();
   };
   for (const x of [1,1079]) {
-    await drag('#handle', x, 320);
-    const a = await p.locator('#handle').boundingBox();
-    assert.equal(await p.locator('#handle').getAttribute('aria-expanded'), 'true');
+    await drag('#chip', x, 320);
+    const a = await p.locator('#tb').boundingBox();
     for (let i = 0; i < 20; i++) {
-      await p.mouse.click(a.x + a.width/2, a.y + a.height/2);
-      assert.deepEqual(await p.locator('#handle').boundingBox(), a);
+      assert.equal(await p.locator('#handle').isVisible(), !!(i % 2));
+      await p.click(i % 2 ? '#handle' : '#b-collapse');
+      if (i % 2) assert.deepEqual(await p.locator('#tb').boundingBox(), a);
       assert.equal(await p.locator('#handle').getAttribute('aria-expanded'), String(i % 2 === 1), 'cycle ' + i);
     }
   }
@@ -329,7 +324,7 @@ async function tools(ctx) {
   await p.click('#custom-reset-position');
   assert.equal(await p.locator('#b-pin').getAttribute('aria-pressed'), 'true');
   assert.equal((await state(p)).clickOnly, true);
-  const base = await p.locator('#handle').boundingBox();
+  const base = await p.locator('#tb').boundingBox();
   assert(Math.abs(base.x + base.width/2 - 540) <= 1 && base.y < 10);
   await p.keyboard.press('Control+Alt+Home');
   if (await p.locator('#handle').getAttribute('aria-expanded') !== 'false') await p.keyboard.press('Control+Alt+Home');
@@ -337,6 +332,8 @@ async function tools(ctx) {
   await p.mouse.move(531, 5);
   await p.waitForTimeout(170);
   assert.equal(await p.locator('#handle').getAttribute('aria-expanded'), 'false');
+  // Move to the transient cue before clicking it, even if the initial hint timed out.
+  await p.mouse.move(540, 18);
   await p.click('#handle');
   await p.click('#b-pin');
   assert.equal((await state(p)).clickOnly, true);
@@ -351,7 +348,9 @@ async function limits(ctx) {
   assert.equal(await p.locator('.move-screen').count(), 5);
   await p.keyboard.press('Escape');
   const pop = p.waitForEvent('popup');
-  await p.click(pane(1) + ' .ptag-more');
+  assert.equal(await p.locator('.pane-badge:visible').count(), 0);
+  await toolbar(p);
+  await p.click('#mseg [data-mid="1"]');
   await p.click(menu('detach'));
   const other = await pop;
   await ready(other);

@@ -1,0 +1,440 @@
+// Exercise the production toolbar and commands in a fresh, local Chromium profile.
+'use strict';
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { origin, launch, context } = require('./browser-support.cjs');
+
+const shots = process.env.TND_CONTROL_SHOTS;
+if (shots) fs.mkdirSync(shots, { recursive: true });
+const errors = [];
+const row = id => '.cp-it[data-v="' + id + '"]';
+const eye = id => '.cp-row[data-item="' + id + '"] .cp-visibility';
+async function shot(p, name) {
+  if (shots) await p.screenshot({ path: path.join(shots, 'after-' + name + '.png'), animations: 'disabled' });
+}
+async function ready(p) {
+  await p.waitForFunction(() => window.TD?.viewerState?.().canInput && TD.$('#b-move').ariaLabel.includes('F8')
+    && !TD.$('#qa-dock').hidden && TD.viewerState().clickOnly && !!TD.$('#b-file').ariaLabel);
+  // The initial peek may have elapsed while Chromium was waiting for the first frame.
+  await p.evaluate(() => { if (!TD.$('#tb').inert) TD.$('#chip').focus(); });
+  if (await p.locator('#tb').evaluate(el => el.inert)) {
+    await p.mouse.move(p.viewportSize().width / 2, 30);
+    await p.click('#handle');
+  }
+  await p.locator('#tb:not([inert]) #chip').hover();
+}
+let session = 0;
+async function open(browser, { width = 1280, height = 800, theme = 'dark', language = 'ko',
+  prefs = {}, motion = false, monitors = 3, params = '' } = {}) {
+  const ctx = await context(browser, errors, { viewport: { width, height }, colorScheme: theme,
+    reducedMotion: motion ? 'no-preference' : 'reduce' });
+  const p = await ctx.newPage();
+  await p.addInitScript(settings => {
+    if (!localStorage.getItem('td.mock.prefs')) localStorage.setItem('td.mock.prefs', JSON.stringify(settings));
+  }, { toolbarClickOnly: true, toolbarDefaultsV2: true, theme, language, ...prefs });
+  await p.goto(origin + '/viewer.html?mock=1&sessionId=sess-controls-' + ++session +
+    '&lang=' + language + '&monitorId=1&monitors=' + monitors + params);
+  await ready(p);
+  await p.evaluate(() => {
+    window.calls = [];
+    const invoke = TD.mock.invoke;
+    TD.mock.invoke = (cmd, args) => {
+      if (!cmd.startsWith('poll_')) calls.push(cmd);
+      return invoke(cmd, args);
+    };
+  });
+  return p;
+}
+
+async function geometry(p) {
+  const issues = await p.evaluate(() => {
+    const invalid = [];
+    for (const el of TD.$$('#tb, #ov > .pop, #qa-dock.open #rail, #perf-panel, .pane-badge, .cp-row, .fc-tabs, .fc-foot')) {
+      if (!el.offsetWidth || getComputedStyle(el).visibility === 'hidden') continue;
+      const r = el.getBoundingClientRect();
+      const child = el.matches('.cp-row,.fc-tabs,.fc-foot');
+      if (el.scrollWidth > el.clientWidth + 1 || r.left < -0.5 || r.right > innerWidth + .5 ||
+        (!child && (r.top < -.5 || r.bottom > innerHeight + .5))) invalid.push([el.id || el.className, r.toJSON(), el.scrollWidth]);
+    }
+    if (document.documentElement.scrollWidth > innerWidth) invalid.push('page overflow');
+    return invalid;
+  });
+  assert.deepEqual(issues, []);
+}
+
+async function commands(browser) {
+  const p = await open(browser, { prefs: { hiddenToolbarItems: ['fileList', 'scale', 'viewOnly', 'sas', 'keyframe'] } });
+  assert.equal(await p.locator('#tb #b-help, #tb [data-item=help], #b-flist, .pane-badge:visible').count(), 0);
+  assert.equal(await p.isVisible('#b-file'), true);
+  await shot(p, 'toolbar');
+  await p.click('#b-custom');
+  await geometry(p);
+  await shot(p, 'commands');
+  assert.equal(await p.locator('#cpop [role=checkbox], #cpop .cbox, #cpop input[type=checkbox]').count(), 0);
+  assert.equal(await p.locator('.cp-visibility').count(), await p.locator('#tb [data-item]').count());
+  assert.equal(await p.locator('.cp-help').count(), 1);
+  assert.equal(await p.locator('.cp-help [aria-pressed], [aria-controls="b-help"]').count(), 0);
+  assert.equal(await p.getAttribute(eye('scale'), 'aria-pressed'), 'false');
+  const first = await p.locator(eye('scale')).boundingBox();
+  await p.click(eye('scale'));
+  await p.waitForSelector(eye('scale') + '[aria-pressed=true] .i-eye');
+  assert.equal(await p.isVisible('#b-scale'), true);
+  assert.equal(await p.getAttribute('#b-scale', 'aria-pressed'), 'false');
+  const second = await p.locator(eye('scale')).boundingBox();
+  assert.ok(Math.abs(second.x - first.x) < 1, 'Visibility column shifted as the toolbar grew');
+  await p.click(eye('scale'));
+  await p.waitForSelector(eye('scale') + '[aria-pressed=false] .i-eye-off');
+  assert.equal(await p.isVisible('#b-scale'), false);
+  await p.click(row('scale') + ' .ell');
+  assert.equal(await p.isVisible('#cpop'), false);
+  assert.equal(await p.getAttribute('#b-scale', 'aria-pressed'), 'true');
+  assert.equal(await p.isVisible('#b-scale'), false);
+  await p.click('#b-custom');
+  await p.focus(row('file'));
+  await p.keyboard.press('ArrowRight');
+  await p.keyboard.press('Space');
+  await p.waitForSelector(eye('file') + '[aria-pressed=false]');
+  assert.equal(await p.isVisible('#fcard'), false);
+  await p.keyboard.press('ArrowLeft');
+  await p.keyboard.press('Enter');
+  await p.waitForSelector('#fcard');
+  assert.equal(await p.isVisible('#b-file'), false);
+  await geometry(p);
+  await p.keyboard.press('Escape');
+  assert.equal(await p.isVisible('#fcard'), false);
+  assert.equal(await p.evaluate(() => document.activeElement.id), 'b-custom');
+  await p.click('#b-custom');
+  await p.click(row('help'));
+  await p.waitForSelector('#hpop');
+  assert.match(await p.innerText('#hpop'), /F8/);
+  await shot(p, 'shortcuts');
+  await p.keyboard.press('Escape');
+  assert.equal(await p.isVisible('#hpop'), false);
+  assert.equal(await p.isVisible('#b-custom'), true);
+  await p.click('#b-custom');
+  await p.click(eye('move'));
+  assert.equal(await p.isVisible('.move-panel'), false);
+  await p.click(row('move'));
+  await p.waitForSelector('.move-panel[aria-busy=false]');
+  await p.keyboard.press('Escape');
+  await p.reload();
+  await ready(p);
+  assert.equal(await p.isVisible('#b-file'), false);
+  assert.equal(await p.isVisible('#b-move'), false);
+  await p.click('#b-custom');
+  await p.click('.custom-pop .pp-f .btn');
+  await p.waitForSelector('#b-file');
+  await p.waitForSelector('#b-move');
+  assert.equal(await p.locator('#tb [data-item=help]').count(), 0);
+  await p.click(row('quality'));
+  await p.waitForSelector('#pop');
+  await p.click('#b-custom');
+  await p.click(row('viewOnly'));
+  await p.waitForSelector('#stage.view-only');
+  await p.click('#b-file');
+  assert.equal(await p.isDisabled('#file-send'), true);
+  assert.match(await p.innerText('#file-send-hint'), /보기 전용/);
+  await shot(p, 'view-only');
+  await p.click('#file-received');
+  await p.waitForSelector('#received-panel[aria-busy=false]');
+  await p.context().close();
+  console.log('Commands: independent eye controls, hidden and visible actions, keyboard, shortcuts, saved defaults and view-only passed.');
+}
+
+async function files(browser) {
+  const p = await open(browser, { width: 960, height: 640, monitors: 1 });
+  assert.equal(await p.locator('.pane-badge:visible').count(), 0);
+  assert.equal(await p.locator('#tb [aria-controls=fcard]').count(), 1);
+  await p.click('#b-file');
+  await p.waitForSelector('#sent-empty');
+  assert.equal(await p.isVisible('#file-received'), true);
+  assert.equal(await p.isEnabled('#file-send'), true);
+  assert.equal(await p.evaluate(() => calls.includes('viewer_inbox')), false);
+  await shot(p, 'sent-empty');
+  await p.click('#file-received');
+  await p.waitForSelector('#received-panel[aria-busy=false]');
+  assert.match(await p.innerText('#received-empty'), /아직 받은/);
+  assert.equal(await p.isVisible('#file-inbox'), true);
+  await p.click('#file-inbox');
+  assert.equal(await p.evaluate(() => TD.mock.downloadsOpened), 1);
+  await shot(p, 'received-empty');
+  await p.evaluate(() => {
+    const original = TD.ipc.viewerInbox;
+    let attempt = 0;
+    TD.ipc.viewerInbox = id => {
+      ++attempt;
+      if (attempt === 1) return new Promise(resolve => { window.completeInbox = resolve; });
+      if (attempt === 2) throw new Error('Unavailable');
+      return original(id);
+    };
+  });
+  await p.click('#file-refresh');
+  await p.waitForSelector('#received-panel[aria-busy=true]');
+  assert.equal(await p.isDisabled('#file-refresh'), true);
+  await shot(p, 'received-loading');
+  await p.click('#file-sent');
+  await p.click('#file-received');
+  await p.waitForSelector('#received-panel[aria-busy=false]');
+  await p.evaluate(() => completeInbox({ files: [{ name: 'late.txt', sizeBytes: 1 }] }));
+  assert.match(await p.innerText('#received-empty'), /확인할 수 없습니다/);
+  assert.equal(await p.locator('#received-list li').count(), 0);
+  await shot(p, 'received-error');
+  await p.click('#file-refresh');
+  await p.waitForSelector('#received-panel[aria-busy=false]');
+  assert.match(await p.innerText('#received-empty'), /아직 받은/);
+  await p.evaluate(() => TD.mock.simulateReceive('회의자료 12월.pdf'));
+  await p.focus('#file-received');
+  await p.keyboard.press('ArrowLeft');
+  await p.waitForSelector('#sent-panel');
+  const [picker] = await Promise.all([p.waitForEvent('filechooser'), p.click('#file-send')]);
+  await picker.setFiles(['전달 자료.zip', 'cancel.pdf', 'fail.txt'].map(name => ({
+    name, mimeType: 'text/plain', buffer: Buffer.from('fixture'),
+  })));
+  await p.waitForSelector('#sent-list .fbar');
+  await p.click('.frow:has-text("cancel.pdf") .fr-acts button');
+  await p.waitForSelector('.frow.cancelled');
+  assert.equal(await p.isVisible('#flist-n'), true);
+  await shot(p, 'sent-busy');
+  await p.waitForSelector('.frow.failed .file-retry');
+  await p.waitForSelector('#sent-list .frow.done');
+  await p.waitForSelector('#flist-n', { state: 'hidden' });
+  assert.equal(await p.locator('#sent-list li').count(), 3);
+  await p.click('.frow.cancelled .fr-acts button');
+  await p.click('#bd-hide');
+  await p.click('#b-file');
+  await p.waitForSelector('#sent-list .frow.done');
+  assert.equal(await p.locator('#sent-list li').count(), 2);
+  await shot(p, 'sent-results');
+  await p.evaluate(() => { TD.ipc.isTauri = true; });
+  await p.click('.file-retry');
+  await p.waitForSelector('#file-send[aria-busy=true]');
+  await p.waitForSelector('#file-send[aria-busy=false]');
+  assert.equal(await p.evaluate(() => TD.mock.picks), 1);
+  await p.waitForSelector('#sent-list .frow:has-text("현장 사진 모음.zip")');
+  assert.equal(await p.locator('#sent-list li').count(), 4);
+  await p.waitForFunction(async () => (await TD.ipc.viewerInbox(new URL(location).searchParams.get('sessionId'))).files.length);
+  await p.click('#file-received');
+  await p.waitForSelector('#received-list .frow');
+  assert.equal(await p.locator('#received-list .fr-name').innerText(), '회의자료 12월.pdf');
+  assert.equal(await p.locator('#sent-list:has-text("회의자료")').count(), 0);
+  await geometry(p);
+  await shot(p, 'received');
+  await p.keyboard.press('Escape');
+  assert.equal(await p.isVisible('#fcard'), false);
+  assert.equal(await p.locator('#received-list li').count(), 0);
+  await p.context().close();
+  console.log('Files: empty tabs, scoped local inbox, delayed replies, error recovery, selection, cancellation, retry and dismissal passed.');
+}
+
+async function surfaces(browser) {
+  const p = await open(browser, { motion: true, theme: 'light' });
+  const idle = () => p.waitForFunction(() => TD.$('#tb').inert && !TD.$('#handle').inert &&
+    getComputedStyle(TD.$('#handle')).opacity === '1' && getComputedStyle(TD.$('#tb')).visibility === 'hidden');
+  const expanded = () => p.waitForFunction(() => !TD.$('#tb').inert && TD.$('#handle').inert &&
+    getComputedStyle(TD.$('#handle')).visibility === 'hidden' && getComputedStyle(TD.$('#tb')).opacity === '1');
+  await expanded();
+  assert.equal(await p.isVisible('#handle'), false);
+  assert.deepEqual(await p.evaluate(() => ['#tb', '#handle', '#rail'].map(s =>
+    getComputedStyle(TD.$(s)).transitionDuration.split(',').some(n => parseFloat(n) > 0))), [true, true, true]);
+  await p.click('#b-collapse');
+  await idle();
+  const cueHidden = selector => p.waitForFunction(selector => {
+    const style = getComputedStyle(TD.$(selector));
+    return style.opacity === '0' && style.pointerEvents === 'none';
+  }, selector);
+  await p.mouse.move(620, 370);
+  await cueHidden('#handle');
+  await cueHidden('#rail-tab');
+  await shot(p, 'idle');
+  await p.mouse.move(640, 36);
+  await idle();
+  await shot(p, 'folded');
+  await p.click('#handle');
+  await expanded();
+  await p.click('#mseg [aria-checked=true]');
+  await p.waitForSelector('.monitor-menu [data-op=move]');
+  await p.keyboard.press('Escape');
+  await p.click('#b-custom');
+  await p.click('#custom-perf');
+  await p.focus('#custom-transparency');
+  await p.keyboard.press('Home');
+  await p.keyboard.press('End');
+  assert.equal(await p.inputValue('#custom-transparency'), '40');
+  const glass = () => p.evaluate(() => ['#tb', '#handle', '#cpop', '#fcard', '#rail', '#rail-tab', '.perf-values', '#perf-close']
+    .map(s => getComputedStyle(TD.$(s)).backgroundColor));
+  const colors = await glass();
+  assert.ok(colors.every(color => color === colors[0] && /, 0\.6\)$/.test(color)), colors.join('/'));
+  await p.click('#b-custom');
+  await p.mouse.move(1240, 400);
+  await p.waitForFunction(() => getComputedStyle(TD.$('#rail-tab')).opacity === '1');
+  await shot(p, 'edge');
+  await p.click('#rail-tab');
+  await p.waitForSelector('#qa-dock.held #rail');
+  await p.click('#rail-settings');
+  await p.click('#rail-pop [data-v=hidden]');
+  await p.waitForFunction(() => TD.$('#qa-dock').dataset.mode === 'hidden');
+  assert.equal(await p.isVisible('#rail-tab'), false);
+  for (let i = 0; i < 2; i++) {
+    await p.click('#b-actions');
+    await p.waitForSelector('#qa-dock.held #rail');
+    await p.waitForFunction(() => getComputedStyle(TD.$('#rail')).opacity === '1');
+    assert.equal(await p.getAttribute('#b-actions', 'aria-expanded'), 'true');
+    await cueHidden('#rail-tab');
+    if (!i) await shot(p, 'actions-open');
+    await p.keyboard.press('Escape');
+    await p.waitForFunction(() => TD.$('#rail').inert);
+    assert.equal(await p.getAttribute('#b-actions', 'aria-expanded'), 'false');
+    assert.equal(await p.isVisible('#b-actions'), true);
+  }
+  await p.mouse.move(1240, 400);
+  await p.click('#rail-tab');
+  await p.waitForSelector('#qa-dock.held #rail');
+  await p.click('#rail-tab');
+  await p.waitForFunction(() => TD.$('#rail').inert);
+  await p.click('#b-file');
+  await p.keyboard.press('Control+Alt+q');
+  await p.waitForSelector('#qa-dock.open #rail');
+  assert.equal(await p.isVisible('#fcard'), false);
+  await p.keyboard.press('Control+Alt+q');
+  await p.waitForFunction(() => TD.$('#rail').inert);
+  assert.equal(await p.getAttribute('#qa-dock', 'data-mode'), 'drawer');
+  await p.reload();
+  await ready(p);
+  await p.click('#b-custom');
+  assert.equal(await p.inputValue('#custom-transparency'), '40');
+  assert.deepEqual(await glass(), colors);
+  assert.equal(await p.isVisible('#perf-panel'), true);
+  await p.context().close();
+  console.log('Surfaces: animated handle and toolbar, shared opacity, monitor menu and restoring a closed or hidden dock passed.');
+}
+
+async function preferences(browser) {
+  const p = await open(browser);
+  await p.focus('canvas.rc');
+  await p.evaluate(() => {
+    const invoke = TD.mock.invoke;
+    window.escapeKeys = [];
+    TD.mock.invoke = (cmd, args) => {
+      if (cmd === 'send_session_input' && args.event.kind === 'key' && args.event.scancode === 1) escapeKeys.push(args.event.pressed);
+      return invoke(cmd, args);
+    };
+  });
+  await p.keyboard.press('Control+Shift+Escape');
+  await p.waitForFunction(() => escapeKeys.length === 2);
+  assert.deepEqual(await p.evaluate(() => escapeKeys), [true, false]);
+  assert.equal(await p.isVisible('#b-custom'), true);
+  const checkTheme = (pref, effective) => p.waitForFunction(([pref, effective]) =>
+    document.documentElement.dataset.themePref === pref && document.documentElement.dataset.theme === effective &&
+      getComputedStyle(document.documentElement).colorScheme === effective, [pref, effective]);
+  await p.emulateMedia({ colorScheme: 'light' });
+  await checkTheme('dark', 'dark');
+  await p.evaluate(async () => {
+    const get = TD.ipc.getUiPreferences;
+    const initial = await get();
+    TD.ipc.getUiPreferences = () => new Promise(resolve => { window.stale = () => resolve(initial); });
+    window.dispatchEvent(new Event('focus'));
+    TD.ipc.getUiPreferences = get;
+    await TD.ipc.updateUiPreferences({ ...initial, theme: 'light' });
+    stale();
+  });
+  await checkTheme('light', 'light');
+  await p.evaluate(async () => TD.ipc.updateUiPreferences({ ...await TD.ipc.getUiPreferences(), theme: 'system' }));
+  await checkTheme('system', 'light');
+  await p.emulateMedia({ colorScheme: 'dark' });
+  await checkTheme('system', 'dark');
+
+  await p.click('#b-custom');
+  await p.evaluate(() => {
+    const update = TD.ipc.updateViewerToolbar;
+    let first = true;
+    TD.ipc.updateViewerToolbar = async list => {
+      if (first) { first = false; await new Promise(resolve => { window.resumeSave = resolve; }); }
+      return update(list);
+    };
+  });
+  for (const id of ['actions', 'quality', 'clipboard', 'quality']) await p.click(eye(id));
+  assert.equal(await p.isVisible('#b-actions'), false);
+  assert.equal(await p.isVisible('#b-q'), true);
+  assert.equal(await p.isVisible('#b-clip'), false);
+  await p.evaluate(() => resumeSave());
+  await p.waitForFunction(() => {
+    const items = JSON.parse(localStorage.getItem('td.mock.prefs')).hiddenToolbarItems;
+    return items.includes('actions') && items.includes('clipboard') && !items.includes('quality');
+  });
+  await p.click(row('actions'));
+  await p.waitForSelector('#qa-dock.open #rail');
+  await p.keyboard.press('Escape');
+  await p.waitForFunction(() => TD.$('#rail').inert);
+  await p.click('#b-custom');
+  await p.click(row('clipboard'));
+  await p.waitForSelector('#clpop');
+  await p.click('#b-custom');
+  await p.click('#custom-click-only');
+  await p.waitForFunction(() => !TD.viewerState().clickOnly);
+  for (const [id, panel] of [['file', '#fcard'], ['help', '#hpop']]) {
+    await p.click(row(id));
+    await p.waitForSelector(panel);
+    await p.evaluate(() => TD.$('canvas.rc').focus());
+    await p.keyboard.press('Escape');
+    assert.equal(await p.isVisible(panel), false);
+    await p.click('#b-custom');
+  }
+  assert.deepEqual(await p.evaluate(() => escapeKeys), [true, false]);
+  await p.evaluate(() => { TD.ipc.updateViewerToolbar = async () => { throw new Error('Write failed'); }; });
+  await p.click(eye('file'));
+  await p.waitForSelector(eye('file') + '[aria-pressed=true]');
+  assert.equal(await p.isVisible('#b-file'), true);
+  await p.context().close();
+  console.log('Preferences: dark mode override, live light and system changes, stale focus reads, rapid eye clicks, hidden dock and failed save passed.');
+}
+
+async function matrix(browser) {
+  for (const [width, height] of [[480, 480], [960, 640], [1280, 800], [1600, 920]]) {
+    for (const theme of ['dark', 'light']) {
+      for (const language of ['ko', 'en', 'ja', 'zh']) {
+        const p = await open(browser, { width, height, theme, language });
+        const tag = language + '-' + theme + '-' + width;
+        try {
+          await geometry(p);
+          await p.click('#b-custom');
+          await geometry(p);
+          assert.equal(await p.locator('.cp-row').count(), 13);
+          assert.equal(await p.getAttribute(eye('file'), 'aria-pressed'), 'true');
+          assert.equal(await p.getAttribute(eye('scale'), 'aria-pressed'), 'false');
+          if (language === 'ko' || width === 960) await shot(p, 'commands-' + tag);
+          await p.click(row('file'));
+          await p.waitForSelector('#file-send');
+          await geometry(p);
+          await p.click('#file-received');
+          await p.waitForSelector('#received-panel[aria-busy=false]');
+          await geometry(p);
+          if (width === 960 || (language === 'ko' && width === 480)) await shot(p, 'files-' + tag);
+          await p.click('#bd-hide');
+          assert.deepEqual(await p.evaluate(() => [TD.i18n.lang, document.documentElement.dataset.theme, TD.i18n.missing]),
+            [language, theme, []]);
+        } catch (e) { console.error(tag); throw e; }
+        await p.context().close();
+      }
+    }
+  }
+  console.log('Toolbar, commands and file tabs: 4 languages x 2 themes x 4 viewport sizes passed.');
+}
+
+(async () => {
+  const browser = await launch();
+  try {
+    for (const run of [commands, files, surfaces, preferences, matrix]) {
+      if (!process.env.TND_CONTROLS || process.env.TND_CONTROLS === run.name) await run(browser);
+      assert.deepEqual(errors, []);
+    }
+  } catch (e) {
+    for (const ctx of browser.contexts()) for (const p of ctx.pages()) {
+      console.error(await p.evaluate(() => [TD.viewerState?.(), document.activeElement?.outerHTML.slice(0,120),
+        TD.$('#ov')?.className, TD.$('#qa-dock')?.outerHTML.slice(0, 110)]).catch(() => []));
+      await shot(p, 'failure').catch(() => {});
+    }
+    console.error(errors);
+    throw e;
+  } finally { await browser.close(); }
+})().catch(e => { console.error(e); process.exitCode = 1; });

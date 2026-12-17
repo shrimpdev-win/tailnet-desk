@@ -35,6 +35,7 @@
     <script defer src="scripts/action-icons.js"></script>
     <script defer src="scripts/quick-actions.js"></script>
     <script defer src="scripts/viewer-tools.js"></script>
+    <script defer src="scripts/file-manager.js"></script>
     <script defer src="scripts/viewer.js"></script>
   </head>
   <body class="viewer">
@@ -45,9 +46,8 @@
     </div>
     <div id="pane-drag-ghost" aria-hidden="true" hidden></div>
     <div id="drop" class="drop" aria-hidden="true" hidden><span class="drop-lbl"><span class="ico i-upload" aria-hidden="true"></span><span data-i18n>파일 보내기</span></span></div>
-    <div id="hot" class="hot" aria-hidden="true"></div>
     <div id="ov" class="ov">
-      <button id="handle" class="handle" type="button" aria-label="눌러서 툴바 열기 (Ctrl+Alt+Home)" aria-controls="tb" aria-expanded="true" data-tip="눌러서 툴바 열기 (Ctrl+Alt+Home)" data-i18n-attr="aria-label data-tip"></button>
+      <button id="handle" class="handle edge-cue" type="button" aria-label="눌러서 툴바 열기 (Ctrl+Alt+Home)" aria-controls="tb" aria-expanded="true" data-tip="눌러서 툴바 열기 (Ctrl+Alt+Home)" data-i18n-attr="aria-label data-tip"></button>
       <div id="tb" class="tb" role="toolbar" aria-label="원격 제어" data-i18n-attr="aria-label">
         <span id="chip" class="chip" tabindex="0"><span id="c-dot" class="dot" aria-hidden="true"></span><span id="c-name" class="c-name ell"></span><span class="c-sep c-sep-ms" aria-hidden="true">·</span><span id="c-ms" class="c-num"></span><span class="c-sep" aria-hidden="true">·</span><span id="c-fps" class="c-num c-fps"></span></span>
         <span class="tsep" aria-hidden="true"></span>
@@ -55,19 +55,18 @@
         <button id="b-vadd" class="ib" type="button" aria-label="원격 PC에 가상 모니터 추가" data-tip="가상 모니터" aria-haspopup="dialog" aria-expanded="false" aria-controls="vdd-pop" data-i18n-attr="aria-label data-tip" hidden><span class="ico i-plus" aria-hidden="true"></span></button>
         <button id="b-split" class="ib" type="button" data-item="split" aria-haspopup="dialog" aria-expanded="false" aria-controls="split-pop" aria-label="스플릿 보기" data-tip="스플릿 보기" aria-pressed="false" data-i18n-attr="aria-label data-tip"><span class="ico i-split" aria-hidden="true"></span></button>
         <button id="b-pop" class="ib" type="button" aria-controls="popout-pop" aria-expanded="false" data-item="popout" aria-label="새 창으로 분리" data-tip="새 창으로 분리" data-i18n-attr="aria-label data-tip"><span class="ico i-popout" aria-hidden="true"></span></button>
-        <button id="b-move" class="ib" type="button" aria-haspopup="dialog" aria-label="창 옮기기" data-tip="창 옮기기" data-i18n-attr="aria-label data-tip"><span class="ico i-window" aria-hidden="true"></span></button>
+        <button id="b-move" data-item="move" class="ib" type="button" aria-haspopup="dialog" aria-label="창 옮기기" data-tip="창 옮기기" data-i18n-attr="aria-label data-tip"><span class="ico i-window" aria-hidden="true"></span></button>
         <span class="tsep" aria-hidden="true"></span>
         <button id="b-q" class="ib" type="button" data-item="quality" aria-label="화질 / FPS" data-tip="화질" aria-haspopup="true" aria-expanded="false" aria-controls="pop" data-i18n-attr="aria-label data-tip"><span class="ico i-quality" aria-hidden="true"></span></button>
         <button id="b-scale" class="ib" type="button" data-item="scale" hidden aria-label="배율 전환 (맞춤 / 1:1)" data-tip="창에 맞춤" aria-pressed="false" data-i18n-attr="aria-label"><span class="ico i-scale-fit" aria-hidden="true"></span></button>
         <button id="b-clip" class="ib" type="button" data-item="clipboard" aria-label="클립보드" data-tip="클립보드" aria-haspopup="true" aria-expanded="false" aria-controls="clpop" data-i18n-attr="aria-label data-tip"><span class="ico i-clipboard" aria-hidden="true"></span></button>
-        <button id="b-file" class="ib" type="button" data-item="file" aria-label="파일 보내기" data-tip="파일 보내기" data-i18n-attr="aria-label data-tip"><span class="ico i-file-send" aria-hidden="true"></span></button>
-        <button id="b-flist" class="ib" type="button" data-item="fileList" hidden aria-label="전송 목록" data-tip="파일 목록" aria-controls="fcard" aria-expanded="false"><span class="ico i-history" aria-hidden="true"></span><span id="flist-n" class="tb-badge" aria-hidden="true" hidden></span></button>
+        <button id="b-file" class="ib" type="button" data-item="file" aria-label="파일 관리" data-tip="파일 관리" aria-haspopup="dialog" aria-controls="fcard" aria-expanded="false"><span class="ico i-folder" aria-hidden="true"></span><span id="flist-n" class="tb-badge" aria-hidden="true" hidden></span></button>
+        <button id="b-actions" data-item="actions" class="ib" type="button" aria-label="빠른 액션" aria-controls="rail" aria-expanded="false" data-tip="빠른 액션"><span class="ico i-drawer" aria-hidden="true"></span></button>
         <button id="b-snap" class="ib" type="button" data-item="magnet" hidden aria-label="자석 모드" data-tip="자석 모드 · 분리 창 가장자리 자동 붙이기 (드래그 중 Alt로 일시 해제)" aria-pressed="true" data-i18n-attr="aria-label data-tip"><span class="ico i-magnet" aria-hidden="true"></span></button>
         <button id="b-mode" class="ib" type="button" data-item="viewOnly" hidden aria-label="보기 전용" data-tip="보기 전용" aria-pressed="false" data-i18n-attr="aria-label"><span class="ico i-eye" aria-hidden="true"></span></button>
         <button id="b-full" class="ib" type="button" data-item="fullscreen" aria-label="전체화면" data-tip="전체화면" aria-pressed="false" data-i18n-attr="aria-label"><span class="ico i-fullscreen" aria-hidden="true"></span></button>
         <button id="b-key" class="ib" type="button" data-item="keyframe" hidden aria-label="화면 새로고침" data-tip="화면 새로고침" data-i18n-attr="aria-label data-tip"><span class="ico i-keyframe" aria-hidden="true"></span></button>
         <button id="b-sas" class="ib" type="button" data-item="sas" hidden aria-label="Ctrl+Alt+Del 보내기" data-tip="Ctrl+Alt+Del" data-i18n-attr="aria-label"><span class="ico i-shield" aria-hidden="true"></span></button>
-        <button id="b-help" class="ib" type="button" data-item="help" hidden aria-label="단축키" data-tip="단축키" aria-haspopup="dialog" aria-expanded="false" aria-controls="hpop" data-i18n-attr="aria-label data-tip"><span class="ico i-help" aria-hidden="true"></span></button>
         <span class="tsep" aria-hidden="true"></span>
         <button id="b-custom" class="ib" type="button" aria-label="툴바 편집" data-tip="툴바 편집" aria-haspopup="true" aria-expanded="false" aria-controls="cpop" data-i18n-attr="aria-label data-tip"><span class="ico i-sliders" aria-hidden="true"></span></button>
         <button id="b-disc" class="ib danger" type="button" aria-label="연결 끊기" data-tip="연결 끊기" data-i18n-attr="aria-label data-tip"><span class="ico i-disconnect" aria-hidden="true"></span></button>
@@ -81,15 +80,42 @@
       </div>
       <div id="hpop" class="pop guide-pop" role="dialog" aria-label="단축키" data-i18n-attr="aria-label" hidden></div>
       <div id="clpop" class="pop panel-pop clip-pop" role="dialog" aria-label="클립보드" data-i18n-attr="aria-label" hidden></div>
+      <section id="fcard" class="pop fcard" role="dialog" aria-labelledby="file-title" hidden>
+        <div class="fc-h">
+          <strong id="file-title" data-i18n>파일 관리</strong>
+          <button id="bd-hide" class="ib" type="button" aria-label="파일 관리 닫기" data-tip="닫기 · Esc" data-i18n-attr="aria-label data-tip"><span class="ico i-close" aria-hidden="true"></span></button>
+        </div>
+        <div class="fc-tabs" role="tablist" aria-labelledby="file-title">
+          <button id="file-sent" type="button" role="tab" aria-selected="true" aria-controls="sent-panel"><span class="ico i-upload sm" aria-hidden="true"></span><span data-i18n>보낸 파일</span></button>
+          <button id="file-received" type="button" role="tab" aria-selected="false" aria-controls="received-panel" tabindex="-1"><span class="ico i-download sm" aria-hidden="true"></span><span data-i18n>받은 파일</span></button>
+        </div>
+        <section id="sent-panel" class="fc-pane" role="tabpanel" aria-labelledby="file-sent">
+          <ul id="sent-list" class="fc-list" hidden></ul>
+          <p id="sent-empty" class="fc-empty" role="status" data-i18n>아직 보낸 파일이 없습니다</p>
+          <div class="fc-foot">
+            <p id="file-send-hint"></p>
+            <button id="file-send" type="button" class="btn primary" aria-describedby="file-send-hint"><span class="ico i-plus sm" aria-hidden="true"></span><span data-i18n>파일 보내기</span></button>
+          </div>
+        </section>
+        <section id="received-panel" class="fc-pane" role="tabpanel" aria-labelledby="file-received" hidden>
+          <ul id="received-list" class="fc-list" hidden></ul>
+          <p id="received-empty" class="fc-empty" role="status"></p>
+          <div class="fc-foot">
+            <p id="file-receive-hint"></p>
+            <div class="fc-inbox-tools">
+              <button id="file-inbox" class="btn" type="button"><span class="ico i-folder sm" aria-hidden="true"></span><span data-i18n>받은 파일 폴더 열기</span></button>
+              <button id="file-refresh" class="ib" type="button" aria-label="새로고침" data-tip="새로고침" data-i18n-attr="aria-label data-tip"><span class="ico i-sync sm" aria-hidden="true"></span></button>
+            </div>
+          </div>
+        </section>
+      </section>
       <div id="cpop" class="pop panel-pop custom-pop" role="dialog" aria-label="툴바 편집" data-i18n-attr="aria-label" hidden></div>
     </div>
     <aside id="qa-dock" aria-label="빠른 액션" data-i18n-attr="aria-label" hidden>
-      <div id="rail-hot" aria-hidden="true"></div>
-      <button id="rail-tab" type="button" aria-label="빠른 액션 열기" aria-controls="rail" aria-expanded="false" data-i18n-attr="aria-label"></button>
+      <button id="rail-tab" class="edge-cue" type="button" aria-label="빠른 액션 열기" aria-controls="rail" aria-expanded="false" data-i18n-attr="aria-label"></button>
       <div id="rail" role="toolbar" aria-label="빠른 액션" aria-orientation="vertical" data-i18n-attr="aria-label"></div>
       <div id="rail-pop" class="pop-scroll" role="dialog" aria-label="독 설정" data-i18n-attr="aria-label" hidden></div>
     </aside>
-    <section id="fcard" class="fcard" aria-label="파일 전송" data-i18n-attr="aria-label" hidden></section>
     <input id="file-pick" class="sr-only" type="file" multiple tabindex="-1" aria-hidden="true">
     <div id="card" class="vcard wait" role="status" aria-live="polite">
       <span id="card-spin" class="ring lg" aria-hidden="true"></span>

@@ -1,5 +1,5 @@
 /* 독립 원격 뷰어 (v0.4.0) — 100% 풀캔버스 + 초저지연 입력/프레임 풀
- * #b-file (send) · #b-flist(전송 목록 토글 + 진행 건수 배지) · #b-snap(자석 모드) 분리 ·
+ * #b-file opens the local file manager. #b-snap controls magnetic snapping.
  *             tailnet://desktop-state → UAC 보류(desktopHeld: 연결 유지 · 픽셀 지움 · 입력 차단) / 0모니터(waitingDisplay: 가상 모니터 추가) ·
  *             uipiBlocked 안내 · 세션의 모니터 목록 변화 즉시 반영 · 원격 VDD 추가/제거 · PC 별칭 제목
  * · 연결 대기 카드: 200ms 뒤 등장(--mat-sheet) · 5s wake / retry · [연결 끊기] 항상
@@ -28,13 +28,13 @@
   ];
   /* #12 숨길 수 있는 툴바 항목 (상태 칩 · 모니터 · 편집 · 끊기는 항상 고정) */
   const ITEMS = [
-    ['split', '#b-split', 'split', '스플릿 보기'], ['popout', '#b-pop', 'popout', '새 창으로 분리'],
+    ['split', '#b-split', 'split', '스플릿 보기'], ['popout', '#b-pop', 'popout', '새 창으로 분리'], ['move', '#b-move', 'window', '창 옮기기'],
     ['quality', '#b-q', 'quality', '화질'], ['scale', '#b-scale', 'scale-fit', '배율'], ['clipboard', '#b-clip', 'clipboard', '클립보드'],
-    ['file', '#b-file', 'file-send', '파일 보내기'], ['fileList', '#b-flist', 'history', '파일 목록'], ['magnet', '#b-snap', 'magnet', '자석 모드'],
+    ['file', '#b-file', 'folder', '파일 관리'], ['actions', '#b-actions', 'drawer', '빠른 액션'], ['magnet', '#b-snap', 'magnet', '자석 모드'],
     ['viewOnly', '#b-mode', 'eye', '보기 전용'], ['fullscreen', '#b-full', 'fullscreen', '전체화면'],
-    ['keyframe', '#b-key', 'keyframe', '화면 새로고침'], ['sas', '#b-sas', 'shield', 'Ctrl+Alt+Del'], ['help', '#b-help', 'help', '단축키'],
+    ['keyframe', '#b-key', 'keyframe', '화면 새로고침'], ['sas', '#b-sas', 'shield', 'Ctrl+Alt+Del'],
   ];
-  const POPS = { split: ['#b-split', '#split-pop'], popout: ['#b-pop', '#popout-pop'], vdd: ['#b-vadd', '#vdd-pop'], q: ['#b-q', '#pop'], help: ['#b-help', '#hpop'], clip: ['#b-clip', '#clpop'], custom: ['#b-custom', '#cpop'] };
+  const POPS = { files: ['#b-file', '#fcard'], split: ['#b-split', '#split-pop'], popout: ['#b-pop', '#popout-pop'], vdd: ['#b-vadd', '#vdd-pop'], q: ['#b-q', '#pop'], help: [null, '#hpop'], clip: ['#b-clip', '#clpop'], custom: ['#b-custom', '#cpop'] };
   const MOVE_INTERVAL_MS = 8; // ~120Hz 마우스 이동 스로틀
   const RETRACT_MS = 350; // 영역 이탈 → 수축 시작 (페이드 140ms 포함 총 ≤ 490ms)
   const FIRST_PEEK_MS = 1500;
@@ -151,7 +151,7 @@
   }
   function ovEnter() { clearTimeout(OV.t); OV.t = null; OV.leaveAt = 0; if (!OV.open) setOv(true); }
   function ovLeave() { if (S.clickOnly || toolbarTools.pinned() || !OV.open || OV.t) return; OV.leaveAt = performance.now(); OV.t = setTimeout(ovTry, RETRACT_MS); }
-  const ovHeld = () => !!S.pop || !!ov.querySelector(':focus-visible') || (OV.kb && ov.contains(document.activeElement)) || TD.dialogOpen();
+  const ovHeld = () => TD.monitorMenu.active() || !!S.pop || !!ov.querySelector(':focus-visible') || (OV.kb && ov.contains(document.activeElement)) || TD.dialogOpen();
   function ovTry() {
     OV.t = null;
     if (S.clickOnly || toolbarTools.pinned() || toolbarTools.dragging() || OV.inside || ovHeld()) { OV.leaveAt = 0; return; }
@@ -160,15 +160,15 @@
   function ovRecheck() { if (OV.open && !OV.inside) ovLeave(); }
   function ovSnapClose() { clearTimeout(OV.peek); clearTimeout(OV.t); OV.t = null; OV.leaveAt = 0; if (OV.open) setOv(false, true); }
   function toggleToolbar(keyboard) {
-    if (OV.open) { OV.block = true; ovSnapClose(); return; }
+    if (OV.open) { OV.block = true; clearTimeout(OV.peek); setOv(false); return; }
     OV.kb = keyboard;
     ovEnter();
-    if (keyboard) tb.querySelector('.ib:not([hidden])')?.focus();
+    if (keyboard) tb.querySelector('.ib:not([hidden]):not(#b-collapse)')?.focus();
   }
   // 이동은 "영역 안↔밖 전환" 순간만 처리 — 원격 화면에서 계속 움직여도 타이머를 연장하지 않음
   document.addEventListener('pointermove', (e) => {
-    if (S.clickOnly || paneDrag || drag || toolbarTools.dragging() || picker.active() || TD.monitorMenu.active()) return;
-    const inside = (toolbarTools.nearTop() && e.clientY < 48) || ov.contains(e.target);
+    if (S.clickOnly || S.buttons.size || e.buttons || paneDrag || drag || toolbarTools.dragging() || picker.active() || TD.monitorMenu.active()) return;
+    const inside = (toolbarTools.nearTop() && e.clientY < (OV.open ? 48 : 10)) || ov.contains(e.target);
     if (!inside) OV.block = false;
     if (inside === OV.inside) return;
     OV.inside = inside;
@@ -178,10 +178,7 @@
   ov.addEventListener('pointerdown', () => clearTimeout(OV.peek), true);
   ov.addEventListener('focusout', () => setTimeout(() => { if (!ov.contains(document.activeElement)) { OV.kb = false; ovRecheck(); } }, 0));
   ov.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') {
-      e.preventDefault(); e.stopPropagation();
-      if (!S.clickOnly && S.pop) { const back = $(POPS[S.pop][0]); setPop(null); back.focus(); } else ovSnapClose();
-    } else if ((e.key === 'ArrowRight' || e.key === 'ArrowLeft') && tb.contains(document.activeElement)) {
+    if ((e.key === 'ArrowRight' || e.key === 'ArrowLeft') && tb.contains(document.activeElement)) {
       const items = Array.from(tb.querySelectorAll('.ib, .chip, .mseg button')).filter((x) => !x.disabled && x.offsetParent !== null);
       const i = items.indexOf(document.activeElement);
       if (i < 0) return;
@@ -191,15 +188,23 @@
   });
 
   const hpop = $('#hpop'), clpop = $('#clpop'), cpop = $('#cpop');
-  function setPop(kind) {
+  function popButton(kind) {
+    const selector = POPS[kind][0];
+    const button = selector && $(selector);
+    return button && !button.hidden ? button : $('#b-custom');
+  }
+  function setPop(kind, byUser = true) {
     if (kind) dropHeld();
+    const previous = S.pop;
     S.pop = kind;
     for (const [k, [btn, box]] of Object.entries(POPS)) {
-      $(btn).setAttribute('aria-expanded', String(kind === k));
+      if (btn) $(btn).setAttribute('aria-expanded', String(kind === k));
       $(box).hidden = kind !== k;
     }
+    if (previous === 'files' && kind !== 'files') fileManager.closed();
     if (!kind) { toolbarTools.refresh(); ovRecheck(); return; }
-    if (kind === 'q') renderPop();
+    if (kind === 'files') fileManager.opened(byUser);
+    else if (kind === 'q') renderPop();
     else if (kind === 'help') renderHelp();
     else if (kind === 'clip') renderClip();
     else if (kind === 'custom') renderCustom();
@@ -208,14 +213,19 @@
     else if (kind === 'vdd') renderVdd();
     ovEnter();
     toolbarTools.refresh();
-    const first = $(POPS[kind][1]).querySelector('[aria-checked="true"], button:not(:disabled)');
-    if (first && OV.kb) first.focus();
+    const first = kind === 'files' ? $('#file-sent') : $(POPS[kind][1]).querySelector('[aria-checked="true"], button:not(:disabled)');
+    if (first && byUser && (OV.kb || !ov.contains(document.activeElement))) first.focus({ preventScroll: true });
   }
   const togglePop = (k) => () => setPop(S.pop === k ? null : k);
-  $('#b-help').addEventListener('click', togglePop('help'));
   $('#b-q').addEventListener('click', togglePop('q'));
   $('#b-custom').addEventListener('click', togglePop('custom'));
-  function renderHelp() { hpop.replaceChildren(h('strong', { class: 'gp-t', text: t('단축키') }), TD.guide.viewerKeys(quick.moveShortcut())); }
+  $('#b-file').addEventListener('click', togglePop('files'));
+  function renderHelp() {
+    hpop.replaceChildren(h('div', { class: 'pp-h' }, [
+      h('strong', { text: t('단축키') }),
+      TD.ib('close', t('닫기'), () => { setPop(null); $('#b-custom').focus({ preventScroll: true }); }),
+    ]), TD.guide.viewerKeys(quick.moveShortcut()));
+  }
   function renderPop() {
     const i = S.info; if (!i || S.pop !== 'q') return;
     const focused = pop.contains(document.activeElement) ? document.activeElement.dataset.v : null;
@@ -226,8 +236,7 @@
   }
   document.addEventListener('pointerdown', (e) => {
     if (!S.pop) return;
-    const [btn, box] = POPS[S.pop];
-    if (!$(btn).contains(e.target) && !$(box).contains(e.target)) setPop(null);
+    if (!popButton(S.pop).contains(e.target) && !$(POPS[S.pop][1]).contains(e.target)) setPop(null);
   });
   ov.addEventListener('keydown', (e) => {
     if (!['vdd', 'popout', 'split'].includes(S.pop) || !['ArrowDown', 'ArrowUp'].includes(e.key)) return;
@@ -239,6 +248,8 @@
   });
 
   /* ---------- #12 툴바 편집 ---------- */
+  // Keep the combined control if either legacy button was visible.
+  const toolbarItems = list => list.filter(id => id !== 'fileList' && (id !== 'file' || list.includes('fileList')));
   function applyHidden(list) {
     S.hidden = (Array.isArray(list) ? list : TD.DEFAULT_HIDDEN).filter((x) => ITEMS.some((it) => it[0] === x));
     for (const [id, sel] of ITEMS) $(sel).hidden = S.hidden.includes(id);
@@ -248,14 +259,33 @@
       if (el.classList.contains('tsep')) { el.hidden = !any; any = false; continue; }
       if (!el.hidden) any = true;
     }
-    if (S.pop && $(POPS[S.pop][0]).hidden) setPop(null);
     if (S.pop === 'custom') renderCustom();
   }
+  let pendingItems = null, writingItems = false;
   async function saveHidden(list) {
-    const prev = S.hidden.slice();
+    let previous = S.hidden;
+    pendingItems = list;
     applyHidden(list);
-    try { const r = await ipc.updateViewerToolbar(S.hidden); if (r && Array.isArray(r.hiddenToolbarItems)) applyHidden(r.hiddenToolbarItems); }
-    catch (e) { applyHidden(prev); TD.toast(t('툴바 설정을 저장하지 못했습니다') + ' · ' + ipc.errText(e), 'err', { key: 'toolbar' }); }
+    if (writingItems) return;
+    writingItems = true;
+    try {
+      while (pendingItems) {
+        const target = pendingItems;
+        pendingItems = null;
+        // Preserve one file manager and the list-only shortcut on older clients.
+        const stored = [...target, 'help'];
+        if (target.includes('file')) stored.push('fileList');
+        try {
+          const saved = await ipc.updateViewerToolbar(stored);
+          previous = saved?.hiddenToolbarItems ? toolbarItems(saved.hiddenToolbarItems) : target;
+          if (!pendingItems) applyHidden(previous);
+        } catch (e) {
+          if (pendingItems) continue;
+          applyHidden(previous);
+          TD.toast(t('툴바 설정을 저장하지 못했습니다') + ' · ' + ipc.errText(e), 'err', { key: 'toolbar' });
+        }
+      }
+    } finally { writingItems = false; }
   }
   function syncClickSwitch() {
     const button = $('#custom-click-only', cpop);
@@ -264,6 +294,27 @@
     button.setAttribute('aria-disabled', String(S.clickOnlyBusy));
     button.setAttribute('aria-busy', String(S.clickOnlyBusy));
   }
+  function runItem(selector) {
+    // Delegate to the original command, including its permission and capability checks.
+    const button = $(selector);
+    const keyboard = OV.kb || document.activeElement?.matches(':focus-visible');
+    setPop(null);
+    if (keyboard) {
+      OV.kb = true;
+      (button.hidden ? $('#b-custom') : button).focus({ preventScroll: true });
+    } else focusCanvas();
+    button.click();
+  }
+  function visibilityRow([id, selector, icon]) {
+    return h('div', { class: 'cp-row', data: { item: id } }, [
+      h('button', { type: 'button', class: 'cp-it', data: { v: id },
+        on: { click: () => runItem(selector) } }, [TD.icon(icon, true), h('span', { class: 'ell' })]),
+      h('button', { type: 'button', class: 'cp-visibility',
+        attrs: { 'aria-controls': selector.slice(1) },
+        on: { click: () => saveHidden(S.hidden.includes(id) ? S.hidden.filter(x => x !== id) : [...S.hidden, id]) } },
+      [TD.icon('eye', true)]),
+    ]);
+  }
   function renderCustom() {
     const clickLabel = t('클릭으로만 툴바 열기');
     // Keep interactive nodes mounted across preference broadcasts and language changes.
@@ -271,34 +322,38 @@
     if (!clickSwitch) {
       clickSwitch = TD.switchBtn(S.clickOnly, clickLabel, setClickOnly, { id: 'custom-click-only' });
       clickSwitch.setAttribute('aria-describedby', 'click-only-desc');
-      const list = h('div', { class: 'cp-list', attrs: { role: 'group' } }, ITEMS.map(([id, , icon]) =>
-        h('button', { type: 'button', class: 'cp-it', data: { v: id }, attrs: { role: 'checkbox' },
-          on: { click: () => saveHidden(S.hidden.includes(id) ? S.hidden.filter(x => x !== id) : S.hidden.concat(id)) } },
-        [h('span', { class: 'cbox', attrs: { 'aria-hidden': 'true' } }), TD.icon(icon, true), h('span', { class: 'ell' })])
-      ));
+      const list = h('div', { class: 'cp-list', attrs: { role: 'group' } }, ITEMS.map(visibilityRow));
+      const help = h('button', { type: 'button', class: 'cp-it cp-help', data: { v: 'help' },
+        attrs: { 'aria-haspopup': 'dialog', 'aria-controls': 'hpop' },
+        on: { click: () => setPop('help') } }, [TD.icon('help', true), h('span', { class: 'ell' })]);
       cpop.append(
         h('div', { class: 'pp-h' }, [h('strong')]),
         h('div', { class: 'cp-mode' }, [
           h('div', {}, [h('strong'), h('p', { id: 'click-only-desc' })]), clickSwitch,
         ]),
-        list,
-        h('p', { class: 'pp-note' }),
-        h('div', { class: 'pp-f' }, [h('button', { class: 'btn ghost sm', type: 'button', on: { click: () => saveHidden(TD.DEFAULT_HIDDEN) } })]),
+        h('p', { class: 'pp-note' }), list,
+        h('div', { class: 'pp-f' }, [help, h('button', { class: 'btn ghost sm', type: 'button', on: { click: () => saveHidden(TD.DEFAULT_HIDDEN) } })]),
       );
     }
     syncClickSwitch();
     clickSwitch.setAttribute('aria-label', clickLabel);
     $('.pp-h strong', cpop).textContent = t('툴바 편집');
     $('.cp-mode strong', cpop).textContent = clickLabel;
-    $('#click-only-desc', cpop).textContent = t('마우스를 올려도 열리지 않고 상단 막대를 눌러야 열립니다');
     $('.cp-list', cpop).setAttribute('aria-label', t('툴바에 표시할 버튼'));
-    cpop.querySelectorAll('.cp-it').forEach((button, i) => {
+    $('.pp-note', cpop).textContent = t('항목을 눌러 실행 · 눈 아이콘으로 표시 전환');
+    $('.cp-help .ell', cpop).textContent = t('단축키');
+    cpop.querySelectorAll('.cp-row').forEach((row, i) => {
       const [id, , , label] = ITEMS[i];
-      button.setAttribute('aria-checked', String(!S.hidden.includes(id)));
-      $('.ell', button).textContent = label === 'Ctrl+Alt+Del' ? label : t(label);
+      const name = label === 'Ctrl+Alt+Del' ? label : t(label);
+      const visible = !S.hidden.includes(id);
+      const eye = $('.cp-visibility', row);
+      $('.ell', row).textContent = name;
+      eye.setAttribute('aria-pressed', String(visible));
+      eye.setAttribute('aria-label', t('툴바에 {name} 표시', { name }));
+      eye.dataset.tip = t(visible ? '툴바에서 숨기기' : '툴바에 표시');
+      TD.setIcon(eye, visible ? 'eye' : 'eye-off');
     });
-    $('.pp-note', cpop).textContent = t('상태 · 모니터 · 편집 · 끊기는 항상 표시됩니다');
-    const reset = $('.pp-f button', cpop);
+    const reset = $('.pp-f .btn', cpop);
     reset.textContent = t('기본값 복원');
     const defaults = S.hidden.length === TD.DEFAULT_HIDDEN.length && TD.DEFAULT_HIDDEN.every(id => S.hidden.includes(id));
     if (defaults && document.activeElement === reset) clickSwitch.focus({ preventScroll: true });
@@ -306,9 +361,15 @@
     toolbarTools.settings(cpop);
   }
   cpop.addEventListener('keydown', (e) => {
+    if (!e.target.matches('.cp-it, .cp-visibility')) return;
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+      const next = e.key === 'ArrowRight' ? e.target.nextElementSibling : e.target.previousElementSibling;
+      if (next?.matches('.cp-it:not(.cp-help), .cp-visibility')) { e.preventDefault(); next.focus(); }
+      return;
+    }
     if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
-    const items = Array.from(cpop.querySelectorAll('.cp-it'));
-    const i = items.indexOf(document.activeElement); if (i < 0) return;
+    const items = Array.from(cpop.querySelectorAll(e.target.matches('.cp-visibility') ? '.cp-visibility' : '.cp-it'));
+    const i = items.indexOf(e.target);
     e.preventDefault();
     items[(i + (e.key === 'ArrowDown' ? 1 : items.length - 1)) % items.length].focus();
   });
@@ -477,7 +538,7 @@
       p.el.classList.toggle('active', on);
       const label = m ? monLabel(m) + ' · ' + m.width + '×' + m.height : '';
       const tip = isSplit() ? t('드래그해 순서 변경 · 더블클릭으로 주 영역과 교체') : t('모니터 메뉴');
-      p.badge.hidden = mons().length < 2;
+      p.badge.hidden = !isSplit();
       p.more.dataset.tip = t('모니터 메뉴');
       p.more.setAttribute('aria-label', monName(m) + ' · ' + p.more.dataset.tip);
       p.tag.dataset.tip = tip;
@@ -558,7 +619,7 @@
       target.classList.add('drop-target');
     }
   }
-  function openPaneMenu(p) {
+  function openPaneMenu(p, anchor = p.more) {
     if (S.buttons.size || paneDrag || drag || pendingWinIds || detaching || S.ended || S.reconnecting) return;
     setPop(null);
     releaseAll();
@@ -580,7 +641,7 @@
       if (i) add('before', 'arrow-up', t('한 칸 앞으로'), () => swapPaneSlots(id, S.winIds[i - 1]));
       if (i < S.winIds.length - 1) add('after', 'arrow-down', t('한 칸 뒤로'), () => swapPaneSlots(id, S.winIds[i + 1]));
     }
-    TD.monitorMenu.open(p.more, monName(monById(id)), menu, e => K.swallow.add(resolveCode(e)));
+    TD.monitorMenu.open(anchor, monName(monById(id)), menu, e => K.swallow.add(resolveCode(e)));
   }
   function bindPaneTag(p) {
     const tag = p.tag;
@@ -610,8 +671,7 @@
       if (isSplit()) swapPaneSlots(p.mid, S.winIds[0]);
     });
     tag.addEventListener('click', e => {
-      if (!isSplit()) openPaneMenu(p);
-      else if (!e.detail) { setActive(p.mid); focusCanvas(); }
+      if (!e.detail) { setActive(p.mid); focusCanvas(); }
     });
     p.badge.addEventListener('contextmenu', e => { e.preventDefault(); e.stopPropagation(); openPaneMenu(p); });
     p.badge.addEventListener('keydown', e => {
@@ -624,9 +684,19 @@
   window.addEventListener('blur', cancelPaneDrag);
   // Handle Escape before a tooltip or a focused separator consumes it.
   window.addEventListener('keydown', e => {
-    if (e.key !== 'Escape' || TD.dialogOpen() || TD.monitorMenu.active() || picker.active() || toolbarTools.dragging()) return;
+    if (e.key !== 'Escape' || e.ctrlKey || e.shiftKey || e.altKey || e.metaKey ||
+        TD.dialogOpen() || TD.monitorMenu.active() || picker.active() || toolbarTools.dragging()) return;
     if (paneDrag) cancelPaneDrag();
-    else if (S.clickOnly && OV.open && !drag && !fcard.contains(e.target) && !$('#qa-dock').contains(e.target)) ovSnapClose();
+    else if (e.repeat && K.swallow.has(resolveCode(e))) {
+      e.preventDefault(); e.stopPropagation(); return;
+    } else if (!drag && S.pop && !$('#qa-dock').contains(e.target) && $('#rail-pop').hidden) {
+      const back = popButton(S.pop);
+      const auto = S.pop === 'files' && !fileManager.manual();
+      setPop(null);
+      if (auto) focusCanvas();
+      else back.focus({ preventScroll: true });
+    } else if (OV.open && !drag && (S.clickOnly || ov.contains(e.target)) && !$('#qa-dock').contains(e.target) &&
+      !$('#qa-dock.open[data-mode="drawer"]') && $('#rail-pop').hidden) ovSnapClose();
     else return;
     K.swallow.add(resolveCode(e));
     TD.tooltip.hide();
@@ -653,10 +723,22 @@
       if (m.isVirtual) details.push(t(S.info.managedVirtualIds?.includes(m.id) ? 'TailnetDesk 관리' : '관리 대상 아님'));
       if (away) details.push(t('다른 창에 열림'));
       const name = details.join(' · ');
-      const tip = name + (split && !away ? '\n' + t(mine ? '누르면 스플릿에서 뺌' : '누르면 스플릿에 추가') : '');
+      const current = !split && m.id === S.activeMid && panes.has(m.id);
+      const tip = name + (split && !away ? '\n' + t(mine ? '누르면 스플릿에서 뺌' : '누르면 스플릿에 추가') : current ? '\n' + t('모니터 메뉴') : '');
       const attrs = split ? { 'aria-pressed': String(mine) } : { role: 'radio', 'aria-checked': String(m.id === S.activeMid) };
       Object.assign(attrs, { 'aria-label': name, 'data-tip': tip, 'data-tip-pos': 'bottom' });
-      return h('button', { type: 'button', disabled: detaching || (split && away), class: (away ? 'away' : '') + (split && m.id === S.activeMid ? ' cur' : ''), text: lbl, data: { mid: m.id }, attrs, on: { click: () => pickMonitor(m.id) } });
+      const on = { click: () => pickMonitor(m.id) };
+      if (current) {
+        const show = e => {
+          e.preventDefault(); e.stopPropagation();
+          const pane = panes.get(m.id);
+          if (pane && !isSplit()) openPaneMenu(pane, e.currentTarget);
+        };
+        Object.assign(attrs, { 'aria-haspopup': 'menu', 'aria-expanded': 'false' });
+        on.click = on.contextmenu = show;
+        on.keydown = e => { if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) show(e); };
+      }
+      return h('button', { type: 'button', disabled: detaching || (split && away), class: (away ? 'away' : '') + (split && m.id === S.activeMid ? ' cur' : ''), text: lbl, data: { mid: m.id }, attrs, on });
     }));
     if (focused) { const el = Array.from(seg.children).find((b) => b.dataset.mid === focused); if (el) el.focus(); }
     // 스플릿 버튼
@@ -1060,7 +1142,7 @@
     box.replaceChildren(...rows);
     if (focused) {
       const next = Array.from(box.querySelectorAll('button:enabled')).find((b) => b.dataset.v === focused);
-      (next || $(POPS[S.pop][0])).focus({ preventScroll: true });
+      (next || popButton(S.pop)).focus({ preventScroll: true });
     }
   }
   function renderPopout() {
@@ -1205,10 +1287,9 @@
     const sas = caps.includes('desktopState') || caps.includes('sendSas');
     setDisabled($('#b-sas'), i.viewOnly || !sas, !sas ? t('Ctrl+Alt+Del · 이 PC 미지원') : t('Ctrl+Alt+Del · 보기 전용'), 'Ctrl+Alt+Del');
     const held = !canTransfer();
-    setDisabled($('#b-file'), !canFile(), sendBlock(), t('파일 보내기'));
+    fileManager.refresh();
     syncClipBtn();
     if (held && S.pop === 'clip') setPop(null);
-    renderFlistBtn();
     syncSnapBtn();
     const mode = $('#b-mode');
     mode.setAttribute('aria-pressed', String(i.viewOnly));
@@ -1345,7 +1426,7 @@
       if (!S.reconnecting) return;
       S.reconnecting = false;
       refreshWindowSet();
-      renderToolbar(); syncTransfers();
+      renderToolbar(); fileManager.sync();
       quick.reload();
       // Clear any already delivered presses before accepting input on the recovered connection.
       releaseAll();
@@ -1368,7 +1449,7 @@
   function moveBlock(id = S.activeMid) {
     if (S.info?.viewOnly) return t('보기 전용');
     if (mons().length < 2) return t('옮길 다른 모니터가 없습니다');
-    if (!S.info?.capabilities?.includes('moveWindow')) return t('이 PC는 창 옮기기를 지원하지 않습니다');
+    if (!S.info?.capabilities?.includes('moveWindow')) return t('상대 PC가 창 옮기기를 지원하지 않습니다. TailnetDesk를 업데이트한 뒤 다시 연결하세요');
     if (S.info.activeDesktop !== 'default' || !canInput() || !panes.get(id)?.gotFrame) return t('지금은 창을 옮길 권한이 없습니다');
     if (S.buttons.size || paneDrag || drag || toolbarTools.dragging() || detaching || pendingWinIds) return t('진행 중인 조작을 먼저 마치세요');
     return '';
@@ -1412,6 +1493,7 @@
   });
   const quick = TD.quick.create({
     peerName: peerTitle, moveBlock: () => moveBlock(), moveWindow: () => showWindowMove(),
+    canReveal: () => !S.buttons.size && !paneDrag && !drag && !picker.active() && !TD.monitorMenu.active() && !toolbarTools.dragging() && !TD.dialogOpen(),
     onMoveShortcut: display => { renderMoveButton(display || ''); if (S.pop === 'help') renderHelp(); },
     blocked: actionBlock, focusCanvas, closeTop: () => setPop(null),
     run(id, current) {
@@ -1504,7 +1586,7 @@
     if (S.pop === 'clip') setPop(null);
     for (const p of panes.values()) clearPane(p);
     if (next === 'ready') requestKey(true);
-    if (!fcard.hidden) renderCard();
+    fileManager.refresh();
     applyDisplay();
     renderToolbar(); renderChip();
   }
@@ -1527,198 +1609,25 @@
     if (announce && S.display === 'waitingDisplay') TD.toast(t('아직 원격 PC에 모니터가 없습니다'), 'warn', { key: 'recheck' });
   }
 
-  /* ---------- #14 파일 전송 카드: 불투명 카드 · 방향 · 이름 · 크기 · 진행 · [폴더 열기] [경로 복사] ---------- */
-  const F = { list: [], byId: new Map(), hideT: 0, fadeT: 0, hover: false, manual: false };
-  const fcard = $('#fcard'), drop = $('#drop');
+  // Keep file browsing available even when this session cannot send.
   const acceptsDrops = () => !TD.dialogOpen() && !picker.active() && !TD.monitorMenu.active();
-  const canFile = () => S.info && !S.ended && !S.reconnecting && !S.info.viewOnly && canTransfer() && Array.isArray(S.info.capabilities) && S.info.capabilities.includes('fileTransfer');
-  const activeState = (st) => st === 'transferring' || st === 'queued' || st === 'hashing' || st === 'offered';
-  function sendBlock() {
-    if (S.info?.viewOnly) return t('파일 보내기 · 보기 전용');
-    if (!canTransfer()) return transferHint('파일 보내기 · 원격 화면 대기 중');
-    return t('파일 보내기 · 이 PC 미지원');
-  }
-  async function sendFiles(paths) {
-    if (!paths.length) return;
-    if (!canFile()) { TD.toast(sendBlock(), 'warn', { key: 'file-deny' }); return; }
-    for (const p of paths.slice(0, 8)) {
-      if (!canFile()) break;
-      try { upsertFile(await ipc.sendFileToPeer(sessionId, p)); }
-      catch (e) { TD.toast(t('파일 보내기 실패') + ' · ' + ipc.errText(e), 'err', { key: 'file-fail' }); }
-    }
-  }
-  function upsertFile(x, quiet) {
-    if (!x || x.sessionId !== sessionId) return;
-    let rec = F.byId.get(x.transferId);
-    if (rec && rec.state === x.state && rec.sent === x.bytesSent && rec.bps === x.bytesPerSec &&
-        rec.total === x.totalBytes && rec.name === (x.savedName || x.fileName) && rec.error === (x.error || null)) return;
-    if (!rec) { rec = { id: x.transferId }; F.byId.set(x.transferId, rec); F.list.unshift(rec); }
-    const prevState = rec.state;
-    Object.assign(rec, { name: x.savedName || x.fileName, fileName: x.fileName, dir: x.direction || 'send', total: x.totalBytes || 0, sent: x.bytesSent || 0, bps: x.bytesPerSec || 0, state: x.state, error: x.error || null });
-    const completed = F.list.filter(r => !activeState(r.state));
-    if (completed.length > 20) {
-      const old = completed.pop();
-      F.byId.delete(old.id);
-      F.list.splice(F.list.indexOf(old), 1);
-    }
-    if (quiet) return; // list_session_transfers 동기화: 카드를 저절로 열지 않음
-    if (!prevState && rec.dir === 'send') showCard(false);
-    if (prevState === rec.state && activeState(rec.state)) { tickRow(rec); renderFlistBtn(); }
-    else renderCard();
-    scheduleHide();
-  }
-  /* §11.4 list_session_transfers — 진행 중 + 최근 20건 (창을 늦게 열었거나 새로 고쳐도 목록 복원) */
-  async function syncTransfers() {
-    try {
-      const list = await ipc.listSessionTransfers(sessionId);
-      if (Array.isArray(list)) list.slice().reverse().forEach((x) => { if (!F.byId.has(x.transferId)) upsertFile(x, true); });
-    } catch (e) { /* 구버전 백엔드: 이벤트로만 */ }
-    if (!fcard.hidden) renderCard(); else renderFlistBtn();
-  }
-  const activeCount = () => F.list.filter((r) => activeState(r.state)).length;
-  function renderFlistBtn() {
-    const b = $('#b-flist'), n = activeCount(), badge = $('#flist-n');
-    badge.hidden = !n;
-    badge.textContent = n > 99 ? '99+' : String(n);
-    b.setAttribute('aria-expanded', String(!fcard.hidden));
-    const label = n ? t('전송 목록, 진행 중 {n}건', { n }) : t('전송 목록');
-    b.setAttribute('aria-label', label);
-    b.dataset.tip = (fcard.hidden ? t('파일 목록') : t('파일 목록 닫기')) + (n ? ' · ' + t('진행 중 {n}건', { n }) : '');
-  }
-  const pctOf = (r) => (r.total ? Math.min(100, Math.floor((r.sent / r.total) * 100)) : r.state === 'done' ? 100 : 0);
-  function metaOf(r) {
-    if (activeState(r.state)) return `${pctOf(r)}% · ${r.bps ? fmtSize(r.bps) + '/s' : r.state === 'hashing' ? t('확인 중') : r.state === 'queued' ? t('대기') : '…'}`;
-    if (r.state === 'done') return fmtSize(r.total) + ' · ' + (r.dir === 'receive' ? t('받음') : t('보냄'));
-    if (r.state === 'failed') return t('실패') + (r.error ? ' · ' + ipc.errText(r.error) : '');
-    return t('취소됨');
-  }
-  function tickRow(r) {
-    const row = fcard.querySelector(`[data-tid="${CSS.escape(r.id)}"]`); if (!row) return;
-    row.querySelector('.fr-meta').textContent = metaOf(r);
-    const pb = row.querySelector('.fbar'); if (pb) { pb.value = pctOf(r); pb.setAttribute('aria-label', `${TD.safeDisplay(r.name)} ${pctOf(r)}%`); }
-  }
-  function rowEl(r) {
-    const btns = [];
-    if (activeState(r.state)) btns.push(TD.ib('close', t('{file} 전송 취소', { file: r.name }), () => ipc.cancelFileTransfer(r.id).catch((e) => TD.toast(ipc.errText(e), 'err')), { sm: true, tip: t('취소') }));
-    else if (r.state === 'done') {
-      btns.push(TD.ib('folder', r.dir === 'receive' ? t('저장 폴더 열기') : t('파일 위치 열기'), () => ipc.openTransferFolder(r.id).catch((e) => TD.toast(t('폴더를 열 수 없습니다') + ' · ' + ipc.errText(e), 'err')), { sm: true }));
-      btns.push(TD.ib('copy', t('경로 복사'), () => ipc.copyTransferPath(r.id).then(() => TD.toast(t('경로를 복사했습니다'), 'ok', { key: 'copy-path' })).catch((e) => TD.toast(ipc.errText(e), 'err')), { sm: true }));
-    } else if (r.state === 'failed' && r.dir === 'send') {
-      // Drop authorization is single-use. A retry starts a new selection and keeps the failed row.
-      btns.push(TD.ib('retry', t('{file} 다시 보내기', { file: r.name }), pickFiles, { sm: true, tip: t('다시 보내기') }));
-    }
-    if (!activeState(r.state)) btns.push(TD.ib('close', t('목록에서 지우기'), () => forget(r.id), { sm: true }));
-    return h('li', { class: 'frow ' + r.state, data: { tid: r.id } }, [
-      TD.icon(r.dir === 'receive' ? 'download' : 'upload', true),
-      h('span', { class: 'fr-tx' }, [
-        h('span', { class: 'fr-top' }, [
-          h('span', { class: 'fr-dir', text: r.dir === 'receive' ? t('받기') : t('보내기') }),
-          h('span', { class: 'fr-name ell', text: r.name, attrs: { 'data-tip': r.name + ' · ' + fmtSize(r.total), 'data-tip-one': '' } }),
-        ]),
-        h('span', { class: 'fr-meta ell', text: metaOf(r) })]),
-      h('span', { class: 'fr-acts' }, btns),
-      activeState(r.state) ? h('progress', { class: 'fbar', attrs: { max: '100', value: String(pctOf(r)), 'aria-label': `${r.name} ${pctOf(r)}%` } }) : null,
-    ]);
-  }
-  function renderCard() {
-    renderFlistBtn();
-    if (fcard.hidden) return;
-    const focused = fcard.contains(document.activeElement) ? document.activeElement : null;
-    const tid = focused?.closest('[data-tid]')?.dataset.tid;
-    const idx = tid ? Array.from(focused.parentElement.children).indexOf(focused) : -1;
-    const scrollTop = $('.bd-hist-list', fcard)?.scrollTop;
-    const close = TD.ib('close', t('파일 전송 카드 닫기'), () => hideCard(true), { id: 'bd-hide', sm: true, tip: t('닫기 · Esc') });
-    if (!F.list.length) {
-      fcard.replaceChildren(h('div', { class: 'bd-empty-bar' }, [TD.icon('file-send', true),
-        h('div', { class: 'grow', text: t('아직 전송한 파일이 없습니다 · 파일을 창에 끌어다 놓거나 상단 파일 보내기 버튼을 누르세요.') }), close]));
-      return;
-    }
-    const rows = h('ul', { class: 'fc-list bd-hist-list' }, F.list.map(rowEl));
-    fcard.replaceChildren(h('section', { class: 'bd-hist' }, [
-      h('div', { class: 'fc-h' }, [h('strong', { class: 'grow', text: t('전송 목록') }), close]), rows,
-    ]));
-    if (scrollTop) rows.scrollTop = scrollTop;
-    if (focused) {
-      const next = tid ? fcard.querySelector('[data-tid="' + CSS.escape(tid) + '"] .fr-acts')?.children[idx] :
-        document.getElementById(focused.id);
-      if (next && !next.disabled) next.focus({ preventScroll: true });
-    }
-  }
-  function showCard(manual) {
-    clearTimeout(F.fadeT); clearTimeout(F.hideT);
-    fcard.classList.remove('leaving');
-    if (manual) F.manual = true; // 손으로 연 카드는 자동으로 숨기지 않음 (Esc · 다시 누름 · × 로만 닫힘)
-    if (fcard.hidden) { fcard.hidden = false; renderCard(); }
-    renderFlistBtn();
-  }
-  function hideCard(refocus) {
-    clearTimeout(F.hideT); clearTimeout(F.fadeT);
-    fcard.classList.remove('leaving');
-    const wasManual = F.manual;
-    fcard.hidden = true; F.manual = false;
-    renderToolbar();
-    if (!refocus) return;
-    // 목록 버튼으로 열었으면 그 버튼으로 포커스를 돌려줌
-    const b = $('#b-flist');
-    if (wasManual && !b.hidden && OV.open) b.focus(); else focusCanvas();
-  }
-  async function toggleList() {
-    if (!fcard.hidden) { hideCard(true); return; }
-    showCard(true);
-    await syncTransfers();
-    const first = fcard.querySelector('#bd-hide, .fc-list button');
-    if (OV.kb && first) first.focus();
-  }
-  /* 모두 끝나면 2.4초 뒤 800ms 페이드로 숨김 · 호버/포커스 중엔 멈춤 · 손으로 연 카드는 떠날 때부터 */
-  function scheduleHide() {
-    clearTimeout(F.hideT);
-    if (fcard.hidden || F.hover || fcard.contains(document.activeElement) || F.list.some((r) => activeState(r.state)) || F.manual) return;
-    F.hideT = setTimeout(() => { fcard.classList.add('leaving'); F.fadeT = setTimeout(() => hideCard(false), 800); }, 2400);
-  }
-  fcard.addEventListener('pointerenter', () => { F.hover = true; clearTimeout(F.hideT); clearTimeout(F.fadeT); fcard.classList.remove('leaving'); });
-  fcard.addEventListener('pointerleave', () => { F.hover = false; scheduleHide(); });
-  fcard.addEventListener('focusin', () => { clearTimeout(F.hideT); clearTimeout(F.fadeT); fcard.classList.remove('leaving'); });
-  fcard.addEventListener('focusout', () => setTimeout(() => { if (!fcard.contains(document.activeElement)) scheduleHide(); }, 0));
-  fcard.addEventListener('keydown', (e) => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); hideCard(true); } });
-  function forget(id) { F.byId.delete(id); F.list = F.list.filter((r) => r.id !== id); if (!F.list.length && !F.manual) hideCard(true); else renderCard(); }
-  const showDrop = (on) => { drop.hidden = !on || !acceptsDrops(); drop.classList.toggle('deny', on && !canFile()); };
-  // 미리보기(브라우저): DOM 드래그 — 실제 Tauri 는 tauri://drag-* (로컬 경로 제공)로 처리
-  let dragDepth = 0;
-  const hasFiles = (e) => !!(e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files'));
-  window.addEventListener('dragenter', (e) => { if (!hasFiles(e)) return; e.preventDefault(); dragDepth += 1; showDrop(true); });
-  window.addEventListener('dragover', (e) => { if (!hasFiles(e)) return; e.preventDefault(); e.dataTransfer.dropEffect = acceptsDrops() && canFile() ? 'copy' : 'none'; });
-  window.addEventListener('dragleave', (e) => { if (!hasFiles(e)) return; dragDepth = Math.max(0, dragDepth - 1); if (!dragDepth) showDrop(false); });
-  window.addEventListener('drop', (e) => {
-    if (!hasFiles(e)) return;
-    e.preventDefault(); dragDepth = 0; showDrop(false);
-    if (!acceptsDrops()) return;
-    sendFiles(Array.from(e.dataTransfer.files || []).map((f) => f.path || f.name));
+  const fileManager = TD.fileManager.create({
+    sessionId, acceptsDrops, fmtSize,
+    canFile: () => S.info && !S.ended && !S.reconnecting && !S.info.viewOnly && canTransfer() &&
+      S.info.capabilities?.includes('fileTransfer'),
+    sendBlock: () => S.info?.viewOnly ? t('파일 보내기 · 보기 전용') :
+      S.ended || S.reconnecting || !canTransfer() ? transferHint('파일 보내기 · 원격 화면 대기 중') :
+        t('파일 보내기 · 이 PC 미지원'),
+    open: () => { if (!S.pop) setPop('files', false); },
+    close: refocus => {
+      if (S.pop !== 'files') return;
+      setPop(null);
+      if (refocus) {
+        if (OV.open) popButton('files').focus({ preventScroll: true });
+        else focusCanvas();
+      }
+    },
   });
-  ipc.onDragDrop((ev) => {
-    if (!acceptsDrops()) { showDrop(false); return; }
-    if (ev.type === 'enter' || ev.type === 'over') showDrop(true);
-    else if (ev.type === 'leave') showDrop(false);
-    else if (ev.type === 'drop') { showDrop(false); sendFiles(Array.isArray(ev.paths) ? ev.paths : []); }
-  }).catch(() => {});
-  /* The picker and file drops share the same transfer gate. */
-  let picking = false;
-  async function pickFiles() {
-    if (!canFile()) { TD.toast(sendBlock(), 'warn', { key: 'file-deny' }); return; }
-    if (!ipc.isTauri) { $('#file-pick').click(); return; }
-    if (picking) return;
-    picking = true;
-    const b = $('#b-file'); b.setAttribute('aria-busy', 'true');
-    try {
-      const list = await ipc.pickAndSendFiles(sessionId);
-      if (Array.isArray(list)) list.forEach((x) => upsertFile(x));
-    } catch (e) {
-      if (/not found|unknown command/i.test(ipc.rawErr(e))) { drop.classList.add('hint'); showDrop(true); setTimeout(() => { drop.classList.remove('hint'); showDrop(false); }, 1400); }
-      else TD.toast(t('파일 보내기 실패') + ' · ' + ipc.errText(e), 'err', { key: 'file-fail' });
-    } finally { picking = false; b.removeAttribute('aria-busy'); }
-  }
-  $('#b-file').addEventListener('click', guardDisabled($('#b-file'), pickFiles));
-  // #b-flist = 전송 목록 토글 (비어 있어도 · 보기 전용이어도 열림)
-  $('#b-flist').addEventListener('click', toggleList);
 
   /* ---------- §11.4 자석 모드 (분리 뷰어 창 가장자리 16px 자동 붙이기 · 드래그 중 Alt 로 일시 해제) ---------- */
   function syncSnapBtn() {
@@ -1740,7 +1649,6 @@
     S.snapBusy = false; syncSnapBtn();
   });
   $('#b-vadd').addEventListener('click', togglePop('vdd'));
-  $('#file-pick').addEventListener('change', (e) => { sendFiles(Array.from(e.target.files || []).map((f) => f.name)); e.target.value = ''; });
 
   /* ---------- 프레임 수신 & 디코딩 (패널별) ---------- */
   function sizeCanvas(p, w, hgt) {
@@ -1978,7 +1886,7 @@
     if (e.defaultPrevented) { K.swallow.add(resolveCode(e)); return; }
     if (paneDrag || drag || toolbarTools.dragging() || picker.active() || TD.monitorMenu.active()) return;
     if (document.activeElement?.classList.contains('split-sash') && !(e.ctrlKey && e.altKey && e.code === 'Home')) return;
-    if (TD.dialogOpen() || (typingTarget(document.activeElement) && !document.activeElement.matches('.cbox'))) return;
+    if (TD.dialogOpen() || typingTarget(document.activeElement)) return;
     const code = resolveCode(e);
     if (e.repeat && (K.swallow.has(code) || K.held.includes(code))) { e.preventDefault(); return; }
     const act = localAction(e, code);
@@ -2041,11 +1949,13 @@
   });
 
   /* ---------- 설정 · 언어 (전 창 동기화) ---------- */
+  let prefsVersion = 0;
   function adoptPrefs(p, fromEvent = false, revision = clipRevision, clickRead = clickRevision) {
     if (!p) return;
+    if (fromEvent) prefsVersion++;
     ipc.applyTheme(p.theme);
     if (p.language && TD.i18n.pref !== p.language) TD.i18n.setPref(p.language);
-    applyHidden(TD.toolbarHidden(p));
+    if (!writingItems) applyHidden(toolbarItems(TD.toolbarHidden(p)));
     if (typeof p.clipboardAutoSync === 'boolean') {
       if (fromEvent) adoptClipDefault(p.clipboardAutoSync);
       else if (!S.clipBusy && revision === clipRevision) S.clipSync = p.clipboardAutoSync;
@@ -2064,16 +1974,19 @@
     if (S.pop === 'clip') renderClip();
   }
   async function applyPrefs() {
-    const revision = clipRevision, clickRead = clickRevision;
-    try { adoptPrefs(await ipc.getUiPreferences(), false, revision, clickRead); } catch (e) { /* 기본값 유지 */ }
+    const revision = clipRevision, clickRead = clickRevision, version = ++prefsVersion;
+    try {
+      const current = await ipc.getUiPreferences();
+      if (version === prefsVersion) adoptPrefs(current, false, revision, clickRead);
+    } catch { /* Keep the last known settings if this read fails. */ }
   }
   function relabel() {
     quick.relabel();
     renderToolbar(); renderChip(); renderPanes(); setTitle(); drawCard();
     if (S.pop === 'help') renderHelp();
     if (S.pop === 'custom') renderCustom();
-    if (!fcard.hidden) renderCard();
-    renderFlistBtn(); syncSnapBtn(); renderVddBtns(); toolbarTools.refresh();
+    fileManager.relabel();
+    syncSnapBtn(); renderVddBtns(); toolbarTools.refresh();
   }
   TD.i18n.onChange(relabel);
 
@@ -2239,11 +2152,11 @@
       }
       if (S.pop === 'clip') renderClip();
     });
-    await ipc.listen(ipc.EVENTS.fileProgress, upsertFile);
-    await ipc.listen(ipc.EVENTS.fileTransferUpdated, upsertFile);
+    await ipc.listen(ipc.EVENTS.fileProgress, fileManager.progress);
+    await ipc.listen(ipc.EVENTS.fileTransferUpdated, fileManager.progress);
     await ipc.listen(ipc.EVENTS.serviceAlert, (a) => { if (a && a.message) TD.toast(ipc.errText(a.message), a.level === 'error' ? 'err' : 'warn'); });
     pingLoop(); setInterval(pingLoop, 5000);
-    syncTransfers();
+    fileManager.sync();
     // The initial read and event registration are not atomic.
     await refreshWindowSet();
     if (S.ended) return;
@@ -2251,13 +2164,13 @@
     // 첫 표시: 툴바를 잠깐 보여 준 뒤 접음(수축 측정에서 제외)
     setOv(true);
     OV.peek = setTimeout(() => {
-      if (!toolbarTools.pinned() && !toolbarTools.dragging() && (S.clickOnly || (!OV.inside && !ovHeld()))) setOv(false);
+      if (!toolbarTools.pinned() && !toolbarTools.dragging() && !ovHeld() && !ov.matches(':hover') && !OV.inside) setOv(false);
     }, FIRST_PEEK_MS);
     focusCanvas();
     for (const p of panes.values()) pullFrame(p);
     requestAnimationFrame(rafLoop);
   }
   /* QA 진단용 읽기 전용 상태 */
-  TD.viewerState = () => ({ winIds: S.winIds.slice(), activeMid: S.activeMid, openIds: S.openIds.slice(), reconnecting: S.reconnecting, ended: S.ended, hidden: S.hidden.slice(), clipSync: S.clipSync, clickOnly: S.clickOnly, files: F.list.length, fps: fpsNow(), display: S.display, uipi: S.uipi, snap: S.snap, canInput: !!canInput(), title: S.info ? peerTitle() : '', monitors: mons().map((m) => m.id), manual: F.manual });
+  TD.viewerState = () => ({ winIds: S.winIds.slice(), activeMid: S.activeMid, openIds: S.openIds.slice(), reconnecting: S.reconnecting, ended: S.ended, hidden: S.hidden.slice(), clipSync: S.clipSync, clickOnly: S.clickOnly, files: fileManager.size(), fps: fpsNow(), display: S.display, uipi: S.uipi, snap: S.snap, canInput: !!canInput(), title: S.info ? peerTitle() : '', monitors: mons().map((m) => m.id), manual: fileManager.manual() });
   start();
 })();

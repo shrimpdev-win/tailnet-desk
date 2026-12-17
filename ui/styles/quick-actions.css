@@ -15,8 +15,7 @@
 #qa-dock[data-mode="hidden"] { visibility: hidden; }
 #qa-dock[data-mode="drawer"][data-side="right"] { padding-right: 30px; }
 #qa-dock[data-mode="drawer"][data-side="left"] { padding-left: 30px; }
-#rail-hot { display: none; }
-#rail-tab, #rail, #rail-pop {
+#rail, #rail-pop {
   border-radius: 15px;
   background: var(--mat-float);
   backdrop-filter: var(--blur);
@@ -24,41 +23,17 @@
   color: var(--fg);
 }
 #rail-tab {
-  position: absolute;
-  z-index: 1;
   top: 50%;
   right: 0;
   translate: 0 -50%;
-  pointer-events: auto;
   width: 24px;
-  height: min(64px, 50vh);
-  border: 0;
-  border-radius: 12px 0 0 12px;
-  padding: 0;
+  height: min(54px, 50vh);
   cursor: pointer;
-  transition: color var(--m-fast), box-shadow var(--m-fast);
 }
-#qa-dock[data-side="left"] #rail-tab { left: 0; right: auto; border-radius: 0 12px 12px 0; }
-#rail-tab:is(:hover, :focus-visible) {
-  color: var(--primary-fg);
-  box-shadow: inset 0 0 0 1px var(--primary-ring), inset 0 0 0 40px var(--primary-hover), var(--sh-2);
-}
-#qa-dock.open #rail-tab { opacity: 1; }
-#rail-tab::before {
-  content: "";
-  display: block;
-  width: 8px;
-  height: 8px;
-  margin: auto;
-  border-radius: 1px;
-  border-left: 2px solid;
-  border-bottom: 2px solid;
-  background: none;
-  box-shadow: none;
-  transform: scaleX(var(--qa-edge)) translateX(2px) rotate(45deg);
-  transition: transform var(--m-enter) var(--ease-out);
-}
-#qa-dock.held #rail-tab::before { transform: scaleX(calc(-1 * var(--qa-edge))) translateX(2px) rotate(45deg); }
+#qa-dock[data-side="left"] #rail-tab { left: 0; right: auto; }
+#rail-tab::before { transform: scaleX(var(--qa-edge)) translateX(1.5px) rotate(135deg); }
+#rail-tab::after { transform: rotate(90deg); }
+#qa-dock.held #rail-tab::before { transform: scaleX(calc(-1 * var(--qa-edge))) translateX(1.5px) rotate(135deg); }
 #rail {
   position: relative;
   display: flex;

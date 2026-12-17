@@ -29,7 +29,7 @@
   function checkedActions(peerId) {
     const json = readActions(peerId);
     if (snapshots.get(peerId) !== json) throw '빠른 액션 설정이 변경되었거나 만료되었습니다. 창을 새로고침한 후 다시 시도하세요.';
-    return TD.parseJSON(json);
+    return TD.quick.fromStored(TD.parseJSON(json));
   }
   const TKEY = 'td.mock.trust';
   // Synthetic metadata only. The real credentials live in the native store.
@@ -94,7 +94,7 @@
     return out;
   }
 
-  const TOOLBAR_IDS = ['split', 'popout', 'quality', 'scale', 'clipboard', 'file', 'fileList', 'magnet', 'viewOnly', 'fullscreen', 'keyframe', 'sas', 'help'];
+  const TOOLBAR_IDS = ['split', 'popout', 'move', 'quality', 'scale', 'clipboard', 'file', 'fileList', 'actions', 'magnet', 'viewOnly', 'fullscreen', 'keyframe', 'sas', 'help'];
   const PRESETS = ['primary', 'split', 'allWindows', 'last'];
   const DEFAULT_PREFS = {
     theme: 'system', closeToTray: true, defaultQuality: 'auto', showRemoteBanner: false, language: 'system', hiddenToolbarItems: TD.DEFAULT_HIDDEN, toolbarDefaultsV2: true, clipboardAutoSync: true, shareClipboardToViewer: true, peerConnectPresets: {},
@@ -565,13 +565,13 @@
     async get_quick_actions({ peerId }) {
       const json = readActions(peerId);
       snapshots.set(peerId, json);
-      return TD.parseJSON(json);
+      return TD.quick.fromStored(TD.parseJSON(json));
     },
     async save_quick_actions({ peerId, config, expected }) {
       const current = TD.quick.normalize(checkedActions(peerId));
       if (JSON.stringify(current) !== JSON.stringify(expected)) throw 'Quick actions changed';
       const saved = TD.quick.normalize(config);
-      const json = JSON.stringify(saved);
+      const json = JSON.stringify({ ...saved, version: 3 });
       localStorage.setItem(ACTION_KEY + peerId, json);
       snapshots.set(peerId, json);
       emit('tailnet://quick-actions-changed', { peerId });
@@ -1024,8 +1024,19 @@
       for (const name of ['2026 4분기 보고서.pdf', '현장 사진 모음.zip']) out.push(await handlers.send_file_to_peer({ sessionId, localPath: 'C:\\Users\\me\\Documents\\' + name }));
       return out;
     },
+    async viewer_inbox({ sessionId }) {
+      if (!myLabel(sessionId) || getSession(sessionId)?.state !== 'connected') throw 'Session ended';
+      const files = Array.from(transfers.values()).reverse().filter(x => x.direction === 'receive' && x.state === 'done')
+        .slice(0, 20).map(x => ({ name: x.savedName || x.fileName, sizeBytes: x.totalBytes }));
+      return { files, custom: !!state.prefs.fileReceiveDir };
+    },
+    async open_viewer_inbox({ sessionId }) {
+      if (!myLabel(sessionId) || getSession(sessionId)?.state !== 'connected') throw 'Session ended';
+      TD.mock.downloadsOpened += 1;
+      return true;
+    },
     async list_session_transfers({ sessionId }) {
-      return Array.from(transfers.values()).filter((x) => x.sessionId === sessionId).slice(-20).map((x) => { const o = Object.assign({}, x); delete o.timer; delete o.fail; return o; });
+      return Array.from(transfers.values()).filter((x) => x.sessionId === sessionId).slice(-20).reverse().map((x) => { const o = Object.assign({}, x); delete o.timer; delete o.fail; return o; });
     },
     async set_peer_alias({ peerId, alias }) {
       if (!state.tailnet.peers.some((p) => p.peerId === peerId)) throw 'peer not verified in current tailnet: ' + peerId;
