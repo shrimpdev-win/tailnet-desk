@@ -257,7 +257,8 @@ async function drawer(context) {
   await page.bringToFront();
   await page.click(top);
   await check(true);
-  await other.waitForSelector(tab);
+  await other.waitForFunction(() => TD.$('#qa-dock').dataset.mode === 'drawer' && !TD.$('#rail-tab').hidden);
+  assert.equal(await other.isVisible(tab), false, 'Restoring the drawer must keep the idle cue hidden');
   assert.equal(await other.getAttribute('#qa-dock', 'data-side'), 'left');
   assert.equal(await other.getAttribute('#qa-dock', 'data-columns'), '2');
   await other.close();
@@ -275,7 +276,7 @@ async function drawer(context) {
   assert.equal(await page.evaluate(() => {
     const style = getComputedStyle(TD.$('#rail'));
     return style.transitionDuration.split(',').some(time => parseFloat(time) > 0)
-      && style.backdropFilter !== 'none' && style.backgroundColor === getComputedStyle(TD.$('#rail-tab')).backgroundColor;
+      && style.backdropFilter === 'none' && style.backgroundColor === getComputedStyle(TD.$('#rail-tab')).backgroundColor;
   }), true);
   await page.click(top);
   await page.waitForSelector('#rail', { state: 'hidden' });

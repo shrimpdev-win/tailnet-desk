@@ -19,7 +19,9 @@ async function ready(p) {
   // Folded bars reveal a cue near the saved position. A click-only cue needs an explicit click.
   await p.evaluate(() => { if (!TD.$('#tb').inert) TD.$('#chip').focus(); });
   if (await p.locator('#tb').evaluate(el => el.inert)) {
-    await p.mouse.move(p.viewportSize().width / 2, 30);
+    const cue = await p.locator('#handle').boundingBox();
+    // Park on the actual cue, including on slow WebView startups.
+    await p.mouse.move(cue.x + cue.width / 2, cue.y + cue.height / 2);
     await p.click('#handle');
   }
   await p.locator('#tb:not([inert]) #chip').hover();

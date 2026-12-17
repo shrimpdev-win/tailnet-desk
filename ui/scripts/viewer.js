@@ -1843,17 +1843,23 @@
     if (p.pulling) { p.pendingPull = 1; return; }
     p.pulling = true;
     try {
+      // Collapse synchronous signals before polling. A signal during IPC may
+      // arrive after the native queue was sampled, even if this read is empty.
+      await Promise.resolve();
       const gen = S.frameGen;
+      p.pendingPull = 0;
       for (let reads = 0; reads < 4 && currentFrame(p, gen); ++reads) {
+        const signaled = p.pendingPull;
         p.pendingPull = 0;
         const ab = toArrayBuffer(await ipc.pollViewerFrame(sessionId, p.mid));
         p.lastRead = performance.now();
         if (!ab?.byteLength) {
-          p.pendingPull = 0;
           p.failures = 0;
           break;
         }
         await render(p, ab, gen);
+        // Keep signals from earlier reads until an empty poll confirms the tail.
+        p.pendingPull ||= signaled;
         p.failures = 0;
       }
       if (p.pendingPull) setTimeout(() => { if (p.pendingPull && !p.pulling) pullFrame(p); }, 0);

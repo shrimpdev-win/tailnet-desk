@@ -498,6 +498,7 @@ async function delivery(ctx) {
   const p = await viewer(ctx);
   await p.waitForFunction(() => TD.viewerState().canInput);
   const motion = await p.evaluate(async () => {
+    TD.mock.waitFrame = true;
     const canvas = TD.$('canvas.rc'), measure = canvas.getBoundingClientRect.bind(canvas);
     let reads = 0;
     canvas.getBoundingClientRect = () => { ++reads; return measure(); };
@@ -516,8 +517,12 @@ async function delivery(ctx) {
   assert.deepEqual(motion, [0, 1, 2]);
   const frames = await p.evaluate(async () => {
     const signal = () => TD.mock.simulateFrameReady(1);
-    TD.mock.waitFrame = true;
-    await new Promise(resolve => requestAnimationFrame(resolve));
+    // Wait for the previous render and any input-triggered reads to finish.
+    await new Promise(resolve => {
+      TD.ipc.pollViewerFrame = async () => { resolve(); return new ArrayBuffer(0); };
+      signal();
+    });
+    await new Promise(resolve => setTimeout(resolve, 0));
     const buffer = new ArrayBuffer(62), view = new DataView(buffer);
     for (const k of [8, 12, 16, 30, 42, 46]) view.setUint32(k, 1);
     view.setUint8(28, 1); view.setUint8(29, 1); view.setUint32(54, 4);
@@ -530,9 +535,37 @@ async function delivery(ctx) {
     const drained = [reads, TD.viewerStats.framesDrawn - drawn];
     signal(); signal(); signal(); signal();
     await nextTask();
-    return [...drained, reads];
+    await nextTask();
+    const emptyReads = reads;
+    // Simulate a new frame arriving after the native poll has found no frame
+    // but before that empty IPC result reaches the WebView.
+    let complete;
+    TD.ipc.pollViewerFrame = () => new Promise(resolve => { complete = resolve; });
+    signal();
+    await Promise.resolve();
+    signal();
+    let ready = true;
+    TD.ipc.pollViewerFrame = async () => {
+      if (!ready) return new ArrayBuffer(0);
+      ready = false;
+      return buffer;
+    };
+    complete(new ArrayBuffer(0));
+    await nextTask();
+    await nextTask();
+    const late = TD.viewerStats.framesDrawn - drawn;
+    // A new delta can refill the queue while its first head is being decoded.
+    let burst = 0;
+    TD.ipc.pollViewerFrame = async () => {
+      if (++burst === 1) signal();
+      return burst <= 5 ? buffer : new ArrayBuffer(0);
+    };
+    signal();
+    await nextTask();
+    await nextTask();
+    return [...drained, emptyReads, late, TD.viewerStats.framesDrawn - drawn - late];
   });
-  assert.deepEqual(frames, [4, 4, 5]);
+  assert.deepEqual(frames, [4, 4, 5, 5, 5]);
   await p.close();
   console.log('Delivery: cached coordinates, wheel direction and drift, four queued frames and stale signals passed.');
 }
