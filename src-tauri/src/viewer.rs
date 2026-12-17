@@ -84,13 +84,7 @@ fn subscription_failed(s: &mut Session, origin: &tokio::sync::mpsc::Sender<WireM
         return false;
     }
     s.change.take();
-    if let Some(request) = s.request_reconnect.take() {
-        if request.send(()).is_ok() {
-            s.info.state = "reconnecting".into();
-            return false;
-        }
-    }
-    true
+    !s.request_recovery()
 }
 
 async fn subscribe(app: &AppHandle, id: &str, ids: &[u32]) -> R<()> {
@@ -571,9 +565,10 @@ pub(crate) fn blur(app: &AppHandle, label: &str) {
         return;
     };
     let state = app.state::<AppState>();
-    let failed = state
-        .lock()
-        .is_ok_and(|mut s| s.session(id).is_ok_and(|v| v.release_owner(label).is_err()));
+    let failed = state.lock().is_ok_and(|mut s| {
+        s.session(id)
+            .is_ok_and(|v| v.release_owner(label).is_err() && v.info.state != "reconnecting")
+    });
     if failed {
         finish(app, id);
     }

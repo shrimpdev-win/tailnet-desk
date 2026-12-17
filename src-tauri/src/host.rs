@@ -6,7 +6,10 @@ use crate::{
     transport::*,
 };
 use std::{
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 use tailnet_desk_capture::MultiMonitorCaptureManager;
@@ -590,7 +593,7 @@ async fn incoming(
     let mut restored = snapshot.subscribe();
     let wait_for_restore = mode == AuthMode::SessionResume && !info.monitors.is_empty();
     let (vdd, changes) = mpsc::channel(1);
-    let refresh = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let refresh = Arc::new(AtomicBool::new(false));
     let bridge = video::Bridge {
         refresh: refresh.clone(),
         snapshot: snapshot.clone(),
@@ -624,16 +627,16 @@ async fn incoming(
     let result = tokio::select! {
         biased;
         _ = stopped => Ok(()),
-        r = reverify(peer) => return r,
+        r = reverify(peer) => r,
         r = supervisor.run(), if negotiated(&info,EXT_DESKTOP_STATE)=>r,
         r = async {
             if wait_for_restore {
                 let _=timeout(Duration::from_secs(3),restored.changed()).await;
             }
-            desktop::manage(app,&info,changes,inventory,responses,refresh).await
+            desktop::manage(app,&info,changes,inventory,responses,refresh.clone()).await
         },if negotiated(&info,EXT_VIRTUAL_DISPLAY)=>r,
         r = read_session_controls(&mut reader, &info, ctl, input,
-            || query_active_input_desktop().ok() == Some(DesktopKind::Default), Some(connection)) => r,
+            || query_active_input_desktop().ok() == Some(DesktopKind::Default), Some(connection), &refresh) => r,
         r = video::host_write(&mut writer, rx, messages, bridge, app, &info, frames) => r,
         _ = clipboard_requests(app, requests) => Ok(()),
         _ = watch_clipboard(app, &id), if negotiated(&info, EXT_CLIPBOARD_SYNC) => Ok(()),
@@ -763,17 +766,22 @@ struct ControlContext<'a> {
 
 impl ControlContext<'_> {
     async fn reject_selection(&self, active_ids: &[u32]) -> R<()> {
-        if !active_ids.is_empty() {
-            self.responses
-                .send(WireMessage::ActiveMonitors {
-                    monitor_ids: active_ids.to_vec(),
-                    cause: MonitorChangeCause::Rejected,
-                    code: Some(ErrorCode::Unauthorized),
-                })
-                .await
-                .map_err(|_| "Session ended")?;
-        }
-        Ok(())
+        let reply = if active_ids.is_empty() {
+            WireMessage::Error {
+                code: ErrorCode::CaptureUnavailable,
+                message: "No active monitors".into(),
+            }
+        } else {
+            WireMessage::ActiveMonitors {
+                monitor_ids: active_ids.to_vec(),
+                cause: MonitorChangeCause::Rejected,
+                code: Some(ErrorCode::Unauthorized),
+            }
+        };
+        self.responses
+            .send(reply)
+            .await
+            .map_err(|_| "Session ended".into())
     }
     async fn request_display(
         &self,
@@ -875,7 +883,16 @@ pub(crate) async fn read_controls(
     input: HostSessionGuard,
     interactive: impl Fn() -> bool,
 ) -> R<()> {
-    read_session_controls(reader, info, ctl, input, interactive, None).await
+    read_session_controls(
+        reader,
+        info,
+        ctl,
+        input,
+        interactive,
+        None,
+        &AtomicBool::new(false),
+    )
+    .await
 }
 
 async fn read_session_controls(
@@ -885,6 +902,7 @@ async fn read_session_controls(
     input: HostSessionGuard,
     interactive: impl Fn() -> bool,
     mut context: Option<ControlContext<'_>>,
+    refresh: &AtomicBool,
 ) -> R<()> {
     let mut current = Arc::new(SessionSnapshot::initial(info));
     let mut bounds = VirtualDesktopBounds::from_monitors(&current.monitors).ok();
@@ -1181,7 +1199,13 @@ async fn read_session_controls(
                     }
                 }
                 let Some(bounds) = &bounds else { continue };
-                if let Err(e) = input.with_input(|i| i.inject(&event, monitors, bounds)) {
+                if let Err(e) = input.with_input(|i| match i.inject(&event, monitors, bounds) {
+                    Err(InputError::InvalidBounds | InputError::MonitorNotFound(_)) => {
+                        refresh.store(true, Ordering::Release);
+                        Ok(())
+                    }
+                    result => result,
+                }) {
                     if !desktop_state
                         || (interactive()
                             && PendingReleaseQueue::for_process().is_empty()
@@ -1435,6 +1459,52 @@ mod tests {
         }
         fn release_all_stuck_keys(&mut self) -> Result<usize, InputError> {
             Err(InputError::Win32("scope unavailable".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_pointer_geometry_refreshes_capture_and_keeps_reading() {
+        struct StaleLayout(Option<InputError>);
+        impl InputInjector for StaleLayout {
+            fn inject(
+                &mut self,
+                _: &InputEvent,
+                _: &[MonitorInfo],
+                _: &VirtualDesktopBounds,
+            ) -> Result<(), InputError> {
+                Err(self.0.take().unwrap())
+            }
+            fn release_all_stuck_keys(&mut self) -> Result<usize, InputError> {
+                Ok(0)
+            }
+        }
+        for error in [InputError::InvalidBounds, InputError::MonitorNotFound(0)] {
+            let info = sample_info();
+            let (mut tx, mut rx) = tokio::io::duplex(2048);
+            for message in [
+                WireMessage::Input(InputEvent::MouseMove {
+                    monitor_id: 0,
+                    norm_x: 0.5,
+                    norm_y: 0.5,
+                }),
+                WireMessage::SessionControl(ControlCommand::RequestKeyframe),
+                WireMessage::SessionControl(ControlCommand::Disconnect {
+                    reason: "done".into(),
+                }),
+            ] {
+                write(&mut tx, message).await.unwrap();
+            }
+            let (ctl, mut commands) = mpsc::channel(1);
+            let refresh = AtomicBool::new(false);
+            let guard = HostSessionGuard::new(StaleLayout(Some(error)));
+            read_session_controls(&mut rx, &info, ctl, guard, || true, None, &refresh)
+                .await
+                .unwrap();
+            assert!(refresh.load(Ordering::Acquire));
+            assert_eq!(
+                commands.try_recv().unwrap(),
+                ControlCommand::RequestKeyframe
+            );
         }
     }
 

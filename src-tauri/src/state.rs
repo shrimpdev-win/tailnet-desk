@@ -20,7 +20,7 @@ use tailnet_desk_service::ServiceStatusSnapshot;
 use tailnet_desk_tailnet::{
     validate_bind_addr, AuthRateLimiter, ConnectionKind, PinCredential, TailnetStatus, VerifiedPeer,
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::{sync::Semaphore, time::Instant};
 use zeroize::Zeroizing;
 
@@ -374,6 +374,23 @@ impl DesktopHold {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct PointerMotion {
+    latest: Mutex<Option<InputEvent>>,
+    pub ready: Notify,
+}
+
+impl PointerMotion {
+    fn update(&self, event: InputEvent) {
+        *self.latest.lock().unwrap_or_else(|e| e.into_inner()) = Some(event);
+        self.ready.notify_one();
+    }
+
+    pub fn take(&self) -> Option<InputEvent> {
+        self.latest.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+}
+
 pub(crate) struct Session {
     pub info: SessionInfoDto,
     pub desktop_held: DesktopHold,
@@ -383,6 +400,7 @@ pub(crate) struct Session {
     pub vdd_request: Option<(String, VddReply)>,
     pub window_moves: crate::window_move::Requests,
     pub sender: Option<mpsc::Sender<WireMessage>>,
+    pub motion: Arc<PointerMotion>,
     pub clipboard: Option<crate::clipboard::Outbound>,
     pub clipboard_auto_sync: Option<bool>,
     pub clipboard_pull: Option<Instant>,
@@ -430,6 +448,7 @@ impl Session {
             remote_id: info.session_id.clone(),
             info,
             sender,
+            motion: Arc::default(),
             clipboard: None,
             clipboard_auto_sync: None,
             clipboard_pull: None,
@@ -451,6 +470,7 @@ impl Session {
         }
     }
     pub fn reset_display(&mut self) {
+        self.motion.take();
         self.window_moves.revoke();
         self.frames.clear();
         self.streams.clear();
@@ -577,6 +597,18 @@ impl Session {
             self.last_request = Some(Instant::now());
         }
     }
+    pub(crate) fn request_recovery(&mut self) -> bool {
+        let Some(request) = self.request_reconnect.take() else {
+            return false;
+        };
+        // The supervisor closes channels after observing the request.
+        // Closing here could make viewer_write win the select instead.
+        self.info.state = "reconnecting".into();
+        self.input_owner = None;
+        self.motion.take();
+        request.send(()).is_ok()
+    }
+
     pub(crate) fn suspend_viewer(&mut self, attempt: u8) {
         self.window_moves.revoke();
         self.remember.cancel_offer();
@@ -589,6 +621,7 @@ impl Session {
         self.info.reconnect_attempt = attempt;
         self.info.reconnect_max = 5;
         self.sender.take();
+        self.motion.take();
         self.clipboard.take();
         self.clipboard_pull = None;
         self.request_reconnect.take();
@@ -636,6 +669,26 @@ impl Session {
         self.retry_keyframe();
     }
     pub fn send_input(&mut self, event: InputEvent) -> R<()> {
+        // A positioned click or wheel has its own FIFO pair in viewer_input_with.
+        if matches!(event, InputEvent::MouseMove { .. }) {
+            if self.sender.as_ref().is_none_or(mpsc::Sender::is_closed) {
+                return Err("Session unavailable".into());
+            }
+            self.motion.update(event);
+            return Ok(());
+        }
+        // The final drag position must precede button-up. With only one slot
+        // left, reserve it for the release and discard the unsent point.
+        if matches!(event, InputEvent::MouseButton { pressed: false, .. }) {
+            if let (Some(point), Some(tx)) = (self.motion.take(), &self.sender) {
+                if let Ok(permits) = tx.try_reserve_many(2) {
+                    for (permit, input) in permits.zip([point, event]) {
+                        permit.send(WireMessage::Input(input));
+                    }
+                    return Ok(());
+                }
+            }
+        }
         let must_deliver = matches!(
             event,
             InputEvent::ReleaseAllKeys
@@ -649,14 +702,20 @@ impl Session {
         );
         let reset = event == InputEvent::ReleaseAllKeys;
         let result = self.send(WireMessage::Input(event));
-        // A missing modifier can turn the next key into an unrelated action.
-        // Stop the link on a lost modifier or release so the host unwinds held input.
-        if result.is_err() && must_deliver {
+        if reset {
+            self.motion.take();
+            self.input_owner = None;
+        }
+        // Never continue sending bare keys after a lost modifier. Retire this
+        // socket without signalling a user close to the resume supervisor.
+        if result.is_err()
+            && must_deliver
+            && self.info.state == "connected"
+            && !self.request_recovery()
+        {
+            // Legacy hosts cannot resume. Force held input to unwind.
             self.sender.take();
             self.stop.take();
-        }
-        if reset {
-            self.input_owner = None;
         }
         result
     }
@@ -1423,6 +1482,8 @@ impl AppState {
             let permits = tx
                 .try_reserve_many(2)
                 .map_err(|_| "Session unavailable or busy")?;
+            // The positioned pair supersedes any unsent hover point.
+            s.motion.take();
             for (permit, input) in permits.zip([event, action]) {
                 permit.send(WireMessage::Input(input));
             }
