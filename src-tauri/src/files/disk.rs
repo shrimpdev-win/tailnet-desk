@@ -45,24 +45,36 @@ fn local_path(path: &Path) -> R<()> {
 }
 
 fn lock_directory(path: &Path) -> R<File> {
-    let file = OpenOptions::new()
+    lock_existing_directory(path)?.ok_or_else(|| "Cannot open directory".into())
+}
+
+fn lock_existing_directory(path: &Path) -> R<Option<File>> {
+    let file = match OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES.0)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
         .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
         .open(path)
-        .map_err(|_| "Cannot open directory")?;
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("Cannot open directory".into()),
+    };
     let meta = file.metadata().map_err(|_| "Cannot inspect directory")?;
     if !meta.is_dir() || is_link(&meta) {
         return Err("Directory links are not allowed".into());
     }
-    Ok(file)
+    Ok(Some(file))
 }
 
 fn lock_tree(path: &Path) -> R<Vec<File>> {
+    lock_existing_tree(path)?.ok_or_else(|| "Cannot open directory".into())
+}
+
+fn lock_existing_tree(path: &Path) -> R<Option<Vec<File>>> {
     local_path(path)?;
     let mut parents: Vec<_> = path.ancestors().collect();
     parents.reverse();
-    parents.into_iter().map(lock_directory).collect()
+    parents.into_iter().map(lock_existing_directory).collect()
 }
 
 // Keep every directory and the optional file pinned until Explorer or the
@@ -182,16 +194,27 @@ impl Downloads {
     }
 
     fn existing(path: &Path) -> R<Self> {
-        let (root, locks) = Root::open(path)?;
-        Ok(Self {
-            root,
-            _locks: locks,
-        })
+        Self::if_present(path)?.ok_or_else(|| UNAVAILABLE.into())
     }
 
-    fn under(mut path: PathBuf) -> R<Self> {
+    pub(super) fn if_present(path: &Path) -> R<Option<Self>> {
+        Ok(Root::if_present(path)?.map(|(root, locks)| Self {
+            root,
+            _locks: locks,
+        }))
+    }
+
+    pub(super) fn under(path: PathBuf) -> R<Self> {
+        Self::create_under(path, &["Downloads", "TailnetDesk"])
+    }
+
+    pub(super) fn service_inbox(path: PathBuf) -> R<Self> {
+        Self::create_under(path, &["TailnetDesk"])
+    }
+
+    fn create_under(mut path: PathBuf, parts: &[&str]) -> R<Self> {
         let (_, mut locks) = Root::open(&path)?;
-        for part in ["Downloads", "TailnetDesk"] {
+        for part in parts {
             path.push(part);
             match fs::create_dir(&path) {
                 Ok(()) => {}
@@ -379,13 +402,13 @@ impl Drop for Partial {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::files::random_hex;
 
-    struct Profile(PathBuf);
+    pub struct Profile(pub PathBuf);
     impl Profile {
-        fn new() -> Self {
+        pub fn new() -> Self {
             let path = std::env::temp_dir().join(format!("tnd-files-{}", random_hex()));
             fs::create_dir(&path).unwrap();
             Self(path)

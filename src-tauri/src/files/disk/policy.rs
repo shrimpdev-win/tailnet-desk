@@ -1,6 +1,6 @@
 //! Destination policy is stricter than the source-file policy. Check the raw
 //! spelling before Path normalizes it, then verify the handles actually opened.
-use super::{lock_tree, File, OpenOptions, OpenOptionsExt, Path, PathBuf, Write, R};
+use super::{lock_existing_tree, File, OpenOptions, OpenOptionsExt, Path, PathBuf, Write, R};
 use std::{fs, io::ErrorKind, os::windows::io::AsRawHandle};
 use tailnet_desk_protocol::sanitize_transfer_filename;
 use windows::{
@@ -153,13 +153,19 @@ pub(in crate::files) struct Root {
 
 impl Root {
     pub(super) fn open(path: &Path) -> R<(Self, Vec<File>)> {
+        Self::if_present(path)?.ok_or_else(|| UNAVAILABLE.into())
+    }
+
+    pub(super) fn if_present(path: &Path) -> R<Option<(Self, Vec<File>)>> {
         let raw = spelling(path)?;
         let drive = [u16::from(raw.as_bytes()[0]), 58, 92, 0];
         // SAFETY: GetDriveTypeW expects a terminated root including its trailing slash.
         if unsafe { GetDriveTypeW(PCWSTR(drive.as_ptr())) } != DRIVE_FIXED {
             return Err(INVALID.into());
         }
-        let locks = lock_tree(path).map_err(|_| UNAVAILABLE)?;
+        let Some(locks) = lock_existing_tree(path).map_err(|_| UNAVAILABLE)? else {
+            return Ok(None);
+        };
         let volume = locks.first().ok_or(UNAVAILABLE)?;
         let root = locks.last().ok_or(UNAVAILABLE)?;
         if folded(&final_path(volume)?) != folded(Path::new(&raw[..3])) {
@@ -175,13 +181,13 @@ impl Root {
         if id.VolumeSerialNumber != identity(volume)?.VolumeSerialNumber {
             return Err(INVALID.into());
         }
-        Ok((
+        Ok(Some((
             Self {
                 path: path.to_owned(),
                 id,
             },
             locks,
-        ))
+        )))
     }
 
     pub(super) fn recheck(&self) -> R<Vec<File>> {

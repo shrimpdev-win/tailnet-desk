@@ -197,6 +197,8 @@ pub fn run() {
             files::set_file_receive_dir,
             files::pick_and_send_files,
             files::list_session_transfers,
+            files::inbox::viewer_inbox,
+            files::inbox::open_viewer_inbox,
             commands::refresh_peers,
             commands::ping_peer,
             commands::set_host_enabled,

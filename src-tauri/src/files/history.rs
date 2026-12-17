@@ -29,6 +29,24 @@ impl TransferHistory {
             .map(|entry| entry.dto.clone())
     }
 
+    // Snapshot only names published into this exact directory. The caller
+    // checks the files after releasing the registry lock.
+    pub fn received_in(&self, root: &disk::Root) -> Vec<(String, u64)> {
+        self.0
+            .iter()
+            .rev()
+            .filter_map(|entry| {
+                let dto = &entry.dto;
+                let name = dto.saved_name.as_ref()?;
+                (dto.direction == "receive"
+                    && dto.state == "done"
+                    && entry.root_dir.as_ref() == Some(root)
+                    && entry.local_path.as_ref()? == &root.path.join(name))
+                    .then(|| (name.clone(), dto.total_bytes))
+            })
+            .collect()
+    }
+
     pub fn push(
         &mut self,
         dto: FileTransferDto,
