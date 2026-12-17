@@ -46,7 +46,7 @@
     ft: new Float64Array(FT_N), fti: 0, lastFrameAt: 0, path: null, latency: null,
     inputGen: 0, pressed: new Set(), buttons: new Map(), pop: null,
     move: { last: 0, timer: null, queued: null },
-    hidden: TD.DEFAULT_HIDDEN, clipSync: true, clipBusy: false, clipLast: null, cardSpec: null, keyAsked: 0,
+    hidden: TD.DEFAULT_HIDDEN, clipSync: true, clipBusy: false, clipLast: null, cardSpec: null, keyAsked: new Map(),
     clickOnly: false, clickOnlyBusy: false,
     // v0.4
     desktop: null, frameGen: 0, controllable: true,
@@ -550,11 +550,11 @@
       // 0모니터(§11.3): 창은 유지하고 화면만 비움 → waitingDisplay 카드
       if (!mons().length) {
         for (const p of panes.values()) { clearPane(p); canvasBounds.unobserve(p.canvas); p.el.remove(); }
-        panes.clear(); S.winIds = []; S.gotFrame = false; installLayout(); stage.classList.remove('split');
+        panes.clear(); S.keyAsked.clear(); S.winIds = []; S.gotFrame = false; installLayout(); stage.classList.remove('split');
       }
       return;
     }
-    for (const [mid, p] of panes) if (!want.includes(mid)) { if (p.h264) p.h264.close(); canvasBounds.unobserve(p.canvas); p.el.remove(); panes.delete(mid); }
+    for (const [mid, p] of panes) if (!want.includes(mid)) { if (p.h264) { p.h264.close(); p.h264 = null; } S.keyAsked.delete(mid); canvasBounds.unobserve(p.canvas); p.el.remove(); panes.delete(mid); }
     const added = want.filter(mid => !panes.has(mid));
     for (const mid of added) panes.set(mid, makePane(mid));
     // A keyframe request refreshes the whole subscription, including new panes.
@@ -1524,6 +1524,7 @@
     S.reconnecting = false;
     invalidateInput();
     for (const p of panes.values()) if (p.h264) { p.h264.close(); p.h264 = null; }
+    S.keyAsked.clear();
     setPop(null);
     renderToolbar();
     renderChip();
@@ -1804,20 +1805,24 @@
     const f = TD.frame.parseFrame(buf);
     if (f.monitorId !== p.mid) return; // 다른 모니터 프레임은 절대 이 패널에 그리지 않음
     if (f.codec === TD.frame.CODEC.H264) {
+      p.h264Gen = gen;
       if (!p.h264) p.h264 = new TD.frame.H264Sink((frame) => {
-        if (!currentFrame(p, gen)) return;
+        if (!currentFrame(p, p.h264Gen)) return;
         sizeCanvas(p, frame.displayWidth, frame.displayHeight);
         p.ctx.drawImage(frame, 0, 0, p.canvas.width, p.canvas.height);
         markFrame(p);
-      }, () => requestKey());
-      p.h264.feed(f);
+      }, () => {
+        if (panes.get(p.mid) === p && !S.ended && !S.reconnecting) requestKey(true, p.mid);
+      });
+      if (!p.h264.feed(f)) requestKey(false, p.mid);
       return;
     }
-    if (!p.gotFrame && !f.isKeyframe) { requestKey(); return; }
+    if (p.h264) { p.h264.close(); p.h264 = null; }
+    if (!p.gotFrame && !f.isKeyframe) { requestKey(false, p.mid); return; }
     const rects = await TD.frame.decodeRects(f);
     if (!currentFrame(p, gen)) return;
     if (f.isKeyframe) sizeCanvas(p, f.width, f.height);
-    else if (p.canvas.width !== f.width || p.canvas.height !== f.height) { requestKey(); return; }
+    else if (p.canvas.width !== f.width || p.canvas.height !== f.height) { requestKey(false, p.mid); return; }
     for (const r of rects) p.ctx.putImageData(new ImageData(r.rgba, r.width, r.height), r.x, r.y);
     markFrame(p);
   }
@@ -1831,7 +1836,15 @@
     S.lastFrameAt = now;
     stats.framesDrawn += 1;
   }
-  function requestKey(force) { const now = performance.now(); if (force || now - S.keyAsked > 1000) { S.keyAsked = now; ipc.sendSessionControl(sessionId, { kind: 'requestKeyframe' }).catch(() => {}); } }
+  function requestKey(force, mid = null) {
+    const key = mid != null ? mid : 'all';
+    const now = performance.now();
+    const last = S.keyAsked.get(key) || 0;
+    if (force || now - last > 1000) {
+      S.keyAsked.set(key, now);
+      ipc.sendSessionControl(sessionId, { kind: 'requestKeyframe' }).catch(() => {});
+    }
+  }
 
   const toArrayBuffer = (buf) => (buf instanceof ArrayBuffer ? buf
     : buf && buf.buffer instanceof ArrayBuffer ? buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength)
@@ -1867,7 +1880,7 @@
       if (panes.get(p.mid) !== p || detaching || !targetIds().includes(p.mid)) return;
       p.failures += 1;
       if (p.failures % 10 === 1) console.warn('frame', TD.i18n.code(ipc.rawErr(e)) || 'error');
-      requestKey();
+      requestKey(p.failures === 1, p.mid);
       if (p.failures > 30 && !S.reconnecting) ended(() => ({ title: t('화면을 받을 수 없습니다'), sub: ipc.errText(e), actions: [againBtn, closeBtn] }));
     } finally { p.pulling = false; }
   }
@@ -2169,6 +2182,7 @@
   document.addEventListener('visibilitychange', () => { if (document.hidden) releaseAll(); });
   window.addEventListener('pagehide', () => {
     releaseAll();
+    for (const p of panes.values()) if (p.h264) { p.h264.close(); p.h264 = null; }
     if (!ipc.isTauri && TD.mock) TD.mock.unregisterWindow(sessionId);
   });
 
@@ -2340,7 +2354,11 @@
         if (S.winIds.some((x) => !monById(x))) layoutPanes(S.winIds.filter((x) => monById(x)));
         refreshWindowSet();
       } else if (refreshing || pendingWinIds || detaching || (connected && Array.isArray(next.windowMonitors) && next.windowMonitors.length)) refreshWindowSet();
-      if (connected && next.displayState) setDisplay(next.displayState, { uipi: typeof next.uipiBlocked === 'boolean' ? next.uipiBlocked : undefined, epoch: Number.isFinite(next.epoch) ? next.epoch : undefined });
+      if (connected && next.displayState) setDisplay(next.displayState, {
+        uipi: typeof next.uipiBlocked === 'boolean' ? next.uipiBlocked : undefined,
+        epoch: Number.isFinite(next.epoch) ? next.epoch : undefined,
+        controllable: typeof next.controllable === 'boolean' ? next.controllable : undefined,
+      });
       applyMode(); renderPanes(); renderToolbar(); renderChip(); setTitle();
       if (!S.ended) onSessionState(next);
     });
