@@ -1,8 +1,10 @@
 //! Hidden WebView2 using the shipped viewer assets and Tauri's real IPC.
 //! Register no peer discovery, host bridge, tray, storage or input sender.
 use super::*;
+use sha2::{Digest, Sha256};
 use std::{
     fs,
+    path::PathBuf,
     sync::{mpsc, Arc, Mutex},
     time::Duration,
 };
@@ -14,6 +16,8 @@ use windows::Win32::{
 };
 
 const LABEL: &str = "viewer-s-w1";
+const FILE_NAME: &str = "drop fixture.txt";
+const FILE_BODY: &[u8] = b"synthetic viewer file";
 const SCRIPT: &str = r#"
 window.addEventListener('DOMContentLoaded', async () => {
   const invoke = window.__TAURI_INTERNALS__.invoke;
@@ -38,7 +42,7 @@ window.addEventListener('DOMContentLoaded', async () => {
     const outcome = await ipc.invoke('window_move', { sessionId: 's', operation: { kind: 'inspect', sourceId: 2 } });
     if (outcome.code !== 'forbidden') throw Error();
     phase = 'resume';
-    await invoke('resume_fixture');
+    await invoke('resume_fixture', { viewOnly: true });
     await wait(() => viewerState().display === 'ready' && viewerState().winIds.join() === '0');
     const next = await ipc.getSessionInfo('s', 0);
     if (!next.viewOnly || next.epoch !== 12 || viewerState().activeMid !== 0 || viewerState().canInput) throw Error();
@@ -51,7 +55,48 @@ window.addEventListener('DOMContentLoaded', async () => {
     TD.$('.cp-it[data-v="file"]').click();
     if (TD.$('#fcard').hidden || TD.$('#file-sent').hidden || TD.$('#file-received').hidden ||
         !TD.$('#file-send').disabled) throw Error();
+    phase = 'file manager with collapsed toolbar';
+    await invoke('resume_fixture', { viewOnly: false });
+    await wait(() => !TD.$('#file-send').disabled);
+    const card = TD.$('#fcard');
+    let closed = false;
+    const observer = new MutationObserver(changes => {
+      if (changes.some(change => change.oldValue === null)) closed = true;
+    });
+    observer.observe(card, { attributeFilter: ['hidden'], attributeOldValue: true });
+    const open = () => !closed && !card.hidden && card.checkVisibility() && !card.closest('[inert]');
+    if (!TD.$('#tb').inert) TD.$('#b-collapse').click();
+    window.dispatchEvent(new Event('blur'));
+    if (!TD.$('#tb').inert || !open()) throw Error();
+    await wait(() => {
+      const { left, bottom } = card.getBoundingClientRect();
+      return left >= 0 && left <= 24 && bottom <= innerHeight && innerHeight - bottom <= 24;
+    });
+    phase = 'native drag enter';
+    const rect = card.getBoundingClientRect();
+    const position = { x: Math.round((rect.left + rect.width / 2) * devicePixelRatio),
+                       y: Math.round((rect.top + rect.height / 2) * devicePixelRatio) };
+    await invoke('drag_fixture', { position, dropping: false });
+    await wait(() => card.classList.contains('drop-ready'));
+    if (!open() || !TD.$('#drop').hidden) throw Error();
+    phase = 'native drop and file offer';
+    const [id, path] = await invoke('drag_fixture', { position, dropping: true });
+    await wait(() => !card.classList.contains('drop-ready') && TD.$('#sent-list .fbar'));
+    const row = TD.$('#sent-list .frow');
+    if (!open() || row.dataset.tid !== id || row.querySelector('.fr-name').textContent !== 'drop fixture.txt') throw Error();
+    phase = 'single-use drop permission';
+    const denied = await ipc.sendFileToPeer('s', path).then(() => false,
+      e => ipc.rawErr(e) === 'Drop a local file into this window');
+    if (!denied || (await ipc.listSessionTransfers('s')).length !== 1) throw Error();
+    phase = 'file manager after cancellation';
+    if (!await ipc.cancelFileTransfer(id)) throw Error();
+    await wait(() => TD.$('#sent-list .frow.cancelled'));
+    if (!open()) throw Error();
+    observer.disconnect();
     TD.$('#bd-hide').click();
+    if (!card.hidden) throw Error();
+    phase = 'toolbar help';
+    if (TD.$('#tb').inert) TD.$('#handle').click();
     TD.$('#b-custom').click();
     TD.$('.cp-help').click();
     if (TD.$('#hpop').hidden) throw Error();
@@ -116,17 +161,69 @@ fn read_fixture_caption(window: WebviewWindow) -> (bool, Option<bool>) {
 }
 
 #[tauri::command]
-fn resume_fixture(app: AppHandle, state: State<'_, AppState>) {
+fn resume_fixture(app: AppHandle, state: State<'_, AppState>, view_only: bool) {
     let info = {
         let mut inner = state.lock().unwrap();
         let s = inner.session("s").unwrap();
-        s.display_epoch = 12;
-        s.info.view_only = true;
+        s.display_epoch += 1;
+        s.info.view_only = view_only;
         s.viewer_desktop(DesktopKind::Default, true, false);
         s.install_windows(WindowMonitors::from([(LABEL.into(), vec![0])]), vec![0]);
         s.info.clone()
     };
     session_changed(&app, &info);
+}
+
+struct DropFixture {
+    file: PathBuf,
+    peer: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<WireMessage>>,
+}
+
+#[tauri::command]
+async fn drag_fixture(
+    window: WebviewWindow,
+    fixture: State<'_, DropFixture>,
+    position: tauri::PhysicalPosition<f64>,
+    dropping: bool,
+) -> R<Option<(String, PathBuf)>> {
+    // Mirror Tauri's labeled WebviewWindow events. Only Rust chooses the file.
+    let paths = std::slice::from_ref(&fixture.file);
+    let event = if dropping {
+        crate::files::record_drop(&window.state::<AppState>(), window.label(), paths);
+        "tauri://drag-drop"
+    } else {
+        "tauri://drag-enter"
+    };
+    window
+        .emit_to(
+            window.label(),
+            event,
+            serde_json::json!({ "paths": paths, "position": position }),
+        )
+        .map_err(|err| err.to_string())?;
+    if !dropping {
+        return Ok(None);
+    }
+    // The in-memory peer never accepts an offer, so no TLS connection starts.
+    let mut peer = fixture.peer.lock().await;
+    let offer = tokio::time::timeout(Duration::from_secs(8), peer.recv())
+        .await
+        .map_err(|_| "Timed out waiting for a file offer")?;
+    match offer {
+        Some(WireMessage::FileOffer {
+            transfer_id,
+            file_name,
+            size_bytes,
+            sha256_hex,
+            ..
+        }) if file_name == FILE_NAME
+            && size_bytes == FILE_BODY.len() as u64
+            && sha256_hex == format!("{:x}", Sha256::digest(FILE_BODY)) =>
+        {
+            Ok(Some((transfer_id, fixture.file.clone())))
+        }
+        _ => Err("Unexpected file offer".into()),
+    }
 }
 
 #[test]
@@ -136,6 +233,9 @@ fn isolated_viewer_webview_uses_native_snapshots() {
     context.config_mut().app.windows.clear();
     let state = AppState::default();
     let mut s = session();
+    let (sender, peer) = tokio::sync::mpsc::channel(4);
+    s.sender = Some(sender);
+    s.endpoint = Some((([127, 0, 0, 1], 0).into(), "fixture".into()));
     s.display_epoch = 11;
     s.viewer_desktop(DesktopKind::Default, false, true);
     s.install_windows(
@@ -151,11 +251,18 @@ fn isolated_viewer_webview_uses_native_snapshots() {
         rand::random::<u128>()
     ));
     fs::create_dir(&folder).unwrap();
-    let profile = folder.clone();
+    let profile = folder.join("profile");
+    fs::create_dir(&profile).unwrap();
+    let file = folder.join(FILE_NAME);
+    fs::write(&file, FILE_BODY).unwrap();
     let verdict = Verdict::default();
     let app = tauri::Builder::default()
         .any_thread()
-        .manage(state)
+        .manage(state.clone())
+        .manage(DropFixture {
+            file,
+            peer: tokio::sync::Mutex::new(peer),
+        })
         .manage(verdict.clone())
         .invoke_handler(tauri::generate_handler![
             crate::commands::get_ui_preferences,
@@ -163,6 +270,9 @@ fn isolated_viewer_webview_uses_native_snapshots() {
             crate::viewer::poll_viewer_frame,
             crate::window_move::window_move,
             crate::files::list_session_transfers,
+            crate::files::send_file_to_peer,
+            crate::files::cancel_file_transfer,
+            drag_fixture,
             set_fixture_theme,
             read_fixture_caption,
             resume_fixture,
@@ -195,6 +305,7 @@ fn isolated_viewer_webview_uses_native_snapshots() {
         }
     });
     let status = app.run_return(|_, _| {});
+    state.transfers.stop_session("s");
     let _ = stop.send(());
     timer.join().unwrap();
     // WebView2 can briefly retain handles after the event loop has exited.
