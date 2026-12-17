@@ -9,6 +9,7 @@
 
   const COMMANDS = Object.freeze([
     'get_app_state', 'refresh_peers', 'ping_peer', 'set_host_enabled', 'set_unattended_pin', 'respond_approval',
+    'get_device_access', 'set_remember_policy', 'revoke_remembered_device', 'remember_device', 'forget_device',
     'connect_peer', 'disconnect_session', 'send_session_control', 'send_session_input', 'sync_clipboard',
     'get_service_status', 'get_virtual_display_status',
     'open_viewer_window', 'close_viewer_window', 'get_session_info', 'poll_viewer_frame', 'set_host_firewall',
@@ -129,7 +130,12 @@
     pingPeer: (peerIp) => invoke('ping_peer', { peerIp }),
     setHostEnabled: (enabled) => invoke('set_host_enabled', { enabled }),
     setUnattendedPin: (enabled, pin) => invoke('set_unattended_pin', { enabled, pin: pin == null ? null : pin }),
-    respondApproval: (requestId, allow) => invoke('respond_approval', { requestId, allow }),
+    respondApproval: (requestId, allow, remember = false) => invoke('respond_approval', { requestId, allow, remember }),
+    getDeviceAccess: (sessionId) => invoke('get_device_access', { sessionId }),
+    setRememberPolicy: (enabled) => invoke('set_remember_policy', { enabled }),
+    revokeRememberedDevice: (id) => invoke('revoke_remembered_device', { id }),
+    rememberDevice: (sessionId, remember) => invoke('remember_device', { sessionId, remember }),
+    forgetDevice: (id) => invoke('forget_device', { id }),
     connectPeer: (request) => invoke('connect_peer', { request }),
     disconnectSession: (sessionId) => invoke('disconnect_session', { sessionId }),
     sendSessionControl: (sessionId, command) => invoke('send_session_control', { sessionId, command }),
