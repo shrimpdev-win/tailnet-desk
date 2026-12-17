@@ -109,22 +109,24 @@ impl std::fmt::Debug for WindowTarget {
 }
 
 impl WindowTarget {
-    pub fn capture(source: &MonitorInfo) -> Result<Self> {
+    /// Select the foreground window once, reporting its actual monitor from
+    /// the host's display snapshot. No extra video subscription is needed.
+    pub fn capture(monitors: &[MonitorInfo]) -> Result<(Self, u32)> {
         let (commands, requests) = mpsc::channel();
         let (ready, result) = mpsc::channel();
-        let source = source.clone();
+        let monitors = monitors.to_vec();
         thread::Builder::new()
             .name("window-placement".into())
             .spawn(move || {
-                if let Err(err) = run(source, &ready, requests) {
+                if let Err(err) = run(&monitors, &ready, requests) {
                     let _ = ready.send(Err(err));
                 }
             })
             .map_err(|_| Unavailable)?;
-        let title = result
+        let (title, source) = result
             .recv_timeout(COMMAND_TIMEOUT)
             .map_err(|_| Unavailable)??;
-        Ok(Self { title, commands })
+        Ok((Self { title, commands }, source))
     }
 
     /// Private display text for this selection only. Do not persist or log it.
@@ -179,8 +181,8 @@ impl Drop for Desktop {
 }
 
 fn run(
-    source: MonitorInfo,
-    ready: &Sender<Result<String>>,
+    monitors: &[MonitorInfo],
+    ready: &Sender<Result<(String, u32)>>,
     requests: Receiver<Request>,
 ) -> Result<()> {
     // SetThreadDesktop and accessibility callbacks are thread-affine. Never borrow
@@ -189,11 +191,13 @@ fn run(
     crate::scope::attach_placement_thread().map_err(|_| Unavailable)?;
     let _dpi = crate::win32::physical_dpi().map_err(|_| Unavailable)?;
     let window = Candidate::current()?;
-    let original = Location::capture(source, &window)?;
+    let original = Location::capture(monitors, window.hwnd)?;
     let title = window.title();
     original.verify(&window, true)?;
     let expires = Instant::now() + WORKER_LIFETIME;
-    ready.send(Ok(title)).map_err(|_| Changed)?;
+    ready
+        .send(Ok((title, original.display.id)))
+        .map_err(|_| Changed)?;
 
     let mut moved = None;
     while Instant::now() < expires {
@@ -234,14 +238,11 @@ struct Location {
 }
 
 impl Location {
-    fn capture(display: MonitorInfo, window: &Candidate) -> Result<Self> {
-        let screen = Screen::resolve(&display)?;
-        if !screen.contains(window.hwnd) {
-            return Err(WrongMonitor);
-        }
-        let placement = Placement::read(window.hwnd)?;
+    fn capture(monitors: &[MonitorInfo], hwnd: HWND) -> Result<Self> {
+        let (display, screen) = Screen::for_window(monitors, hwnd)?;
+        let placement = Placement::read(hwnd)?;
         Ok(Self {
-            display,
+            display: display.clone(),
             screen,
             placement,
         })

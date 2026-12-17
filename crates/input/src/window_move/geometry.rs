@@ -27,6 +27,31 @@ pub(super) fn size(rect: RECT) -> Result<(i32, i32)> {
 }
 
 impl Screen {
+    pub(super) fn for_window(monitors: &[MonitorInfo], hwnd: HWND) -> Result<(&MonitorInfo, Self)> {
+        // SAFETY: Resolve the borrowed window once. Only the monitor that
+        // actually contains it must match the host snapshot, including DPI.
+        let actual = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) };
+        if actual.is_invalid() {
+            return Err(Unavailable);
+        }
+        let display = monitors
+            .iter()
+            .find(|m| {
+                let origin = POINT {
+                    x: m.origin_x,
+                    y: m.origin_y,
+                };
+                // SAFETY: A read-only query. An absent screen must never select the primary.
+                unsafe { MonitorFromPoint(origin, MONITOR_DEFAULTTONULL) == actual }
+            })
+            .ok_or(WrongMonitor)?;
+        let screen = Self::resolve(display)?;
+        if screen.monitor != actual {
+            return Err(Unavailable);
+        }
+        Ok((display, screen))
+    }
+
     pub(super) fn resolve(expected: &MonitorInfo) -> Result<Self> {
         let origin = POINT {
             x: expected.origin_x,
@@ -171,7 +196,7 @@ impl Placement {
 }
 
 #[cfg(test)]
-pub(super) fn connected_screens() -> Vec<Screen> {
+pub(super) fn connected_screens() -> Vec<MonitorInfo> {
     use windows::Win32::{
         Foundation::{BOOL, LPARAM},
         Graphics::Gdi::{EnumDisplayMonitors, HDC},
@@ -212,7 +237,7 @@ pub(super) fn connected_screens() -> Vec<Screen> {
                 let rect = mi.monitorInfo.rcMonitor;
                 let (w, h) = size(rect).unwrap();
                 let n = mi.szDevice.iter().position(|&unit| unit == 0).unwrap();
-                Screen::resolve(&MonitorInfo {
+                MonitorInfo {
                     id: i as u32,
                     name: String::from_utf16_lossy(&mi.szDevice[..n]),
                     width: w as u32,
@@ -222,8 +247,7 @@ pub(super) fn connected_screens() -> Vec<Screen> {
                     dpi_scale_percent: ((dpi * 100 + 48) / 96) as u16,
                     is_primary: mi.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
                     is_virtual: false,
-                })
-                .unwrap()
+                }
             })
             .collect()
     }

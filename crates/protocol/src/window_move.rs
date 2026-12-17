@@ -4,7 +4,23 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 
 pub const EXT_MOVE_WINDOW: &str = "moveWindow";
+/// Extends moveWindow. The viewer supplies the stream it controls on Inspect;
+/// the host identifies the foreground window's monitor in the Ready reply.
+pub const EXT_MOVE_FOREGROUND_WINDOW: &str = "moveForegroundWindow";
 pub const WINDOW_TITLE_LIMIT: usize = 256;
+
+/// The GUI and service must apply the same dependencies without reordering
+/// either extension list. A resumed session uses the original order.
+pub fn restrict_window_move_extensions(base: &[String], extra: &mut Vec<String>) {
+    let moves = base.iter().any(|ext| ext == crate::EXT_DESKTOP_STATE)
+        && base
+            .iter()
+            .any(|ext| ext == crate::EXT_MULTI_MONITOR_STREAM)
+        && extra.iter().any(|ext| ext == EXT_MOVE_WINDOW);
+    if !moves {
+        extra.retain(|ext| ext != EXT_MOVE_WINDOW && ext != EXT_MOVE_FOREGROUND_WINDOW);
+    }
+}
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -99,6 +115,9 @@ pub enum WindowMoveCode {
 pub struct WindowMoveResult {
     pub request_id: u64,
     pub code: WindowMoveCode,
+    // Older peers reject unknown fields. Send only for a negotiated Ready.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -110,6 +129,7 @@ impl WindowMoveResult {
         Self {
             request_id,
             code,
+            source_id: None,
             token: None,
             title: None,
         }
@@ -117,6 +137,7 @@ impl WindowMoveResult {
 
     pub fn valid(&self) -> bool {
         self.request_id != 0
+            && (self.source_id.is_none() || self.code == WindowMoveCode::Ready)
             && match self.code {
                 WindowMoveCode::Ready => {
                     self.token.as_deref().is_some_and(valid_token)
@@ -177,6 +198,7 @@ mod tests {
                 result: WindowMoveResult {
                     request_id: 41,
                     code: WindowMoveCode::Ready,
+                    source_id: Some(7),
                     title: Some("Private title".into()),
                     token: Some(token.clone()),
                 },
@@ -194,6 +216,28 @@ mod tests {
             result: WindowMoveResult::new(15, WindowMoveCode::Ready),
         };
         assert!(encode_wire_message(&bad).is_err());
+    }
+
+    #[test]
+    fn legacy_ready_shape_is_unchanged_and_only_ready_can_report_the_source() {
+        let mut reply = WindowMoveResult::new(3, WindowMoveCode::Ready);
+        reply.token = Some("a".repeat(32));
+        reply.title = Some("App".into());
+        let legacy = serde_json::to_value(&reply).unwrap();
+        assert!(legacy.get("sourceId").is_none());
+        assert_eq!(
+            serde_json::from_value::<WindowMoveResult>(legacy).unwrap(),
+            reply
+        );
+        reply.source_id = Some(0);
+        assert!(reply.valid());
+        assert_eq!(serde_json::to_value(&reply).unwrap()["sourceId"], 0);
+        reply.code = WindowMoveCode::Moved;
+        reply.title = None;
+        assert!(!reply.valid());
+        reply.token = None;
+        reply.code = WindowMoveCode::NoWindow;
+        assert!(!reply.valid());
     }
 
     #[test]

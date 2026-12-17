@@ -7,7 +7,7 @@ use std::{
 };
 use tailnet_desk_protocol::{
     DesktopKind, WindowMoveCode as Code, WindowMoveOperation as Op, WindowMoveRequest as Request,
-    WindowMoveResult as Reply, WireMessage, EXT_MOVE_WINDOW,
+    WindowMoveResult as Reply, WireMessage, EXT_MOVE_FOREGROUND_WINDOW, EXT_MOVE_WINDOW,
 };
 use tauri::{State, WebviewWindow};
 use tokio::sync::oneshot;
@@ -24,6 +24,7 @@ pub(crate) struct Requests {
 struct Pending {
     request: Request,
     owner: String,
+    anchor_id: u32,
     tx: oneshot::Sender<Reply>,
     queued: Instant,
     dispatched: bool,
@@ -31,6 +32,7 @@ struct Pending {
 
 struct Grant {
     owner: String,
+    anchor_id: u32,
     source: u32,
     epoch: u64,
     undo: bool,
@@ -55,8 +57,11 @@ impl Requests {
         if self.pending.values().any(|p| p.owner == owner) || self.pending.len() >= 4 {
             return Err(Code::Busy);
         }
-        match &operation {
-            Op::Inspect { .. } => self.grants.retain(|_, g| g.owner != owner || g.undo),
+        let anchor_id = match &operation {
+            Op::Inspect { source_id } => {
+                self.grants.retain(|_, g| g.owner != owner || g.undo);
+                *source_id
+            }
             Op::Move { token, .. } | Op::Undo { token, .. } => {
                 let g = self.grants.get(token).ok_or(Code::Expired)?;
                 if g.owner != owner
@@ -65,10 +70,12 @@ impl Requests {
                 {
                     return Err(Code::Changed);
                 }
+                let anchor = g.anchor_id;
                 self.grants.remove(token);
+                anchor
             }
             Op::Status { .. } => return Err(Code::Forbidden),
-        }
+        };
         self.seq = self.seq.checked_add(1).ok_or(Code::Failed)?;
         let request = Request {
             request_id: self.seq,
@@ -84,6 +91,7 @@ impl Requests {
             Pending {
                 request: request.clone(),
                 owner: owner.to_owned(),
+                anchor_id,
                 tx,
                 queued: Instant::now(),
                 dispatched: false,
@@ -172,7 +180,10 @@ impl Requests {
                 token.clone(),
                 Grant {
                     owner: p.owner,
-                    source: p.request.operation.source(),
+                    anchor_id: p.anchor_id,
+                    source: reply
+                        .source_id
+                        .unwrap_or_else(|| p.request.operation.source()),
                     epoch,
                     undo,
                     at: Instant::now(),
@@ -194,17 +205,30 @@ pub(crate) fn dispatch(s: &mut Session, request: &Request) -> bool {
     let Some(pending) = s.window_moves.pending.get(&request.request_id) else {
         return false;
     };
-    let src = pending.request.operation.source();
+    // Only the stream that issued Inspect must belong to this viewer. A valid
+    // one-shot grant binds the app to its real, possibly unsubscribed, source.
+    let anchor = pending.anchor_id;
     let permitted = allowed(s)
         && s.change.is_none()
         && s.window_monitors.contains_key(&pending.owner)
         && (matches!(pending.request.operation, Op::Undo { .. })
-            || (s.owner(src) == Some(pending.owner.as_str()) && s.subscribed.contains(&src)));
+            || (s.owner(anchor) == Some(pending.owner.as_str()) && s.subscribed.contains(&anchor)));
     s.window_moves.dispatch(request, s.display_epoch, permitted)
 }
 
 pub(crate) fn complete(s: &mut Session, reply: Reply) {
-    let permitted = allowed(s);
+    let foreground = s
+        .info
+        .capabilities
+        .iter()
+        .any(|e| e == EXT_MOVE_FOREGROUND_WINDOW);
+    let permitted = allowed(s)
+        && match reply.code {
+            Code::Ready if foreground => reply
+                .source_id
+                .is_some_and(|source| s.info.monitors.iter().any(|m| m.id == source)),
+            _ => reply.source_id.is_none(),
+        };
     s.window_moves.complete(reply, s.display_epoch, permitted);
 }
 
@@ -226,7 +250,7 @@ pub async fn window_move(
         if !allowed(s) || s.change.is_some() {
             return Ok(Reply::new(0, Code::Forbidden));
         }
-        if !matches!(operation, Op::Undo { .. }) && !mine.contains(&operation.source()) {
+        if matches!(operation, Op::Inspect { .. }) && !mine.contains(&operation.source()) {
             return Ok(Reply::new(0, Code::WrongMonitor));
         }
         if let Op::Move { destination_id, .. } = &operation {
@@ -285,6 +309,91 @@ mod tests {
             destination_id: 3,
             token: "a".repeat(32),
         }
+    }
+
+    fn session() -> Session {
+        let mut s = crate::transport::test_session();
+        s.info.monitors[0].id = 0;
+        let mut extra = s.info.monitors[0].clone();
+        extra.id = 9;
+        extra.origin_x = -1920;
+        extra.is_primary = false;
+        s.info.monitors.push(extra);
+        s.info.capabilities.extend([
+            EXT_MOVE_WINDOW.to_owned(),
+            EXT_MOVE_FOREGROUND_WINDOW.to_owned(),
+        ]);
+        s.subscribed = vec![0];
+        s.window_monitors.insert("a".to_owned(), vec![0]);
+        s
+    }
+
+    fn select(s: &mut Session, source: Option<u32>) -> Reply {
+        let (request, mut rx) = s
+            .window_moves
+            .start("a", s.display_epoch, inspect())
+            .unwrap();
+        assert!(dispatch(s, &request));
+        let mut ready = Reply::new(request.request_id, Code::Ready);
+        ready.token = Some("a".repeat(32));
+        ready.title = Some("App".into());
+        ready.source_id = source;
+        complete(s, ready);
+        rx.try_recv().unwrap()
+    }
+
+    #[test]
+    fn foreground_grant_binds_viewer_stream_and_actual_source_through_undo() {
+        let mut s = session();
+        assert_eq!(select(&mut s, Some(9)).code, Code::Ready);
+        let back = Op::Move {
+            source_id: 9,
+            destination_id: 0,
+            token: "a".repeat(32),
+        };
+        assert!(s.window_moves.start("b", 0, back.clone()).is_err());
+        assert!(s.window_moves.start("a", 0, send()).is_err());
+        let (request, mut rx) = s.window_moves.start("a", 0, back).unwrap();
+        assert!(dispatch(&mut s, &request));
+        let mut moved = Reply::new(request.request_id, Code::Moved);
+        moved.token = Some("b".repeat(32));
+        complete(&mut s, moved);
+        assert_eq!(rx.try_recv().unwrap().code, Code::Moved);
+        let undo = Op::Undo {
+            source_id: 9,
+            token: "b".repeat(32),
+        };
+        let (request, mut rx) = s.window_moves.start("a", 0, undo).unwrap();
+        assert!(dispatch(&mut s, &request));
+        complete(&mut s, Reply::new(request.request_id, Code::Undone));
+        assert_eq!(rx.try_recv().unwrap().code, Code::Undone);
+        assert_eq!(s.subscribed, [0]);
+        assert!(s.window_moves.grants.is_empty());
+    }
+
+    #[test]
+    fn foreground_rejects_unnegotiated_missing_or_unknown_source_and_lost_anchor() {
+        let mut s = session();
+        assert_eq!(select(&mut s, None).code, Code::Changed);
+        assert_eq!(select(&mut s, Some(8)).code, Code::Changed);
+        assert!(s.window_moves.grants.is_empty());
+        assert_eq!(select(&mut s, Some(9)).code, Code::Ready);
+        let back = Op::Move {
+            source_id: 9,
+            destination_id: 0,
+            token: "a".repeat(32),
+        };
+        let (request, mut rx) = s.window_moves.start("a", 0, back).unwrap();
+        s.window_monitors.insert("a".into(), vec![9]);
+        assert!(!dispatch(&mut s, &request));
+        assert_eq!(rx.try_recv().unwrap().code, Code::Changed);
+        let mut legacy = session();
+        legacy
+            .info
+            .capabilities
+            .retain(|e| e != EXT_MOVE_FOREGROUND_WINDOW);
+        assert_eq!(select(&mut legacy, Some(9)).code, Code::Changed);
+        assert_eq!(select(&mut legacy, None).code, Code::Ready);
     }
 
     #[test]
