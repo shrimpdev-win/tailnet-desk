@@ -537,7 +537,7 @@
       const on = p.mid === S.activeMid;
       p.el.classList.toggle('active', on);
       const label = m ? monLabel(m) + ' · ' + m.width + '×' + m.height : '';
-      const tip = isSplit() ? t('드래그해 순서 변경 · 더블클릭으로 주 영역과 교체') : t('모니터 메뉴');
+      const tip = isSplit() ? t('분할선에 놓아 끼우기 · 중앙에 놓아 교환 · 더블클릭으로 주 영역과 교체') : t('모니터 메뉴');
       p.badge.hidden = !isSplit();
       p.more.dataset.tip = t('모니터 메뉴');
       p.more.setAttribute('aria-label', monName(m) + ' · ' + p.more.dataset.tip);
@@ -556,39 +556,88 @@
     renderPanes(); renderSeg(); renderMoveButton(); setTitle();
   }
   const ghost = $('#pane-drag-ghost');
+  const dropGuide = h('div', { class: 'pane-drop-guide', hidden: true, attrs: { 'aria-hidden': 'true' } });
+  stage.append(dropGuide);
   let paneDrag = null;
   let orderRevision = 0;
-  function reorder(ids, active, offerUndo = true) {
-    if (pendingWinIds || detaching || drag || S.ended || S.reconnecting || ids.length !== S.winIds.length ||
-        !S.winIds.every(id => ids.includes(id)) || ids.every((id, i) => S.winIds[i] === id)) return;
-    const old = S.winIds, wasActive = S.activeMid, revision = ++orderRevision;
-    // Move existing nodes. No new streams, canvases or divider handles.
+  function reorder(ids, active, { offerUndo = true, choice = template, restore = null } = {}) {
+    if (pendingWinIds || detaching || drag || paneDrag || S.ended || S.reconnecting || ids.length !== S.winIds.length ||
+        !S.winIds.every(id => ids.includes(id)) || (choice === template && ids.every((id, i) => S.winIds[i] === id))) return;
+    const old = S.winIds, wasActive = S.activeMid;
+    const previous = { offerUndo: false, choice: template, restore: { ...ratios } };
+    // Keep streams and canvases alive, even when inserting a new row or column.
     const end = panesEl.querySelector('.split-sash');
     for (const id of ids) panesEl.insertBefore(panes.get(id).el, end);
     S.winIds = ids;
     TD.layout.place(S.info.peerId, mons(), ids);
     S.activeMid = active;
-    saveSplit(); rememberLayout(); renderPanes(); renderSeg(); setTitle();
+    if (choice !== template) installLayout(choice, restore);
+    else saveSplit();
+    const revision = ++orderRevision;
+    rememberLayout(); renderPanes(); renderSeg(); setTitle();
     focusCanvas();
-    if (offerUndo) TD.toast(t('화면 순서를 변경했습니다'), 'ok', { key: 'reorder', action: {
-      label: t('실행 취소'), run: () => { if (revision === orderRevision) reorder(old, wasActive, false); },
+    if (offerUndo) TD.toast(t('화면 배치를 변경했습니다'), 'ok', { key: 'reorder', action: {
+      label: t('실행 취소'), run: () => { if (revision === orderRevision) reorder(old, wasActive, previous); },
     } });
   }
-  function swapPaneSlots(from, to, edge = 'swap') {
-    reorder(TD.layout.rearrange(S.winIds, from, to, edge), from);
+  function swapPaneSlots(from, to) {
+    reorder(TD.layout.rearrange(S.winIds, from, to, 'swap'), from);
+  }
+  function applyPaneDrop(from, plan) {
+    const choice = layouts[plan.ids.length].find(item => item[0] === plan.layout);
+    if (choice) reorder(plan.ids, from, { choice });
+  }
+  function clearPaneTarget(d) {
+    d.target?.classList.remove('drop-target');
+    d.target?.removeAttribute('data-edge');
+    dropGuide.hidden = true;
   }
   function cancelPaneDrag() {
     const d = paneDrag;
     if (!d) return;
     paneDrag = null;
     d.source.el.classList.remove('drag-source');
-    d.target?.classList.remove('drop-target');
-    d.target?.removeAttribute('data-drop');
-    d.target?.removeAttribute('data-edge');
+    clearPaneTarget(d);
     ghost.hidden = true;
     ghost.replaceChildren();
     const tag = d.source.tag;
     if (tag.hasPointerCapture(d.id)) tag.releasePointerCapture(d.id);
+  }
+  function previewPaneDrop(d, hit) {
+    const from = d.source.mid;
+    const plan = hit && TD.layout.dropPlan(S.winIds, template[0], from, hit.to, hit.edge);
+    const target = plan ? panes.get(hit.to).el : null;
+    const edge = plan ? hit.edge : null;
+    if (d.target === target && d.edge === edge) return;
+    clearPaneTarget(d);
+    Object.assign(d, { target, edge, plan });
+    const ids = plan?.ids || S.winIds;
+    const layout = plan?.layout || template[0];
+    const mini = h('span', { class: 'split-mini', data: { layout, count: ids.length } },
+      ids.map(id => h('span', { class: id === from ? 'inserted' : '', text: monNumber(monById(id)) })));
+    let action = t('현재 위치');
+    if (target) {
+      target.dataset.edge = edge;
+      target.classList.add('drop-target');
+      const full = layout !== template[0] && /^(cols|rows)-/.test(layout);
+      const middle = full && ids[0] !== from && ids.at(-1) !== from;
+      action = t(middle ? '사이에 넣기' : edge === 'swap' ? '서로 교환' :
+        edge === 'left' || edge === 'top' ? '앞에 넣기' : '뒤에 넣기');
+      const box = d.boxes.find(b => b.id === hit.to);
+      // This guide is not a descendant of a possibly scrolled 1:1 canvas.
+      const vertical = edge === 'left' || edge === 'right';
+      const x = full && !vertical ? 0 : box.left, y = full && vertical ? 0 : box.top;
+      const width = full && !vertical ? innerWidth : box.width;
+      const height = full && vertical ? innerHeight : box.height;
+      dropGuide.style.setProperty('--drop-x', x + 'px');
+      dropGuide.style.setProperty('--drop-y', y + 'px');
+      dropGuide.style.setProperty('--drop-w', width + 'px');
+      dropGuide.style.setProperty('--drop-h', height + 'px');
+      dropGuide.dataset.edge = edge;
+      dropGuide.hidden = false;
+    }
+    ghost.replaceChildren(mini, h('span', { class: 'drag-caption' },
+      [h('strong', { text: monName(monById(from)) }), h('span', { text: action })]));
   }
   function movePaneDrag(e) {
     const d = paneDrag;
@@ -599,25 +648,20 @@
       d.moving = true;
       TD.tooltip.hide();
       d.source.el.classList.add('drag-source');
-      ghost.replaceChildren(TD.icon('grip', true), d.source.tag.textContent);
+      d.boxes = S.winIds.map(id => {
+        const { left, top, width, height } = panes.get(id).el.getBoundingClientRect();
+        return { id, left, top, width, height };
+      });
       ghost.hidden = false;
     }
+    const under = document.elementFromPoint(e.clientX, e.clientY);
+    const axis = under?.closest('.split-sash')?.dataset.axis?.[0];
+    const hit = panesEl.contains(under) && TD.layout.dropAt(d.boxes, d.source.mid, e.clientX, e.clientY, axis);
+    previewPaneDrop(d, hit);
     ghost.style.setProperty('--drag-x', e.clientX + 'px');
     ghost.style.setProperty('--drag-y', e.clientY + 'px');
-    const hit = document.elementFromPoint(e.clientX, e.clientY)?.closest('.pane');
-    const target = hit && hit !== d.source.el && hit.parentElement === panesEl ? hit : null;
-    const edge = target && TD.layout.zone(target.getBoundingClientRect(), e.clientX, e.clientY);
-    if (d.target === target && d.edge === edge) return;
-    d.target?.classList.remove('drop-target');
-    d.target?.removeAttribute('data-drop');
-    d.target?.removeAttribute('data-edge');
-    d.edge = edge;
-    d.target = target;
-    if (target) {
-      target.dataset.edge = edge;
-      target.dataset.drop = t(edge === 'swap' ? '서로 교환' : edge === 'left' || edge === 'top' ? '앞에 넣기' : '뒤에 넣기');
-      target.classList.add('drop-target');
-    }
+    ghost.classList.toggle('flip-x', e.clientX > innerWidth - 238);
+    ghost.classList.toggle('flip-y', e.clientY > innerHeight - 98);
   }
   function openPaneMenu(p, anchor = p.more) {
     if (S.buttons.size || paneDrag || drag || pendingWinIds || detaching || S.ended || S.reconnecting) return;
@@ -640,6 +684,8 @@
       if (i) add('main', 'switch', t('주 영역과 교환'), () => swapPaneSlots(id, S.winIds[0]));
       if (i) add('before', 'arrow-up', t('한 칸 앞으로'), () => swapPaneSlots(id, S.winIds[i - 1]));
       if (i < S.winIds.length - 1) add('after', 'arrow-down', t('한 칸 뒤로'), () => swapPaneSlots(id, S.winIds[i + 1]));
+      const plan = TD.layout.between(S.winIds, template[0], id);
+      if (plan) add('between', 'split', t('사이에 넣기'), () => applyPaneDrop(id, plan));
     }
     TD.monitorMenu.open(anchor, monName(monById(id)), menu, e => K.swallow.add(resolveCode(e)));
   }
@@ -647,7 +693,8 @@
     const tag = p.tag;
     tag.addEventListener('pointerdown', e => {
       e.stopPropagation(); e.preventDefault();
-      if (!isSplit() || !e.isPrimary || e.button !== 0 || drag || paneDrag || pendingWinIds || detaching || S.buttons.size) return;
+      if (!isSplit() || !e.isPrimary || e.button !== 0 || drag || paneDrag || pendingWinIds || detaching ||
+          S.buttons.size || S.ended || S.reconnecting || TD.dialogOpen() || picker.active()) return;
       dropHeld();
       clearTimeout(S.move.timer); S.move.timer = null; S.move.queued = null;
       setPop(null);
@@ -658,9 +705,9 @@
     tag.addEventListener('pointerup', e => {
       if (paneDrag?.id !== e.pointerId || paneDrag.source !== p) return;
       movePaneDrag(e);
-      const { target, moving, edge } = paneDrag;
+      const { plan, moving } = paneDrag;
       cancelPaneDrag();
-      if (target) swapPaneSlots(p.mid, Number(target.dataset.mon), edge);
+      if (plan) applyPaneDrop(p.mid, plan);
       else if (!moving) { setActive(p.mid); focusCanvas(); }
     });
     for (const event of ['pointercancel', 'lostpointercapture']) tag.addEventListener(event, e => {
@@ -682,6 +729,7 @@
     p.more.addEventListener('click', () => openPaneMenu(p));
   }
   window.addEventListener('blur', cancelPaneDrag);
+  window.addEventListener('resize', cancelPaneDrag);
   // Handle Escape before a tooltip or a focused separator consumes it.
   window.addEventListener('keydown', e => {
     if (e.key !== 'Escape' || e.ctrlKey || e.shiftKey || e.altKey || e.metaKey ||
@@ -921,17 +969,19 @@
       ['hero-left-3', '좌 1 / 우 2단', '1 / (1/1)', { x: 60, y: 50 }],
       ['hero-right-3', '좌 2단 / 우 1', '(1/1) / 1', { x: 40, y: 50 }],
       ['hero-top-3', '상 1 / 하 2열', '1 / 2', { y: 60, x: 50 }],
-        ['film-3', '아래 필름 띠', '3:1', { y: 75, x: 50 }],
+      ['film-3', '아래 필름 띠', '3:1', { y: 75, x: 50 }],
       ['cols-3', '가로 3열', '1:1:1', { x1: 100 / 3, x2: 200 / 3 }],
+      ['rows-3', '세로 3단', '1:1:1', { y1: 100 / 3, y2: 200 / 3 }],
       ['grid-2x2', '2×2 격자', '2 × 2', { x: 50, y: 50 }],
     ],
     4: [
       ['grid-2x2', '2×2 격자', '2 × 2', { x: 50, y: 50 }],
       ['hero-left-4', '좌 1 / 우 3단', '1 / (1/1/1)', { x: 60, y1: 100 / 3, y2: 200 / 3 }],
-        ['hero-right-4', '좌 3단 / 우 1', '(1/1/1) / 1', { x: 40, y1: 100 / 3, y2: 200 / 3 }],
-        ['film-4', '아래 필름 띠', '3:1', { y: 75, x1: 100 / 3, x2: 200 / 3 }],
+      ['hero-right-4', '좌 3단 / 우 1', '(1/1/1) / 1', { x: 40, y1: 100 / 3, y2: 200 / 3 }],
+      ['film-4', '아래 필름 띠', '3:1', { y: 75, x1: 100 / 3, x2: 200 / 3 }],
       ['hero-top-4', '상 1 / 하 3열', '1 / 3', { y: 60, x1: 100 / 3, x2: 200 / 3 }],
       ['cols-4', '가로 4열', '1:1:1:1', { x1: 25, x2: 50, x3: 75 }],
+      ['rows-4', '세로 4단', '1:1:1:1', { y1: 25, y2: 50, y3: 75 }],
     ],
   };
   let template = null, ratios = {}, drag = null;
@@ -1054,7 +1104,9 @@
   }
   window.addEventListener('blur', finishDrag);
   window.addEventListener('resize', paintRatios);
-  function installLayout(choice) {
+  function installLayout(choice, restore = null) {
+    orderRevision++;
+    cancelPaneDrag();
     finishDrag();
     for (const el of panesEl.querySelectorAll('.split-sash')) el.remove();
     if (template) for (const k of Object.keys(template[3])) panesEl.style.removeProperty('--split-' + k);
@@ -1065,7 +1117,7 @@
     const saved = savedSplit(), list = layouts[S.winIds.length];
     template = choice || list.find(x => x[0] === saved?.template) || list[0];
     panesEl.dataset.layout = template[0];
-    ratios = { ...template[3] };
+    ratios = { ...template[3], ...restore };
     for (const [index, k] of Object.keys(ratios).entries()) {
       const v = saved?.ratios?.[k];
       if (!choice && template[0] === saved?.template && Number.isFinite(v)) ratios[k] = v;

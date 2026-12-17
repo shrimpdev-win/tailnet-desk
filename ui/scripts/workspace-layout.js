@@ -5,6 +5,7 @@
   const ORDER_KEY = 'td.monitorOrder';
   const SPLIT_KEY = 'td.splitLayout';
   const LAST_KEY = 'td.lastLayout';
+  const opposite = { left: 'right', right: 'left', top: 'bottom', bottom: 'top' };
 
   function zone(rect, x, y) {
     if (!(rect.width > 0 && rect.height > 0)) return null;
@@ -19,7 +20,7 @@
 
   function rearrange(ids, from, to, edge) {
     const a = ids.indexOf(from), b = ids.indexOf(to);
-    if (a < 0 || b < 0 || a === b || !edge) return ids;
+    if (a < 0 || b < 0 || a === b || (edge !== 'swap' && !Object.hasOwn(opposite, edge))) return ids;
     const next = ids.slice();
     if (edge === 'swap') {
       [next[a], next[b]] = [to, from];
@@ -28,6 +29,84 @@
       next.splice(next.indexOf(to) + Number(edge === 'right' || edge === 'bottom'), 0, from);
     }
     return next.every((id, i) => id === ids[i]) ? ids : next;
+  }
+
+  // The 12px resize handles cover a 4px gutter and the edges of both panes.
+  // Resolve these points geometrically, even if they hit the source or a sash.
+  function dropAt(boxes, from, x, y, axis) {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+    let hit = null, nearest = 8;
+    for (const box of boxes) {
+      if (box.id === from || !(box.width > 0 && box.height > 0)) continue;
+      const px = Math.max(box.left, Math.min(x, box.left + box.width));
+      const py = Math.max(box.top, Math.min(y, box.top + box.height));
+      const distance = Math.hypot(x - px, y - py);
+      if (distance > nearest || (hit && distance === nearest)) continue;
+      // Respect the full handle at a T junction, including either corner.
+      const edge = axis === 'x' ? (x < box.left + box.width / 2 ? 'left' : 'right') :
+        axis === 'y' ? (y < box.top + box.height / 2 ? 'top' : 'bottom') : zone(box, px, py);
+      if (!edge) continue;
+      hit = { to: box.id, edge };
+      nearest = distance;
+    }
+    return hit;
+  }
+
+  function mainSide(layout, count) {
+    if (layout.startsWith('hero-left-')) return 'left';
+    if (layout.startsWith('hero-right-')) return 'right';
+    if (/^(hero-top-|film-)/.test(layout)) return 'top';
+    if (count === 3 && layout === 'grid-2x2') return 'bottom';
+    return null;
+  }
+
+  // In a large pane + stacked panes layout, a drop on the long divider
+  // means making room between the two sides. Merely changing the order can
+  // leave the source in its original slot, especially in a three-pane split.
+  function dropPlan(ids, layout, from, to, edge) {
+    if (from === to || !ids.includes(from) || !ids.includes(to) || (edge !== 'swap' && !Object.hasOwn(opposite, edge))) return null;
+    let next = rearrange(ids, from, to, edge);
+    let shape = layout;
+    const count = ids.length;
+    if (edge !== 'swap') {
+      const horizontal = edge === 'left' || edge === 'right';
+      const linear = (horizontal ? 'cols-' : 'rows-') + count;
+      if (count === 2) {
+        if (horizontal && layout === 'rows-2') shape = linear;
+        if (!horizontal && layout !== 'rows-2') shape = linear;
+      } else if (count === 3 && (layout === 'cols-3' && !horizontal || layout === 'rows-3' && horizontal)) {
+        // Reverse an insertion by dropping above/below (or beside) a sibling.
+        // The third pane keeps its side, while only the targeted pair stacks.
+        const rest = ids.filter(id => id !== from);
+        const first = rest[0] !== to;
+        const other = first ? rest[0] : rest[1];
+        const pair = edge === 'top' || edge === 'left' ? [from, to] : [to, from];
+        shape = horizontal ? (first ? 'hero-top-3' : 'grid-2x2') : (first ? 'hero-left-3' : 'hero-right-3');
+        next = shape === 'grid-2x2' ? [...pair, other] : [other, ...pair];
+      } else {
+        const side = mainSide(layout, count);
+        const main = side === 'bottom' ? ids.at(-1) : ids[0];
+        if (side && from !== main && edge === (to === main ? opposite[side] : side)) {
+          const others = ids.filter(id => id !== from && id !== main);
+          next = side === 'left' || side === 'top' ? [main, from, ...others] : [...others, from, main];
+          shape = linear;
+        } else if (side && from === main && edge !== side && edge !== opposite[side]) {
+          // The main pane can also be inserted into the secondary stack.
+          shape = linear;
+        }
+      }
+    }
+    return next === ids && shape === layout ? null : { ids: next, layout: shape };
+  }
+
+  // The keyboard menu offers the same unambiguous insertion as a three-pane divider.
+  function between(ids, layout, from) {
+    const side = mainSide(layout, ids.length);
+    if (ids.length !== 3 || !side) return null;
+    const main = side === 'bottom' ? ids.at(-1) : ids[0];
+    if (from !== main) return dropPlan(ids, layout, from, main, opposite[side]);
+    const last = ids.filter(id => id !== main).at(-1);
+    return dropPlan(ids, layout, from, last, side === 'left' || side === 'right' ? 'top' : 'left');
   }
 
   // Host IDs retire after unplug. A changed or ambiguous output must not
@@ -106,5 +185,5 @@
     TD.savePeerSetting(LAST_KEY, peer, { mode, ...snapshot(monitors, ids) });
   }
 
-  TD.layout = { ORDER_KEY, SPLIT_KEY, LAST_KEY, zone, rearrange, snapshot, restore, order, initial, place, replace, reset, remember };
+  TD.layout = { ORDER_KEY, SPLIT_KEY, LAST_KEY, zone, rearrange, dropAt, dropPlan, between, snapshot, restore, order, initial, place, replace, reset, remember };
 })();
