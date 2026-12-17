@@ -288,11 +288,23 @@
     } finally { writingItems = false; }
   }
   function syncClickSwitch() {
-    const button = $('#custom-click-only', cpop);
-    if (!button) return;
-    button.setAttribute('aria-checked', String(S.clickOnly));
+    for (const button of TD.$$('#custom-click-only, #rail-click-only')) {
+      button.setAttribute('aria-checked', String(S.clickOnly));
+      button.setAttribute('aria-disabled', String(S.clickOnlyBusy));
+      button.setAttribute('aria-busy', String(S.clickOnlyBusy));
+    }
+  }
+  function sharedRailSettings() {
+    const label = t('클릭으로만 열기');
+    const button = TD.switchBtn(S.clickOnly, label, setClickOnly, { id: 'rail-click-only' });
+    button.setAttribute('aria-describedby', 'rail-click-desc');
     button.setAttribute('aria-disabled', String(S.clickOnlyBusy));
-    button.setAttribute('aria-busy', String(S.clickOnlyBusy));
+    return [
+      h('div', { class: 'cp-mode' }, [
+        h('div', {}, [h('strong', { text: label }), h('p', { id: 'rail-click-desc', text: t('툴바와 빠른 액션에 함께 적용됩니다') })]), button,
+      ]),
+      toolbarTools.transparencyControl('rail'),
+    ];
   }
   function runItem(selector) {
     // Delegate to the original command, including its permission and capability checks.
@@ -316,7 +328,7 @@
     ]);
   }
   function renderCustom() {
-    const clickLabel = t('클릭으로만 툴바 열기');
+    const clickLabel = t('클릭으로만 열기');
     // Keep interactive nodes mounted across preference broadcasts and language changes.
     let clickSwitch = $('#custom-click-only', cpop);
     if (!clickSwitch) {
@@ -1578,6 +1590,7 @@
     },
   });
   const quick = TD.quick.create({
+    clickOnly: () => S.clickOnly, retractMs: RETRACT_MS, sharedSettings: sharedRailSettings,
     peerName: peerTitle, moveBlock: () => moveBlock(), moveWindow: () => showWindowMove(),
     canReveal: () => !S.buttons.size && !paneDrag && !drag && !picker.active() && !TD.monitorMenu.active() && !toolbarTools.dragging() && !TD.dialogOpen(),
     onMoveShortcut(display) {

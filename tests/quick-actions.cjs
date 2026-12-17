@@ -40,6 +40,7 @@ async function open(context, peer, lang = 'ko', legacy = false) {
     window.state = { moves: 0, remote: [], remoteBlock: '', moveBlock: '', clicks: 0, dragging: false };
     TD.$('canvas.rc').addEventListener('pointerdown', () => state.clicks++);
     window.quick = TD.quick.create({
+      clickOnly: () => !!state.clickOnly,
       peerName: () => peer, blocked: () => state.remoteBlock, moveBlock: () => state.moveBlock,
       focusCanvas: () => TD.$('canvas.rc').focus(), closeTop: () => {}, canReveal: () => !state.dragging,
       onMoveShortcut: value => { state.display = value; },
@@ -179,21 +180,28 @@ async function drawer(context) {
   await page.evaluate(() => { state.dragging = false; });
   await approach();
   assert.deepEqual(await cueStyle(), ['1', 'auto']);
-  await page.hover(tab);
+  // The cue is replaced by the rail on entry, before a locator hover can finish.
+  await page.mouse.move(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
   await page.waitForSelector('#qa-dock.open #rail');
+  assert.equal(await page.isVisible(tab), false);
+  assert.deepEqual(await cueStyle(), ['0', 'none']);
   await page.mouse.move(600, 400);
+  await page.waitForTimeout(190);
+  await check(true);
   await page.waitForSelector('#rail', { state: 'hidden' });
   await check(false);
   assert.deepEqual(await cueStyle(), ['0', 'none']);
+  await page.evaluate(() => { state.clickOnly = true; });
   await approach();
   await page.hover(tab);
-  await page.waitForSelector('#qa-dock.open #rail');
+  await page.waitForTimeout(250);
+  await check(false);
   await page.click(tab);
   await page.mouse.move(600, 400);
-  await page.waitForTimeout(300);
+  await page.waitForTimeout(450);
   await check(true);
-  await approach();
-  await page.click(tab);
+  assert.equal(await page.isVisible(tab), false);
+  await page.click('#rail-collapse');
   await check(false);
   assert.equal((await page.locator(tab).boundingBox()).x, bounds.x);
   await page.focus(tab);
@@ -221,7 +229,7 @@ async function drawer(context) {
   await set('left');
   await set('2');
   await check(true);
-  assert.equal((await page.locator(tab).boundingBox()).x, 0);
+  assert.equal(await page.locator(tab).evaluate(el => el.getBoundingClientRect().x), 0);
   await set('pinned');
   await check(true, 'pinned');
   await page.keyboard.press('Escape');

@@ -18,7 +18,8 @@
     let editingCenter;
     let peer, pinned = false, detached = false, drag = null, skipClick = false;
     const glassStyle = rules.find(r => r.selectorText === 'body.viewer').style;
-    let options, perfSwitch, reset, transparency, readout;
+    let options, perfSwitch, reset;
+    const sliders = new Map();
     let level = 32;
     let toolbarKey = 'Ctrl+Alt+Home';
     const positions = { bar: null, perf: null };
@@ -234,16 +235,37 @@
     function setLevel(value) {
       level = Number.isInteger(value) ? clamp(value, 0, 40) : 32;
       glassStyle.setProperty('--vt-alpha', String((100 - level) / 100));
-      if (!transparency) return;
-      transparency.value = String(level);
-      readout.textContent = level + '%';
-      transparency.setAttribute('aria-valuetext', readout.textContent);
+      for (const { input, readout } of sliders.values()) {
+        input.value = String(level);
+        readout.textContent = level + '%';
+        input.setAttribute('aria-valuetext', readout.textContent);
+      }
     }
     window.addEventListener('storage', e => {
       if (peer && e.key === key) setLevel(TD.peerSetting(key, peer)?.transparency);
     });
 
+    function transparencyControl(prefix) {
+      if (!sliders.has(prefix)) {
+        const input = h('input', { id: prefix + '-transparency', type: 'range',
+          attrs: { min: '0', max: '40', step: '1' }, on: {
+            input: () => setLevel(input.valueAsNumber),
+            change: () => store({ transparency: level }),
+          } });
+        const readout = h('output', { attrs: { for: input.id } });
+        const title = h('span');
+        const row = h('label', { class: 'vt-transparency' }, [title, input, readout]);
+        sliders.set(prefix, { row, title, input, readout });
+        setLevel(level);
+      }
+      const { row, title, input } = sliders.get(prefix);
+      title.textContent = t('배경 투명도');
+      input.setAttribute('aria-label', title.textContent);
+      return row;
+    }
+
     function settings(cpop) {
+      const slider = transparencyControl('custom');
       if (!options) {
         perfSwitch = TD.switchBtn(detached, t('성능 정보 분리'), setDetached, { id: 'custom-perf' });
         reset = h('button', { class: 'btn ghost sm', id: 'custom-reset-position', type: 'button',
@@ -253,23 +275,14 @@
             perfSwitch.focus({ preventScroll: true });
             refresh();
           } } }, [icon('sync', true), h('span')]);
-        transparency = h('input', { id: 'custom-transparency', type: 'range',
-          attrs: { min: '0', max: '40', step: '1' }, on: {
-            input: () => setLevel(transparency.valueAsNumber),
-            change: () => store({ transparency: level }),
-          } });
-        readout = h('output', { attrs: { for: transparency.id } });
         options = h('div', { class: 'vt-options' }, [
           h('div', {}, [h('strong'), perfSwitch]),
-          h('label', { class: 'vt-transparency' }, [h('span'), transparency, readout]), reset,
+          slider, reset,
         ]);
-        setLevel(level);
         $('.cp-mode', cpop).after(options);
       }
-      $('#click-only-desc', cpop).textContent = t('접힌 위치에 마우스를 대면 화살표가 보입니다');
+      $('#click-only-desc', cpop).textContent = t('툴바와 빠른 액션에 함께 적용됩니다');
       $('strong', options).textContent = t('성능 정보 분리');
-      $('.vt-transparency span', options).textContent = t('배경 투명도');
-      transparency.setAttribute('aria-label', t('배경 투명도'));
       perfSwitch.setAttribute('aria-label', t('성능 정보 분리'));
       $('span:last-child', reset).textContent = t('툴바와 성능 정보 위치 복원');
       refresh();
@@ -290,7 +303,7 @@
     for (const el of [tb, panel, ...$$('.pop', ov)]) observer.observe(el);
     window.addEventListener('resize', place);
     refresh();
-    return { connect, pinned: () => pinned, dragging: () => !!drag, nearTop: () => !positions.bar, settings, refresh,
+    return { connect, pinned: () => pinned, dragging: () => !!drag, nearTop: () => !positions.bar, settings, transparencyControl, refresh,
       shortcut(value) { toolbarKey = value; refresh(); } };
   }
   window.TD.viewerTools = { create };

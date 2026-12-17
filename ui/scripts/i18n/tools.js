@@ -18,6 +18,8 @@
     ['이 PC의 수신 폴더', 'This PC’s inbox', '本机接收文件夹', 'この PC の受信フォルダー'],
     ['이 PC의 수신 폴더 · 최대 20개', 'This PC’s inbox · up to 20 recent files', '本机接收文件夹 · 最近 20 个文件', 'この PC の受信フォルダー · 最新 20 件'],
     ['배경 투명도', 'Background transparency', '背景透明度', '背景の透明度'],
+    ['클릭으로만 열기', 'Open only on click', '仅点击时打开', 'クリック時のみ開く'],
+    ['툴바와 빠른 액션에 함께 적용됩니다', 'Applies to the toolbar and Quick Actions.', '同时应用于工具栏和快捷操作。', 'ツールバーとクイックアクションの両方に適用します。'],
     ['툴바 고정', 'Pin toolbar', '固定工具栏', 'ツールバーを固定'],
     ['툴바 고정 해제', 'Unpin toolbar', '取消固定工具栏', 'ツールバーの固定を解除'],
     ['툴바 펼치기', 'Show toolbar', '展开工具栏', 'ツールバーを開く'],

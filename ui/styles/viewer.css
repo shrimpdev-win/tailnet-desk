@@ -350,6 +350,8 @@ body.viewer {
 /* ---------- 떠 있는 글래스 공통 ---------- */
 .tb,
 .pop,
+#rail,
+#rail-pop,
 .drop-lbl {
   background: var(--mat-float);
   -webkit-backdrop-filter: var(--blur);

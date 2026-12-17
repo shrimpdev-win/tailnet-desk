@@ -334,7 +334,7 @@ async function surfaces(browser) {
   await p.keyboard.press('Home');
   await p.keyboard.press('End');
   assert.equal(await p.inputValue('#custom-transparency'), '40');
-  const glass = () => p.evaluate(() => ['#tb', '#handle', '#cpop', '#fcard', '#rail', '#rail-tab', '.perf-values', '#perf-close']
+  const glass = () => p.evaluate(() => ['#tb', '#handle', '#cpop', '#fcard', '#rail', '#rail-pop', '#rail-tab', '.perf-values', '#perf-close']
     .map(s => getComputedStyle(TD.$(s)).backgroundColor));
   const colors = await glass();
   assert.ok(colors.every(color => color === colors[0] && /, 0\.6\)$/.test(color)), colors.join('/'));
@@ -342,9 +342,36 @@ async function surfaces(browser) {
   await p.mouse.move(1240, 400);
   await p.waitForFunction(() => getComputedStyle(TD.$('#rail-tab')).opacity === '1');
   await shot(p, 'edge');
+  await p.hover('#rail-tab');
+  await p.waitForTimeout(220);
+  assert.equal(await p.locator('#rail').evaluate(el => el.inert), true);
   await p.click('#rail-tab');
   await p.waitForSelector('#qa-dock.held #rail');
+  await cueHidden('#rail-tab');
   await p.click('#rail-settings');
+  await p.waitForSelector('#rail-click-only[aria-checked=true]');
+  assert.equal(await p.inputValue('#rail-transparency'), '40');
+  await p.focus('#rail-transparency');
+  await p.keyboard.press('ArrowLeft');
+  assert.equal(await p.inputValue('#custom-transparency'), '39');
+  assert.ok((await glass()).every(color => /, 0\.61\)$/.test(color)));
+  await shot(p, 'rail-settings');
+  await p.keyboard.press('End');
+  await p.click('#rail-click-only');
+  await p.waitForFunction(() => !TD.viewerState().clickOnly && TD.$('#custom-click-only').ariaChecked === 'false');
+  await p.click('#rail-collapse');
+  await p.waitForSelector('#rail', { state: 'hidden' });
+  await p.mouse.move(800, 460);
+  await p.mouse.move(1278, 400);
+  await p.waitForSelector('#qa-dock.open #rail');
+  await cueHidden('#rail-tab');
+  await p.mouse.move(800, 460);
+  await p.waitForSelector('#rail', { state: 'hidden' });
+  await p.keyboard.press('Control+Alt+q');
+  await p.click('#rail-settings');
+  await p.click('#rail-click-only');
+  await p.waitForFunction(() => TD.viewerState().clickOnly && TD.$('#custom-click-only').ariaChecked === 'true');
+  if (await p.locator('#tb').evaluate(el => el.inert)) await p.keyboard.press('Control+Alt+Home');
   await p.click('#rail-pop [data-v=hidden]');
   await p.waitForFunction(() => TD.$('#qa-dock').dataset.mode === 'hidden');
   assert.equal(await p.isVisible('#rail-tab'), false);
@@ -363,7 +390,7 @@ async function surfaces(browser) {
   await p.mouse.move(1240, 400);
   await p.click('#rail-tab');
   await p.waitForSelector('#qa-dock.held #rail');
-  await p.click('#rail-tab');
+  await p.click('#rail-collapse');
   await p.waitForFunction(() => TD.$('#rail').inert);
   await p.click('#b-file');
   await p.keyboard.press('Control+Alt+q');

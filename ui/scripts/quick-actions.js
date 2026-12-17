@@ -162,22 +162,24 @@
   const actionData = a => ({ normal: tooltip(a), ...(isMove(a) ? { command: 'moveWindow' } : { aid: a.id }) });
   const nameSpan = a => h('span', { class: 'ell', text: displayName(a) });
 
-  function create({ blocked, run, focusCanvas, closeTop, moveWindow, moveBlock, onMoveShortcut, peerName, canReveal = () => true }) {
+  function create({ blocked, run, focusCanvas, closeTop, moveWindow, moveBlock, onMoveShortcut, peerName,
+    canReveal = () => true, clickOnly = () => false, retractMs = 350, sharedSettings = () => [] }) {
     const dock = $('#qa-dock'), rail = $('#rail'), tab = $('#rail-tab'), pop = $('#rail-pop'), launcher = $('#b-actions');
     let peer, config, sequence = 0, loading = false, saving = false, running = false, armed = null, timer, grace;
-    let palette, editor, previous = 'drawer', heldOpen = false, hoverTimer;
-    const cue = TD.edgeCue(tab, e => {
-      const distance = dock.dataset.side === 'left' ? e.clientX : innerWidth - e.clientX;
-      return distance <= 68 && Math.abs(e.clientY - innerHeight / 2) <= 120 && canReveal();
-    });
+    let palette, editor, previous = 'drawer', heldOpen = false, inside = false, suppressHover = false;
+    const edge = (e, width) => (dock.dataset.side === 'left' ? e.clientX : innerWidth - e.clientX) <= width &&
+      Math.abs(e.clientY - innerHeight / 2) <= 120;
+    const cue = TD.edgeCue(tab, e => edge(e, 68) && canReveal());
     const note = (message, tone = 'warn') => TD.toast(t(message), tone, { key: 'actions' });
     const moveShortcut = () => pretty(config?.moveWindow.localShortcut);
     const reason = local => (local ? moveBlock() : t(blocked())) || (loading || saving || running ? t('처리 중…') : '');
     function expand(open, keep = false) {
-      clearTimeout(hoverTimer);
       clearTimeout(grace);
       const shown = config?.mode === 'pinned' || (open && config?.mode === 'drawer');
       heldOpen = shown && keep && config.mode === 'drawer';
+      if (!shown && !rail.inert && inside) suppressHover = true;
+      tab.inert = shown || tab.hidden;
+      if (tab.inert) cue.hide();
       if (!shown) {
         pop.hidden = true;
         $('#rail-settings')?.setAttribute('aria-expanded', 'false');
@@ -187,8 +189,7 @@
       rail.inert = !shown;
       for (const button of [tab, launcher]) {
         if (!button) continue;
-        const label = !shown ? '빠른 액션 열기'
-          : button === tab && !heldOpen ? '빠른 액션 열어 두기' : '빠른 액션 닫기';
+        const label = shown ? '빠른 액션 닫기' : '빠른 액션 열기';
         button.setAttribute('aria-expanded', String(shown));
         button.setAttribute('aria-controls', 'rail');
         button.setAttribute('aria-label', t(label));
@@ -197,10 +198,10 @@
     }
     function leave() {
       clearTimeout(grace);
-      if (heldOpen || config?.mode !== 'drawer') return;
+      if (rail.inert || heldOpen || clickOnly() || config?.mode !== 'drawer') return;
       grace = setTimeout(() => {
-        if (!heldOpen && pop.hidden && !dock.matches(':hover') && !rail.querySelector(':focus-visible')) expand(false);
-      }, 180);
+        if (!heldOpen && !inside && !clickOnly() && pop.hidden && !rail.querySelector(':focus-visible')) expand(false);
+      }, retractMs);
     }
     function closePop() {
       pop.hidden = true;
@@ -232,7 +233,7 @@
       expand(true, true);
       pop.replaceChildren(...settings(config, (field, value) => {
         if (config[field] !== value) save({ ...config, [field]: value });
-      }));
+      }), ...sharedSettings());
       pop.hidden = false;
       $('#rail-settings').setAttribute('aria-expanded', 'true');
     }
@@ -259,7 +260,12 @@
         if (a.iconPng) b.replaceChildren(glyph(a));
         return b;
       }));
-      rail.replaceChildren(grid, h('div', { class: 'qa-tools' }, [
+      const collapse = h('button', { type: 'button', class: 'ib', id: 'rail-collapse',
+        attrs: { 'aria-label': t('빠른 액션 닫기'), 'data-tip': t('빠른 액션 닫기'), 'aria-controls': 'rail' },
+        on: { click: () => {
+          disarm(); expand(false); cue.reveal(); focusCanvas();
+        } } });
+      rail.replaceChildren(...(mode === 'drawer' ? [collapse] : []), grid, h('div', { class: 'qa-tools' }, [
         ib('edit', t('편집'), openEditor, { id: 'rail-edit', attrs: { 'aria-haspopup': 'dialog' } }),
         ib('settings', t('독 설정'), e => {
           if (!pop.hidden) { closePop(); return; }
@@ -274,7 +280,7 @@
         if (field) $('[data-field="' + field + '"] [aria-pressed="true"]', pop)?.focus();
       } else if (focusLost || (active === tab && tab.hidden)) {
         if (rail.inert) focusCanvas();
-        else $('#rail button:enabled')?.focus();
+        else initialAction()?.focus();
       }
       palette?.render();
     }
@@ -375,29 +381,32 @@
         focusCanvas();
       }
     }
+    const initialAction = () => $('#rail .qa-action:enabled') || $('#rail-edit');
     async function toggleDrawer(e) {
-      const fromEdge = e.currentTarget === tab;
       if (!config) { await load(); if (!config) return; }
-      // A hover preview is transient. Clicking its tab keeps it open even
-      // when the pointer leaves. The next click closes it in place.
-      const open = rail.inert || (fromEdge && !heldOpen);
+      const open = rail.inert;
       closeTop();
       closePop();
       if (config.mode !== 'drawer' && !await save({ ...config, mode: 'drawer' })) return;
       expand(open, open);
-      if (open && !e.detail) $('#rail button:enabled')?.focus();
+      if (open && !e.detail) initialAction()?.focus();
       else focusCanvas();
     }
     tab.addEventListener('click', toggleDrawer);
     launcher?.addEventListener('click', toggleDrawer);
-    tab.addEventListener('pointerenter', e => {
-      if (e.pointerType !== 'mouse' || e.buttons || !rail.inert || !canReveal()) return;
-      hoverTimer = setTimeout(() => {
-        if (tab.matches(':hover') && !TD.dialogOpen() && canReveal()) expand(true);
-      }, 120);
+    document.addEventListener('pointermove', e => {
+      if (config?.mode !== 'drawer' || e.pointerType !== 'mouse' || e.buttons) return;
+      const next = dock.contains(e.target) || edge(e, 10);
+      if (!next) suppressHover = false;
+      if (next === inside) return;
+      inside = next;
+      if (!inside) leave();
+      else if (rail.inert && !clickOnly() && !suppressHover && canReveal()) expand(true);
+    }, { passive: true });
+    document.documentElement.addEventListener('pointerleave', () => {
+      inside = suppressHover = false;
+      leave();
     });
-    tab.addEventListener('pointerleave', () => clearTimeout(hoverTimer));
-    dock.addEventListener('pointerleave', leave);
     dock.addEventListener('focusout', leave);
     rail.addEventListener('keydown', e => {
       if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
