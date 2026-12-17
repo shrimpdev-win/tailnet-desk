@@ -305,33 +305,95 @@ impl Open {
 
     fn image(self) -> Result<Option<ClipboardImageData>, InputError> {
         let png = registered(w!("PNG"))?;
-        let Some(format) = [png, CF_DIBV5, CF_DIB]
-            .into_iter()
-            .find(|&f| self.available(f))
-        else {
+        let seq = clipboard_sequence();
+        let present = [
+            self.available(png),
+            self.available(CF_DIBV5),
+            self.available(CF_DIB),
+        ];
+        if !present.iter().any(|&ok| ok) {
             return Ok(None);
-        };
-        let limit = if format == png {
-            MAX_CLIPBOARD_IMAGE_BYTES
-        } else {
-            MAX_CLIPBOARD_DIB_BYTES
-        };
-        let bytes = {
-            let (lock, len) = self.data(format)?;
-            if !(1..=limit).contains(&len) {
-                return Err(InputError::Clipboard(
-                    "invalid clipboard image length".into(),
-                ));
-            }
-            // SAFETY: Copy only the bounded locked allocation. No borrowed data escapes.
-            unsafe { std::slice::from_raw_parts(lock.ptr.cast::<u8>(), len) }.to_vec()
-        };
-        drop(self);
-        if format == png {
-            image::verified_png(bytes).map(Some)
-        } else {
-            image::dib_to_png(&bytes).map(Some)
         }
+        let mut open = Some(self);
+        let mut aborted = false;
+        read_image_with_fallback(
+            |fmt| {
+                let (idx, win_fmt, limit) = match fmt {
+                    ImageFormat::Png => (0, png, MAX_CLIPBOARD_IMAGE_BYTES),
+                    ImageFormat::DibV5 => (1, CF_DIBV5, MAX_CLIPBOARD_DIB_BYTES),
+                    ImageFormat::Dib => (2, CF_DIB, MAX_CLIPBOARD_DIB_BYTES),
+                };
+                if aborted || !present[idx] {
+                    return Ok(None);
+                }
+                if open.is_none() {
+                    let reopened = Open::acquire(None)?;
+                    if clipboard_sequence() != seq || !reopened.ordinary_payload_allowed()? {
+                        aborted = true;
+                        return Ok(None);
+                    }
+                    open = Some(reopened);
+                }
+                let guard = open.as_ref().unwrap();
+                if !guard.available(win_fmt) {
+                    return Ok(None);
+                }
+                let bytes = {
+                    let (lock, len) = guard.data(win_fmt)?;
+                    if !(1..=limit).contains(&len) {
+                        return Err(InputError::Clipboard(
+                            "invalid clipboard image length".into(),
+                        ));
+                    }
+                    // SAFETY: Copy only the bounded locked allocation. No borrowed data escapes.
+                    unsafe { std::slice::from_raw_parts(lock.ptr.cast::<u8>(), len) }.to_vec()
+                };
+                // Release the Win32 clipboard handle before running image codec work.
+                open.take();
+                Ok(Some(bytes))
+            },
+            |fmt, bytes| match fmt {
+                ImageFormat::Png => image::verified_png(bytes),
+                ImageFormat::DibV5 | ImageFormat::Dib => image::dib_to_png(&bytes),
+            },
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ImageFormat {
+    Png,
+    DibV5,
+    Dib,
+}
+
+fn read_image_with_fallback(
+    mut fetch: impl FnMut(ImageFormat) -> Result<Option<Vec<u8>>, InputError>,
+    mut decode: impl FnMut(ImageFormat, Vec<u8>) -> Result<ClipboardImageData, InputError>,
+) -> Result<Option<ClipboardImageData>, InputError> {
+    let mut last_err = None;
+    for fmt in [ImageFormat::Png, ImageFormat::DibV5, ImageFormat::Dib] {
+        let bytes = match fetch(fmt) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => continue,
+            Err(err) if err.is_busy_error() => return Err(err),
+            Err(err) => {
+                tracing::debug!(format = ?fmt, "clipboard image fetch failed; trying next format");
+                last_err = Some(err);
+                continue;
+            }
+        };
+        match decode(fmt, bytes) {
+            Ok(image) => return Ok(Some(image)),
+            Err(err) => {
+                tracing::debug!(format = ?fmt, "clipboard image decode failed; trying fallback format");
+                last_err = Some(err);
+            }
+        }
+    }
+    match last_err {
+        Some(err) => Err(err),
+        None => Ok(None),
     }
 }
 
@@ -379,18 +441,28 @@ fn commit_if(
 
 struct Allocation(HGLOBAL);
 impl Allocation {
-    fn copy(bytes: &[u8]) -> Result<Self, InputError> {
+    fn allocate(
+        len: usize,
+        fill: impl FnOnce(&mut [u8]) -> Result<(), InputError>,
+    ) -> Result<Self, InputError> {
         // SAFETY: Input lengths are bounded. Zero any allocator padding visible via GlobalSize.
         let allocation = Self(
-            unsafe { GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes.len()) }
-                .map_err(clipboard_error)?,
+            unsafe { GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, len) }.map_err(clipboard_error)?,
         );
-        let lock = Lock::acquire(allocation.0)?;
-        // SAFETY: The newly allocated block is disjoint and at least bytes.len() bytes long.
-        unsafe {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), lock.ptr.cast::<u8>(), bytes.len())
-        };
+        {
+            let lock = Lock::acquire(allocation.0)?;
+            // SAFETY: The newly allocated block is exclusively owned and at least `len` bytes long.
+            let slice = unsafe { std::slice::from_raw_parts_mut(lock.ptr.cast::<u8>(), len) };
+            fill(slice)?;
+        }
         Ok(allocation)
+    }
+
+    fn copy(bytes: &[u8]) -> Result<Self, InputError> {
+        Self::allocate(bytes.len(), |dst| {
+            dst.copy_from_slice(bytes);
+            Ok(())
+        })
     }
 
     fn publish_if<const N: usize>(
@@ -518,11 +590,12 @@ impl Win32ClipboardBridge {
         png_bytes: &[u8],
         allow: impl FnOnce() -> bool,
     ) -> Result<Option<(u32, u32)>, InputError> {
-        let (width, height, dib) = image::png_to_dib(png_bytes)?;
+        // Decode directly into the CF_DIB HGLOBAL in-place so large 4K/8K images do not
+        // hold duplicate full-frame buffers during clipboard publication.
+        let (width, height, preview) =
+            image::write_png_as_dib(png_bytes, |len, fill| Allocation::allocate(len, fill))?;
         let png = registered(w!("PNG"))?;
         let original = Allocation::copy(png_bytes)?;
-        let preview = Allocation::copy(&dib)?;
-        drop(dib);
         let written = Allocation::publish_if([(png, original), (CF_DIB, preview)], allow)?;
         Ok(written.then_some((width, height)))
     }
@@ -832,5 +905,75 @@ mod tests {
         )
         .unwrap_err()
         .is_busy_error());
+    }
+
+    #[test]
+    fn image_read_falls_back_from_corrupt_png_through_dibv5_to_dib() {
+        let sample = |tag: u8| ClipboardImageData {
+            width: 1,
+            height: 1,
+            png_bytes: vec![tag],
+        };
+
+        // 1. Corrupt PNG falls back to CF_DIBV5.
+        let mut tried = Vec::new();
+        let img = read_image_with_fallback(
+            |fmt| {
+                tried.push(fmt);
+                match fmt {
+                    ImageFormat::Png => Ok(Some(b"not-a-png".to_vec())),
+                    ImageFormat::DibV5 => Ok(Some(b"dibv5-ok".to_vec())),
+                    ImageFormat::Dib => panic!("should stop after DIBV5 succeeds"),
+                }
+            },
+            |fmt, bytes| match fmt {
+                ImageFormat::Png => Err(InputError::Clipboard("corrupt png".into())),
+                ImageFormat::DibV5 if bytes == b"dibv5-ok" => Ok(sample(5)),
+                _ => Err(InputError::Clipboard("unexpected".into())),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(img.png_bytes, [5]);
+        assert_eq!(tried, [ImageFormat::Png, ImageFormat::DibV5]);
+
+        // 2. Oversized/invalid PNG + corrupt CF_DIBV5 falls back to CF_DIB.
+        tried.clear();
+        let img = read_image_with_fallback(
+            |fmt| {
+                tried.push(fmt);
+                match fmt {
+                    ImageFormat::Png => Err(InputError::Clipboard("invalid length".into())),
+                    ImageFormat::DibV5 => Ok(Some(b"bad-v5".to_vec())),
+                    ImageFormat::Dib => Ok(Some(b"dib-ok".to_vec())),
+                }
+            },
+            |fmt, bytes| match fmt {
+                ImageFormat::Dib if bytes == b"dib-ok" => Ok(sample(8)),
+                _ => Err(InputError::Clipboard("decode failed".into())),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(img.png_bytes, [8]);
+        assert_eq!(
+            tried,
+            [ImageFormat::Png, ImageFormat::DibV5, ImageFormat::Dib]
+        );
+
+        // 3. All available formats failing returns Err; no formats returns Ok(None).
+        assert!(read_image_with_fallback(
+            |fmt| match fmt {
+                ImageFormat::Png => Ok(Some(b"bad".to_vec())),
+                _ => Ok(None),
+            },
+            |_, _| Err(InputError::Clipboard("corrupt".into())),
+        )
+        .is_err());
+        assert!(
+            read_image_with_fallback(|_| Ok(None), |_, _| unreachable!())
+                .unwrap()
+                .is_none()
+        );
     }
 }

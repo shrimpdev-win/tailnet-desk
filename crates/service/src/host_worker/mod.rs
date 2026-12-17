@@ -108,16 +108,16 @@ pub(crate) fn encode_resume_ticket(random: &[u8; 32]) -> Zeroizing<String> {
     out
 }
 
-/// Constant-time digest comparison.
+/// Constant-time digest/token comparison hardened against compiler short-circuiting.
 pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
     let mut diff = 0u8;
     for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
+        diff = std::hint::black_box(diff | std::hint::black_box(x ^ y));
     }
-    diff == 0
+    std::hint::black_box(diff) == 0
 }
 
 fn non_view_capabilities(caps: &[Capability]) -> Vec<Capability> {
@@ -2148,7 +2148,10 @@ mod tests {
             encode_resume_ticket(&raw).as_str(),
             "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
         );
+        assert!(constant_time_eq(b"", b""));
         assert!(constant_time_eq(b"abcdef", b"abcdef"));
+        assert!(!constant_time_eq(b"abcdef", b"bbcdef"));
+        assert!(!constant_time_eq(b"abcdef", b"abxdef"));
         assert!(!constant_time_eq(b"abcdef", b"abcdeg"));
         assert!(!constant_time_eq(b"abc", b"abcd"));
     }

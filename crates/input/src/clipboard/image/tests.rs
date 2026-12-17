@@ -219,3 +219,68 @@ fn compressed_output_is_capped_before_extending_the_buffer() {
     assert!(output.write_all(&[2]).is_err());
     assert_eq!(output.0.len(), MAX_CLIPBOARD_IMAGE_BYTES);
 }
+
+#[test]
+fn opaque_dibs_encode_as_rgb_while_translucent_dibv5_keeps_rgba() {
+    let header_color = |png_bytes: &[u8]| {
+        let mut decoder = Decoder::new(Cursor::new(png_bytes));
+        decoder.read_header_info().unwrap().color_type
+    };
+
+    // 24-bit BI_RGB -> ColorType::Rgb
+    let rgb24 = dib(INFO, 2, 1, 24, BI_RGB, &[3, 2, 1, 6, 5, 4, 0, 0]);
+    let png24 = dib_to_png(&rgb24).unwrap();
+    assert_eq!(header_color(&png24.png_bytes), ColorType::Rgb);
+    assert_eq!(
+        decode_png(&png24.png_bytes).unwrap().0.pixels,
+        [1, 2, 3, 255, 4, 5, 6, 255]
+    );
+
+    // 32-bit BI_RGB (unused alpha byte) -> ColorType::Rgb
+    let bgrx32 = dib(INFO, 1, -2, 32, BI_RGB, &[3, 2, 1, 0, 6, 5, 4, 0]);
+    let png32 = dib_to_png(&bgrx32).unwrap();
+    assert_eq!(header_color(&png32.png_bytes), ColorType::Rgb);
+    assert_eq!(
+        decode_png(&png32.png_bytes).unwrap().0.pixels,
+        [1, 2, 3, 255, 4, 5, 6, 255]
+    );
+
+    // CF_DIBV5 with alpha mask where every pixel is opaque (0xff) -> compacted to ColorType::Rgb
+    let v5_opaque = masked_dib(V5, &[0xff, 0xff00, 0xff0000, 0xff000000], 0xff112233);
+    let png_v5_opaque = dib_to_png(&v5_opaque).unwrap();
+    assert_eq!(header_color(&png_v5_opaque.png_bytes), ColorType::Rgb);
+    assert_eq!(
+        decode_png(&png_v5_opaque.png_bytes).unwrap().0.pixels,
+        [0x33, 0x22, 0x11, 255]
+    );
+
+    // CF_DIBV5 with actual translucency -> keeps ColorType::Rgba
+    let v5_alpha = masked_dib(V5, &[0xff, 0xff00, 0xff0000, 0xff000000], 0x80112233);
+    let png_v5_alpha = dib_to_png(&v5_alpha).unwrap();
+    assert_eq!(header_color(&png_v5_alpha.png_bytes), ColorType::Rgba);
+    assert_eq!(
+        decode_png(&png_v5_alpha.png_bytes).unwrap().0.pixels,
+        [0x33, 0x22, 0x11, 0x80]
+    );
+}
+
+#[test]
+fn in_place_png_to_dib_preserves_odd_and_even_row_order_and_compositing() {
+    // 2x3 image (odd height) tests both swapped top/bottom pairs and middle row in-place.
+    let pixels = [
+        // row 0 (top): pure red, half-transparent green
+        255, 0, 0, 255, 0, 255, 0, 128, // row 1 (middle): pure blue, fully transparent
+        0, 0, 255, 255, 10, 20, 30, 0, // row 2 (bottom): yellow, gray
+        255, 255, 0, 255, 100, 110, 120, 255,
+    ];
+    let png = png_sample(ColorType::Rgba, BitDepth::Eight, 2, 3, &pixels);
+    let (w, h, dib_bytes) = png_to_dib(&png).unwrap();
+    assert_eq!((w, h), (2, 3));
+    assert_eq!(
+        decode_dib(&dib_bytes).unwrap().pixels,
+        [
+            255, 0, 0, 255, 127, 255, 127, 255, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 0,
+            255, 100, 110, 120, 255,
+        ]
+    );
+}

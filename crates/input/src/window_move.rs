@@ -6,7 +6,7 @@ mod watch;
 
 use self::{
     candidate::Candidate,
-    geometry::{size, Placement, Screen},
+    geometry::{rect_within, size, undo_tolerance, Placement, Screen},
     WindowMoveError::*,
 };
 use std::{
@@ -250,11 +250,22 @@ impl Location {
     }
 
     fn verify(&self, window: &Candidate, foreground: bool) -> Result<()> {
+        self.verify_with_tolerance(window, foreground, 0)
+    }
+
+    fn verify_with_tolerance(
+        &self,
+        window: &Candidate,
+        foreground: bool,
+        tolerance: i32,
+    ) -> Result<()> {
         window.check(foreground)?;
         if Screen::resolve(&self.display)? != self.screen {
             return Err(Unavailable);
         }
-        if !self.screen.contains(window.hwnd) || Placement::read(window.hwnd)? != self.placement {
+        if !self.screen.contains(window.hwnd)
+            || !Placement::read(window.hwnd)?.matches(self.placement, tolerance)
+        {
             return Err(Changed);
         }
         window.poll(false, foreground)
@@ -278,12 +289,15 @@ impl Location {
     }
 
     fn undo(&self, window: &Candidate, original: &Self, permit: &Permit) -> Result<()> {
-        self.verify(window, false)?;
+        let tolerance = undo_tolerance(self.screen.dpi(), original.screen.dpi());
+        self.verify_with_tolerance(window, false, tolerance)?;
         if Screen::resolve(&original.display)? != original.screen {
             return Err(Unavailable);
         }
         self.apply(window, original.screen, original.placement, true, permit)?;
-        original.verify(window, false).map_err(|_| Unknown)
+        original
+            .verify_with_tolerance(window, false, tolerance)
+            .map_err(|_| Unknown)
     }
 
     fn apply(
@@ -294,10 +308,15 @@ impl Location {
         restoring: bool,
         permit: &Permit,
     ) -> Result<Placement> {
+        let tolerance = if restoring {
+            undo_tolerance(self.screen.dpi(), screen.dpi())
+        } else {
+            0
+        };
         if !crate::scope::active_default() {
             return Err(Unavailable);
         }
-        if Placement::read(window.hwnd)? != self.placement {
+        if !Placement::read(window.hwnd)?.matches(self.placement, tolerance) {
             return Err(Changed);
         }
         window.before_write(false, !restoring)?;
@@ -320,12 +339,17 @@ impl Location {
             if screen.contains(window.hwnd)
                 && now.restore.is_some() == target.restore.is_some()
                 && (if restoring {
-                    now.rect == target.rect
+                    rect_within(now.rect, target.rect, tolerance)
                 } else {
-                    screen.fits(now)
+                    screen.fits_window(window.hwnd, now)
                 })
             {
-                if now.restore != target.restore
+                let restore_matches = match (now.restore, target.restore) {
+                    (Some(a), Some(b)) => rect_within(a, b, tolerance),
+                    (None, None) => true,
+                    _ => false,
+                };
+                if !restore_matches
                     && !restore_posted
                     && since.elapsed() >= Duration::from_millis(20)
                 {
@@ -339,7 +363,7 @@ impl Location {
                     permit.before_write().map_err(|_| Unknown)?;
                     save_restore_position(window.hwnd, target.restore.ok_or(Unknown)?)?;
                     restore_posted = true;
-                } else if now.restore == target.restore && since.elapsed() >= settle {
+                } else if restore_matches && since.elapsed() >= settle {
                     return Ok(now);
                 }
             }

@@ -411,6 +411,63 @@ fn legacy_dto_and_presets() {
 }
 
 #[test]
+fn inventory_skips_failing_unrelated_adapters_and_discovers_vdd() {
+    let mut config = resolved(
+        Config::default()
+            .extend(path(2, 0), 1920, 1080, 60)
+            .unwrap(),
+    );
+    // Add an inactive/unrelated adapter (adapter 99) and a healthy physical adapter (adapter 1).
+    config.paths.push(path(99, 0));
+    config.paths.push(path(1, 0));
+    let driver = Driver {
+        ready_nodes: [501].into(),
+        restart: false,
+    };
+    let inv = Inventory::from_config(
+        &driver,
+        config,
+        |_| Ok(r"\\.\DISPLAY2".into()),
+        |luid| match luid.LowPart {
+            99 => Err(CaptureError::DisplayModeChanged),
+            1 => Ok(100),
+            2 => Ok(501),
+            other => Err(error(&format!("unexpected adapter {other}"))),
+        },
+    )
+    .unwrap();
+    assert_eq!(inv.nodes.get(&(0, 2)), Some(&501));
+    assert!(!inv.nodes.contains_key(&(0, 99)));
+    assert!(!inv.nodes.contains_key(&(0, 1)));
+    assert_eq!(inv.count(), 1);
+    assert!(inv.managed(&path(2, 0)));
+    assert!(!inv.managed(&path(99, 0)));
+}
+
+#[test]
+fn change_mutex_recovers_after_poison_and_reports_busy_while_held() {
+    let lock = Mutex::new(());
+    {
+        let _guard = try_lock_change(&lock).unwrap();
+        let busy = try_lock_change(&lock).unwrap_err();
+        assert!(matches!(busy, CaptureError::Backend(ref text) if text.contains("in progress")));
+    }
+    let poisoned = std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let _guard = lock.lock().unwrap();
+                panic!("simulated panic while holding VDD change lock");
+            })
+            .join()
+            .is_err()
+    });
+    assert!(poisoned);
+    assert!(lock.is_poisoned());
+    // Must recover cleanly instead of permanently returning "in progress".
+    let _recovered = try_lock_change(&lock).unwrap();
+}
+
+#[test]
 #[ignore = "read-only Windows PnP and desktop inventory smoke test"]
 fn local_inventory_without_reconfiguration() {
     let all = Config::query(QDC_ALL_PATHS).unwrap();

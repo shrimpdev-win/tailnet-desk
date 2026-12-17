@@ -19,11 +19,15 @@ use tailnet_desk_tailnet::{
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 use zeroize::Zeroizing;
 
-pub(crate) fn main_only(window: &WebviewWindow) -> R<()> {
-    if window.label() != "main" {
+fn require_main_label(label: &str) -> R<()> {
+    if label != "main" {
         return Err("Launcher required".into());
     }
     Ok(())
+}
+
+pub(crate) fn main_only(window: &WebviewWindow) -> R<()> {
+    require_main_label(window.label())
 }
 fn tailnet_status() -> TailnetStatus {
     CliTailscaleClient::new()
@@ -112,10 +116,11 @@ fn read_app_state(app: AppHandle) -> R<AppStateDto> {
 }
 
 #[tauri::command]
-pub async fn refresh_peers(app: AppHandle) -> Result<TailnetStatus, String> {
+pub async fn refresh_peers(app: AppHandle, window: WebviewWindow) -> Result<TailnetStatus, String> {
+    main_only(&window)?;
     blocking(move || {
         let status = tailnet_status();
-        app.emit("tailnet://peers-updated", &status)
+        app.emit_to("main", "tailnet://peers-updated", &status)
             .map_err(|e| e.to_string())?;
         Ok(status)
     })
@@ -414,7 +419,8 @@ pub async fn sync_clipboard(
 }
 
 #[tauri::command]
-pub async fn get_service_status(app: AppHandle) -> R<ServiceStatusSnapshot> {
+pub async fn get_service_status(app: AppHandle, window: WebviewWindow) -> R<ServiceStatusSnapshot> {
+    main_only(&window)?;
     blocking(move || Ok(read_service_status(app))).await
 }
 
@@ -448,7 +454,8 @@ fn read_service_status(app: AppHandle) -> ServiceStatusSnapshot {
 }
 
 #[tauri::command]
-pub async fn get_virtual_display_status() -> R<VirtualDisplayStatus> {
+pub async fn get_virtual_display_status(window: WebviewWindow) -> R<VirtualDisplayStatus> {
+    main_only(&window)?;
     blocking(|| Ok(probe_display_inventory())).await
 }
 
@@ -768,6 +775,17 @@ mod tests {
             assert_eq!(
                 launcher_preferences(&inner, stale).toolbar_click_only,
                 enabled
+            );
+        }
+    }
+
+    #[test]
+    fn main_only_label_guard_rejects_viewer_and_non_main_windows() {
+        assert!(require_main_label("main").is_ok());
+        for denied in ["", "viewer", "viewer-1", "MAIN", "main-2"] {
+            assert_eq!(
+                require_main_label(denied),
+                Err("Launcher required".to_owned())
             );
         }
     }

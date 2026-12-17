@@ -1,7 +1,7 @@
 //! Session 0 host controller and active-console `--host-worker` supervisor.
 use super::{
     current_session, is_running_as_system, live_console, query_active_console_session_id,
-    store::{self, HostConfig, HostStore},
+    store::{self, HostConfig, HostStore, SettingsScope},
     worker_ipc::{
         accept_worker_pipe, create_worker_pipe, exchange_worker, worker_pipe_name, WorkerCommand,
         WorkerReply, WORKER_PIPE_SDDL,
@@ -834,12 +834,34 @@ impl HostManager {
     }
 
     pub fn set_host_options(&self, options: ServiceHostOptions) -> Response {
+        self.set_host_options_with(
+            options,
+            || Ok(preserved_options_scope(self.store.scoped_config()?)),
+            |next| self.store.save_config(next),
+        )
+    }
+
+    fn set_host_options_with(
+        &self,
+        options: ServiceHostOptions,
+        read_scope: impl FnOnce() -> Result<Option<SettingsScope>, ServiceError>,
+        save: impl FnOnce(&HostConfig) -> Result<(), ServiceError>,
+    ) -> Response {
         let _guard = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
         {
             let mut cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
+            let preserved = match read_scope() {
+                Ok(scope) => scope,
+                Err(_) => {
+                    return Response::Error {
+                        code: ErrorCode::Internal,
+                        message: "failed to read host configuration".into(),
+                    };
+                }
+            };
             let mut next = cfg.clone();
             next.options = options.clone();
-            if self.store.save_config(&next).is_err() {
+            if persist_with_preserved_scope(preserved, || save(&next)).is_err() {
                 return Response::Error {
                     code: ErrorCode::Internal,
                     message: "failed to persist host options".into(),
@@ -851,6 +873,23 @@ impl HostManager {
             WorkerCommand::UpdateOptions { options },
             "host options updated",
         )
+    }
+}
+
+fn preserved_options_scope(stored: Option<(SettingsScope, HostConfig)>) -> Option<SettingsScope> {
+    match stored {
+        Some((scope @ (SettingsScope::Admin | SettingsScope::Console(_)), _)) => Some(scope),
+        _ => None,
+    }
+}
+
+fn persist_with_preserved_scope<T>(
+    preserved: Option<SettingsScope>,
+    save: impl FnOnce() -> T,
+) -> T {
+    match preserved {
+        Some(scope) => scope.with_request(save),
+        None => save(),
     }
 }
 
@@ -1161,6 +1200,117 @@ mod tests {
             Response::Ack { ok: true, .. }
         ));
         assert!(!before_revoke.permits_resume(now));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn set_host_options_preserves_existing_scope_ownership() {
+        let (dir, mgr) = temp_manager("scope-preserve");
+        let admin = SettingsScope::Admin;
+        let console_a = SettingsScope::console("S-1-5-21-11-22-33-1001").unwrap();
+        let console_b = SettingsScope::console("S-1-5-21-11-22-33-1002").unwrap();
+        let enabled_cfg = HostConfig {
+            enabled: true,
+            options: store::default_host_options(),
+        };
+
+        // Existing Admin or Console ownership must be preserved; unscoped/LocalUser falls through.
+        assert!(preserved_options_scope(Some((admin, enabled_cfg.clone()))) == Some(admin));
+        assert!(preserved_options_scope(Some((console_a, enabled_cfg.clone()))) == Some(console_a));
+        assert!(
+            preserved_options_scope(Some((SettingsScope::LocalUser, enabled_cfg.clone())))
+                .is_none()
+        );
+        assert!(
+            preserved_options_scope(Some((SettingsScope::Unbound, enabled_cfg.clone()))).is_none()
+        );
+        assert!(preserved_options_scope(None).is_none());
+
+        // Enable hosting first so `cfg.enabled == true` must remain intact during option updates.
+        assert!(matches!(
+            mgr.set_host_enabled(true),
+            Response::Ack { ok: true, .. }
+        ));
+        let updated_opts = ServiceHostOptions {
+            share_clipboard_to_viewer: false,
+            auto_create_vdd_on_headless: true,
+            allow_remote_vdd_control: false,
+            cleanup_temp_vdd_on_disconnect: true,
+        };
+
+        // 1. Console user updating options must NOT overwrite stored Admin scope (and must keep enabled).
+        let system_probe = HostStore::for_dir(PathBuf::new(), true);
+        let mut saw_enabled = false;
+        let resp = console_a.with_request(|| {
+            mgr.set_host_options_with(
+                updated_opts.clone(),
+                || Ok(Some(admin)),
+                |next| {
+                    saw_enabled = next.enabled;
+                    // Inside save(), REQUEST_SCOPE must be active (preserved Admin), not missing.
+                    assert!(!matches!(
+                        system_probe.save_config(next),
+                        Err(ServiceError::AccessDenied(_))
+                    ));
+                    Ok(())
+                },
+            )
+        });
+        assert!(matches!(resp, Response::Ack { ok: true, .. }));
+        assert!(saw_enabled);
+        assert_eq!(mgr.config.lock().unwrap().options, updated_opts);
+
+        // 2. Admin updating options must NOT escalate stored Console(A) scope to Admin,
+        //    nor may Console(B) re-tag Console(A).
+        for caller in [admin, console_b] {
+            let mut preserved_active = false;
+            let resp = caller.with_request(|| {
+                mgr.set_host_options_with(
+                    store::default_host_options(),
+                    || Ok(Some(console_a)),
+                    |next| {
+                        preserved_active = !matches!(
+                            system_probe.save_config(next),
+                            Err(ServiceError::AccessDenied(_))
+                        );
+                        Ok(())
+                    },
+                )
+            });
+            assert!(matches!(resp, Response::Ack { ok: true, .. }));
+            assert!(preserved_active);
+        }
+
+        // 3. When no prior scope exists (None), save uses caller's REQUEST_SCOPE directly.
+        let unscoped_resp = mgr.set_host_options_with(
+            updated_opts.clone(),
+            || Ok(None),
+            |next| system_probe.save_config(next),
+        );
+        assert!(matches!(
+            unscoped_resp,
+            Response::Error {
+                code: ErrorCode::Internal,
+                ..
+            }
+        ));
+
+        // 4. Failed scope lookup fails closed without calling save or mutating in-memory options.
+        let before_opts = mgr.config.lock().unwrap().options.clone();
+        let failed = mgr.set_host_options_with(
+            updated_opts,
+            || Err(ServiceError::AccessDenied("corrupt".into())),
+            |_| panic!("save must not be called when scope read fails"),
+        );
+        assert!(matches!(
+            failed,
+            Response::Error {
+                code: ErrorCode::Internal,
+                ..
+            }
+        ));
+        assert_eq!(mgr.config.lock().unwrap().options, before_opts);
+
         let _ = std::fs::remove_dir_all(dir);
     }
 }
