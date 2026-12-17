@@ -59,7 +59,14 @@
   TD.viewerStats = stats;
 
   /* ---------- 상태 카드: 대기(200ms 뒤 등장) · 재연결 · 종료 · 오류 — spec 함수로 그려 언어를 바꾸면 다시 그림 ---------- */
-  let waitTimer;
+  let waitTimer = 0, clipAgoTimer = 0, chipTimer = 0, pingTimer = 0, watchdogTimer = 0;
+  function stopTimers() {
+    clearTimeout(waitTimer); waitTimer = 0;
+    clearInterval(clipAgoTimer); clipAgoTimer = 0;
+    clearInterval(chipTimer); chipTimer = 0;
+    clearInterval(pingTimer); pingTimer = 0;
+    clearTimeout(watchdogTimer); watchdogTimer = 0;
+  }
   function card(spec) {
     S.cardSpec = spec || null;
     clearTimeout(waitTimer);
@@ -490,7 +497,7 @@
     b.removeAttribute('aria-disabled');
     b.dataset.tip = t('클립보드') + ' · ' + (S.clipSync ? t('자동 동기화 켜짐') : t('자동 동기화 꺼짐'));
   }
-  setInterval(() => { if (S.pop === 'clip' && S.clipLast) { const a = clpop.querySelector('.pp-ago'); if (a) a.textContent = ago(S.clipLast.at); } }, 5000);
+  clipAgoTimer = setInterval(() => { if (S.pop === 'clip' && S.clipLast) { const a = clpop.querySelector('.pp-ago'); if (a) a.textContent = ago(S.clipLast.at); } }, 5000);
 
   /* ---------- 패널(스플릿) ---------- */
   const panes = new Map(); // monitorId → pane
@@ -592,7 +599,8 @@
   function setActive(mid) {
     if (!panes.has(mid) || S.activeMid === mid) return;
     S.activeMid = mid;
-    renderPanes(); renderSeg(); renderMoveButton(); setTitle();
+    if (S.info) S.info.activeMonitorId = mid;
+    renderPanes(); renderSeg(); renderMoveButton(); syncChipTip(); setTitle();
   }
   const ghost = $('#pane-drag-ghost');
   const dropGuide = h('div', { class: 'pane-drop-guide', hidden: true, attrs: { 'aria-hidden': 'true' } });
@@ -636,6 +644,7 @@
     const d = paneDrag;
     if (!d) return;
     paneDrag = null;
+    if (d.frame) { cancelAnimationFrame(d.frame); d.frame = 0; }
     d.source.el.classList.remove('drag-source');
     clearPaneTarget(d);
     ghost.hidden = true;
@@ -679,7 +688,21 @@
     ghost.replaceChildren(mini, h('span', { class: 'drag-caption' },
       [h('strong', { text: monName(monById(from)) }), h('span', { text: action })]));
   }
-  function movePaneDrag(e) {
+  function applyPaneDrag(d) {
+    d.frame = 0;
+    if (paneDrag !== d || !d.last) return;
+    const { x, y } = d.last;
+    const under = document.elementFromPoint(x, y);
+    const axis = under?.closest('.split-sash')?.dataset.axis?.[0];
+    const hit = panesEl.contains(under) && TD.layout.dropAt(d.boxes, d.source.mid, x, y, axis);
+    previewPaneDrop(d, hit);
+    ghost.style.setProperty('--drag-x', x + 'px');
+    ghost.style.setProperty('--drag-y', y + 'px');
+    ghost.classList.toggle('flip-x', x > innerWidth - 238);
+    ghost.classList.toggle('flip-y', y > innerHeight - 98);
+    if (ghost.hidden) ghost.hidden = false;
+  }
+  function movePaneDrag(e, immediate = false) {
     const d = paneDrag;
     if (!d || d.id !== e.pointerId) return;
     e.stopPropagation();
@@ -692,16 +715,14 @@
         const { left, top, width, height } = panes.get(id).el.getBoundingClientRect();
         return { id, left, top, width, height };
       });
-      ghost.hidden = false;
     }
-    const under = document.elementFromPoint(e.clientX, e.clientY);
-    const axis = under?.closest('.split-sash')?.dataset.axis?.[0];
-    const hit = panesEl.contains(under) && TD.layout.dropAt(d.boxes, d.source.mid, e.clientX, e.clientY, axis);
-    previewPaneDrop(d, hit);
-    ghost.style.setProperty('--drag-x', e.clientX + 'px');
-    ghost.style.setProperty('--drag-y', e.clientY + 'px');
-    ghost.classList.toggle('flip-x', e.clientX > innerWidth - 238);
-    ghost.classList.toggle('flip-y', e.clientY > innerHeight - 98);
+    d.last = { x: e.clientX, y: e.clientY };
+    if (immediate) {
+      if (d.frame) { cancelAnimationFrame(d.frame); d.frame = 0; }
+      applyPaneDrag(d);
+      return;
+    }
+    if (!d.frame) d.frame = requestAnimationFrame(() => applyPaneDrag(d));
   }
   function openPaneMenu(p, anchor = p.more) {
     if (S.buttons.size || paneDrag || drag || pendingWinIds || detaching || S.ended || S.reconnecting) return;
@@ -744,7 +765,7 @@
     tag.addEventListener('pointermove', movePaneDrag);
     tag.addEventListener('pointerup', e => {
       if (paneDrag?.id !== e.pointerId || paneDrag.source !== p) return;
-      movePaneDrag(e);
+      movePaneDrag(e, true);
       const { plan, moving } = paneDrag;
       cancelPaneDrag();
       if (plan) applyPaneDrop(p.mid, plan);
@@ -960,15 +981,18 @@
     if (S.ended || S.reconnecting || ids.some(id => !monById(id))) return false;
     const before = S.winIds.slice();
     await releaseAll();
+    if (S.ended || S.reconnecting) return false;
     try {
       const applied = await ipc.setWindowMonitors(sessionId, ids, before);
-      if (S.ended) return false;
+      if (S.ended || S.reconnecting) return false;
       const actual = Array.isArray(applied) && applied.length ? applied : ids;
       layoutPanes([...ids.filter(id => actual.includes(id)), ...actual]);
     } catch (e) {
+      if (S.ended || S.reconnecting) return false;
       // 구버전 백엔드(set_window_monitors 없음): 단일 모니터 전환만 selectMonitor 로
       if (ids.length === 1 && /not found|unknown command/i.test(ipc.rawErr(e))) {
         if (!(await control({ kind: 'selectMonitor', monitorId: ids[0] }))) return false;
+        if (S.ended || S.reconnecting) return false;
         layoutPanes(ids);
       } else { refreshPending = true; TD.toast(ipc.errText(e), 'err', { key: 'monitors' }); return false; }
     }
@@ -1059,14 +1083,14 @@
   }
   // A boundary sits at the centre of the four-pixel track. Reserve the
   // adjoining half-tracks and leave equal space if the viewport is tiny.
-  function trackBounds(axis, count) {
-    const length = Math.max(1, axis === 'x' ? panesEl.clientWidth : panesEl.clientHeight);
+  function trackBounds(axis, count, size) {
+    const length = Math.max(1, size ?? (axis === 'x' ? panesEl.clientWidth : panesEl.clientHeight));
     const minPane = Math.min(140, Math.max(0, (length - 4 * count) / (count + 1)));
     return { edge: (minPane + 2) * 100 / length, gap: (minPane + 4) * 100 / length };
   }
-  function clampBoundary(key, value, offsets = ratios) {
+  function clampBoundary(key, value, offsets = ratios, bounds = null) {
     const keys = axes(key[0]), i = keys.indexOf(key);
-    const { edge, gap } = trackBounds(key[0], keys.length);
+    const { edge, gap } = bounds || trackBounds(key[0], keys.length);
     const left = i ? offsets[keys[i - 1]] + gap : edge;
     const right = i < keys.length - 1 ? offsets[keys[i + 1]] - gap : 100 - edge;
     return Math.max(15, left, Math.min(85, right, value));
@@ -1074,21 +1098,26 @@
   function paintRatios() {
     invalidateRects();
     if (!template) return;
+    const dims = { x: panesEl.clientWidth, y: panesEl.clientHeight };
     for (const axis of ['x', 'y']) {
       const keys = axes(axis);
-      const { edge, gap } = trackBounds(axis, keys.length);
+      if (!keys.length) continue;
+      const bounds = trackBounds(axis, keys.length, dims[axis]);
+      const { edge, gap } = bounds;
       // Project all boundaries into the available space after a resize.
       keys.forEach((k, i) => {
         ratios[k] = Math.min(100 - edge - gap * (keys.length - 1 - i), Math.max(edge + gap * i, ratios[k]));
       });
       for (const k of keys) {
-        const v = ratios[k] = clampBoundary(k, ratios[k]);
+        const v = ratios[k] = clampBoundary(k, ratios[k], ratios, bounds);
         if (Math.abs(template[3][k] - v) < 0.0001) panesEl.style.removeProperty('--split-' + k);
         else panesEl.style.setProperty('--split-' + k, v + '%');
         const handle = panesEl.querySelector('[data-axis="' + k + '"]');
-        handle.setAttribute('aria-valuemin', String(Math.round(clampBoundary(k, 0))));
-        handle.setAttribute('aria-valuemax', String(Math.round(clampBoundary(k, 100))));
-        handle.setAttribute('aria-valuenow', String(Math.round(v)));
+        if (handle) {
+          handle.setAttribute('aria-valuemin', String(Math.round(clampBoundary(k, 0, ratios, bounds))));
+          handle.setAttribute('aria-valuemax', String(Math.round(clampBoundary(k, 100, ratios, bounds))));
+          handle.setAttribute('aria-valuenow', String(Math.round(v)));
+        }
       }
     }
     if (!panesEl.style.length) panesEl.removeAttribute('style');
@@ -1215,7 +1244,9 @@
         reorder(ids, S.activeMid);
       } } }, [TD.icon('sync'), t('순서 순환')]);
     const resetLayout = h('button', { class: 'btn ghost sm', type: 'button', data: { v: 'layout-reset' }, text: t('배치 초기화'),
+      disabled: !isSplit() || !!pendingWinIds || detaching,
       on: { click: () => {
+        if (pendingWinIds || detaching || S.ended || S.reconnecting) return;
         TD.layout.reset(S.info.peerId, mons());
         orderRevision++;
         layoutPanes(splitOrder(S.winIds)); rememberLayout(); renderSeg(); setTitle();
@@ -1399,6 +1430,13 @@
   const canTransfer = () => S.display === 'ready' && S.info?.activeDesktop === 'default';
   const transferHint = (fallback) => t(S.display === 'ready' && !canTransfer()
     ? '보안 화면에서는 파일과 클립보드 전송이 일시 중지됩니다' : fallback);
+  function syncChipTip() {
+    const i = S.info;
+    if (!i) return;
+    const m = monById(S.activeMid);
+    const nm = peerTitle() !== TD.safeDisplay(i.peerName) ? peerTitle() + ' (' + TD.safeDisplay(i.peerName) + ')' : TD.safeDisplay(i.peerName);
+    $('#chip').dataset.tip = `${nm} · ${i.peerIp}\n${m ? m.name + ' ' + m.width + '×' + m.height : ''}${desktopLabel(i.activeDesktop) ? ' · ' + desktopLabel(i.activeDesktop) : ''}`;
+  }
   function renderToolbar() {
     const i = S.info; if (!i) return;
     picker.check();
@@ -1418,9 +1456,7 @@
     sc.setAttribute('aria-pressed', String(S.scale === 'actual'));
     TD.setIcon(sc, S.scale === 'actual' ? 'scale-actual' : 'scale-fit');
     sc.dataset.tip = S.scale === 'actual' ? t('원본 1:1') : t('창에 맞춤');
-    const m = monById(S.activeMid);
-    const nm = peerTitle() !== TD.safeDisplay(i.peerName) ? peerTitle() + ' (' + TD.safeDisplay(i.peerName) + ')' : TD.safeDisplay(i.peerName);
-    $('#chip').dataset.tip = `${nm} · ${i.peerIp}\n${m ? m.name + ' ' + m.width + '×' + m.height : ''}${desktopLabel(i.activeDesktop) ? ' · ' + desktopLabel(i.activeDesktop) : ''}`;
+    syncChipTip();
     renderSeg();
     renderPop();
     if (S.pop === 'clip') renderClip();
@@ -1479,10 +1515,23 @@
   $('#b-scale').addEventListener('click', () => setScale(S.scale === 'fit' ? 'actual' : 'fit'));
   $('#b-sas').addEventListener('click', guardDisabled($('#b-sas'), () => control({ kind: 'sendSas' }, t('Ctrl+Alt+Del 전송'))));
   $('#b-key').addEventListener('click', () => control({ kind: 'requestKeyframe' }, t('화면을 다시 받습니다')));
+  let modeBusy = false;
   $('#b-mode').addEventListener('click', async () => {
+    if (!S.info || S.ended || modeBusy) return;
     const next = !S.info.viewOnly;
-    if (next) await releaseAll();
-    if (await control({ kind: 'setViewOnly', viewOnly: next }, next ? t('보기 전용') : t('조작 모드'))) { S.info.viewOnly = next; applyMode(); renderToolbar(); }
+    modeBusy = true;
+    const btn = $('#b-mode');
+    btn.setAttribute('aria-busy', 'true');
+    try {
+      if (next) await releaseAll();
+      if (!S.info || S.ended) return;
+      if (await control({ kind: 'setViewOnly', viewOnly: next }, next ? t('보기 전용') : t('조작 모드'))) {
+        if (S.info && !S.ended) { S.info.viewOnly = next; applyMode(); renderToolbar(); }
+      }
+    } finally {
+      modeBusy = false;
+      btn.removeAttribute('aria-busy');
+    }
   });
   $('#b-full').addEventListener('click', async () => {
     const on = !(await ipc.win.isFullscreen());
@@ -1520,6 +1569,7 @@
   function ended(spec) {
     if (S.ended) return;
     S.ended = true;
+    stopTimers();
     cancelPaneDrag();
     S.reconnecting = false;
     invalidateInput();
@@ -1819,7 +1869,7 @@
     }
     if (p.h264) { p.h264.close(); p.h264 = null; }
     if (!p.gotFrame && !f.isKeyframe) { requestKey(false, p.mid); return; }
-    const rects = await TD.frame.decodeRects(f);
+    const rects = await TD.frame.decodeRects(f, { inPlace: true });
     if (!currentFrame(p, gen)) return;
     if (f.isKeyframe) sizeCanvas(p, f.width, f.height);
     else if (p.canvas.width !== f.width || p.canvas.height !== f.height) { requestKey(false, p.mid); return; }
@@ -1885,6 +1935,7 @@
     } finally { p.pulling = false; }
   }
   function frameWatchdog() {
+    watchdogTimer = 0;
     if (S.ended) return;
     const now = performance.now();
     for (const p of panes.values()) {
@@ -1892,9 +1943,9 @@
       stats.backupPulls++;
       pullFrame(p);
     }
-    setTimeout(frameWatchdog, 250);
+    watchdogTimer = setTimeout(frameWatchdog, 250);
   }
-  setInterval(renderChip, 500);
+  chipTimer = setInterval(renderChip, 500);
 
   /* ---------- 입력 (패널별 좌표 → 그 패널의 monitorId) ---------- */
   // Preserve FIFO across resets. Only explicit key cleanup can cross a generation boundary.
@@ -1927,13 +1978,17 @@
   function contentRect(p) {
     const r = p.canvas.getBoundingClientRect();
     if (S.scale !== 'fit') return r;
+    if (!r.width || !r.height || !p.canvas.width || !p.canvas.height) return { left: r.left, top: r.top, width: 0, height: 0 };
     const sc = Math.min(r.width / p.canvas.width, r.height / p.canvas.height);
     const w = p.canvas.width * sc, hh = p.canvas.height * sc;
     return { left: r.left + (r.width - w) / 2, top: r.top + (r.height - hh) / 2, width: w, height: hh };
   }
   function norm(e, p) {
-    const r = p.rect ??= contentRect(p);
+    const r = p.rect || contentRect(p);
+    if (!r.width || !r.height) return { px: e.clientX, py: e.clientY, x: 0, y: 0, inside: false, mid: p.mid };
+    p.rect = r;
     const x = (e.clientX - r.left) / r.width, y = (e.clientY - r.top) / r.height;
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return { px: e.clientX, py: e.clientY, x: 0, y: 0, inside: false, mid: p.mid };
     return { px: e.clientX, py: e.clientY, x: Math.min(1, Math.max(0, x)), y: Math.min(1, Math.max(0, y)), inside: x >= 0 && x <= 1 && y >= 0 && y <= 1, mid: p.mid };
   }
   function mergeMotion(last, pane, point, follow) {
@@ -1987,12 +2042,53 @@
     return request;
   }
   const BTN = ['left', 'middle', 'right', 'x1', 'x2'];
+  const BTN_MASK = [[1, 'left'], [2, 'right'], [4, 'middle'], [8, 'x1'], [16, 'x2']];
   function bindPane(p) {
     const cv = p.canvas;
+    function syncButtons(e, n) {
+      if (!S.buttons.size || typeof e.buttons !== 'number') return false;
+      let owned = false;
+      for (const press of S.buttons.values()) {
+        if (press.pointerId === e.pointerId) { owned = true; break; }
+      }
+      if (!owned) return false;
+      let changed = false, moved = false;
+      const flushPos = () => {
+        if (moved) return;
+        moved = true;
+        clearTimeout(S.move.timer); S.move.timer = null;
+        if (p.gotFrame) sendMove(n);
+        else if (S.move.queued) sendMove(S.move.queued);
+      };
+      for (const [mask, b] of BTN_MASK) {
+        if (e.buttons & mask) continue;
+        const press = S.buttons.get(b);
+        if (!press || press.pointerId !== e.pointerId) continue;
+        changed = true;
+        flushPos();
+        S.buttons.delete(b);
+        queueInput(() => press.sent && ipc.sendSessionInput(sessionId, { kind: 'mouseButton', button: b, pressed: false }))
+          .catch(() => releaseAll());
+      }
+      for (const [mask, b] of BTN_MASK) {
+        if (!(e.buttons & mask) || S.buttons.has(b) || !p.gotFrame) continue;
+        changed = true;
+        moved = true;
+        clearTimeout(S.move.timer); S.move.timer = null;
+        const press = { pointerId: e.pointerId, sent: false };
+        S.buttons.set(b, press);
+        sendMove(n, { kind: 'mouseButton', button: b, pressed: true }, press);
+      }
+      if (changed && !S.buttons.size && cv.hasPointerCapture(e.pointerId)) {
+        cv.releasePointerCapture(e.pointerId);
+      }
+      return changed;
+    }
     cv.addEventListener('pointermove', (e) => {
       if (!canInput() || paneDrag || !acceptsDrops() || (e.buttons && !S.buttons.size)) return;
       const n = norm(e, p);
       if (n.inside) picker.point(p.mid, e);
+      if (syncButtons(e, n)) return;
       if ((!n.inside || !p.gotFrame) && !S.buttons.size) return;
       const since = performance.now() - S.move.last;
       if (since >= MOVE_INTERVAL_MS) { clearTimeout(S.move.timer); S.move.timer = null; sendMove(n); return; }
@@ -2025,12 +2121,23 @@
     });
     cv.addEventListener('pointerup', (e) => {
       const b = BTN[e.button];
-      const press = S.buttons.get(b);
-      if (!press || press.pointerId !== e.pointerId) return;
+      const toRelease = [];
+      const primary = b && S.buttons.get(b);
+      if (primary && primary.pointerId === e.pointerId) toRelease.push([b, primary]);
+      if (typeof e.buttons === 'number') {
+        for (const [mask, name] of BTN_MASK) {
+          if (name === b || (e.buttons & mask)) continue;
+          const press = S.buttons.get(name);
+          if (press && press.pointerId === e.pointerId) toRelease.push([name, press]);
+        }
+      }
+      if (!toRelease.length) return;
       if (S.move.queued) { clearTimeout(S.move.timer); S.move.timer = null; sendMove(S.move.queued); }
-      S.buttons.delete(b);
-      queueInput(() => press.sent && ipc.sendSessionInput(sessionId, { kind: 'mouseButton', button: b, pressed: false }))
-        .catch(() => releaseAll());
+      for (const [name, press] of toRelease) {
+        S.buttons.delete(name);
+        queueInput(() => press.sent && ipc.sendSessionInput(sessionId, { kind: 'mouseButton', button: name, pressed: false }))
+          .catch(() => releaseAll());
+      }
     });
     for (const name of ['pointercancel', 'lostpointercapture']) cv.addEventListener(name, e => {
       if ([...S.buttons.values()].some(press => press.pointerId === e.pointerId)) releaseAll();
@@ -2181,6 +2288,7 @@
   window.addEventListener('blur', releaseAll);
   document.addEventListener('visibilitychange', () => { if (document.hidden) releaseAll(); });
   window.addEventListener('pagehide', () => {
+    stopTimers();
     releaseAll();
     for (const p of panes.values()) if (p.h264) { p.h264.close(); p.h264 = null; }
     if (!ipc.isTauri && TD.mock) TD.mock.unregisterWindow(sessionId);
@@ -2229,10 +2337,21 @@
   TD.i18n.onChange(relabel);
 
   /* ---------- 시작 ---------- */
+  let pinging = false;
   async function pingLoop() {
-    if (S.ended || !S.info) return;
-    try { const p = await ipc.pingPeer(S.info.peerIp); S.path = p.connectionKind; S.latency = p.latencyMs; } catch (e) { S.path = 'unknown'; }
-    renderChip();
+    if (S.ended || !S.info || pinging) return;
+    pinging = true;
+    try {
+      const p = await ipc.pingPeer(S.info.peerIp);
+      if (S.ended) return;
+      S.path = p.connectionKind;
+      S.latency = p.latencyMs;
+    } catch (e) {
+      if (!S.ended) S.path = 'unknown';
+    } finally {
+      pinging = false;
+    }
+    if (!S.ended) renderChip();
   }
   function adopt(info) {
     S.info = info;
@@ -2398,7 +2517,7 @@
     await ipc.listen(ipc.EVENTS.fileProgress, fileManager.progress);
     await ipc.listen(ipc.EVENTS.fileTransferUpdated, fileManager.progress);
     await ipc.listen(ipc.EVENTS.serviceAlert, (a) => { if (a && a.message) TD.toast(ipc.errText(a.message), a.level === 'error' ? 'err' : 'warn'); });
-    pingLoop(); setInterval(pingLoop, 5000);
+    pingLoop(); if (!S.ended) pingTimer = setInterval(pingLoop, 5000);
     fileManager.sync();
     // The initial read and event registration are not atomic.
     await refreshWindowSet();
@@ -2407,7 +2526,7 @@
     // A saved pin or an explicit user action is the only reason to start expanded.
     focusCanvas();
     for (const p of panes.values()) pullFrame(p);
-    setTimeout(frameWatchdog, 250);
+    watchdogTimer = setTimeout(frameWatchdog, 250);
   }
   /* QA 진단용 읽기 전용 상태 */
   TD.viewerState = () => ({ winIds: S.winIds.slice(), activeMid: S.activeMid, openIds: S.openIds.slice(), reconnecting: S.reconnecting, ended: S.ended, hidden: S.hidden.slice(), clipSync: S.clipSync, clickOnly: S.clickOnly, files: fileManager.size(), fps: fpsNow(), display: S.display, uipi: S.uipi, snap: S.snap, canInput: !!canInput(), title: S.info ? peerTitle() : '', monitors: mons().map((m) => m.id), manual: fileManager.manual() });

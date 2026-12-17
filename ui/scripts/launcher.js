@@ -61,6 +61,7 @@
       r.total = secs * 1000; r.deadline = Date.now() + r.total;
     }
     r.stage = st;
+    syncBusyTimer();
     tickBusy();
   }
   function stateEl(p, r) {
@@ -110,7 +111,14 @@
   }
 
   // Position the single menu via the external stylesheet, keeping the DOM free of inline styles.
-  const menuRule = Array.from($('link[href$="styles/launcher.css"]').sheet.cssRules).find((r) => r.selectorText === '#row-ctx');
+  function findRule(selector) {
+    try {
+      const link = $('link[href$="styles/launcher.css"]');
+      const rules = link && link.sheet && link.sheet.cssRules;
+      return rules ? Array.from(rules).find((r) => r.selectorText === selector) || null : null;
+    } catch { return null; }
+  }
+  let menuRule = findRule('#row-ctx');
   let rowMenu = null;
   function closeRowMenu(restore = true) {
     if (!rowMenu) return;
@@ -167,8 +175,11 @@
     const keyboard = e.type === 'keydown';
     const x = keyboard ? anchor.left + 16 : e.clientX;
     const y = keyboard ? anchor.bottom : e.clientY;
-    menuRule.style.left = Math.max(6, Math.min(x, innerWidth - menu.offsetWidth - 6)) + 'px';
-    menuRule.style.top = Math.max(6, Math.min(y, innerHeight - menu.offsetHeight - 6)) + 'px';
+    menuRule ||= findRule('#row-ctx');
+    const left = Math.max(6, Math.min(x, innerWidth - menu.offsetWidth - 6)) + 'px';
+    const top = Math.max(6, Math.min(y, innerHeight - menu.offsetHeight - 6)) + 'px';
+    if (menuRule) { menuRule.style.left = left; menuRule.style.top = top; }
+    else { menu.style.left = left; menu.style.top = top; }
     items[0].focus({ preventScroll: true });
   }
   document.addEventListener('pointerdown', (e) => { if (rowMenu && !rowMenu.menu.contains(e.target)) closeRowMenu(); }, true);
@@ -244,11 +255,24 @@
       $('#empty-steps').hidden = !noPeers;
       $('#empty-refresh').textContent = noPeers ? t('새로고침') : t('검색 지우기');
     }
+    syncBusyTimer();
   }
   /* 연결 대기 행: 목록을 다시 그리지 않고 단계 문구 · 막대만 제자리 갱신(포커스 · 버튼 유지) */
+  let busyTimer = 0;
+  function hasConnecting() {
+    for (const r of S.rows.values()) if (r.phase === 'connecting') return true;
+    return false;
+  }
+  function syncBusyTimer() {
+    const need = hasConnecting();
+    if (need && !busyTimer) busyTimer = setInterval(tickBusy, 250);
+    else if (!need && busyTimer) { clearInterval(busyTimer); busyTimer = 0; }
+  }
   function tickBusy() {
+    let active = false;
     for (const [id, r] of S.rows) {
       if (r.phase !== 'connecting') continue;
+      active = true;
       const li = document.querySelector(`#list li[data-peer="${CSS.escape(id)}"]`);
       if (!li) continue;
       const st = li.querySelector('.st-t');
@@ -259,8 +283,8 @@
         else li.append(progEl(r));
       } else if (bar) bar.remove();
     }
+    if (!active && busyTimer) { clearInterval(busyTimer); busyTimer = 0; }
   }
-  setInterval(tickBusy, 250);
   function renderSelf() {
     const tn = S.app && S.app.tailnet, host = S.app && S.app.host;
     const el = $('#self');
@@ -320,13 +344,17 @@
     document.body.classList.remove('is-loading');
     renderAll();
   }
+  let refreshSeq = 0;
   async function refresh(quiet) {
+    const seq = ++refreshSeq;
     try {
       const tn = await ipc.refreshPeers();
-      applyTailnet(tn);
+      if (seq !== refreshSeq) return;
       S.notice = null;
+      applyTailnet(tn);
       if (!quiet) TD.toast(t('목록 갱신 · {n}대', { n: S.peers.length }), 'ok', { key: 'refresh' });
     } catch (e) {
+      if (seq !== refreshSeq) return;
       S.notice = { msg: 'Tailscale 응답 없음', tip: ipc.errText(e) };
     }
     renderNotice();
@@ -354,7 +382,23 @@
     if (Array.isArray(app.viewerSessions)) return app.viewerSessions;
     return app.viewerSessions === undefined && app.activeSession ? [app.activeSession] : [];
   }
-  function adoptViewerSessions() { for (const info of viewerSessionsOf(S.app)) if (info && (info.state === 'connected' || info.state === 'reconnecting')) markLive(info); }
+  function adoptViewerSessions() {
+    const liveIds = new Set();
+    for (const info of viewerSessionsOf(S.app)) {
+      if (info && (info.state === 'connected' || info.state === 'reconnecting')) {
+        markLive(info);
+        liveIds.add(info.peerId);
+      }
+    }
+    for (const [peerId, r] of S.rows) {
+      if (r.phase === 'live' && !liveIds.has(peerId)) {
+        r.phase = 'idle';
+        r.stage = null;
+        r.sessionId = null;
+        r.openIds = [];
+      }
+    }
+  }
   const isHostSession = (info) => !!(S.app && S.app.hostSession && info && S.app.hostSession.sessionId === info.sessionId);
   async function syncSessions() {
     try {
@@ -589,7 +633,7 @@
       const requested = !useSaved && !remember.disabled && remember.checked;
       connect(p, viewOnly, useSaved ? 'rememberedDevice' : usePin ? 'unattendedPin' : 'hostApprovalPopup', !useSaved && usePin ? pin : null, preset, requested);
     };
-    input.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
+    input.addEventListener('keydown', (e) => { if (e.isComposing || e.keyCode === 229) return; if (e.key === 'Enter') go(); });
     sync();
     const pathText = p.connectionKind === 'direct' ? 'Direct' : p.connectionKind === 'derp' ? 'DERP' : t('경로 확인 중');
     const d = TD.dialog({
@@ -610,11 +654,18 @@
       initialFocus: !useSaved && usePin ? input : goBtn,
     });
   }
+  function retryPeer(peerId, fallbackPeer, viewOnly) {
+    const latest = S.peers.find((x) => x.peerId === peerId) || fallbackPeer;
+    if (!latest) return;
+    if (!latest.online) { TD.toast(t('{name} 오프라인', { name: nameOf(latest) }), 'warn'); return; }
+    begin(latest, viewOnly);
+  }
   async function connect(p, viewOnly, mode, pin, preset, requested) {
     const r = row(p.peerId);
     if (r.phase === 'connecting') return;
     // 단계는 tailnet://connect-stage 가 정함(onStage) — 클릭 직후는 "연결 중" (가짜 450ms 승인 대기 타이머 제거)
     Object.assign(r, { phase: 'connecting', stage: 'dial', mode, viewOnly, preset: preset || 'primary', error: null, cancelledAt: 0, startedAt: Date.now(), deadline: 0, total: APPROVAL_MS, sessionId: null, token: (r.token || 0) + 1 });
+    syncBusyTimer();
     const token = r.token;
     const alive = () => r.token === token && r.phase === 'connecting';
     if (!ipc.isTauri && TD.mock) TD.mock.pendingWindow = window.open('about:blank', '_blank');
@@ -650,7 +701,7 @@
       }
       const tofu = TD.i18n.code(raw) === 'tofu.mismatch' || /^tofu mismatch/i.test(raw);
       Object.assign(r, { phase: 'failed', stage: null, error: tofu ? t('인증서 지문 불일치 · 확인 필요') : ipc.errText(e) });
-      if (!tofu) TD.toast(t('{name} 연결 실패', { name: nameOf(p) }) + ' · ' + ipc.errText(e), 'err', { key: 'connect-fail:' + p.peerId, action: { label: t('다시 시도'), run: () => begin(p, viewOnly) } });
+      if (!tofu) TD.toast(t('{name} 연결 실패', { name: nameOf(p) }) + ' · ' + ipc.errText(e), 'err', { key: 'connect-fail:' + p.peerId, action: { label: t('다시 시도'), run: () => retryPeer(p.peerId, p, viewOnly) } });
       renderList();
       return;
     }
@@ -675,7 +726,7 @@
       ipc.disconnectSession(info.sessionId).catch(() => {});
       const msg = t('뷰어 창을 열 수 없습니다') + (openErr ? ' · ' + ipc.errText(openErr) : '');
       Object.assign(r, { phase: 'failed', stage: null, sessionId: null, error: msg });
-      TD.toast(msg, 'err', { key: 'connect-fail:' + p.peerId, action: { label: t('다시 시도'), run: () => begin(p, viewOnly) } });
+      TD.toast(msg, 'err', { key: 'connect-fail:' + p.peerId, action: { label: t('다시 시도'), run: () => retryPeer(p.peerId, p, viewOnly) } });
       renderList();
       return;
     }
@@ -753,7 +804,7 @@
         input.focus();
       }
     }
-    input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); save(input.value); } });
+    input.addEventListener('keydown', (e) => { if (e.isComposing || e.keyCode === 229) return; if (e.key === 'Enter') { e.preventDefault(); save(input.value); } });
     const d = TD.dialog({
       title: t('PC 별칭 설정'), size: 'sm', class: 'alias',
       body: h('div', { class: 'dlg-b' }, [
@@ -866,28 +917,50 @@
   }
 
   /* ---------- 받는 파일 칩: 글래스 알약 · 완료 8초 뒤 자동 제거 · 3개 초과 시 완료부터 정리 ---------- */
-  const RX = new Map(); // transferId → { el, kind, at, t, gone }
+  const RX = new Map(); // transferId → { el, kind, at, t }
+  const RX_DISMISSED = new Set();
+  const RX_DISMISSED_MAX = 64;
   let rxBox = null;
-  const fmtSize = (b) => (b >= 1073741824 ? (b / 1073741824).toFixed(1) + ' GB' : b >= 1048576 ? Math.round(b / 1048576) + ' MB' : Math.max(1, Math.round(b / 1024)) + ' KB');
+  const fmtSize = (b) => {
+    const n = Number.isFinite(b) && b > 0 ? b : 0;
+    return n >= 1073741824 ? (n / 1073741824).toFixed(1) + ' GB'
+      : n >= 1048576 ? Math.round(n / 1048576) + ' MB'
+        : n >= 1024 ? Math.max(1, Math.round(n / 1024)) + ' KB'
+          : Math.round(n) + ' B';
+  };
   const rxKind = (st) => (st === 'done' || st === 'completed' ? 'done' : st === 'failed' ? 'failed' : st === 'cancelled' ? 'cancelled' : 'active');
-  function dropRx(id) { const rec = RX.get(id); if (!rec) return; clearTimeout(rec.t); rec.gone = true; rec.el.remove(); }
+  function markRxDismissed(id) {
+    if (RX_DISMISSED.has(id)) RX_DISMISSED.delete(id);
+    RX_DISMISSED.add(id);
+    while (RX_DISMISSED.size > RX_DISMISSED_MAX) RX_DISMISSED.delete(RX_DISMISSED.values().next().value);
+  }
+  function dropRx(id) {
+    const rec = RX.get(id);
+    if (!rec) return;
+    clearTimeout(rec.t);
+    rec.t = 0;
+    RX.delete(id);
+    markRxDismissed(id);
+    rec.el.remove();
+  }
   function evictRx() {
-    const shown = Array.from(RX.entries()).filter(([, v]) => !v.gone);
-    if (shown.length <= 3) return;
+    if (RX.size <= 3) return;
+    const shown = Array.from(RX.entries());
     const order = ['done', 'cancelled', 'failed', 'active'];
     shown.sort((a, b) => order.indexOf(a[1].kind) - order.indexOf(b[1].kind) || a[1].at - b[1].at);
     for (const [id] of shown.slice(0, shown.length - 3)) dropRx(id);
   }
   function upsertRx(p) {
-    if (!rxBox || !rxBox.isConnected) { rxBox = h('div', { class: 'rxchips', attrs: { 'aria-live': 'polite', 'aria-label': t('받는 파일') } }); document.body.append(rxBox); }
+    if (!p || !p.transferId || RX_DISMISSED.has(p.transferId)) return;
+    const kind = rxKind(p.state);
     let rec = RX.get(p.transferId);
-    if (rec && rec.gone) return;
+    if (rec && rec.kind && rec.kind !== 'active' && kind === 'active') return;
+    if (!rxBox || !rxBox.isConnected) { rxBox = h('div', { class: 'rxchips', attrs: { 'aria-live': 'polite', 'aria-label': t('받는 파일') } }); document.body.append(rxBox); }
     if (!rec) {
-      rec = { el: h('div', { class: 'rxchip' }), at: Date.now() };
+      rec = { el: h('div', { class: 'rxchip' }), at: Date.now(), t: 0 };
       RX.set(p.transferId, rec);
       rxBox.prepend(rec.el);
     }
-    const kind = rxKind(p.state);
     const pct = p.totalBytes ? Math.min(100, Math.floor((p.bytesSent / p.totalBytes) * 100)) : 0;
     const meta = () => `${pct}% · ${p.bytesPerSec ? fmtSize(p.bytesPerSec) + '/s' : p.state === 'hashing' ? t('확인 중') : p.state === 'queued' ? t('대기') : '…'}`;
     // 진행 틱은 글자 · 막대만 제자리 갱신 → [취소] 누르는 도중 버튼이 바뀌지 않음
@@ -899,6 +972,8 @@
       return;
     }
     if (rec.kind === kind) return;
+    clearTimeout(rec.t);
+    rec.t = 0;
     rec.kind = kind;
     const x = TD.ib('close', t('닫기'), () => dropRx(p.transferId), { tip: t('닫기') });
     const name = (nm) => h('span', { class: 'rx-name ell', text: nm, attrs: { 'data-tip': `${nm} · ${fmtSize(p.totalBytes)}` } });
@@ -1055,7 +1130,7 @@
   /* 이벤트 구독을 모두 마친 뒤 load() — 웹뷰 재로드 때 등록 공백 0 */
   const subs = [];
   const on = (ev, fn) => subs.push(ipc.listen(ev, fn).catch(() => null));
-  on(ipc.EVENTS.peersUpdated, applyTailnet);
+  on(ipc.EVENTS.peersUpdated, (tn) => { ++refreshSeq; S.notice = null; applyTailnet(tn); });
   on(ipc.EVENTS.approvalRequested, queueApproval);
   on(ipc.EVENTS.connectStage, onStage);
   on(ipc.EVENTS.hostStateChanged, (hc) => {
@@ -1092,9 +1167,13 @@
   // 창 포커스 · 표시 복귀(트레이에서 돌아옴) → 가벼운 로컬 승인 스냅숏으로 재동기화
   window.addEventListener('focus', resyncApprovals);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) resyncApprovals(); });
-  setInterval(() => { if (!document.hidden && !S.notice && S.loaded && !rowMenu) refresh(true); }, 15000);
+  const refreshTimer = setInterval(() => { if (!document.hidden && !S.notice && S.loaded && !rowMenu) refresh(true); }, 15000);
+  window.addEventListener('pagehide', () => {
+    clearInterval(refreshTimer);
+    if (busyTimer) { clearInterval(busyTimer); busyTimer = 0; }
+  });
   ipc.detectH264();
   Promise.all(subs).then(load);
   /* QA 진단용 읽기 전용 상태 */
-  TD.launcherState = () => ({ rows: Array.from(S.rows.entries()).map(([id, r]) => ({ id, phase: r.phase, stage: r.stage, sessionId: r.sessionId || null, error: r.error || null })), approvals: S.approvals.map((a) => a.requestId), approvalOpen: S.approvalReq ? S.approvalReq.requestId : null });
+  TD.launcherState = () => ({ rows: Array.from(S.rows.entries()).map(([id, r]) => ({ id, phase: r.phase, stage: r.stage, sessionId: r.sessionId || null, error: r.error || null })), approvals: S.approvals.map((a) => a.requestId), approvalOpen: S.approvalReq ? S.approvalReq.requestId : null, rxActive: RX.size, rxDismissed: RX_DISMISSED.size });
 })();

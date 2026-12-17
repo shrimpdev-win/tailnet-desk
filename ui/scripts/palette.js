@@ -48,6 +48,7 @@
     }
     input.addEventListener('input', () => { sel = 0; render(); });
     input.addEventListener('keydown', (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'ArrowDown') { e.preventDefault(); select((sel + 1) % Math.max(1, flat.length)); }
       else if (e.key === 'ArrowUp') { e.preventDefault(); select((sel - 1 + flat.length) % Math.max(1, flat.length)); }
       else if (e.key === 'Enter') { e.preventDefault(); run(sel, e.shiftKey); }

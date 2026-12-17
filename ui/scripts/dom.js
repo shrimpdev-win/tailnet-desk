@@ -148,8 +148,11 @@
     toastBox.append(t);
     while (toastBox.childElementCount > MAX_TOASTS) {
       const first = toastBox.firstElementChild;
-      for (const [k, v] of liveToasts) if (v.el === first) liveToasts.delete(k);
-      first.remove();
+      let closed = false;
+      for (const [, v] of liveToasts) {
+        if (v.el === first) { v.api.close(); closed = true; break; }
+      }
+      if (!closed) first.remove();
     }
     run();
     return rec.api;

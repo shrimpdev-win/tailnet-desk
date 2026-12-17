@@ -505,8 +505,6 @@ body.viewer .dlg-back {
   overflow: hidden;
   border-radius: var(--r-xl);
   background: var(--mat-sheet);
-  -webkit-backdrop-filter: var(--blur-sheet);
-  backdrop-filter: var(--blur-sheet);
   box-shadow: 0 0 0 1px var(--border-hairline), var(--shadow-modal);
   color: var(--fg);
 }
@@ -694,8 +692,6 @@ body:has(#notice:not([hidden])) .toasts {
   padding: 6px 9px;
   border-radius: 8px;
   background: var(--tip-bg);
-  -webkit-backdrop-filter: blur(20px);
-  backdrop-filter: blur(20px);
   color: var(--tip-fg);
   box-shadow: 0 0 0 0.5px var(--glass-edge), 0 6px 20px rgba(0, 0, 0, 0.3);
   font: 400 12px/1.4 var(--font);

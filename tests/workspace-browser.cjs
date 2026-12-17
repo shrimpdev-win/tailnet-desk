@@ -1202,10 +1202,298 @@ async function h264AndSession(ctx) {
   console.log('H264 & Session: codec levels, configure fallback, queue backpressure, per-pane keyAsked, codec switch/pagehide cleanup, detectH264 and controllable passed.');
 }
 
+async function frontendPerfRegressions(ctx) {
+  // 1) Viewer: chorded mouse buttons (e.buttons bitmask sync), norm() 0x0 guard, setActive chip tooltip, GPU CSS
+  const p = await viewer(ctx, 'monitors=2');
+  await toolbar(p);
+  await p.click('#b-split');
+  await untilOrder(p, [1, 2]);
+  await p.click('#b-split');
+  await ready(p);
+
+  const cssAudit = await p.evaluate(() => {
+    const inactivePane = document.querySelector('.pane:not(.active)');
+    const inactiveCanvas = inactivePane?.querySelector('.rc');
+    const ghost = document.querySelector('#pane-drag-ghost');
+    return {
+      canvasFilter: inactiveCanvas ? getComputedStyle(inactiveCanvas).filter : null,
+      scrimPointer: inactivePane ? getComputedStyle(inactivePane, '::after').pointerEvents : null,
+      scrimBg: inactivePane ? getComputedStyle(inactivePane, '::after').backgroundColor : null,
+      ghostBlur: ghost ? getComputedStyle(ghost).backdropFilter : null,
+    };
+  });
+  assert.equal(cssAudit.canvasFilter, 'none', 'inactive pane canvas must not run CSS filter');
+  assert.equal(cssAudit.scrimPointer, 'none');
+  assert.match(cssAudit.scrimBg, /rgba\(0, 0, 0, 0\.06\)/);
+  assert.equal(cssAudit.ghostBlur, 'none');
+
+  // setActive updates #chip tooltip
+  await p.locator(pane(2) + ' canvas').click();
+  assert.equal((await state(p)).activeMid, 2);
+  const chipTip2 = await p.locator('#chip').getAttribute('data-tip');
+  assert.ok(chipTip2 && chipTip2.includes('2'), 'setActive must refresh #chip tooltip: ' + chipTip2);
+
+  // Chorded mouse buttons:
+  // Seq A: hold left -> press right -> release right -> release left (no stuck buttons, no releaseAllKeys)
+  // Seq B: hold left -> press right -> release left first -> release right (reverse order, no lostpointercapture releaseAll)
+  await p.evaluate(() => { trace.input = []; });
+  const box = await p.locator(pane(2) + ' canvas').boundingBox();
+  const cx = Math.round(box.x + box.width / 2), cy = Math.round(box.y + box.height / 2);
+  await p.mouse.move(cx, cy);
+  await p.mouse.down({ button: 'left' });
+  await p.mouse.down({ button: 'right' });
+  await p.mouse.up({ button: 'right' });
+  await p.mouse.up({ button: 'left' });
+  await p.waitForFunction(() => trace.input.filter(e => e.kind === 'mouseButton').length === 4);
+  const seqA = await p.evaluate(() => ({
+    btns: trace.input.filter(e => e.kind === 'mouseButton').map(e => [e.button, e.pressed]),
+    releases: trace.input.filter(e => e.kind === 'releaseAllKeys').length,
+  }));
+  assert.deepEqual(seqA, {
+    btns: [['left', true], ['right', true], ['right', false], ['left', false]],
+    releases: 0,
+  });
+
+  await p.evaluate(() => { trace.input = []; });
+  await p.mouse.down({ button: 'left' });
+  await p.mouse.down({ button: 'right' });
+  await p.mouse.up({ button: 'left' });
+  await p.mouse.up({ button: 'right' });
+  await p.waitForFunction(() => trace.input.filter(e => e.kind === 'mouseButton').length === 4);
+  const seqB = await p.evaluate(() => ({
+    btns: trace.input.filter(e => e.kind === 'mouseButton').map(e => [e.button, e.pressed]),
+    releases: trace.input.filter(e => e.kind === 'releaseAllKeys').length,
+  }));
+  assert.deepEqual(seqB, {
+    btns: [['left', true], ['right', true], ['left', false], ['right', false]],
+    releases: 0,
+  });
+
+  // Bitmask sync for middle/x1/x2 (4:middle, 8:x1, 16:x2) while real left pointer (pointerId=1) is held + 0x0 canvas NaN guard
+  await p.evaluate(() => { trace.input = []; });
+  await p.mouse.down({ button: 'left' });
+  await p.waitForFunction(() => trace.input.some(e => e.kind === 'mouseButton' && e.button === 'left' && e.pressed));
+  await p.evaluate(({ cx, cy }) => {
+    const cv = document.querySelector('.pane[data-mon="2"] canvas');
+    cv.dispatchEvent(new PointerEvent('pointermove', { pointerId: 1, button: 1, buttons: 1 | 4 | 8 | 16, clientX: cx + 2, clientY: cy + 2, bubbles: true }));
+    cv.dispatchEvent(new PointerEvent('pointermove', { pointerId: 1, button: 1, buttons: 1, clientX: cx + 4, clientY: cy + 4, bubbles: true }));
+  }, { cx, cy });
+  await p.mouse.up({ button: 'left' });
+  await p.waitForFunction(() => trace.input.filter(e => e.kind === 'mouseButton').length === 8);
+  const extraInput = await p.evaluate(async () => {
+    const maskBtns = trace.input.filter(e => e.kind === 'mouseButton').map(e => [e.button, e.pressed]);
+    const cv = document.querySelector('.pane[data-mon="2"] canvas');
+    // 0x0 canvas must never emit NaN coordinates
+    const origRect = cv.getBoundingClientRect.bind(cv);
+    cv.getBoundingClientRect = () => ({ left: 0, top: 0, width: 0, height: 0, right: 0, bottom: 0 });
+    window.dispatchEvent(new Event('resize'));
+    trace.input = [];
+    cv.dispatchEvent(new PointerEvent('pointermove', { pointerId: 1, buttons: 0, clientX: 10, clientY: 10, bubbles: true }));
+    await new Promise(r => setTimeout(r, 30));
+    cv.getBoundingClientRect = origRect;
+    window.dispatchEvent(new Event('resize'));
+    const hasNaN = trace.input.some(e => Number.isNaN(e.normX) || Number.isNaN(e.normY));
+    return { maskBtns, hasNaN };
+  });
+  assert.deepEqual(extraInput.maskBtns, [
+    ['left', true], ['middle', true], ['x1', true], ['x2', true],
+    ['middle', false], ['x1', false], ['x2', false], ['left', false],
+  ]);
+  assert.equal(extraInput.hasNaN, false);
+  await p.close();
+
+  // 2) Launcher: savePrefs serialization + partial rollback + refreshSystem + RX cleanup + refreshSeq + adoptViewerSessions + IME guard + CSS
+  const lp = await ctx.newPage();
+  await lp.route('**/scripts/launcher.js*', route => {
+    const source = fs.readFileSync(path.resolve(__dirname, '../ui/scripts/launcher.js'), 'utf8');
+    const hook = `(() => {
+      window.__evHooks = {};
+      const origListen = TD.ipc.listen;
+      TD.ipc.listen = (ev, cb) => {
+        (window.__evHooks[ev] ||= []).push(cb);
+        return origListen(ev, cb);
+      };
+    })();\n`;
+    return route.fulfill({ body: hook + source, contentType: 'text/javascript' });
+  });
+  await lp.addInitScript(() => { localStorage.clear(); });
+  await lp.goto(origin + '/index.html?mock=1&lang=ko');
+  await lp.waitForSelector('#list .prow[data-peer]');
+
+  // CSS compositor check on launcher opaque surfaces
+  await lp.click('#settings-btn');
+  await lp.waitForSelector('.dlg.settings');
+  const launcherBlur = await lp.evaluate(() => ({
+    title: getComputedStyle(document.querySelector('.td-title')).backdropFilter,
+    dlg: getComputedStyle(document.querySelector('.dlg.settings')).backdropFilter,
+    tip: getComputedStyle(document.querySelector('#td-tip')).backdropFilter,
+  }));
+  assert.deepEqual(launcherBlur, { title: 'none', dlg: 'none', tip: 'none' });
+
+  // savePrefs serialization, busy segment disabling, and partial-field rollback
+  await lp.click('#tab-display');
+  await lp.waitForSelector('[data-row="theme"] .seg');
+  await lp.evaluate(() => {
+    const orig = TD.ipc.updateUiPreferences;
+    window.__prefQueue = [];
+    window.__inFlight = 0;
+    window.__maxConcurrent = 0;
+    window.__sentPayloads = [];
+    TD.ipc.updateUiPreferences = (prefs) => {
+      window.__inFlight++;
+      window.__maxConcurrent = Math.max(window.__maxConcurrent, window.__inFlight);
+      window.__sentPayloads.push({ theme: prefs.theme, defaultQuality: prefs.defaultQuality, clipboardAutoSync: prefs.clipboardAutoSync });
+      return new Promise((resolve, reject) => {
+        window.__prefQueue.push({
+          ok: () => { window.__inFlight--; orig(prefs).then(resolve, reject); },
+          fail: (msg) => { window.__inFlight--; reject(new Error(msg)); },
+        });
+      });
+    };
+  });
+  // Trigger 3 rapid pref edits while first IPC is held open
+  await lp.click('[data-row="theme"] .seg [data-v="dark"]');
+  // Theme segment must be disabled and aria-busy while in-flight
+  const themeBusy = await lp.evaluate(() => ({
+    busy: document.querySelector('[data-row="theme"] .seg')?.getAttribute('aria-busy'),
+    disabled: [...document.querySelectorAll('[data-row="theme"] .seg button')].every(b => b.disabled),
+  }));
+  assert.deepEqual(themeBusy, { busy: 'true', disabled: true });
+  await lp.click('[data-row="quality"] .seg [data-v="balanced"]');
+  await lp.click('#sw-clipAuto');
+  // Strict serialization: only 1 IPC in-flight at a time!
+  assert.equal(await lp.evaluate(() => [window.__inFlight, window.__maxConcurrent, window.__prefQueue.length]).then(a => JSON.stringify(a)), JSON.stringify([1, 1, 1]));
+  // Resolve #1 (theme=dark) -> #2 (quality=balanced) starts -> fail #2 -> #3 (clipAuto=false) starts -> resolve #3
+  await lp.evaluate(() => window.__prefQueue.shift().ok());
+  await lp.waitForFunction(() => window.__prefQueue.length === 1);
+  await lp.evaluate(() => window.__prefQueue.shift().fail('disk full'));
+  await lp.waitForFunction(() => window.__prefQueue.length === 1);
+  await lp.evaluate(() => window.__prefQueue.shift().ok());
+  await lp.waitForFunction(() => window.__inFlight === 0 && !document.querySelector('[data-row="theme"] .seg[aria-busy="true"]'));
+  const prefResult = await lp.evaluate(() => ({
+    maxConcurrent: window.__maxConcurrent,
+    sent: window.__sentPayloads,
+    themeDark: document.querySelector('[data-row="theme"] .seg [data-v="dark"]')?.getAttribute('aria-pressed'),
+    qualityAuto: document.querySelector('[data-row="quality"] .seg [data-v="auto"]')?.getAttribute('aria-pressed'),
+    clipAuto: document.querySelector('#sw-clipAuto')?.getAttribute('aria-checked'),
+    themeErr: !!document.querySelector('[data-row="theme"] + .kv-err'),
+    qualityErr: !!document.querySelector('[data-row="quality"] + .kv-err'),
+  }));
+  assert.equal(prefResult.maxConcurrent, 1, 'savePrefs must serialize concurrent calls');
+  assert.equal(prefResult.sent.length, 3);
+  assert.equal(prefResult.sent[2].theme, 'dark', '3rd save must keep 1st committed theme=dark');
+  assert.equal(prefResult.sent[2].defaultQuality, 'auto', '3rd save must NOT include failed 2nd patch');
+  assert.equal(prefResult.themeDark, 'true', 'committed theme=dark must not be rolled back by quality failure');
+  assert.equal(prefResult.qualityAuto, 'true', 'only failed quality field must roll back');
+  assert.equal(prefResult.clipAuto, 'false', '3rd patch clipAuto=false must commit cleanly');
+  assert.equal(prefResult.themeErr, false);
+  assert.equal(prefResult.qualityErr, true);
+
+  // refreshSystem transient failure must NOT overwrite app.service=null with an ok toast
+  await lp.click('#tab-system');
+  await lp.waitForSelector('[aria-label="시스템 상태 다시 확인"]');
+  const svcBadge = lp.locator('.set-pane .set-group').first().locator('.kv').first().locator('.bdg-t').first();
+  const svcBefore = await svcBadge.innerText();
+  await lp.evaluate(() => {
+    window.__origSvc = TD.ipc.getServiceStatus;
+    TD.ipc.getServiceStatus = () => Promise.reject(new Error('pipe busy'));
+  });
+  await lp.click('[aria-label="시스템 상태 다시 확인"]');
+  await lp.waitForSelector('.toast.err');
+  const svcAfter = await svcBadge.innerText();
+  assert.equal(svcAfter, svcBefore, 'transient getServiceStatus error must preserve existing service status');
+  await lp.evaluate(() => { TD.ipc.getServiceStatus = window.__origSvc; });
+  await lp.keyboard.press('Escape');
+  await lp.waitForSelector('.dlg.settings', { state: 'detached' });
+
+  // RX cleanup: fmtSize(0) -> '0 B', stale active cannot revert terminal done, RX.delete + bounded dismissed (<=64)
+  const rxAudit = await lp.evaluate(() => {
+    const emit = (payload) => (window.__evHooks['tailnet://file-progress'] || []).forEach(fn => fn(payload));
+    emit({ transferId: 'rx-zero', direction: 'receive', fileName: 'empty.txt', totalBytes: 0, bytesSent: 0, bytesPerSec: 0, state: 'transferring' });
+    const zeroTip = document.querySelector('.rxchip .rx-name')?.dataset.tip || '';
+    emit({ transferId: 'rx-zero', direction: 'receive', fileName: 'empty.txt', savedName: 'empty.txt', totalBytes: 0, bytesSent: 0, state: 'done' });
+    emit({ transferId: 'rx-zero', direction: 'receive', fileName: 'empty.txt', totalBytes: 0, bytesSent: 0, state: 'transferring' });
+    const staysDone = document.querySelector('.rxchip')?.classList.contains('done');
+    document.querySelector('.rxchip .ib')?.click(); // dismiss rx-zero
+    // Emit and dismiss 70 transfers -> RX map must stay empty and RX_DISMISSED capped at 64
+    for (let i = 1; i <= 70; i++) {
+      const id = 'rx-leak-' + i;
+      emit({ transferId: id, direction: 'receive', fileName: `f${i}.bin`, totalBytes: 1024, bytesSent: 1024, state: 'done' });
+      document.querySelector('.rxchip .ib')?.click();
+    }
+    const afterCleanup = TD.launcherState();
+    // Stale event for recent dismissed id (rx-leak-70) must be ignored
+    emit({ transferId: 'rx-leak-70', direction: 'receive', fileName: 'f70.bin', totalBytes: 1024, bytesSent: 512, state: 'transferring' });
+    const afterStale = TD.launcherState();
+    return { zeroTip, staysDone, afterCleanup, afterStale };
+  });
+  assert.match(rxAudit.zeroTip, /0 B/, 'fmtSize(0) must display 0 B');
+  assert.equal(rxAudit.staysDone, true, 'stale active event must not revert terminal done state');
+  assert.equal(rxAudit.afterCleanup.rxActive, 0, 'dismissed RX entries must be deleted from RX Map');
+  assert.equal(rxAudit.afterCleanup.rxDismissed, 64, 'dismissed Set must be bounded to 64');
+  assert.equal(rxAudit.afterStale.rxActive, 0, 'dismissed transfer must ignore stale progress');
+
+  // refreshSeq: slow failing refreshPeers must not clobber newer peersUpdated or show stale error banner
+  const refreshAudit = await lp.evaluate(async () => {
+    const orig = TD.ipc.refreshPeers;
+    let failSlow;
+    TD.ipc.refreshPeers = () => new Promise((_, reject) => { failSlow = reject; });
+    document.querySelector('#refresh').click();
+    await new Promise(r => setTimeout(r, 10));
+    const emitPeers = (tn) => (window.__evHooks['tailnet://peers-updated'] || []).forEach(fn => fn(tn));
+    emitPeers({
+      installed: true, running: true, selfIp: '100.64.0.1', selfHostName: 'Me', tailnetName: 't.ts.net',
+      peers: [{ peerId: 'fresh-peer', hostName: 'Fresh-Box', tailscaleIp: '100.64.0.99', dnsName: 'fresh.ts.net', os: 'windows', online: true, connectionKind: 'direct', latencyMs: 5 }],
+    });
+    failSlow(new Error('stale timeout'));
+    await new Promise(r => setTimeout(r, 20));
+    TD.ipc.refreshPeers = orig;
+    return {
+      noticeHidden: document.querySelector('#notice').hidden,
+      hasFreshPeer: !!document.querySelector('#list [data-peer="fresh-peer"]'),
+    };
+  });
+  assert.deepEqual(refreshAudit, { noticeHidden: true, hasFreshPeer: true });
+
+  // adoptViewerSessions: stale 'live' rows absent from backend viewerSessions must reset back to 'idle'
+  const adoptAudit = await lp.evaluate(async () => {
+    const origGet = TD.ipc.getAppState;
+    const emitSession = (info) => (window.__evHooks['tailnet://session-state'] || []).forEach(fn => fn(info));
+    const base = await origGet();
+    const peerId = base.tailnet.peers[0].peerId;
+    TD.ipc.getAppState = async () => ({ ...base, viewerSessions: [{ sessionId: 'sess-stale-1', peerId, peerName: 'P', state: 'connected', openMonitorIds: [1] }] });
+    emitSession({ sessionId: 'sess-stale-1', peerId, state: 'connected' });
+    await new Promise(r => setTimeout(r, 20));
+    const liveRow = TD.launcherState().rows.find(r => r.id === peerId)?.phase;
+    // Now backend reports zero viewerSessions; trigger syncSessions via another sessionState
+    TD.ipc.getAppState = async () => ({ ...base, viewerSessions: [] });
+    emitSession({ sessionId: 'sess-other-2', peerId, state: 'connected' });
+    await new Promise(r => setTimeout(r, 20));
+    const afterReset = TD.launcherState().rows.find(r => r.id === peerId)?.phase;
+    TD.ipc.getAppState = origGet;
+    return { liveRow, afterReset };
+  });
+  assert.deepEqual(adoptAudit, { liveRow: 'live', afterReset: 'idle' });
+
+  // IME isComposing Enter guard in palette
+  await lp.keyboard.press('Control+k');
+  await lp.waitForSelector('.dlg.palette input');
+  const imeBlocked = await lp.evaluate(() => {
+    const input = document.querySelector('.dlg.palette input');
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true, cancelable: true }));
+    return !!document.querySelector('.dlg.palette');
+  });
+  assert.equal(imeBlocked, true, 'IME composing Enter must not execute/close palette');
+  await lp.keyboard.press('Escape');
+
+  await lp.close();
+  console.log('Frontend perf regressions: chorded mouse buttons, 0x0 norm, GPU CSS, savePrefs serialization, refreshSystem, RX cleanup, refreshSeq, and IME guard passed.');
+}
+
 async function run() {
   const browser = await launch();
   try {
-    const scenarios = [moving, foreground, guard, splitEditor, arrange, tools, limits, delivery, interruptions, reconciliation, delays, editor, launchLayouts, fallback, h264AndSession, matrix];
+    const scenarios = [moving, foreground, guard, splitEditor, arrange, tools, limits, delivery, interruptions, reconciliation, delays, editor, launchLayouts, fallback, h264AndSession, frontendPerfRegressions, matrix];
     assert(!process.env.TND_CASE || scenarios.some(s => s.name === process.env.TND_CASE), 'Unknown TND_CASE');
     for (const scenario of scenarios) {
       if (process.env.TND_CASE && scenario.name !== process.env.TND_CASE) continue;
