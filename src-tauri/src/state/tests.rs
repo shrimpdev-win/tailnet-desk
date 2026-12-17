@@ -1146,6 +1146,119 @@ fn drag_ends_at_the_last_point_and_button_up_survives_one_remaining_slot() {
 }
 
 #[test]
+fn release_all_clears_motion_before_waking_the_writer() {
+    use std::task::{Context, Wake, Waker};
+
+    struct Writer(Arc<PointerMotion>, AtomicBool);
+    impl Wake for Writer {
+        fn wake(self: Arc<Self>) {
+            // Observe the slot synchronously at publication, before send_input returns.
+            assert!(self.0.take().is_none());
+            self.1.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let state = AppState::default();
+    let (id, mut rx) = viewer_with_monitors(&state, "peer", &[0]);
+    let label = viewer_label(&id, 0);
+    let mut inner = state.lock().unwrap();
+    let s = inner.session(&id).unwrap();
+    s.input_owner = Some(label.clone());
+    s.send_input(InputEvent::MouseMove {
+        monitor_id: 0,
+        norm_x: 0.2,
+        norm_y: 0.5,
+    })
+    .unwrap();
+    let writer = Arc::new(Writer(s.motion.clone(), AtomicBool::new(false)));
+    let waker = Waker::from(writer.clone());
+    assert!(rx.poll_recv(&mut Context::from_waker(&waker)).is_pending());
+    assert!(s.release_owner(&label).unwrap());
+    assert!(writer.1.load(Ordering::SeqCst));
+    assert!(s.input_owner.is_none());
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        WireMessage::Input(InputEvent::ReleaseAllKeys)
+    );
+}
+
+#[test]
+fn failed_recovery_request_preserves_state_owner_and_motion() {
+    let state = AppState::default();
+    let (id, _rx) = viewer_with_monitors(&state, "peer", &[0]);
+    let label = viewer_label(&id, 0);
+    let point = InputEvent::MouseMove {
+        monitor_id: 0,
+        norm_x: 0.3,
+        norm_y: 0.4,
+    };
+    assert!(state.viewer_input(&label, &id, point.clone()).unwrap());
+    let mut inner = state.lock().unwrap();
+    let s = inner.session(&id).unwrap();
+    let (request, receiver) = oneshot::channel();
+    drop(receiver);
+    s.request_reconnect = Some(request);
+    assert!(!s.request_recovery());
+    assert_eq!(s.info.state, "connected");
+    assert_eq!(s.input_owner.as_deref(), Some(label.as_str()));
+    assert_eq!(s.motion.take(), Some(point));
+}
+
+#[test]
+fn standalone_pointer_actions_cannot_overtake_motion_or_use_one_slot() {
+    use tailnet_desk_protocol::MouseButtonKind;
+    for action in [
+        InputEvent::MouseButton {
+            button: MouseButtonKind::Left,
+            pressed: true,
+        },
+        InputEvent::MouseWheel {
+            delta_x: 0,
+            delta_y: 120,
+        },
+    ] {
+        let state = AppState::default();
+        let (id, mut rx) = viewer_with_monitors(&state, "peer", &[0]);
+        let label = viewer_label(&id, 0);
+        let point = InputEvent::MouseMove {
+            monitor_id: 0,
+            norm_x: 0.3,
+            norm_y: 0.4,
+        };
+        assert!(state.viewer_input(&label, &id, point.clone()).unwrap());
+        let ping = WireMessage::Ping { timestamp_ms: 1 };
+        let tx = state
+            .lock()
+            .unwrap()
+            .session(&id)
+            .unwrap()
+            .sender
+            .clone()
+            .unwrap();
+        while tx.capacity() > 1 {
+            tx.try_send(ping.clone()).unwrap();
+        }
+        assert!(state.viewer_input(&label, &id, action.clone()).is_err());
+        assert_eq!(tx.capacity(), 1);
+        while let Ok(msg) = rx.try_recv() {
+            assert_eq!(msg, ping);
+        }
+        assert!(state.viewer_input(&label, &id, action.clone()).unwrap());
+        for event in [point, action] {
+            assert_eq!(rx.try_recv().unwrap(), WireMessage::Input(event));
+        }
+        assert!(state
+            .lock()
+            .unwrap()
+            .session(&id)
+            .unwrap()
+            .motion
+            .take()
+            .is_none());
+    }
+}
+
+#[test]
 fn saturated_release_requests_reconnect_without_signalling_user_stop() {
     let state = AppState::default();
     let (id, _rx) = viewer_with_monitors(&state, "a", &[0]);

@@ -601,12 +601,15 @@ impl Session {
         let Some(request) = self.request_reconnect.take() else {
             return false;
         };
+        if request.send(()).is_err() {
+            return false;
+        }
         // The supervisor closes channels after observing the request.
         // Closing here could make viewer_write win the select instead.
         self.info.state = "reconnecting".into();
         self.input_owner = None;
         self.motion.take();
-        request.send(()).is_ok()
+        true
     }
 
     pub(crate) fn suspend_viewer(&mut self, attempt: u8) {
@@ -677,15 +680,22 @@ impl Session {
             self.motion.update(event);
             return Ok(());
         }
-        // The final drag position must precede button-up. With only one slot
-        // left, reserve it for the release and discard the unsent point.
-        if matches!(event, InputEvent::MouseButton { pressed: false, .. }) {
+        // Standalone pointer actions must follow the latest point. Only a
+        // button release may use the last slot without its position.
+        if matches!(
+            event,
+            InputEvent::MouseButton { .. } | InputEvent::MouseWheel { .. }
+        ) {
             if let (Some(point), Some(tx)) = (self.motion.take(), &self.sender) {
                 if let Ok(permits) = tx.try_reserve_many(2) {
                     for (permit, input) in permits.zip([point, event]) {
                         permit.send(WireMessage::Input(input));
                     }
                     return Ok(());
+                }
+                if !matches!(event, InputEvent::MouseButton { pressed: false, .. }) {
+                    self.motion.update(point);
+                    return Err("Session unavailable or busy".into());
                 }
             }
         }
@@ -701,9 +711,11 @@ impl Session {
                 | InputEvent::MouseButton { pressed: false, .. }
         );
         let reset = event == InputEvent::ReleaseAllKeys;
-        let result = self.send(WireMessage::Input(event));
         if reset {
             self.motion.take();
+        }
+        let result = self.send(WireMessage::Input(event));
+        if reset {
             self.input_owner = None;
         }
         // Never continue sending bare keys after a lost modifier. Retire this
