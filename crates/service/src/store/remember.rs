@@ -40,8 +40,47 @@ pub fn device_digest(secret: &str) -> [u8; 32] {
         .into()
 }
 
+// GUI storage is already private to its DPAPI principal. SYSTEM storage is
+// shared, so a grant also needs a stable, account-specific console binding.
+// Old records without this field can only match a user-scoped GUI store.
+#[derive(Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum Account {
+    #[default]
+    LocalUser,
+    Console([u8; 32]),
+}
+
+impl Account {
+    // A previous worker may still be shutting down when the active console
+    // changes. Never bind that worker's desktop to the next console user.
+    fn for_active_worker(
+        worker: u32,
+        active: impl Fn() -> u32,
+        lookup: impl FnOnce() -> Option<Self>,
+    ) -> Option<Self> {
+        if worker == 0 || worker == u32::MAX || active() != worker {
+            return None;
+        }
+        let account = lookup()?;
+        (active() == worker).then_some(account)
+    }
+
+    fn console(sid: &str) -> Option<Self> {
+        crate::validate_sid(sid).ok()?;
+        Some(Self::Console(
+            Sha256::new()
+                .chain_update(b"TailnetDesk remember console account v1\0")
+                .chain_update(sid.as_bytes())
+                .finalize()
+                .into(),
+        ))
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Binding {
+    #[serde(default)]
+    account: Account,
     network: String,
     host_id: String,
     fingerprint: String,
@@ -91,6 +130,32 @@ pub struct DeviceChangeGuard {
 }
 
 impl HostStore {
+    fn device_account(&self) -> Option<Account> {
+        #[cfg(test)]
+        if let tests::Console::Service(sid) = tests::CONSOLE.get() {
+            return Account::console(sid?);
+        }
+        if self.apply_system_dacl {
+            let sid = Zeroizing::new(crate::caller::active_user_sid()?);
+            Account::console(&sid)
+        } else {
+            Some(Account::LocalUser)
+        }
+    }
+
+    // Management runs in session zero. Only authentication and recovery
+    // need a worker in the same interactive session as the console user.
+    fn worker_account(&self) -> Option<Account> {
+        if !self.apply_system_dacl {
+            return self.device_account();
+        }
+        Account::for_active_worker(
+            crate::desktop::current_session()?,
+            crate::desktop::query_active_console_session_id,
+            || self.device_account(),
+        )
+    }
+
     fn lock_devices(&self) -> Result<DeviceChangeGuard, ServiceError> {
         self.ensure_dir()?;
         let path = self.dir.join(LOCK);
@@ -146,12 +211,13 @@ impl HostStore {
 
     pub fn device_access(&self, now: u64) -> Result<DeviceAccess, ServiceError> {
         let book = self.device_book()?;
+        let account = self.device_account().ok_or_else(unavailable)?;
         Ok(DeviceAccess {
             enabled: book.enabled,
             devices: book
                 .grants
                 .into_iter()
-                .filter(|g| book.enabled && g.valid_at(now))
+                .filter(|g| book.enabled && g.binding.account == account && g.valid_at(now))
                 .map(|g| g.summary)
                 .collect(),
         })
@@ -205,8 +271,10 @@ impl HostStore {
     pub fn revoke_remembered_device(&self, id: &str) -> Result<(), ServiceError> {
         let _guard = self.lock_devices()?;
         let mut book = self.device_book()?;
+        let account = self.device_account().ok_or_else(unavailable)?;
         let before = book.grants.len();
-        book.grants.retain(|g| g.summary.id != id);
+        book.grants
+            .retain(|g| g.binding.account != account || g.summary.id != id);
         if before == book.grants.len() {
             return Err(unavailable());
         }
@@ -253,6 +321,7 @@ impl DeviceAttempt {
             return None;
         }
         let binding = Binding {
+            account: store.worker_account()?,
             network: peer.tailnet_name.clone(),
             host_id: host_id.to_owned(),
             fingerprint: fingerprint.to_owned(),
@@ -272,8 +341,14 @@ impl DeviceAttempt {
         })
     }
 
+    // Re-read the console account at each decision. It can change during a
+    // prompt or handshake, even while a worker still holds a valid store.
+    fn same_account(&self) -> bool {
+        self.store.worker_account() == Some(self.binding.account)
+    }
+
     pub fn can_reconnect(&self) -> bool {
-        self.candidate_id.is_some()
+        self.candidate_id.is_some() && self.same_account()
     }
 
     pub fn verify(&self, secret: Option<&str>, now: u64) -> Option<DeviceSession> {
@@ -283,7 +358,9 @@ impl DeviceAttempt {
         let _guard = self.store.lock_devices().ok()?;
         let book = self.store.device_book().ok()?;
         let grant = book.find(&self.binding, self.view_only, now)?;
-        if &grant.summary.id != expected || !constant_time_eq(&grant.digest, &device_digest(secret))
+        if &grant.summary.id != expected
+            || !constant_time_eq(&grant.digest, &device_digest(secret))
+            || !self.same_account()
         {
             return None;
         }
@@ -296,7 +373,7 @@ impl DeviceAttempt {
     pub fn offer(self, authenticated_at: u64) -> Option<RememberOffer> {
         let _guard = self.store.lock_devices().ok()?;
         let book = self.store.device_book().ok()?;
-        if !book.enabled || book.generation != self.generation {
+        if !book.enabled || book.generation != self.generation || !self.same_account() {
             return None;
         }
         let expires_at_unix = authenticated_at.checked_add(DEVICE_GRANT_TTL_SECS)?;
@@ -330,7 +407,9 @@ impl DeviceAuth {
     }
 
     pub fn can_remember(&self) -> bool {
-        self.attempt.is_some()
+        self.attempt
+            .as_ref()
+            .is_some_and(DeviceAttempt::same_account)
     }
 
     pub fn approve(&mut self, decision: ApprovalDecision) -> AuthStatus {
@@ -390,11 +469,16 @@ impl RememberOffer {
         }
         let _guard = a.store.lock_devices().ok()?;
         let mut book = a.store.device_book().ok()?;
-        if !book.enabled || book.generation != a.generation {
+        if !book.enabled || book.generation != a.generation || !a.same_account() {
             return None;
         }
-        book.grants
-            .retain(|g| g.valid_at(now) && g.binding != a.binding);
+        book.grants.retain(|g| {
+            // Drop legacy unscoped entries on the first successful SYSTEM
+            // enrollment, without removing other console users' grants.
+            let in_store =
+                a.binding.account == Account::LocalUser || g.binding.account != Account::LocalUser;
+            in_store && g.valid_at(now) && g.binding != a.binding
+        });
         if book.grants.len() >= MAX_DEVICES {
             return None;
         }
@@ -458,6 +542,7 @@ impl DeviceSession {
         lease.store.device_book().is_ok_and(|book| {
             book.find(&lease.binding, lease.view_only, now)
                 .is_some_and(|g| g.summary.id == lease.id)
+                && lease.store.worker_account() == Some(lease.binding.account)
         })
     }
 }
@@ -469,6 +554,40 @@ mod tests {
 
     const START: u64 = 1_800_000_000;
     const END: u64 = START + DEVICE_GRANT_TTL_SECS;
+
+    const USER_A: &str = "S-1-5-21-11-22-33-1001";
+    const USER_B: &str = "S-1-5-21-11-22-33-1002";
+
+    // Use the normal temporary user store for I/O. Only the account boundary
+    // is substituted, so no SYSTEM token or real console switch is needed.
+    #[derive(Clone, Copy)]
+    pub(super) enum Console {
+        UserStore,
+        Service(Option<&'static str>),
+    }
+    thread_local! {
+        pub(super) static CONSOLE: std::cell::Cell<Console> = const {
+            std::cell::Cell::new(Console::UserStore)
+        };
+    }
+
+    struct ConsoleGuard(Console);
+
+    impl ConsoleGuard {
+        fn service() -> Self {
+            Self(CONSOLE.replace(Console::Service(Some(USER_A))))
+        }
+
+        fn switch(&self, sid: Option<&'static str>) {
+            CONSOLE.set(Console::Service(sid));
+        }
+    }
+
+    impl Drop for ConsoleGuard {
+        fn drop(&mut self) {
+            CONSOLE.set(self.0);
+        }
+    }
 
     struct Temp(HostStore);
     impl Temp {
@@ -538,6 +657,176 @@ mod tests {
             Some(END)
         );
         session
+    }
+
+    #[test]
+    fn stale_worker_cannot_take_the_next_console_account() {
+        let lookup = || Account::console(USER_A);
+        for (worker, active) in [(0, 0), (u32::MAX, u32::MAX), (2, 3)] {
+            assert!(Account::for_active_worker(worker, || active, lookup).is_none());
+        }
+        let active = std::cell::Cell::new(2);
+        let switched = Account::for_active_worker(
+            2,
+            || active.get(),
+            || {
+                active.set(3);
+                Account::console(USER_B)
+            },
+        );
+        assert!(switched.is_none());
+        assert!(Account::for_active_worker(3, || active.get(), || None).is_none());
+        assert!(Account::for_active_worker(3, || active.get(), lookup).is_some());
+    }
+
+    #[test]
+    fn service_grants_follow_the_account_across_restarts_and_keep_users_separate() {
+        let Temp(ref store) = Temp::new();
+        let console = ConsoleGuard::service();
+        store.set_remember_policy(true).unwrap();
+        let secret_a = "a".repeat(64);
+        let secret_b = "b".repeat(64);
+        let original = enroll(store, "viewer", true);
+        let active = attempt(store, "viewer", true, START + 30);
+        let bound = active.verify(Some(&secret_a), START + 30).unwrap();
+        let summary = store.device_access(START + 30).unwrap();
+        let id_a = &summary.devices[0].id;
+        let public = serde_json::to_string(&summary).unwrap();
+        assert!(
+            !public.contains(USER_A) && !public.contains("account") && !public.contains("Console")
+        );
+        assert!(!serde_json::to_string(&store.device_book().unwrap())
+            .unwrap()
+            .contains(USER_A));
+
+        console.switch(Some(USER_B));
+        assert!(!active.can_reconnect());
+        assert!(active.verify(Some(&secret_a), START + 31).is_none());
+        assert!(!original.permits_resume(START + 31));
+        assert!(!bound.permits_resume(START + 31));
+        assert!(!attempt(store, "viewer", true, START + 31).can_reconnect());
+        assert!(store.device_access(START + 31).unwrap().devices.is_empty());
+        assert!(store.revoke_remembered_device(id_a).is_err());
+
+        // Successful unattended PIN enrollment uses the same account boundary.
+        let pin = DeviceAuth::new(
+            AuthMode::UnattendedPin,
+            false,
+            Some(attempt(store, "viewer", false, START + 32)),
+        );
+        let (session_b, offer) = pin.authenticated(START + 32);
+        assert_eq!(
+            offer
+                .unwrap()
+                .accept(&session_b, device_digest(&secret_b), START + 33),
+            Some(END + 32)
+        );
+        let for_b = attempt(store, "viewer", true, START + 34);
+        assert!(for_b.verify(Some(&secret_b), START + 34).is_some());
+        assert!(for_b.verify(Some(&secret_a), START + 34).is_none());
+        assert_eq!(store.device_access(START + 34).unwrap().devices.len(), 1);
+
+        console.switch(Some(USER_A));
+        let reopened = HostStore::for_dir(store.dir().to_owned(), false);
+        let for_a = attempt(&reopened, "viewer", true, START + 35);
+        assert!(for_a
+            .verify(Some(&secret_a), START + 35)
+            .unwrap()
+            .view_only());
+        assert!(for_a.verify(Some(&secret_b), START + 35).is_none());
+        assert!(!attempt(&reopened, "viewer", false, START + 35).can_reconnect());
+        assert!(!session_b.permits_resume(START + 35));
+        assert!(!for_b.can_reconnect());
+        assert_eq!(
+            reopened.device_access(START + 35).unwrap().devices[0].id,
+            *id_a
+        );
+        reopened.revoke_remembered_device(id_a).unwrap();
+        assert!(!bound.permits_resume(START + 36));
+        console.switch(Some(USER_B));
+        assert!(session_b.permits_resume(START + 36));
+        assert!(for_b.verify(Some(&secret_b), START + 36).is_some());
+    }
+
+    #[test]
+    fn switched_or_unavailable_console_cannot_finish_pending_grants_or_resume() {
+        let Temp(ref store) = Temp::new();
+        let console = ConsoleGuard::service();
+        store.set_remember_policy(true).unwrap();
+        let existing = enroll(store, "existing", false);
+        for sid in [Some(USER_B), None, Some("invalid")] {
+            for mode in [AuthMode::HostApprovalPopup, AuthMode::UnattendedPin] {
+                console.switch(Some(USER_A));
+                let make_auth = || {
+                    let mut auth = DeviceAuth::new(
+                        mode,
+                        false,
+                        Some(attempt(store, "new", false, START + 30)),
+                    );
+                    if mode == AuthMode::HostApprovalPopup {
+                        assert_eq!(
+                            auth.approve(ApprovalDecision::AllowRemember),
+                            AuthStatus::Accepted
+                        );
+                    }
+                    auth
+                };
+                let inflight = attempt(store, "existing", false, START + 30);
+                let prompt = make_auth();
+                let (session, offer) = make_auth().authenticated(START + 30);
+                console.switch(sid);
+                assert!(!prompt.can_remember());
+                assert!(prompt.authenticated(START + 31).1.is_none());
+                assert!(offer
+                    .unwrap()
+                    .accept(&session, [42; 32], START + 31)
+                    .is_none());
+                assert!(!existing.permits_resume(START + 31));
+                assert!(!inflight.can_reconnect());
+                assert!(inflight.verify(Some(&"a".repeat(64)), START + 31).is_none());
+                if sid != Some(USER_B) {
+                    assert!(DeviceAttempt::prepare(
+                        store.clone(),
+                        &peer("new", START + 31),
+                        Some("host"),
+                        &"f".repeat(64),
+                        false,
+                        START + 31,
+                    )
+                    .is_none());
+                    assert!(store.device_access(START + 31).is_err());
+                }
+            }
+        }
+        console.switch(Some(USER_A));
+        assert!(existing.permits_resume(START + 32));
+        assert_eq!(store.device_access(START + 32).unwrap().devices.len(), 1);
+    }
+
+    #[test]
+    fn legacy_records_still_work_for_gui_but_are_never_system_grants() {
+        let Temp(ref store) = Temp::new();
+        store.set_remember_policy(true).unwrap();
+        let legacy = enroll(store, "viewer", false);
+        let mut book = serde_json::to_value(store.device_book().unwrap()).unwrap();
+        book["grants"][0]["binding"]
+            .as_object_mut()
+            .unwrap()
+            .remove("account");
+        let mut plain = Zeroizing::new(serde_json::to_vec(&book).unwrap());
+        store
+            .write_atomic(FILE, &dpapi_protect(&mut plain).unwrap())
+            .unwrap();
+        assert!(legacy.permits_resume(START + 30));
+        assert!(attempt(store, "viewer", false, START + 30).can_reconnect());
+
+        let _console = ConsoleGuard::service();
+        assert!(!legacy.permits_resume(START + 31));
+        assert!(!attempt(store, "viewer", false, START + 31).can_reconnect());
+        assert!(store.device_access(START + 31).unwrap().devices.is_empty());
+        let current = enroll(store, "viewer", false);
+        assert!(current.permits_resume(START + 32));
+        assert_eq!(store.device_book().unwrap().grants.len(), 1);
     }
 
     #[test]
