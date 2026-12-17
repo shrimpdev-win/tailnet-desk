@@ -24,12 +24,41 @@
   const PKEY = 'td.mock.prefs';
   const WKEY = 'td.mock.wins';
   const ACTION_KEY = 'td.mock.actions.';
+  const ACTION_STORE = 'td.mock.clientActions';
   const snapshots = new Map();
-  const readActions = (peerId) => localStorage.getItem(ACTION_KEY + peerId) || JSON.stringify(TD.quick.defaults());
+  const clientKeys = config => ({ viewer: config.viewerShortcuts, moveKey: config.moveWindow.localShortcut });
+  function peerActions({ mode, side, columns, actions, moveWindow }) {
+    const result = { mode, side, columns, actions };
+    if (moveWindow.position || moveWindow.iconPng || moveWindow.label !== '창 옮기기' || moveWindow.icon !== 'window')
+      result.moveWindow = { ...moveWindow, localShortcut: null };
+    return result;
+  }
+  function actionStore() {
+    const saved = localStorage.getItem(ACTION_STORE);
+    if (saved) return TD.parseJSON(saved);
+    // Match native migration. Reading old per-peer records is side-effect free.
+    const defaults = clientKeys(TD.quick.defaults());
+    const book = { version: 5, shortcuts: defaults, peers: Object.create(null) };
+    for (const key of Object.keys(localStorage).filter(k => k.startsWith(ACTION_KEY)).sort()) {
+      const cfg = TD.quick.fromStored(TD.parseJSON(localStorage.getItem(key)));
+      book.peers[key.slice(ACTION_KEY.length)] = peerActions(cfg);
+      const keys = clientKeys(cfg);
+      if (book.shortcuts === defaults && JSON.stringify(keys) !== JSON.stringify(defaults)) book.shortcuts = keys;
+    }
+    return book;
+  }
+  function readActions(peerId) {
+    const book = actionStore();
+    const cfg = TD.quick.defaults();
+    if (Object.hasOwn(book.peers, peerId)) Object.assign(cfg, book.peers[peerId]);
+    cfg.viewerShortcuts = book.shortcuts.viewer;
+    cfg.moveWindow.localShortcut = book.shortcuts.moveKey;
+    return JSON.stringify(TD.quick.normalize(cfg));
+  }
   function checkedActions(peerId) {
     const json = readActions(peerId);
     if (snapshots.get(peerId) !== json) throw '빠른 액션 설정이 변경되었거나 만료되었습니다. 창을 새로고침한 후 다시 시도하세요.';
-    return TD.quick.fromStored(TD.parseJSON(json));
+    return TD.parseJSON(json);
   }
   const TKEY = 'td.mock.trust';
   // Synthetic metadata only. The real credentials live in the native store.
@@ -301,6 +330,8 @@
       for (const id of new Set(Object.keys(before).concat(Object.keys(after)))) {
         if (JSON.stringify(regOf(before, id).wins) !== JSON.stringify(regOf(after, id).wins)) emit('tailnet://active-monitors', { sessionId: id, monitorIds: unionOf(regOf(after, id)), cause: 'applied' });
       }
+    } else if (e.key === ACTION_STORE) {
+      emit('tailnet://quick-actions-changed', { shared: true });
     } else if (e.key?.startsWith(ACTION_KEY)) {
       emit('tailnet://quick-actions-changed', { peerId: e.key.slice(ACTION_KEY.length) });
     } else if (e.key === PKEY) {
@@ -573,16 +604,18 @@
     async get_quick_actions({ peerId }) {
       const json = readActions(peerId);
       snapshots.set(peerId, json);
-      return TD.quick.fromStored(TD.parseJSON(json));
+      return TD.parseJSON(json);
     },
     async save_quick_actions({ peerId, config, expected }) {
       const current = TD.quick.normalize(checkedActions(peerId));
       if (JSON.stringify(current) !== JSON.stringify(expected)) throw 'Quick actions changed';
       const saved = TD.quick.normalize(config);
-      const json = JSON.stringify({ ...saved, version: 4 });
-      localStorage.setItem(ACTION_KEY + peerId, json);
-      snapshots.set(peerId, json);
-      emit('tailnet://quick-actions-changed', { peerId });
+      const book = actionStore();
+      book.shortcuts = clientKeys(saved);
+      book.peers = { ...book.peers, [peerId]: peerActions(saved) };
+      localStorage.setItem(ACTION_STORE, JSON.stringify(book));
+      snapshots.set(peerId, readActions(peerId));
+      emit('tailnet://quick-actions-changed', { shared: true });
       return saved;
     },
     async run_quick_action({ sessionId, actionId }) {

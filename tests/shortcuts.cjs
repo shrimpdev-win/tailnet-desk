@@ -1,4 +1,4 @@
-// Exercise local key routing and the same per-peer snapshots as quick actions.
+// Exercise client key routing and its interaction with per-peer quick actions.
 'use strict';
 const assert = require('node:assert/strict');
 const path = require('node:path');
@@ -7,7 +7,7 @@ const { origin, launch, context } = require('./browser-support.cjs');
 const errors = [];
 const shots = process.env.TND_SHORTCUT_SHOTS;
 const row = id => '#hpop [data-shortcut="' + id + '"]';
-const saved = () => JSON.parse(localStorage.getItem('td.mock.actions.nT7kQ2CNTRL'));
+const saved = () => JSON.parse(localStorage.getItem('td.mock.clientActions'));
 const ready = p => p.waitForFunction(() => window.TD?.viewerState?.().canInput && TD.viewerState().clickOnly &&
   !TD.$('#qa-dock').hidden && TD.$('#b-actions').hasAttribute('aria-keyshortcuts'));
 const capture = async (p, id, key) => { await p.click(row(id)); await p.keyboard.press(key); };
@@ -62,6 +62,8 @@ async function changes(browser) {
   await capture(earlier, 'toolbar', 'F11');
   const p = await viewer(ctx);
   await open(p);
+  assert.equal(await p.innerText('#hpop .pp-h'), '단축키 편집');
+  assert.match(await p.innerText('#sk-note'), /모든 원격 PC/);
   // v3 had a separate move shortcut and no viewer command map.
   assert.deepEqual(await p.evaluate(() => {
     const data = TD.quick.defaults();
@@ -89,9 +91,11 @@ async function changes(browser) {
   await open(p);
   await capture(p, 'move', 'Control+Alt+1');
   assert.match(await p.innerText('#sk-note'), /바탕화면/);
-  assert(await p.isDisabled('#sk-save'));
+  assert(await p.isEnabled('#sk-save'));
+  await p.click(row('move'));
   await p.keyboard.press('Control+Alt+q');
   assert.match(await p.innerText('#sk-note'), /독 표시 전환/);
+  assert(await p.isDisabled('#sk-save'));
   assert.deepEqual(await p.evaluate(() => TD.mock.runs), []);
   await p.keyboard.press('x');
   assert.equal(await p.innerText(row('move') + ' kbd'), 'X');
@@ -117,9 +121,9 @@ async function changes(browser) {
   await shot(p, 'custom');
   await save(p);
   const store = await p.evaluate(saved);
-  assert.equal(store.version, 4);
-  assert.equal(store.moveWindow.localShortcut, 'F7');
-  assert.deepEqual(store.viewerShortcuts, {
+  assert.equal(store.version, 5);
+  assert.equal(store.shortcuts.moveKey, 'F7');
+  assert.deepEqual(store.shortcuts.viewer, {
     toolbar: 'F2', cycle: 'F6', dock: 'Ctrl+Alt+KeyK', search: 'F3',
     monitor1: null, monitor2: 'F9', monitor3: 'Ctrl+Shift+F9', monitor4: 'Alt+F6', detach: 'Ctrl',
   });
@@ -171,7 +175,9 @@ async function changes(browser) {
   await ready(p);
   assert.equal(await p.getAttribute('#b-move', 'aria-keyshortcuts'), 'F7');
   const other = await viewer(ctx, 'rP5m2DCNTRL');
-  assert.equal(await other.getAttribute('#b-move', 'aria-keyshortcuts'), 'F8');
+  assert.equal(await other.getAttribute('#b-move', 'aria-keyshortcuts'), 'F7');
+  assert.equal(await other.getAttribute('#handle', 'aria-keyshortcuts'), 'F2');
+  assert.match(await other.getAttribute('#b-snap', 'data-tip'), /Ctrl/);
   await other.close();
   await open(p);
   await p.click('#sk-reset');
@@ -190,18 +196,18 @@ async function changes(browser) {
   await p.waitForSelector('#sk-note.error');
   assert.deepEqual(await p.evaluate(saved), store);
   await save(p);
-  assert.equal((await p.evaluate(saved)).moveWindow.localShortcut, 'F8');
+  assert.equal((await p.evaluate(saved)).shortcuts.moveKey, 'F8');
   await open(p);
   await clear(p, 'move');
   await save(p);
-  assert.equal((await p.evaluate(saved)).moveWindow.localShortcut, null);
+  assert.equal((await p.evaluate(saved)).shortcuts.moveKey, null);
   assert.equal(await p.getAttribute('#b-move', 'aria-keyshortcuts'), null);
   await open(p);
   assert(await p.locator(row('move')).evaluate(el => el.classList.contains('empty')));
   await p.keyboard.press('Escape');
   assert.equal(await p.isVisible('#hpop'), false);
   await ctx.close();
-  console.log('Shortcuts: editable commands, collision checks, local capture, remote release, per-peer persistence, stale saves and retry passed.');
+  console.log('Shortcuts: editable commands, collision checks, local capture, remote release, shared persistence, stale saves and retry passed.');
 }
 
 async function freeKeys(browser) {
@@ -248,8 +254,8 @@ async function freeKeys(browser) {
   await shot(p, 'physical');
   await save(p);
   const data = await p.evaluate(saved);
-  assert.equal(data.moveWindow.localShortcut, 'KeyG');
-  assert.deepEqual(data.viewerShortcuts, {
+  assert.equal(data.shortcuts.moveKey, 'KeyG');
+  assert.deepEqual(data.shortcuts.viewer, {
     toolbar: 'Ctrl+Alt+Home', dock: 'Tab', cycle: 'Shift+ArrowRight', search: 'Ctrl+Semicolon',
     monitor1: 'Numpad1', monitor2: 'Delete', monitor3: 'Backspace',
     monitor4: 'Ctrl+Alt+Shift+Win+NumpadEnter', detach: 'Alt',
@@ -349,7 +355,7 @@ async function modifierTaps(browser) {
   await capture(p, 'cycle', 'Control+Shift');
   await capture(p, 'move', 'Shift+g');
   await save(p);
-  assert.equal((await p.evaluate(saved)).viewerShortcuts.dock, 'Ctrl');
+  assert.equal((await p.evaluate(saved)).shortcuts.viewer.dock, 'Ctrl');
   await p.focus('.pane.active canvas');
   await p.keyboard.down('ControlLeft');
   assert.equal(await p.isVisible('#rail'), false);
@@ -377,6 +383,58 @@ async function modifierTaps(browser) {
   assert.deepEqual(await p.evaluate(() => events), []);
   await ctx.close();
   console.log('Shortcuts: modifier taps, modifier combinations and IME shortcut isolation passed.');
+}
+
+async function sharedBindings(browser) {
+  const ctx = await context(browser, errors);
+  const a = await viewer(ctx);
+  const b = await viewer(ctx, 'rP5m2DCNTRL');
+  await open(b);
+  await capture(b, 'move', 'F12');
+  await open(a);
+  await capture(a, 'move', 'Control+Alt+1');
+  await capture(a, 'cycle', 'Shift+ArrowRight');
+  await a.selectOption('#sk-detach', 'Shift');
+  await save(a);
+  // A different peer's open draft becomes stale too.
+  await b.waitForSelector('#sk-reload');
+  await b.click('#sk-reload');
+  assert.equal(await b.innerText(row('move') + ' kbd'), 'Ctrl+Alt+1');
+  assert.equal(await b.innerText(row('cycle') + ' kbd'), 'Shift+ArrowRight');
+  assert.equal(await b.inputValue('#sk-detach'), 'Shift');
+  await b.click('#sk-cancel');
+  await b.focus('.pane.active canvas');
+  await b.keyboard.press('Control+Alt+1');
+  await b.waitForSelector('.move-panel');
+  assert.deepEqual(await b.evaluate(() => [TD.mock.runs, events]), [[], []]);
+  await b.keyboard.press('Escape');
+  await b.keyboard.press('Control+Alt+Space');
+  await b.click('#qpal-edit');
+  assert.match(await b.innerText('#qa-shadowed'), /창 옮기기/);
+  await b.fill('#qa-name', 'Peer B only');
+  await b.click('#qa-save');
+  await b.waitForSelector('#qa-ed', { state: 'detached' });
+  await b.keyboard.press('Control+Alt+Space');
+  await b.click('#qpal [data-aid="desktop"]');
+  await b.waitForFunction(() => TD.mock.runs.length === 1);
+  await open(a);
+  await capture(a, 'move', 'F7');
+  await save(a);
+  await b.waitForFunction(() => TD.$('#b-move').ariaLabel.includes('F7'));
+  await b.focus('.pane.active canvas');
+  await b.keyboard.press('Control+Alt+1');
+  await b.waitForFunction(() => TD.mock.runs.length === 2);
+  const book = await a.evaluate(saved);
+  assert.equal(book.shortcuts.moveKey, 'F7');
+  assert.equal(book.peers.nT7kQ2CNTRL.actions[0].label, '바탕화면');
+  assert.equal(book.peers.rP5m2DCNTRL.actions[0].label, 'Peer B only');
+  assert.equal(book.peers.rP5m2DCNTRL.actions[0].localShortcut, 'Ctrl+Alt+Digit1');
+  await b.reload();
+  await ready(b);
+  assert.equal(await b.getAttribute('#b-move', 'aria-keyshortcuts'), 'F7');
+  assert.match(await b.getAttribute('#b-snap', 'data-tip'), /Shift/);
+  await ctx.close();
+  console.log('Shortcuts: two peers share commands, retain separate actions and recover shadowed shortcuts after reassignment.');
 }
 
 async function matrix(browser) {
@@ -413,6 +471,7 @@ async function matrix(browser) {
     await modifierTaps(browser);
     await changes(browser);
     await freeKeys(browser);
+    await sharedBindings(browser);
     await matrix(browser);
     assert.deepEqual(errors, []);
   } finally { await browser.close(); }

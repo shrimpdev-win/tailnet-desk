@@ -1,4 +1,5 @@
-//! Per-peer shortcuts. Only a stored, validated chord may cross the IPC boundary.
+//! Client-wide viewer shortcuts and per-peer remote actions. Only a stored,
+//! validated remote chord may cross the IPC boundary.
 use crate::{
     state::{AppState, R},
     storage,
@@ -16,7 +17,7 @@ use std::{
 use tailnet_desk_protocol::{DesktopKind, InputEvent, KeyChordStep, EXT_QUICK_ACTION_CHORD};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 
-const STORE_VERSION: u8 = 4;
+const STORE_VERSION: u8 = 5;
 const DEFAULT_MOVE_KEY: &str = "F8";
 const MAX_ACTIONS: usize = 16;
 const MAX_ICON_BASE64: usize = 32 * 1024;
@@ -39,7 +40,7 @@ pub struct QuickActionDto {
 
 // This local command has neither an action ID nor a remote chord. Keeping it
 // separate also allows a full v1 list to retain every action and ID.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct MoveWindowDto {
     position: u8,
@@ -62,9 +63,9 @@ impl Default for MoveWindowDto {
     }
 }
 
-// Viewer shortcuts are local commands. Store them beside the peer's actions
-// so one validation and one atomic write cover every possible collision.
-#[derive(Serialize, Deserialize)]
+// The wire shape still includes these commands alongside the current peer's
+// actions. On disk they live once at the client level.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ViewerShortcutsDto {
     toolbar: Option<String>,
@@ -312,6 +313,9 @@ impl QuickActionsConfigDto {
                 return Err("Duplicate local shortcut".into());
             }
         }
+        // A client binding shadows a peer shortcut without destroying the
+        // user's original binding. Each scope must be unique within itself.
+        shortcuts.clear();
         for action in &mut self.actions {
             if !valid_label(&action.id, 96)
                 || !ids.insert(&action.id)
@@ -333,35 +337,120 @@ impl QuickActionsConfigDto {
     }
 }
 
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ClientShortcuts {
+    viewer: ViewerShortcutsDto,
+    move_key: Option<String>,
+}
+
+impl Default for ClientShortcuts {
+    fn default() -> Self {
+        Self {
+            viewer: ViewerShortcutsDto::default(),
+            move_key: Some(DEFAULT_MOVE_KEY.into()),
+        }
+    }
+}
+
+impl ClientShortcuts {
+    fn from_config(config: &QuickActionsConfigDto) -> Self {
+        Self {
+            viewer: config.viewer_shortcuts.clone(),
+            move_key: config.move_window.local_shortcut.clone(),
+        }
+    }
+
+    fn apply(&self, config: &mut QuickActionsConfigDto) {
+        config.viewer_shortcuts.clone_from(&self.viewer);
+        config.move_window.local_shortcut.clone_from(&self.move_key);
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Store {
     version: u8,
+    #[serde(default)]
+    shortcuts: Option<ClientShortcuts>,
+    #[serde(serialize_with = "write_peer_actions")]
     peers: BTreeMap<String, QuickActionsConfigDto>,
+}
+
+// The live DTO contains both scopes for optimistic concurrency. Omit the
+// client bindings from every peer record and retain old icon metadata only.
+fn write_peer_actions<S: serde::Serializer>(
+    peers: &BTreeMap<String, QuickActionsConfigDto>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    use serde::ser::SerializeMap;
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Peer<'a> {
+        mode: &'a str,
+        side: &'a str,
+        columns: u8,
+        actions: &'a [QuickActionDto],
+        #[serde(skip_serializing_if = "Option::is_none")]
+        move_window: Option<MoveWindowDto>,
+    }
+    let mut map = serializer.serialize_map(Some(peers.len()))?;
+    for (key, config) in peers {
+        let legacy = &config.move_window;
+        let move_window = (legacy.position != 0
+            || legacy.label != "창 옮기기"
+            || legacy.icon != "window"
+            || legacy.icon_png.is_some())
+        .then(|| MoveWindowDto {
+            local_shortcut: None,
+            ..legacy.clone()
+        });
+        map.serialize_entry(
+            key,
+            &Peer {
+                mode: &config.mode,
+                side: &config.side,
+                columns: config.columns,
+                actions: &config.actions,
+                move_window,
+            },
+        )?;
+    }
+    map.end()
 }
 
 impl Store {
     fn upgrade(&mut self) -> R<()> {
         match self.version {
-            STORE_VERSION => return Ok(()),
-            // v3 already switched to F8. An explicit Ctrl+Alt+G on that
-            // version must survive adding the default viewer shortcuts.
-            3 => {
-                self.version = STORE_VERSION;
-                return Ok(());
-            }
-            1 | 2 => {}
+            STORE_VERSION if self.shortcuts.is_some() => return Ok(()),
+            1..=4 => {}
             _ => return Err("Unsupported quick actions version".into()),
         }
-        // A save writes the whole book. Upgrade all peers before hashing any
-        // snapshot so another viewer can save independently without losing edits.
-        for config in self.peers.values_mut() {
-            if matches!(
-                config.move_window.local_shortcut.as_deref(),
-                Some("Ctrl+Alt+KeyG" | "Ctrl+Alt+G")
-            ) {
-                config.move_window.local_shortcut = Some(DEFAULT_MOVE_KEY.into());
+        // Legacy stores have no modification dates. Prefer the first customized
+        // set in stable peer-key order, independent of which viewer opens first.
+        let defaults = ClientShortcuts::default();
+        let mut shared = defaults.clone();
+        for config in self.peers.values() {
+            let mut candidate = ClientShortcuts::from_config(config);
+            if self.version < 3
+                && matches!(
+                    candidate.move_key.as_deref(),
+                    Some("Ctrl+Alt+KeyG" | "Ctrl+Alt+G")
+                )
+            {
+                candidate.move_key.clone_from(&defaults.move_key);
+            }
+            if candidate != defaults {
+                // Invalid data in an unrelated legacy record must not disable
+                // all shortcuts or require decoding that peer's custom icons.
+                let mut check = QuickActionsConfigDto::default();
+                candidate.apply(&mut check);
+                if check.validate().is_ok() {
+                    shared = ClientShortcuts::from_config(&check);
+                    break;
+                }
             }
         }
+        self.shortcuts = Some(shared);
         self.version = STORE_VERSION;
         Ok(())
     }
@@ -405,6 +494,7 @@ fn config_at(path: &Path, peer: &str, label: &str, access: Access) -> R<QuickAct
     let mut store: Store = match fs::read(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Store {
             version: STORE_VERSION,
+            shortcuts: Some(ClientShortcuts::default()),
             peers: BTreeMap::new(),
         },
         Err(e) => return Err(e.to_string()),
@@ -413,6 +503,11 @@ fn config_at(path: &Path, peer: &str, label: &str, access: Access) -> R<QuickAct
     // Keep reads side-effect free. Migration is committed with the next save.
     store.upgrade()?;
     let mut config = store.peers.remove(peer).unwrap_or_default();
+    store
+        .shortcuts
+        .as_ref()
+        .ok_or("Missing client shortcuts")?
+        .apply(&mut config);
     config.validate()?;
     let previous = snapshots
         .iter()
@@ -430,6 +525,7 @@ fn config_at(path: &Path, peer: &str, label: &str, access: Access) -> R<QuickAct
         config = *update;
         config.validate()?;
         hash = digest(&config)?;
+        store.shortcuts = Some(ClientShortcuts::from_config(&config));
         store.peers.insert(peer.to_owned(), config);
         storage::save(
             path,
@@ -474,7 +570,7 @@ pub fn get_quick_actions(
 ) -> R<QuickActionsConfigDto> {
     let key = peer_key(&state, window.label(), &peer_id)?;
     let config = config_at(&path(&app)?, &key, window.label(), Access::Read)?;
-    crate::viewer::magnet::set_detach_key(&window, config.viewer_shortcuts.detach);
+    crate::viewer::magnet::set_detach_key(config.viewer_shortcuts.detach);
     Ok(config)
 }
 
@@ -496,7 +592,16 @@ pub fn save_quick_actions(
         window.label(),
         Access::Save(Box::new(config), digest(&expected)?),
     )?;
-    crate::viewer::magnet::set_detach_key(&window, saved.viewer_shortcuts.detach);
+    crate::viewer::magnet::set_detach_key(saved.viewer_shortcuts.detach);
+    if ClientShortcuts::from_config(&expected) != ClientShortcuts::from_config(&saved) {
+        // Each viewer reloads only its own peer data. No peer ID or binding
+        // values are shared between connections in this notification.
+        let _ = app.emit(
+            "tailnet://quick-actions-changed",
+            serde_json::json!({ "shared": true }),
+        );
+        return Ok(saved);
+    }
     let mut targets = vec![String::from("main")];
     if let Ok(inner) = state.lock() {
         for session in inner.viewers.values() {
@@ -597,12 +702,12 @@ mod tests {
         let mut config = QuickActionsConfigDto::default();
         assert_eq!(config.move_window.local_shortcut.as_deref(), Some("F8"));
         config.actions[0].local_shortcut = Some("F8".into());
-        assert!(config.validate().is_err());
+        config.validate().unwrap(); // Client shortcut takes precedence.
         config.move_window.local_shortcut = None;
         config.validate().unwrap();
         config.actions[0].local_shortcut = Some("Ctrl+Alt+G".into());
         config.move_window.local_shortcut = Some("Ctrl+Alt+KeyG".into());
-        assert!(config.validate().is_err());
+        config.validate().unwrap();
         config.move_window.local_shortcut = None;
         config.validate().unwrap();
         assert_eq!(
@@ -691,13 +796,8 @@ mod tests {
         old["columns"] = 2.into();
         let mut alias = old.clone();
         alias["moveWindow"]["localShortcut"] = "Ctrl+Alt+G".into();
-        let mut cleared = old.clone();
-        cleared["moveWindow"]["localShortcut"] = serde_json::Value::Null;
-        cleared["actions"][0]["localShortcut"] = "Ctrl+Alt+KeyG".into();
-        let mut custom = cleared.clone();
-        custom["moveWindow"]["localShortcut"] = "Ctrl+Shift+F9".into();
         let disk = serde_json::to_vec(&serde_json::json!({
-            "version": 2, "peers": { "a": old, "b": alias, "c": cleared, "d": custom }
+            "version": 2, "peers": { "a": old, "b": alias }
         }))
         .unwrap();
         fs::write(&path, &disk).unwrap();
@@ -715,12 +815,18 @@ mod tests {
         a.move_window.local_shortcut = Some("Ctrl+Alt+KeyG".into());
         access("a", "v2-a", Access::Save(Box::new(a), revision)).unwrap();
         assert!(matches!(access("a", "v2-stale", Access::Run), Err(e) if e == RELOAD));
-        access("b", "v2-b", Access::Save(Box::new(b), revision)).unwrap();
+        assert!(
+            matches!(access("b", "v2-b", Access::Save(Box::new(b), revision)), Err(e) if e == RELOAD)
+        );
         let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(saved["version"], STORE_VERSION);
-        assert_eq!(saved["peers"]["b"], old);
-        assert_eq!(saved["peers"]["c"], cleared);
-        assert_eq!(saved["peers"]["d"], custom);
+        assert_eq!(saved["shortcuts"]["moveKey"], "Ctrl+Alt+KeyG");
+        assert!(saved["peers"]["b"].get("viewerShortcuts").is_none());
+        assert_eq!(saved["peers"]["b"]["actions"], old["actions"]);
+        assert_eq!(
+            saved["peers"]["a"]["moveWindow"]["iconPng"],
+            old["moveWindow"]["iconPng"]
+        );
         let a = access("a", "v2-a", Access::Read).unwrap();
         assert_eq!(
             a.move_window.local_shortcut.as_deref(),
@@ -747,7 +853,7 @@ mod tests {
     }
 
     #[test]
-    fn viewer_shortcuts_are_unique_over_both_actions_and_commands() {
+    fn viewer_shortcuts_are_unique_but_can_shadow_peer_actions() {
         let mut config = QuickActionsConfigDto::default();
         config.viewer_shortcuts.search = Some("Ctrl+Alt+KeyQ".into());
         assert!(config.validate().is_err());
@@ -756,7 +862,11 @@ mod tests {
         config.viewer_shortcuts.monitor3 = Some("F8".into());
         assert!(config.validate().is_err());
         config.viewer_shortcuts.monitor3 = Some("Ctrl+Alt+1".into());
-        assert!(config.validate().is_err());
+        config.validate().unwrap();
+        assert_eq!(
+            config.actions[0].local_shortcut,
+            config.viewer_shortcuts.monitor3
+        );
         config.viewer_shortcuts.monitor3 = Some("Ctrl+Alt+Digit0".into());
         config.validate().unwrap();
         let mut saved = serde_json::to_value(config).unwrap();
@@ -774,6 +884,10 @@ mod tests {
         }))
         .unwrap();
         store.upgrade().unwrap();
+        assert_eq!(
+            store.shortcuts.as_ref().unwrap().move_key.as_deref(),
+            Some("Ctrl+Alt+KeyG")
+        );
         let cfg = store.peers.get_mut("a").unwrap();
         cfg.validate().unwrap();
         assert_eq!(
@@ -789,6 +903,68 @@ mod tests {
             Some("Ctrl+Alt+Shift+Digit4")
         );
         assert_eq!(store.version, STORE_VERSION);
+    }
+
+    #[test]
+    fn shared_keys_migrate_independently_of_first_viewer_and_invalidate_stale_peers() {
+        let path =
+            std::env::temp_dir().join(format!("tnd-actions-{}.json", rand::random::<u128>()));
+        let mut a = QuickActionsConfigDto::default();
+        a.validate().unwrap();
+        let mut b = QuickActionsConfigDto::default();
+        b.viewer_shortcuts.detach = crate::viewer::magnet::DetachKey::Shift;
+        b.viewer_shortcuts.cycle = Some("Shift+ArrowRight".into());
+        b.move_window.local_shortcut = None;
+        b.actions[0].label = "B only".into();
+        b.side = "left".into();
+        b.validate().unwrap();
+        let mut c = QuickActionsConfigDto::default();
+        c.move_window.local_shortcut = Some("F9".into());
+        let disk = serde_json::to_vec(&serde_json::json!({
+            "version": 4, "peers": { "c": c, "a": a, "b": b }
+        }))
+        .unwrap();
+        fs::write(&path, &disk).unwrap();
+        let access = |peer, op| config_at(&path, peer, "client-bindings", op);
+        let stale = access("c", Access::Read).unwrap();
+        let old_hash = digest(&stale).unwrap();
+        let mut fresh = access("new-peer", Access::Read).unwrap();
+        assert!(fresh.move_window.local_shortcut.is_none());
+        assert!(fresh.viewer_shortcuts.detach == crate::viewer::magnet::DetachKey::Shift);
+        assert_eq!(
+            fresh.viewer_shortcuts.cycle.as_deref(),
+            Some("Shift+ArrowRight")
+        );
+        assert!(fresh.viewer_shortcuts == stale.viewer_shortcuts);
+        assert_eq!(fs::read(&path).unwrap(), disk);
+        let hash = digest(&fresh).unwrap();
+        fresh.move_window.local_shortcut = Some("Ctrl+Alt+1".into());
+        fresh.viewer_shortcuts.detach = crate::viewer::magnet::DetachKey::Ctrl;
+        access("new-peer", Access::Save(Box::new(fresh), hash)).unwrap();
+        assert!(matches!(access("c", Access::Run), Err(e) if e == RELOAD));
+        assert!(
+            matches!(access("c", Access::Save(Box::new(stale), old_hash)), Err(e) if e == RELOAD)
+        );
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["shortcuts"]["moveKey"], "Ctrl+Alt+Digit1");
+        assert_eq!(saved["shortcuts"]["viewer"]["detach"], "Ctrl");
+        for id in ["a", "b", "c", "new-peer"] {
+            let cfg = access(id, Access::Read).unwrap();
+            assert_eq!(
+                cfg.move_window.local_shortcut.as_deref(),
+                Some("Ctrl+Alt+Digit1")
+            );
+            assert_eq!(
+                cfg.actions[0].local_shortcut,
+                cfg.move_window.local_shortcut
+            );
+            assert!(cfg.viewer_shortcuts.detach == crate::viewer::magnet::DetachKey::Ctrl);
+            assert_eq!(cfg.side == "left", id == "b");
+            assert_eq!(cfg.actions[0].label == "B only", id == "b");
+            assert!(saved["peers"][id].get("viewerShortcuts").is_none());
+            assert!(saved["peers"][id].get("moveWindow").is_none());
+        }
+        fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -879,10 +1055,10 @@ mod tests {
         let mut config = QuickActionsConfigDto::default();
         config.actions[1].local_shortcut = Some("Ctrl+Alt+Digit1".into());
         assert!(config.validate().is_err());
-        config.actions[1].local_shortcut = Some("Alt+Ctrl+M".into());
+        config.actions[1].local_shortcut = Some("Alt+Ctrl+3".into());
         assert!(config.validate().is_err());
         config.actions[1].local_shortcut = Some("Shift+Win".into());
-        config.move_window.local_shortcut = Some("Win+Shift".into());
+        config.actions[2].local_shortcut = Some("Win+Shift".into());
         assert!(config.validate().is_err());
     }
 

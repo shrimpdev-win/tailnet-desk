@@ -36,7 +36,8 @@ async function open(context, peer, lang = 'ko', legacy = false) {
       });
       localStorage.setItem('td.mock.actions.' + peer, JSON.stringify(config));
     }
-    window.saved = () => JSON.parse(localStorage.getItem('td.mock.actions.' + peer));
+    window.saved = () => JSON.parse(localStorage.getItem('td.mock.clientActions'))?.peers[peer] || null;
+    window.shared = () => JSON.parse(localStorage.getItem('td.mock.clientActions'))?.shortcuts;
     window.state = { moves: 0, remote: [], remoteBlock: '', moveBlock: '', clicks: 0, dragging: false };
     TD.$('canvas.rc').addEventListener('pointerdown', () => state.clicks++);
     window.quick = TD.quick.create({
@@ -140,7 +141,7 @@ async function images(page) {
   }
   await pick(page, png);
   assert.equal(await page.textContent('.qa-error'), '');
-  assert.equal(await page.evaluate(() => !!saved().moveWindow || !!TD.mock.picks), false);
+  assert.equal(await page.evaluate(() => !!saved()?.moveWindow || !!TD.mock.picks), false);
 }
 
 async function drawer(context) {
@@ -178,6 +179,10 @@ async function drawer(context) {
   await check(false);
   await page.mouse.move(600, 400);
   await page.evaluate(() => { state.dragging = false; });
+  // Crossing the nearby edge must not open the drawer outside its visible tab.
+  await page.mouse.move(bounds.x + bounds.width - 3, bounds.y - 9);
+  await page.waitForTimeout(150);
+  await check(false);
   await approach();
   assert.deepEqual(await cueStyle(), ['1', 'auto']);
   // The cue is replaced by the rail on entry, before a locator hover can finish.
@@ -300,7 +305,7 @@ async function migration(context) {
     const custom = fromStored(old);
     const rejects = ['F0', 'F01', '+F8', 'Ctrl+', 'Ctrl++KeyM', 'Ctrl+Ctrl', 'Alt+Alt+KeyX',
       'KeyA+KeyB', 'ControlLeft', 'Keya', 'Unidentified', 'Process', 'KeyA\n', 'A'.repeat(65),
-      'Ctrl+Alt+KeyQ', 'Alt+Ctrl+M', 'Alt+Ctrl+1'].map(key => {
+      'Ctrl+Alt+KeyQ', 'Alt+Ctrl+M'].map(key => {
       const input = defaults();
       input.moveWindow.localShortcut = key;
       try { normalize(input); return false; } catch { return true; }
@@ -376,9 +381,12 @@ async function toolbarOnly(context) {
   await save(page);
   const next = await page.evaluate(() => saved());
   assert.equal(next.actions.length, 6);
-  assert.equal(next.actions[0].localShortcut, null);
-  assert.equal(next.moveWindow.localShortcut, 'Ctrl+Alt+Digit1');
-  assert.equal(next.viewerShortcuts.cycle, 'KeyJ');
+  assert.equal(next.actions[0].localShortcut, 'Ctrl+Alt+Digit1');
+  assert.equal(await page.evaluate(() => shared().moveKey), 'Ctrl+Alt+Digit1');
+  assert.equal(await page.evaluate(() => shared().viewer.cycle), 'KeyJ');
+  await edit(page);
+  assert.match(await page.innerText('#qa-shadowed'), /창 옮기기/);
+  await page.click('#qa-cancel');
   assert.equal(await page.evaluate(() => press('Digit1')), true);
   assert.deepEqual(await page.evaluate(() => [state.moves, state.remote]), [1, []]);
   await page.close();
@@ -420,7 +428,9 @@ async function config(context) {
   for (const value of ['pinned', 'left', '2']) await a.click('.qa-controls [data-v="' + value + '"]');
   await save(a);
   const snapshot = await a.evaluate(() => saved());
-  assert.equal(snapshot.moveWindow.localShortcut, 'F8');
+  assert.equal(snapshot.moveWindow, undefined);
+  assert.equal(snapshot.viewerShortcuts, undefined);
+  assert.equal(await a.evaluate(() => shared().moveKey), 'F8');
   assert.equal(snapshot.actions[1].id, 'desktop');
   assert.equal(snapshot.actions[1].localShortcut, 'Ctrl+Alt+F9');
   assert.equal(snapshot.actions[1].label, 'Desk');
@@ -493,7 +503,7 @@ async function config(context) {
     const keys = quick.shortcuts();
     return keys.save({ ...keys.bindings, move: 'Ctrl+Alt+KeyG' });
   });
-  assert.equal(await checkB.evaluate(() => saved().moveWindow.localShortcut), 'Ctrl+Alt+KeyG');
+  assert.equal(await checkB.evaluate(() => shared().moveKey), 'Ctrl+Alt+KeyG');
   await checkB.close();
   const restored = await open(context, 'Studio-B');
   await restored.evaluate(() => press('KeyG'));
@@ -548,21 +558,20 @@ async function layout(context) {
 (async () => {
   const browser = await launch();
   try {
-    const context = await browser.newContext({ reducedMotion: 'reduce', viewport: { width: 1280, height: 800 } });
-    context.setDefaultTimeout(6000);
-    await context.route('**/*', route => {
-      const url = new URL(route.request().url());
-      if (url.origin !== origin) { errors.push(url.origin); return route.abort(); }
-      if (url.pathname === '/') return route.fulfill({ contentType: 'text/html', headers: { 'content-security-policy': csp }, body: fixture });
-      const file = path.resolve(ui, '.' + url.pathname);
-      if (!file.startsWith(ui + path.sep) || !fs.existsSync(file)) { errors.push(url.pathname); return route.abort(); }
-      return route.fulfill({ path: file });
-    });
-    await drawer(context);
-    await migration(context);
-    await toolbarOnly(context);
-    await config(context);
-    await layout(context);
+    for (const run of [drawer, migration, toolbarOnly, config, layout]) {
+      const context = await browser.newContext({ reducedMotion: 'reduce', viewport: { width: 1280, height: 800 } });
+      context.setDefaultTimeout(8000);
+      await context.route('**/*', route => {
+        const url = new URL(route.request().url());
+        if (url.origin !== origin) { errors.push(url.origin); return route.abort(); }
+        if (url.pathname === '/') return route.fulfill({ contentType: 'text/html', headers: { 'content-security-policy': csp }, body: fixture });
+        const file = path.resolve(ui, '.' + url.pathname);
+        if (!file.startsWith(ui + path.sep) || !fs.existsSync(file)) { errors.push(url.pathname); return route.abort(); }
+        return route.fulfill({ path: file });
+      });
+      await run(context);
+      await context.close();
+    }
     assert.deepEqual(errors, []);
     console.log('Quick actions passed: drawer, pinned, hidden, click guard, keyboard, motion, v1-v3, 2 PCs, stale window, 4 image types, 4 languages x 4 viewports.');
   } catch (e) {

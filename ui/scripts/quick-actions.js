@@ -39,7 +39,10 @@
     punctuation.get(code) || code.replace(/^(?:Digit(?=\d$)|Key(?=[A-Z]$))/, '')) : '';
   const displayName = a => presets.some(([id, label]) => a.id === id && a.label === label)
     ? t(a.label) : a.label;
-  const tooltip = a => [displayName(a), a.keysDisplay, pretty(a.localShortcut)].filter(Boolean).join(' · ');
+  const sharedCommand = (cfg, key) => key && (cfg.moveWindow.localShortcut === key ? 'move' :
+    viewerCommands.find(id => cfg.viewerShortcuts[id] === key));
+  const tooltip = (a, cfg) => [displayName(a), a.keysDisplay,
+    !sharedCommand(cfg, a.localShortcut) && pretty(a.localShortcut)].filter(Boolean).join(' · ');
   const text = (s, max) => typeof s === 'string' && s.trim() && [...s].length <= max && !/[\x00-\x1f\x7f-\x9f]/.test(s);
   const exact = (o, fields) => o && Object.keys(o).sort().join(' ') === fields;
 
@@ -149,6 +152,9 @@
     const moveWindow = validated(config.moveWindow, 'icon label localShortcut position');
     if (!Number.isInteger(moveWindow.position) || moveWindow.position < 0 || moveWindow.position > config.actions.length)
       throw Error('빠른 액션을 저장하지 못했습니다');
+    // Local commands take precedence. Preserve a matching peer binding so it
+    // works again if the common shortcut is later reassigned or cleared.
+    assigned.clear();
     const actions = config.actions.map(raw => {
       const a = validated(raw, 'doubleClickConfirm icon id keys keysDisplay label localShortcut');
       if (!text(a.id, 96) || ids.has(a.id) || !text(a.keysDisplay, 128)
@@ -163,7 +169,7 @@
   // Mock storage predates the native version envelope. Only upgrade reads,
   // so a user can still explicitly reassign the old default after migration.
   function fromStored({ version = 2, ...config }) {
-    if (![1, 2, 3, 4].includes(version)) throw Error('빠른 액션을 불러오지 못했습니다');
+    if (![1, 2, 3, 4, 5].includes(version)) throw Error('빠른 액션을 불러오지 못했습니다');
     if (version < 3 && canonical(config.moveWindow?.localShortcut) === 'Ctrl+Alt+KeyG') {
       config.moveWindow = { ...config.moveWindow, localShortcut: defaultMoveKey };
     }
@@ -200,7 +206,7 @@
   const glyph = a => a.iconPng ? h('img', { class: 'qa-image', attrs: {
     alt: '', draggable: 'false', src: 'data:image/png;base64,' + a.iconPng,
   } }) : icon(actionIcon(a));
-  const actionData = a => ({ normal: tooltip(a), aid: a.id });
+  const actionData = (a, cfg) => ({ normal: tooltip(a, cfg), aid: a.id });
   const nameSpan = a => h('span', { class: 'ell', text: displayName(a) });
 
   function create({ blocked, run, focusCanvas, closeTop, moveWindow, moveBlock, onMoveShortcut, peerName,
@@ -208,9 +214,8 @@
     const dock = $('#qa-dock'), rail = $('#rail'), tab = $('#rail-tab'), pop = $('#rail-pop'), launcher = $('#b-actions');
     let peer, config, sequence = 0, loading = false, saving = false, running = false, armed = null, timer, grace;
     let palette, editor, previous = 'drawer', heldOpen = false, inside = false, suppressHover = false;
-    const edge = (e, width) => (dock.dataset.side === 'left' ? e.clientX : innerWidth - e.clientX) <= width &&
-      Math.abs(e.clientY - innerHeight / 2) <= 120;
-    const cue = TD.edgeCue(tab, e => edge(e, 68) && canReveal());
+    const cue = TD.edgeCue(tab, e => (dock.dataset.side === 'left' ? e.clientX : innerWidth - e.clientX) <= 48 &&
+      Math.abs(e.clientY - innerHeight / 2) <= 54 && canReveal());
     const note = (message, tone = 'warn') => TD.toast(t(message), tone, { key: 'actions' });
     const moveShortcut = () => pretty(config?.moveWindow.localShortcut);
     const reason = local => (local ? moveBlock() : t(blocked())) || (loading || saving || running ? t('처리 중…') : '');
@@ -295,7 +300,7 @@
       if (tab.hidden) cue.hide();
       tab.dataset.tipPos = side === 'right' ? 'left' : 'right';
       const grid = h('div', { class: 'qa-grid pop-scroll', hidden: !config.actions.length }, config.actions.map(a => {
-        const b = ib(actionIcon(a), tooltip(a), () => execute(a), { cls: 'qa-action', data: actionData(a),
+        const b = ib(actionIcon(a), tooltip(a, config), () => execute(a), { cls: 'qa-action', data: actionData(a, config),
           attrs: { 'data-tip-pos': side === 'right' ? 'left' : 'right' } });
         if (a.iconPng) b.replaceChildren(glyph(a));
         return b;
@@ -436,7 +441,8 @@
     launcher?.addEventListener('click', toggleDrawer);
     document.addEventListener('pointermove', e => {
       if (config?.mode !== 'drawer' || e.pointerType !== 'mouse' || e.buttons) return;
-      const next = dock.contains(e.target) || edge(e, 10);
+      // The edge only reveals the cue. A closed rail opens on the actual tab.
+      const next = rail.inert ? tab.contains(e.target) : dock.contains(e.target);
       if (!next) suppressHover = false;
       if (next === inside) return;
       inside = next;
@@ -497,8 +503,8 @@
       }
       function render() {
         const query = input.value.trim().toLowerCase();
-        const matches = config.actions.filter(a => tooltip(a).toLowerCase().includes(query));
-        list.replaceChildren(...matches.map(a => h('button', { type: 'button', class: 'qa-action', data: actionData(a),
+        const matches = config.actions.filter(a => tooltip(a, config).toLowerCase().includes(query));
+        list.replaceChildren(...matches.map(a => h('button', { type: 'button', class: 'qa-action', data: actionData(a, config),
           on: { click: () => execute(a) } }, [glyph(a), nameSpan(a), h('kbd', { text: a.keysDisplay || pretty(a.localShortcut) })])));
         if (!matches.length) list.append(h('p', { text: t('검색 결과가 없습니다') }));
         select(0); sync();
@@ -573,14 +579,11 @@
         const back = button('취소', () => prompt.close(), 'qa-reset-cancel', 'dlg');
         const restore = button('기본값 복원', () => {
           prompt.close();
-          // Reset only this editor's actions and dock. Never replace shortcuts
-          // assigned from the toolbar, even if one now owns a default action key.
+          // Reset only this editor's actions and dock, not client shortcuts.
           const { moveWindow, viewerShortcuts } = original;
-          const taken = new Set([...Object.values(viewerShortcuts), moveWindow.localShortcut]);
           draft = defaults();
           draft.viewerShortcuts = { ...viewerShortcuts };
           draft.moveWindow = { ...moveWindow, position: Math.min(moveWindow.position, draft.actions.length) };
-          for (const a of draft.actions) if (taken.has(a.localShortcut)) a.localShortcut = null;
           renderSettings(); select(0);
           $('.current', list).focus();
         }, 'qa-reset-confirm', 'dlg primary');
@@ -608,7 +611,7 @@
         remove.disabled = !size;
         list.replaceChildren(...draft.actions.map((a, i) => h('button', {
           class: 'qa-entry' + (i === index ? ' current' : ''), type: 'button',
-          attrs: { 'aria-pressed': String(i === index), 'data-tip': tooltip(a) }, data: actionData(a),
+          attrs: { 'aria-pressed': String(i === index), 'data-tip': tooltip(a, draft) }, data: actionData(a, draft),
           on: { click: () => { select(i); $('.current', list).focus(); } },
         }, [
           glyph(a), h('span', { class: 'qa-entry-text' }, [
@@ -647,8 +650,8 @@
         function updatePreview() {
           previewTitle.textContent = TD.safeDisplay(displayName(a) || t('새 액션'));
           preview.replaceChildren(h('span', { class: 'qa-preview-icon' }, [glyph(a)]), previewTitle,
-            a.localShortcut && h('kbd', { text: pretty(a.localShortcut) }));
-          preview.dataset.tip = tooltip(a);
+            a.localShortcut && !sharedCommand(draft, a.localShortcut) && h('kbd', { text: pretty(a.localShortcut) }));
+          preview.dataset.tip = tooltip(a, draft);
         }
         const name = h('input', { id: 'qa-name', type: 'text', class: 'inp', attrs: {
           maxlength: 64, 'aria-label': t('표시 이름'), placeholder: t('새 액션'),
@@ -659,7 +662,7 @@
           if (!invalidShortcut) error('');
           const entry = $('.qa-entry.current', list);
           $('strong', entry).textContent = TD.safeDisplay(name.value || t('새 액션'));
-          entry.dataset.tip = tooltip(a);
+          entry.dataset.tip = tooltip(a, draft);
           updatePreview();
         });
 
@@ -708,6 +711,7 @@
         ]);
         functionKey.addEventListener('change', () => assignShortcut(canonical(functionKey.value)));
         const clear = button('지우기', () => { a.localShortcut = null; validateKey(); }, 'qa-clear', 'ghost');
+        const shadowed = h('span', { class: 'note', id: 'qa-shadowed' });
         const recordLabel = () => !a.localShortcut || functionKeys.includes(a.localShortcut)
           ? t('키 입력') : pretty(a.localShortcut);
         const selectedMods = () => a.keys.slice(0, a.keys.length / 2 - 1).map(k => modScan.get(k.scancode));
@@ -716,6 +720,9 @@
           remote.textContent = a.keysDisplay;
           for (const b of modButtons.children) b.setAttribute('aria-pressed', String(selectedMods().includes(b.textContent)));
           local.textContent = recordLabel();
+          const owner = sharedCommand(draft, a.localShortcut);
+          shadowed.hidden = !owner;
+          shadowed.textContent = owner ? t('공통 단축키 ‘{name}’이 우선합니다. 아이콘을 눌러 실행할 수 있습니다.', { name: keyLabel(owner) }) : '';
           functionKey.value = functionKeys.includes(a.localShortcut) ? a.localShortcut : '';
           local.classList.toggle('empty', !a.localShortcut);
           clear.disabled = !a.localShortcut && !invalidShortcut;
@@ -732,8 +739,7 @@
         }
         function assignShortcut(next) {
           if (!next) { validateKey('지원하지 않는 단축키입니다'); return; }
-          const command = draft.moveWindow.localShortcut === next ? 'move' :
-            viewerCommands.find(id => draft.viewerShortcuts[id] === next);
+          const command = sharedCommand(draft, next);
           if (command) { validateKey('‘{name}’에서 이미 사용하는 단축키입니다.', { name: keyLabel(command) }); return; }
           const conflict = draft.actions.find(other => other !== a && other.localShortcut === next);
           if (conflict) { validateKey('‘{name}’에서 이미 사용하는 단축키입니다.', { name: displayName(conflict) || t('새 액션') }); return; }
@@ -804,7 +810,7 @@
         form.append(extra);
         form.append(field('표시 이름', name), field('아이콘', h('div', { class: 'qa-icon-select' }, [
           picker, h('span', { class: 'note', text: 'PNG · JPEG · WebP · ICO · 5 MiB' }),
-        ])), field('내 PC 단축키', row(local, functionKey, clear)));
+        ])), field('내 PC 단축키', row(local, functionKey, clear)), shadowed);
         form.append(field('두 번 눌러 실행', confirm));
         update();
       }
@@ -839,7 +845,7 @@
     return {
       async connect(peerId) {
         peer = peerId;
-        await ipc.listen(ipc.EVENTS.quickActionsChanged, e => { if (e?.peerId === peer) load(); });
+        await ipc.listen(ipc.EVENTS.quickActionsChanged, e => { if (e?.shared || e?.peerId === peer) load(); });
         await load();
       },
       reload: load, sync, toggle, openPalette, moveShortcut,
@@ -855,7 +861,7 @@
         const original = config;
         return {
           bindings: { ...original.viewerShortcuts, move: original.moveWindow.localShortcut },
-          reserved: new Map(original.actions.filter(a => a.localShortcut).map(a => [a.localShortcut, displayName(a)])),
+          actions: new Map(original.actions.filter(a => a.localShortcut).map(a => [a.localShortcut, displayName(a)])),
           current: () => config === original,
           save: ({ move, ...viewerShortcuts }) => save({
             ...original, viewerShortcuts, moveWindow: { ...original.moveWindow, localShortcut: move },
@@ -866,8 +872,10 @@
         const value = shortcutOf(e);
         if (!value) return null;
         if (!config && value === defaultMoveKey) return () => note(loading ? '처리 중…' : '빠른 액션을 불러오지 못했습니다');
-        const a = config && (config.moveWindow.localShortcut === value ? config.moveWindow
-          : config.actions.find(item => item.localShortcut === value));
+        if (!config) return null;
+        const shared = sharedCommand(config, value);
+        if (shared && shared !== 'move') return null;
+        const a = shared === 'move' ? config.moveWindow : config.actions.find(item => item.localShortcut === value);
         return a ? () => execute(a) : null;
       },
     };

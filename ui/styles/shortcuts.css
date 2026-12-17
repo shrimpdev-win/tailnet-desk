@@ -15,7 +15,6 @@
   justify-content: start;
 }
 #hpop .pp-h strong { flex: none; color: var(--fg); }
-.sk-peer { min-width: 0; font-size: 11.5px; font-weight: 500; color: var(--fg2); }
 #hpop .pp-h .ib { flex: none; margin-left: auto; }
 .sk-list { overflow-y: auto; overscroll-behavior: contain; min-width: 0; padding: 3px; }
 .sk-row {

@@ -2,7 +2,7 @@
 use serde::{Deserialize, Serialize};
 use std::{
     cell::{Cell, RefCell},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU16, Ordering},
 };
 use tauri::WebviewWindow;
 use windows::Win32::{
@@ -23,11 +23,11 @@ use windows::Win32::{
 };
 
 pub(crate) static MAGNETIC_SNAP: AtomicBool = AtomicBool::new(true);
+static DETACH_VK: AtomicU16 = AtomicU16::new(VK_MENU.0);
 const THRESHOLD: i32 = 16;
 const SUBCLASS: usize = 1;
 thread_local! {
     static VIEWERS: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) };
-    static DETACH_KEYS: RefCell<Vec<(HWND, DetachKey)>> = const { RefCell::new(Vec::new()) };
     static DRAG: RefCell<Option<Drag>> = const { RefCell::new(None) };
     static MOVING_GROUP: Cell<bool> = const { Cell::new(false) };
     static LAST_NORMAL: RefCell<Vec<Member>> = const { RefCell::new(Vec::new()) };
@@ -48,7 +48,7 @@ struct Drag {
     members: Vec<Member>,
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) enum DetachKey {
     Alt,
     Ctrl,
@@ -65,30 +65,9 @@ impl DetachKey {
     }
 }
 
-// The drag leader chooses the modifier. Different peers can be open at once.
-pub(crate) fn set_detach_key(window: &WebviewWindow, key: DetachKey) {
-    if !window.label().starts_with("viewer-") {
-        return;
-    }
-    let viewer = window.clone();
-    let _ = window.run_on_main_thread(move || {
-        let Ok(handle) = viewer.hwnd() else { return };
-        let hwnd = HWND(handle.0);
-        if VIEWERS.with_borrow(|live| live.contains(&hwnd)) {
-            DETACH_KEYS.with_borrow_mut(|keys| {
-                keys.retain(|(w, _)| *w != hwnd);
-                keys.push((hwnd, key));
-            });
-        }
-    });
-}
-
-fn detach_key(hwnd: HWND) -> VIRTUAL_KEY {
-    DETACH_KEYS.with_borrow(|keys| {
-        keys.iter()
-            .find(|(w, _)| *w == hwnd)
-            .map_or(VK_MENU, |(_, key)| key.vk())
-    })
+// Detaching is a local gesture and uses one setting across all peer windows.
+pub(crate) fn set_detach_key(key: DetachKey) {
+    DETACH_VK.store(key.vk().0, Ordering::Relaxed);
 }
 
 fn adjacent(a: RECT, b: RECT) -> bool {
@@ -135,10 +114,10 @@ fn should_snap(magnetic: bool, detaching: bool) -> bool {
     magnetic && !detaching
 }
 
-fn enabled(hwnd: HWND) -> bool {
+fn enabled() -> bool {
     should_snap(
         MAGNETIC_SNAP.load(Ordering::Relaxed),
-        unsafe { GetAsyncKeyState(i32::from(detach_key(hwnd).0)) } < 0,
+        unsafe { GetAsyncKeyState(i32::from(DETACH_VK.load(Ordering::Relaxed))) } < 0,
     )
 }
 
@@ -156,7 +135,7 @@ fn docked(leader: Option<Member>) -> Vec<Member> {
 }
 
 fn begin(hwnd: HWND) {
-    let members = docked(member(hwnd).filter(|_| enabled(hwnd)));
+    let members = docked(member(hwnd).filter(|_| enabled()));
     DRAG.with_borrow_mut(|drag| {
         *drag = Some(Drag {
             leader: hwnd,
@@ -197,7 +176,6 @@ fn remember_normal(hwnd: HWND) {
 }
 
 fn forget(hwnd: HWND) {
-    DETACH_KEYS.with_borrow_mut(|keys| keys.retain(|(w, _)| *w != hwnd));
     LAST_NORMAL.with_borrow_mut(|cache| cache.retain(|m| m.hwnd != hwnd));
     MINIMIZED_GROUPS.with_borrow_mut(|groups| {
         groups.retain_mut(|g| {
@@ -282,7 +260,7 @@ fn restore_or_raise(hwnd: HWND, active: bool) {
                 let _ = unsafe { ShowWindow(w, SW_SHOWNOACTIVATE) };
             }
         }
-        if (active || restoring) && enabled(hwnd) {
+        if (active || restoring) && enabled() {
             for m in docked(member(hwnd)).into_iter().skip(1) {
                 if VIEWERS.with_borrow(|v| v.contains(&m.hwnd) && v.contains(&hwnd)) {
                     let _ = unsafe {
@@ -407,7 +385,7 @@ fn visible_bounds(hwnd: HWND) -> Option<RECT> {
 }
 
 fn adjust(hwnd: HWND, pos: &mut WINDOWPOS) {
-    if !enabled(hwnd) {
+    if !enabled() {
         detach(hwnd);
         return;
     }
@@ -583,17 +561,14 @@ mod tests {
     }
 
     #[test]
-    fn detach_modifier_follows_each_leader_and_expires_with_its_hwnd() {
-        let a = tile(1, 0, 0).hwnd;
-        let b = tile(2, 100, 0).hwnd;
-        assert_eq!(detach_key(a), VK_MENU);
-        DETACH_KEYS
-            .with_borrow_mut(|keys| keys.extend([(a, DetachKey::Ctrl), (b, DetachKey::Shift)]));
-        assert_eq!(detach_key(a), VK_CONTROL);
-        forget(a);
-        assert_eq!(detach_key(a), VK_MENU);
-        assert_eq!(detach_key(b), VK_SHIFT);
-        forget(b);
+    fn detach_modifier_is_shared_and_survives_closing_a_viewer() {
+        set_detach_key(DetachKey::Ctrl);
+        forget(tile(1, 0, 0).hwnd);
+        assert_eq!(DETACH_VK.load(Ordering::Relaxed), VK_CONTROL.0);
+        set_detach_key(DetachKey::Shift);
+        forget(tile(2, 100, 0).hwnd);
+        assert_eq!(DETACH_VK.load(Ordering::Relaxed), VK_SHIFT.0);
+        set_detach_key(DetachKey::Alt);
     }
 
     #[test]

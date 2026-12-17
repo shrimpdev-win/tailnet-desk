@@ -1,4 +1,4 @@
-/* A local, per-peer draft. Recorder input is consumed before viewer shortcuts. */
+/* Client-wide draft. Recorder input is consumed before viewer shortcuts. */
 (() => {
   'use strict';
   const TD = window.TD;
@@ -10,7 +10,7 @@
   const differs = (a, b) => Object.keys(defaults).some(id => a[id] !== b[id]);
   const button = (text, id, cls, click) => h('button', { class: 'btn sm ' + cls, type: 'button', id, text: t(text), on: { click } });
 
-  function create({ host, quick, peer, close }) {
+  function create({ host, quick, close }) {
     let current;
     function open() {
       if (current?.busy) return;
@@ -18,7 +18,7 @@
       const original = dirty ? current.original : quick.shortcuts();
       const expanded = host.querySelector('details')?.open && current;
       const title = h('div', { class: 'pp-h' }, [
-        h('strong', { text: t('단축키 편집') }), h('span', { class: 'sk-peer ell', text: peer() }),
+        h('strong', { text: t('단축키 편집') }),
         ib('close', t('닫기'), close),
       ]);
       if (!original) {
@@ -33,8 +33,6 @@
       const note = h('div', { class: 'sk-note', id: 'sk-note', attrs: { role: 'status' } });
       const summary = h('span', { class: 'sk-summary' });
       const reset = button('기본값 복원', 'sk-reset', 'ghost', () => {
-        const taken = Object.values(defaults).find(k => original.reserved.has(k));
-        if (taken) { refresh(conflict(original.reserved.get(taken))); return; }
         Object.assign(draft, defaults);
         refresh();
       });
@@ -89,13 +87,13 @@
         row('toolbar'), row('cycle'), row('move'), details, row('dock'), row('search'),
         h('label', { class: 'sk-row' }, [h('span', { text: keys.name('detach') }), detach]),
       ]);
-      function refresh(error) {
+      function refresh(error, notice) {
         if (edit !== current) return;
         const stale = !edit.busy && !original.current();
         const active = edit.recording;
         const message = stale ? t('다른 창에서 단축키를 변경했습니다. 다시 불러오세요.') : error;
-        note.textContent = TD.safeDisplay(message || t(active ? '키나 조합을 누르세요. 같은 항목을 다시 누르면 입력이 취소됩니다.'
-          : '항목을 눌러 변경하세요. 이 PC에 연결할 때 적용됩니다.'));
+        note.textContent = TD.safeDisplay(message || notice || t(active ? '키나 조합을 누르세요. 같은 항목을 다시 누르면 입력이 취소됩니다.'
+          : '모든 원격 PC에 같은 단축키가 적용됩니다.'));
         note.classList.toggle('error', !!message);
         list.inert = stale || edit.busy;
         cancel.disabled = edit.busy;
@@ -119,11 +117,11 @@
       function assign(id, key) {
         if (!key) { refresh(t('키를 인식하지 못했습니다. 다시 눌러 주세요.')); return; }
         const other = Object.keys(draft).find(k => k !== 'detach' && k !== id && draft[k] === key);
-        const name = other ? keys.name(other) : original.reserved.get(key);
-        if (name) { refresh(conflict(name)); return; }
+        if (other) { refresh(conflict(keys.name(other))); return; }
         draft[id] = key;
         edit.recording = null;
-        refresh();
+        const action = original.actions.get(key);
+        refresh(null, action && t('‘{name}’보다 이 단축키가 우선합니다. 빠른 액션은 아이콘으로 실행할 수 있습니다.', { name: action }));
       }
       edit.record = e => {
         if (!edit.recording) return false;
