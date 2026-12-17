@@ -80,7 +80,7 @@
       const h = Math.max(0, innerHeight - box.height);
       const saved = positions[kind];
       const left = saved ? saved.x * w : kind === 'bar' ? Math.round(w / 2) : Math.max(0, w - edge);
-      const top = saved ? saved.y * h : Math.min(h, kind === 'bar' ? edge : tb.offsetHeight + 2 * edge);
+      const top = saved ? saved.y * h : Math.min(h, target === handle ? 0 : kind === 'bar' ? edge : tb.offsetHeight + 2 * edge);
       return { w, h, left, top, box };
     }
     function px(style, name, value) {
@@ -109,6 +109,12 @@
         if (pop.id === 'cpop') editingCenter ??= center;
         w = pop.getBoundingClientRect().width;
       }
+      const savedBar = positions.bar;
+      handle.dataset.dock = !savedBar || savedBar.y <= 0.01 ? 'top'
+        : savedBar.y >= 0.99 ? 'bottom'
+        : savedBar.x <= 0.01 ? 'left'
+        : savedBar.x >= 0.99 ? 'right'
+        : 'float';
       px(barStyle, 'left', left);
       px(barStyle, 'top', top);
       px(barStyle, 'handle', thumb.left - left);
@@ -312,7 +318,7 @@
       if (pinned) reveal();
     }
     const observer = new ResizeObserver(place);
-    for (const el of [tb, panel, ...$$('.pop', ov)]) observer.observe(el);
+    for (const el of [tb, handle, panel, ...$$('.pop', ov)]) observer.observe(el);
     window.addEventListener('resize', place);
     refresh();
     return { connect, pinned: () => pinned, dragging: () => !!drag, settings, transparencyControl, refresh,

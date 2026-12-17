@@ -14,6 +14,7 @@
   const node = TD.h('div', { id: 'td-tip', attrs: { role: 'tooltip' } });
   document.body.append(node);
   const EDGE = 8, GAP = 7, FIRST = 400, NEXT = 60, WARM = 500;
+  const safe = (v) => (TD.safeDisplay ? TD.safeDisplay(v) : String(v ?? ''));
   const opposite = { top: 'bottom', bottom: 'top', left: 'right', right: 'left' };
   const clamp = (p, max) => Math.max(EDGE, Math.min(Math.round(p), max - EDGE));
   let active = null, last = null, lastHide = -Infinity, timer = 0, watchTimer = 0;
@@ -64,7 +65,7 @@
     tip.style.setProperty('--tip-y', '-9999px');
   }
   function watch() {
-    if (!active || !active.isConnected || !active.getClientRects().length || active.closest('[inert]') || active.dataset.tip !== node.textContent) hide();
+    if (!active || !active.isConnected || !active.getClientRects().length || active.closest('[inert]') || safe(active.dataset.tip) !== node.textContent) hide();
   }
   function schedule(el) {
     if (el === active) return;
@@ -75,7 +76,9 @@
     timer = setTimeout(() => {
       if (active !== el) return;
       if (!el.isConnected || !el.getClientRects().length || !el.dataset.tip || el.closest('[inert]')) { hide(); return; }
-      node.textContent = el.dataset.tip;
+      const text = safe(el.dataset.tip);
+      if (!text) { hide(); return; }
+      node.textContent = text;
       node.classList.toggle('one', el.hasAttribute('data-tip-one'));
       if (!place(el)) { hide(); return; }
       node.classList.add('is-open');

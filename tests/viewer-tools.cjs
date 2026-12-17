@@ -44,11 +44,17 @@ async function setup(context, peer, lang = 'ko') {
     }, { id: 'custom-click-only' });
     menu.append(
       h('div', { class: 'pp-h' }, [h('strong', { text: t('툴바 편집') })]),
-      h('div', { class: 'cp-mode' }, [h('div', {}, [
-        h('strong', { text: t('클릭으로만 툴바 열기') }), h('p', { id: 'click-only-desc' }),
-      ]), mode]),
-      h('div', { class: 'cp-list' }, $$('button[data-item]', tb).map(button =>
-        h('button', { class: 'cp-it' }, [h('span', { class: 'ell', text: button.getAttribute('aria-label') })]))),
+      h('div', { class: 'cp-body' }, [
+        h('div', { class: 'cp-settings' }, [
+          h('div', { class: 'cp-mode' }, [h('div', {}, [
+            h('strong', { text: t('클릭으로만 툴바 열기') }), h('p', { id: 'click-only-desc' }),
+          ]), mode]),
+        ]),
+        h('div', { class: 'cp-items' }, [
+          h('div', { class: 'cp-list' }, $$('button[data-item]', tb).map(button =>
+            h('button', { class: 'cp-it' }, [h('span', { class: 'ell', text: button.getAttribute('aria-label') })]))),
+        ]),
+      ]),
     );
     function closePop() { menu.hidden = true; }
     function setOpen(on) {

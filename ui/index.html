@@ -36,12 +36,12 @@
         <label class="td-find" data-tip="PC 검색 · 별칭 · 이름 · IP · /" data-i18n-attr="data-tip"><span class="ico sm i-search" aria-hidden="true"></span><input id="q" type="search" placeholder="PC 검색" aria-label="PC 검색 · 별칭 · 이름 · IP (/)" autocomplete="off" spellcheck="false" data-i18n-attr="placeholder aria-label"></label>
         <button id="refresh" class="ib" type="button" aria-label="새로고침" data-tip="새로고침" data-i18n-attr="aria-label data-tip"><span class="ico i-retry" aria-hidden="true"></span></button>
         <span class="td-vline" aria-hidden="true"></span>
-        <button id="settings-btn" class="ib" type="button" aria-label="설정 (Ctrl+,)" aria-haspopup="dialog" data-tip="설정 · Ctrl+," data-i18n-attr="aria-label"><span class="ico i-settings" aria-hidden="true"></span></button>
+        <button id="settings-btn" class="ib" type="button" aria-label="설정 (Ctrl+,)" aria-haspopup="dialog" data-tip="설정 · Ctrl+," data-i18n-attr="aria-label data-tip"><span class="ico i-settings" aria-hidden="true"></span></button>
         <button id="help-btn" class="ib" type="button" aria-label="도움말 (F1)" aria-haspopup="dialog" data-tip="도움말 · F1" data-i18n-attr="aria-label data-tip"><span class="ico i-help" aria-hidden="true"></span></button>
       </div>
       <div class="td-win" role="group" aria-label="창 제어" data-i18n-attr="aria-label">
         <button type="button" id="win-min" aria-label="최소화" data-i18n-attr="aria-label"><span aria-hidden="true"></span></button>
-        <button type="button" id="win-max" aria-label="최대화"><span aria-hidden="true"></span></button>
+        <button type="button" id="win-max" aria-label="최대화" data-i18n-attr="aria-label"><span aria-hidden="true"></span></button>
         <button type="button" id="win-close" aria-label="닫기" data-i18n-attr="aria-label"><span aria-hidden="true"></span></button>
       </div>
     </header>
@@ -60,13 +60,13 @@
         </ul>
         <div id="empty" class="emptyst" hidden>
           <span class="ico lg i-monitor empty-ico" aria-hidden="true"></span>
-          <strong id="empty-title" class="empty-title">연결할 PC가 없습니다</strong>
+          <strong id="empty-title" class="empty-title" data-i18n>연결할 PC가 없습니다</strong>
           <ol id="empty-steps" class="empty-steps">
             <li data-i18n>원격 PC에 Tailscale 설치 · 같은 계정으로 로그인</li>
             <li data-i18n>원격 PC에 TailnetDesk 설치 · 설정 › 호스트 보안에서 원격 허용</li>
             <li data-i18n>새로고침</li>
           </ol>
-          <button id="empty-refresh" class="btn" type="button">새로고침</button>
+          <button id="empty-refresh" class="btn" type="button" data-i18n>새로고침</button>
         </div>
       </div>
       <div id="notice" class="notice" role="alert" hidden></div>

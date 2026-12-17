@@ -42,7 +42,7 @@
   const RECONNECT_KEY = 'td.reconnect';
   const S = {
     info: null, winIds: [], activeMid: midParam != null && /^\d+$/.test(midParam) ? Number(midParam) : null, openIds: [],
-    scale: 'fit', ended: false, reconnecting: false, gotFrame: false,
+    scale: 'fit', fullscreen: false, ended: false, reconnecting: false, gotFrame: false,
     ft: new Float64Array(FT_N), fti: 0, lastFrameAt: 0, path: null, latency: null,
     inputGen: 0, pressed: new Set(), buttons: new Map(), pop: null,
     move: { last: 0, timer: null, queued: null },
@@ -79,10 +79,10 @@
     stage.classList.toggle('dim', !!(o && o.dim));
     if (!o) return;
     el.className = 'vcard' + (o.spin ? ' wait' : '') + (o.cls ? ' ' + o.cls : '');
-    $('#card-title').textContent = o.title;
-    $('#card-sub').textContent = o.sub || '';
+    $('#card-title').textContent = TD.safeDisplay(o.title);
+    $('#card-sub').textContent = TD.safeDisplay(o.sub || '');
     $('#card-sub').hidden = !o.sub;
-    $('#card-hint').textContent = o.hint || '';
+    $('#card-hint').textContent = TD.safeDisplay(o.hint || '');
     $('#card-hint').hidden = !o.hint;
     $('#card-spin').hidden = !o.spin;
     $('#card-actions').replaceChildren(...(o.actions || []).map((f) => f()));
@@ -366,10 +366,16 @@
         on: { click: () => setPop('help') } }, [TD.icon('help', true), h('span', { class: 'ell' })]);
       cpop.append(
         h('div', { class: 'pp-h' }, [h('strong')]),
-        h('div', { class: 'cp-mode' }, [
-          h('div', {}, [h('strong'), h('p', { id: 'click-only-desc' })]), clickSwitch,
+        h('div', { class: 'cp-body' }, [
+          h('div', { class: 'cp-settings' }, [
+            h('div', { class: 'cp-mode' }, [
+              h('div', {}, [h('strong'), h('p', { id: 'click-only-desc' })]), clickSwitch,
+            ]),
+          ]),
+          h('div', { class: 'cp-items' }, [
+            h('p', { class: 'pp-note' }), list,
+          ]),
         ]),
-        h('p', { class: 'pp-note' }), list,
         h('div', { class: 'pp-f' }, [help, h('button', { class: 'btn ghost sm', type: 'button', on: { click: () => saveHidden(TD.DEFAULT_HIDDEN) } })]),
       );
     }
@@ -416,7 +422,8 @@
   const fmtSize = (b) => (b >= 1073741824 ? (b / 1073741824).toFixed(1) + ' GB' : b >= 1048576 ? (b / 1048576).toFixed(b >= 10485760 ? 0 : 1) + ' MB' : b >= 1024 ? Math.max(1, Math.round(b / 1024)) + ' KB' : b + ' B');
   function clipSummary(c) {
     if (!c) return '';
-    const what = c.kind === 'image' ? t('이미지 {w}×{h}', { w: c.width || '?', h: c.height || '?' }) + ' · ' + fmtSize(c.bytes || 0) : t('텍스트') + ' · ' + fmtSize(c.bytes || 0) + (c.preview ? ' · “' + String(c.preview).slice(0, 40) + '”' : '');
+    const preview = c.preview ? TD.safeDisplay(String(c.preview).slice(0, 40)) : '';
+    const what = c.kind === 'image' ? t('이미지 {w}×{h}', { w: c.width || '?', h: c.height || '?' }) + ' · ' + fmtSize(c.bytes || 0) : t('텍스트') + ' · ' + fmtSize(c.bytes || 0) + (preview ? ' · “' + preview + '”' : '');
     return what;
   }
   function ago(at) {
@@ -543,6 +550,7 @@
     el.classList.add('waiting');
     const pane = { mid, el, canvas: cv, ctx: cv.getContext('2d', { alpha: false }), tag, more, badge, h264: null, gotFrame: false, pulling: false, pendingPull: 0, lastRead: 0, failures: 0 };
     canvasBounds.observe(cv);
+    syncActualSize(pane);
     bindPane(pane);
     bindPaneTag(pane);
     return pane;
@@ -1435,7 +1443,8 @@
     if (!i) return;
     const m = monById(S.activeMid);
     const nm = peerTitle() !== TD.safeDisplay(i.peerName) ? peerTitle() + ' (' + TD.safeDisplay(i.peerName) + ')' : TD.safeDisplay(i.peerName);
-    $('#chip').dataset.tip = `${nm} · ${i.peerIp}\n${m ? m.name + ' ' + m.width + '×' + m.height : ''}${desktopLabel(i.activeDesktop) ? ' · ' + desktopLabel(i.activeDesktop) : ''}`;
+    const monInfo = m ? TD.safeDisplay(m.name) + ' ' + m.width + '×' + m.height : '';
+    $('#chip').dataset.tip = TD.safeDisplay(`${nm} · ${i.peerIp}\n${monInfo}${desktopLabel(i.activeDesktop) ? ' · ' + desktopLabel(i.activeDesktop) : ''}`);
   }
   function renderToolbar() {
     const i = S.info; if (!i) return;
@@ -1470,7 +1479,7 @@
     return Math.min(n, cap);
   }
   const chipName = $('#c-name'), chipDot = $('#c-dot'), chipMs = $('#c-ms'), fpsEl = $('#c-fps');
-  function setText(el, value) { if (el.textContent !== value) el.textContent = value; }
+  function setText(el, value) { const safe = TD.safeDisplay(value); if (el.textContent !== safe) el.textContent = safe; }
   function renderChip() {
     if (!OV.open && $('#perf-panel').hidden) return;
     const i = S.info;
@@ -1493,7 +1502,7 @@
     if (!S.info) return;
     const m = monById(S.activeMid);
     const where = isSplit() ? ' · ' + t('모니터 {n}', { n: S.winIds.map((id) => monLabel(monById(id))).join('+') }) : m && mons().length > 1 ? ' · ' + monName(m) : '';
-    ipc.win.setTitle(`${peerTitle()}${where} — TailnetDesk`);
+    ipc.win.setTitle(TD.safeDisplay(`${peerTitle()}${where} — TailnetDesk`));
   }
 
   /* ---------- 세션 제어 ---------- */
@@ -1505,8 +1514,37 @@
     const opt = QUALITY.find((x) => x.value === q);
     if (await control({ kind: 'setQuality', profile: q, targetFps: opt.fps }, t('화질') + ' · ' + t(opt.tip))) { S.info.quality = q; S.info.targetFps = opt.fps; renderToolbar(); }
   }
+  function syncActualSize(p) {
+    if (!p) return;
+    if (S.scale !== 'actual' || !p.canvas.width || !p.canvas.height) {
+      p.canvas.style.removeProperty('--rc-w');
+      p.canvas.style.removeProperty('--rc-h');
+      if (!p.canvas.style.length) p.canvas.removeAttribute('style');
+      return;
+    }
+    const dpr = window.devicePixelRatio > 0 ? window.devicePixelRatio : 1;
+    p.canvas.style.setProperty('--rc-w', (p.canvas.width / dpr) + 'px');
+    p.canvas.style.setProperty('--rc-h', (p.canvas.height / dpr) + 'px');
+  }
+  function syncAllActualSizes() {
+    for (const p of panes.values()) syncActualSize(p);
+  }
+  let dprQuery = null;
+  function onDprChange() {
+    watchDpr();
+    if (S.scale === 'actual') { syncAllActualSizes(); invalidateRects(); }
+  }
+  function watchDpr() {
+    if (dprQuery) dprQuery.removeEventListener('change', onDprChange);
+    const dpr = window.devicePixelRatio > 0 ? window.devicePixelRatio : 1;
+    dprQuery = window.matchMedia ? window.matchMedia(`(resolution: ${dpr}dppx)`) : null;
+    if (dprQuery) dprQuery.addEventListener('change', onDprChange);
+  }
+  watchDpr();
+  window.addEventListener('resize', () => { if (S.scale === 'actual') { syncAllActualSizes(); invalidateRects(); } });
   function setScale(v) {
     S.scale = v;
+    syncAllActualSizes();
     invalidateRects();
     stage.classList.toggle('fit', v === 'fit');
     stage.classList.toggle('actual', v === 'actual');
@@ -1538,11 +1576,14 @@
     await ipc.win.setFullscreen(on);
     syncFullscreen(on);
   });
-  function syncFullscreen(on) {
+  function syncFullscreen(on = S.fullscreen) {
+    S.fullscreen = !!on;
     const b = $('#b-full');
-    b.setAttribute('aria-pressed', String(on));
-    TD.setIcon(b, on ? 'fullscreen-exit' : 'fullscreen');
-    b.dataset.tip = on ? t('전체화면 끝내기') : t('전체화면');
+    const label = t(S.fullscreen ? '전체화면 끝내기' : '전체화면');
+    b.setAttribute('aria-pressed', String(S.fullscreen));
+    TD.setIcon(b, S.fullscreen ? 'fullscreen-exit' : 'fullscreen');
+    b.setAttribute('aria-label', label);
+    b.dataset.tip = label;
   }
   document.addEventListener('fullscreenchange', () => syncFullscreen(!!document.fullscreenElement));
   $('#b-disc').addEventListener('click', disconnect);
@@ -1847,7 +1888,12 @@
 
   /* ---------- 프레임 수신 & 디코딩 (패널별) ---------- */
   function sizeCanvas(p, w, hgt) {
-    if (p.canvas.width !== w || p.canvas.height !== hgt) { p.canvas.width = w; p.canvas.height = hgt; p.rect = null; }
+    if (p.canvas.width !== w || p.canvas.height !== hgt) {
+      p.canvas.width = w;
+      p.canvas.height = hgt;
+      syncActualSize(p);
+      p.rect = null;
+    }
   }
   const currentFrame = (p, gen) => gen === S.frameGen && S.display === 'ready' && !S.ended && !S.reconnecting && panes.get(p.mid) === p;
   async function render(p, buf, gen) {
@@ -1889,7 +1935,7 @@
   function requestKey(force, mid = null) {
     const key = mid != null ? mid : 'all';
     const now = performance.now();
-    const last = S.keyAsked.get(key) || 0;
+    const last = S.keyAsked.has(key) ? S.keyAsked.get(key) : -Infinity;
     if (force || now - last > 1000) {
       S.keyAsked.set(key, now);
       ipc.sendSessionControl(sessionId, { kind: 'requestKeyframe' }).catch(() => {});
@@ -2289,6 +2335,7 @@
   document.addEventListener('visibilitychange', () => { if (document.hidden) releaseAll(); });
   window.addEventListener('pagehide', () => {
     stopTimers();
+    if (dprQuery) { dprQuery.removeEventListener('change', onDprChange); dprQuery = null; }
     releaseAll();
     for (const p of panes.values()) if (p.h264) { p.h264.close(); p.h264 = null; }
     if (!ipc.isTauri && TD.mock) TD.mock.unregisterWindow(sessionId);
@@ -2332,7 +2379,7 @@
     if (S.pop === 'help') renderHelp();
     if (S.pop === 'custom') renderCustom();
     fileManager.relabel();
-    syncSnapBtn(); renderVddBtns(); toolbarTools.refresh();
+    syncSnapBtn(); syncFullscreen(); renderVddBtns(); toolbarTools.refresh();
   }
   TD.i18n.onChange(relabel);
 
@@ -2449,6 +2496,8 @@
     drawCard();
     setDisplay(info.displayState || (mons().length ? 'ready' : 'waitingDisplay'), { uipi: !!info.uipiBlocked, epoch: info.epoch, controllable: info.controllable });
     setTitle();
+    syncFullscreen(!!document.fullscreenElement);
+    ipc.win.isFullscreen().then(syncFullscreen).catch(() => {});
     applyMode(); renderChip(); renderToolbar();
     if (info.state === 'reconnecting') onSessionState(info);
     await ipc.listen(ipc.EVENTS.frameReady, (p) => {
