@@ -618,7 +618,7 @@ pub enum ServiceIpcResponse {
         active_session: Option<ServiceHostSession>,
         pending_approvals: Vec<ServiceApprovalItem>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        device_access: Option<DeviceAccess>,
+        device_access: Option<Box<DeviceAccess>>,
     },
     DesktopState {
         active_session_id: u32,

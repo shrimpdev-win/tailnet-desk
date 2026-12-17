@@ -92,7 +92,7 @@ impl Snapshot {
                 uac_control_ready: system && allow_uac_control,
             },
             session: active_session,
-            device_access,
+            device_access: device_access.map(|devices| *devices),
             pending: pending_approvals
                 .into_iter()
                 .map(|p| PendingApprovalDto {
