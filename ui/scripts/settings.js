@@ -121,6 +121,68 @@
     return w;
   }
 
+  // Render time in the local time zone with the app's active language.
+  TD.deviceTime = (until) => {
+    const date = new Date(until * 1000);
+    const minutes = Math.ceil((date.getTime() - Date.now()) / 60000);
+    if (!Number.isFinite(minutes) || minutes <= 0) return t('만료됨');
+    const time = new Intl.DateTimeFormat(TD.i18n.lang, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }).format(date);
+    const left = minutes < 60 ? t('{m}분 남음', { m: minutes }) : t('{h}시간 {m}분 남음', { h: Math.floor(minutes / 60), m: minutes % 60 });
+    return left + ' · ' + t('{time} 만료', { time });
+  };
+  TD.deviceScope = (viewOnly) => viewOnly ? t('보기 전용') : t('원격 제어');
+
+  function rememberRows(app) {
+    const policy = app.deviceAccess?.host;
+    if (!policy) return [kv(t('접속 기억'), null, TD.badge(t('사용 불가'), ''), t('호스트와 서비스 버전을 확인하세요.'))];
+    const key = 'remember-policy';
+    const policyControl = TD.seg(t('접속 기억'), [
+      { value: 'always', label: t('매번 확인') },
+      { value: 'day', label: t('최대 24시간 허용') },
+    ], policy.enabled ? 'day' : 'always', (value) => {
+      const enabled = value === 'day';
+      if (enabled === policy.enabled) return;
+      act(key, async () => {
+        app.deviceAccess.host = await ipc.setRememberPolicy(enabled);
+        ctx.onChange();
+      });
+    });
+    policyControl.classList.add('remember-policy');
+    if (busy.has(key)) {
+      policyControl.setAttribute('aria-busy', 'true');
+      for (const button of policyControl.querySelectorAll('button')) button.disabled = true;
+    }
+    const help = policy.enabled
+      ? t('매번 확인으로 바꾸거나 원격 허용을 끄거나 PIN을 변경·해제하면 모든 재접속 권한이 사라집니다.')
+      : t('기억을 허용해도 원격 허용은 자동으로 켜지지 않습니다.');
+    const rows = [kv(t('접속 기억'), null, policyControl, help, key)];
+    for (const item of policy.devices || []) {
+      if (item.expiresAtUnix * 1000 <= Date.now()) continue;
+      const id = 'revoke-' + item.id;
+      const name = TD.safeDisplay(item.peerName || item.peerIp);
+      const details = [item.peerIp, TD.deviceScope(item.viewOnly), TD.deviceTime(item.expiresAtUnix)].join(' · ');
+      rows.push(kv(name, name, actBtn(id, t('철회'), () => act(id, async () => {
+        app.deviceAccess.host = await ipc.revokeRememberedDevice(item.id);
+        ctx.onChange();
+      }, t('재접속 권한을 철회했습니다.')), { cls: 'danger', aria: t('{name} 재접속 권한 철회', { name }) }), details, id));
+    }
+    return rows;
+  }
+
+  function localDevices(app) {
+    const rows = (app.deviceAccess?.remembered || []).filter(item => item.expiresAtUnix * 1000 > Date.now()).map((item) => {
+      const key = 'forget-' + item.id;
+      const name = TD.safeDisplay(item.peerName || item.peerId);
+      const detail = TD.deviceScope(item.viewOnly) + ' · ' + TD.deviceTime(item.expiresAtUnix);
+      return kv(name, name, actBtn(key, t('기억 삭제'), () => act(key, async () => {
+        await ipc.forgetDevice(item.id);
+        app.deviceAccess.remembered = app.deviceAccess.remembered.filter(other => other.id !== item.id);
+        ctx.onChange();
+      }, t('이 PC에서 접속 기억을 삭제했습니다.')), { aria: t('{name} 접속 기억 삭제', { name }) }), detail, key);
+    });
+    return rows.length ? group(t('이 PC에서 기억한 연결'), rows) : null;
+  }
+
   /* ---------- 호스트 보안 ---------- */
   function hostPanel(app) {
     const host = app.host, tn = app.tailnet;
@@ -138,11 +200,11 @@
           switchRow('firewall', t('방화벽 규칙'), host.firewallRuleActive, (on) => ipc.setHostFirewall(on), { ok: (on) => (on ? t('방화벽 규칙 추가') : t('방화벽 규칙 제거')), done: setHost, disabled: !host.enabled && !host.firewallRuleActive }),
           host.enabled && !host.firewallRuleActive ? t('꺼져 있으면 다른 PC가 연결하지 못할 수 있습니다') : null, 'firewall'),
       ]),
-      group(t('파일 전송'), [recvDirRow(app)]),
-      group(t('인증'), [
+      group(t('접속 보안'), [
+        ...rememberRows(app),
         // B2: 승인 팝업은 끌 수 없는 기본 인증 — 항상 켜짐(점 + 글자), 무인 PIN 은 추가 방식
-        kv(t('연결 승인 팝업'), t('무인 PIN 없이 들어오는 요청은 이 PC에서 30초 안에 허용해야 연결됩니다.\n승인 팝업은 끌 수 없습니다.'),
-          TD.badge(t('항상 켜짐'), 'ok'), pinOn ? t('승인 팝업 + 무인 PIN') : t('승인 팝업만')),
+        kv(t('연결 승인 팝업'), t('새 승인 요청은 이 PC에서 30초 안에 허용해야 합니다.'),
+          TD.badge(t('항상 켜짐'), 'ok'), app.deviceAccess?.host?.enabled ? t('승인 또는 무인 PIN 인증 뒤 기기별로 기억할 수 있습니다.') : pinOn ? t('승인 팝업 + 무인 PIN') : t('승인 팝업만')),
         kv(t('무인 PIN'), t('이 PC 앞에 사람이 없어도 PIN으로 바로 연결하도록 허용합니다.\n숫자 6~12자리 · 반복/연속 숫자 금지 · 5회 실패 시 잠금.'),
           h('span', { class: 'acts2' }, pinOn
             ? [TD.badge(t('설정됨'), 'ok'), h('button', { class: 'btn sm', type: 'button', text: t('변경'), attrs: { 'aria-label': t('무인 PIN 변경') }, on: { click: () => pinDialog(setHost) } }), h('button', { class: 'btn sm danger', type: 'button', text: t('해제'), attrs: { 'aria-label': t('무인 PIN 해제') }, on: { click: async () => { const r = await guard(() => ipc.setUnattendedPin(false, null), t('무인 PIN 해제')); if (r) setHost(r); } } })]
@@ -152,7 +214,9 @@
           ? h('span', { class: 'acts2' }, [text(host.hostFingerprintSha256.slice(0, 14) + '…', true, host.hostFingerprintSha256), TD.ib('copy', t('호스트 지문 복사'), () => copy(host.hostFingerprintSha256, t('지문 복사')), { tip: t('지문 복사') })])
           : TD.badge(t('없음'), '')),
       ]),
-    ];
+      localDevices(app),
+      group(t('파일 전송'), [recvDirRow(app)]),
+    ].filter(Boolean);
   }
   function pinDialog(setHost) {
     const noteId = 'pin-note';

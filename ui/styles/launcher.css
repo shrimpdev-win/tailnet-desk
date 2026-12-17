@@ -1258,3 +1258,137 @@ body:has(.toasts > .toast) .rxchips {
 .set-pane .btn[aria-busy="true"] {
   cursor: progress;
 }
+
+/* Device access is separate from the host enable switch and session teardown. */
+.remember-box,
+.remember-check {
+  display: flex;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 10px;
+  background: var(--fill);
+  color: var(--fg);
+  font: 500 13px/1.45 var(--font);
+  overflow-wrap: anywhere;
+}
+.remember-box {
+  flex-direction: column;
+  gap: 7px;
+  font-variant-numeric: tabular-nums;
+}
+.remember-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.remember-check {
+  align-items: flex-start;
+  cursor: pointer;
+}
+.remember-check:hover {
+  background: var(--fill-hi);
+}
+.remember-check input {
+  flex: 0 0 auto;
+  width: 16px;
+  height: 16px;
+  margin: 2px 0 0;
+  accent-color: var(--accent);
+}
+.remember-check small {
+  display: block;
+  margin-top: 3px;
+  color: var(--fg2);
+  font: 400 12px/1.45 var(--font);
+}
+.remember-consent .lede {
+  overflow-wrap: anywhere;
+}
+.remember-consent .note {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+}
+.remember-policy {
+  height: 32px;
+  max-width: 100%;
+}
+.remember-policy > button {
+  flex: 0 0 auto;
+  height: 28px;
+  font-size: 12px;
+}
+.set-pane .kv[data-row="remember-policy"] {
+  grid-template-areas: "title control" "help help";
+  row-gap: 4px;
+  padding-block: 9px;
+}
+.set-pane .kv[data-row="remember-policy"] .lbl {
+  display: contents;
+}
+.kv[data-row="remember-policy"] .lbl-t {
+  grid-area: title;
+}
+.kv[data-row="remember-policy"] .lbl-sub {
+  grid-area: help;
+}
+.kv[data-row="remember-policy"] .val {
+  grid-area: control;
+}
+body.launcher .dlg-back:has(.dlg.connect, .remember-consent, #remember-host) {
+  padding-bottom: 62px;
+}
+body.launcher:has(.dlg.connect, .remember-consent, #remember-host) .toasts {
+  bottom: 12px;
+}
+body.launcher:has(.dlg.connect, .remember-consent, #remember-host) .toasts > .toast:not(:last-child) {
+  display: none;
+}
+.set-pane .kv:is([data-row="remember-policy"], [data-row^="revoke-"], [data-row^="forget-"]) .lbl {
+  overflow-wrap: anywhere;
+}
+.set-pane .kv:is([data-row^="revoke-"], [data-row^="forget-"]) .lbl-sub {
+  color: var(--fg2);
+  font-variant-numeric: tabular-nums;
+}
+@media (max-width: 760px) {
+  .set-pane .kv[data-row="remember-policy"] {
+    grid-template-areas: "title" "control" "help";
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+  }
+  .set-pane .kv[data-row="remember-policy"] .val {
+    justify-content: flex-start;
+    max-width: 100%;
+  }
+}
+
+.set-nav:lang(ja) button[data-tab="host"] .ell {
+  letter-spacing: -0.25px;
+  font-size: 12px;
+}
+@media (max-height: 600px) {
+  body.launcher .dlg-back:has(.dlg.connect, .remember-consent, #remember-host) {
+    padding-block: 6px;
+  }
+  body.launcher:has(.dlg.connect, .remember-consent, #remember-host) .toasts {
+    top: 2px;
+    bottom: auto;
+    width: min(560px, calc(100vw - 130px));
+  }
+  .dlg.sm:is(.approval, .connect, .remember-consent):not(.btn) {
+    width: min(476px, 100%);
+  }
+  .dlg:is(.approval, .connect, .remember-consent) .dlg-b {
+    gap: 6px;
+    padding-bottom: 8px;
+  }
+  .dlg:is(.approval, .connect, .remember-consent) .dlg-f {
+    padding-block: 8px 12px;
+  }
+  .dlg.approval .kv {
+    min-height: 24px;
+  }
+  .dlg .remember-check {
+    padding: 8px 10px;
+  }
+}
