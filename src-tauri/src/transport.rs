@@ -43,7 +43,7 @@ pub(crate) fn transient(error: &str) -> bool {
 pub(crate) async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> R<T> + Send + 'static,
 ) -> R<T> {
-    tokio::task::spawn_blocking(work)
+    tauri::async_runtime::spawn_blocking(work)
         .await
         .map_err(|_| "Background task stopped")?
 }
@@ -56,14 +56,38 @@ async fn read_header(
         .read_exact(&mut raw)
         .await
         .map_err(|_| "Connection closed")?;
-    // The generic protocol decoder accepts legacy video flags. Validate the
-    // common fields here and leave the original tag intact for the assembler.
-    let mut common = raw;
-    if common[6] == FrameKind::Video as u8 && common[7] & FRAME_FLAG_CHUNKED != 0 {
-        common[7] &= !FRAME_FLAG_MONITOR_TAGGED;
-    }
-    let header = decode_frame_header(&common).map_err(|_| "Invalid frame")?;
+    let tagged = raw[7] & FRAME_FLAG_MONITOR_TAGGED != 0;
+    let header = decode_frame_header_with_flags(&raw, tagged).map_err(|_| "Invalid frame")?;
     Ok((raw, header))
+}
+
+pub(crate) enum Packet {
+    Plain(Vec<u8>),
+    Sensitive(Zeroizing<Vec<u8>>),
+}
+
+impl Packet {
+    fn new(bytes: Vec<u8>) -> Self {
+        match bytes[6] {
+            k if k == FrameKind::Video as u8
+                || k == FrameKind::FileData as u8
+                || k == FrameKind::Input as u8 =>
+            {
+                Self::Plain(bytes)
+            }
+            _ => Self::Sensitive(Zeroizing::new(bytes)),
+        }
+    }
+}
+
+impl std::ops::Deref for Packet {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Plain(bytes) => bytes,
+            Self::Sensitive(bytes) => bytes,
+        }
+    }
 }
 
 async fn read_body(
@@ -71,23 +95,25 @@ async fn read_body(
     raw: [u8; FRAME_HEADER_LEN],
     size: usize,
     limit: usize,
-) -> R<Zeroizing<Vec<u8>>> {
-    if size > limit || size == 0 {
+) -> R<Packet> {
+    if size == 0 || size > limit {
         return Err("Invalid frame".into());
     }
-    let mut data = Zeroizing::new(vec![0; FRAME_HEADER_LEN + size]);
-    data[..FRAME_HEADER_LEN].copy_from_slice(&raw);
+    let mut bytes = vec![0; FRAME_HEADER_LEN + size];
+    bytes[..FRAME_HEADER_LEN].copy_from_slice(&raw);
+    let mut packet = Packet::new(bytes);
+    let data: &mut [u8] = match &mut packet {
+        Packet::Plain(bytes) => bytes,
+        Packet::Sensitive(bytes) => bytes,
+    };
     reader
         .read_exact(&mut data[FRAME_HEADER_LEN..])
         .await
-        .map_err(|_| "Truncated frame")?;
-    Ok(data)
+        .map_err(|_| "Truncated frame".to_owned())?;
+    Ok(packet)
 }
 
-pub(crate) async fn packet(
-    reader: &mut (impl AsyncRead + Unpin),
-    limit: usize,
-) -> R<Zeroizing<Vec<u8>>> {
+pub(crate) async fn packet(reader: &mut (impl AsyncRead + Unpin), limit: usize) -> R<Packet> {
     let (raw, header) = read_header(reader).await?;
     read_body(reader, raw, header.payload_len as usize, limit).await
 }
@@ -98,6 +124,16 @@ pub(crate) async fn session_packet(
     reader: &mut (impl AsyncRead + Unpin),
     limit: usize,
 ) -> R<Option<Zeroizing<Vec<u8>>>> {
+    // The local host reader retains its original guarded buffer contract.
+    Ok(viewer_packet(reader, limit)
+        .await?
+        .map(|packet| match packet {
+            Packet::Plain(bytes) => Zeroizing::new(bytes),
+            Packet::Sensitive(bytes) => bytes,
+        }))
+}
+
+async fn viewer_packet(reader: &mut (impl AsyncRead + Unpin), limit: usize) -> R<Option<Packet>> {
     let (raw, header) = read_header(reader).await?;
     let size = header.payload_len as usize;
     if header.kind == FrameKind::Clipboard && size == 0 {
@@ -154,7 +190,7 @@ pub(crate) async fn write(writer: &mut (impl AsyncWrite + Unpin), mut msg: WireM
     {
         pin.zeroize();
     }
-    let bytes = Zeroizing::new(bytes.map_err(|_| "Cannot encode message")?);
+    let bytes = Packet::new(bytes.map_err(|_| "Cannot encode message")?);
     write_frame(writer, &bytes).await
 }
 
@@ -848,7 +884,7 @@ async fn read_packets(
     };
     let mut clipboard_images = images.then(ClipboardImageAssembler::new);
     loop {
-        let Some(bytes) = timeout(VIEWER_IDLE, session_packet(reader, MAX_FRAME_PAYLOAD_BYTES))
+        let Some(bytes) = timeout(VIEWER_IDLE, viewer_packet(reader, MAX_FRAME_PAYLOAD_BYTES))
             .await
             .map_err(|_| "Heartbeat lost")??
         else {
@@ -877,6 +913,7 @@ async fn read_packets(
             if desktop_held.get() {
                 continue;
             }
+            let received = tokio::time::Instant::now();
             let complete = if multi {
                 tagged.push_wire_frame(&bytes)
             } else {
@@ -884,9 +921,10 @@ async fn read_packets(
             };
             if let Some(frame) = complete.map_err(|e| e.to_string())? {
                 let mid = frame.monitor_id;
-                {
-                    let inner = state.lock()?;
-                    let s = inner.viewer(id)?;
+                let data = viewer_payload(&frame)?;
+                let label = {
+                    let mut inner = state.lock()?;
+                    let s = inner.viewers.get_mut(id).ok_or("Session unavailable")?;
                     if !s.subscribed.contains(&mid) {
                         if multi {
                             return Err("Unsubscribed monitor".into());
@@ -901,17 +939,15 @@ async fn read_packets(
                     {
                         return Err("Frame geometry mismatch".into());
                     }
-                }
-                let data = viewer_payload(&frame)?;
-                let notify = {
-                    let mut inner = state.lock()?;
-                    let s = inner.session(id)?;
-                    s.subscribed.contains(&mid)
-                        && s.queue_frame(mid, frame.sequence, frame.is_keyframe, data)?
-                        && s.info.open_monitor_ids.contains(&mid)
+                    if !s.queue_received(mid, frame.sequence, frame.is_keyframe, data, received)?
+                        || !s.info.open_monitor_ids.contains(&mid)
+                    {
+                        continue;
+                    }
+                    s.owner(mid).map(str::to_owned)
                 };
-                if notify {
-                    let _ = frame_ready(app, id, &frame);
+                if let Some(label) = label {
+                    let _ = frame_ready(app, id, &frame, label);
                 }
             }
             continue;
@@ -1035,6 +1071,36 @@ pub(crate) fn viewer_payload(frame: &EncodedFrame) -> R<Vec<u8>> {
 mod clipboard_frame_tests {
     use super::*;
 
+    #[test]
+    fn only_video_file_and_input_skip_wiping() {
+        for kind in [
+            FrameKind::Control,
+            FrameKind::Clipboard,
+            FrameKind::Error,
+            FrameKind::Heartbeat,
+            FrameKind::Video,
+            FrameKind::FileData,
+            FrameKind::Input,
+        ] {
+            let mut bytes = vec![0; FRAME_HEADER_LEN];
+            bytes[6] = kind as u8;
+            assert_eq!(
+                matches!(Packet::new(bytes), Packet::Plain(_)),
+                matches!(
+                    kind,
+                    FrameKind::Video | FrameKind::FileData | FrameKind::Input
+                )
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn blocking_work_runs_off_the_async_thread() {
+        let caller = std::thread::current().id();
+        let worker = blocking(|| Ok(std::thread::current().id())).await.unwrap();
+        assert_ne!(caller, worker);
+    }
+
     fn header(size: usize) -> Vec<u8> {
         let mut frame = encode_wire_message(&WireMessage::ClipboardText {
             text: "test".into(),
@@ -1103,7 +1169,8 @@ mod clipboard_frame_tests {
         assert_eq!(
             packet(&mut truncated.as_slice(), MAX_PRE_AUTH_PAYLOAD_BYTES)
                 .await
-                .unwrap_err(),
+                .err()
+                .unwrap(),
             "Invalid frame"
         );
         let mut malformed = header(1);

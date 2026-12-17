@@ -335,12 +335,18 @@ fn verify_tailscale_ready() -> Result<(String, Ipv4Addr), ServiceError> {
     Ok((host_name, ip))
 }
 
+#[derive(Default)]
+struct HostTransition {
+    generation: u64,
+    pending_reset: bool,
+}
+
 pub struct HostManager {
     store: HostStore,
     config: Mutex<HostConfig>,
     worker: Mutex<Option<RunningWorker>>,
     lifecycle: Mutex<()>,
-    pending_reset: Mutex<bool>,
+    transition: Mutex<HostTransition>,
     wake_lock: Mutex<u64>,
     wake_cv: Condvar,
     stop_flag: AtomicBool,
@@ -357,7 +363,7 @@ impl HostManager {
             config: Mutex::new(config),
             worker: Mutex::new(None),
             lifecycle: Mutex::new(()),
-            pending_reset: Mutex::new(false),
+            transition: Mutex::default(),
             wake_lock: Mutex::new(0),
             wake_cv: Condvar::new(),
             stop_flag: AtomicBool::new(false),
@@ -601,7 +607,23 @@ impl HostManager {
     }
 
     pub fn set_host_enabled(&self, enabled: bool) -> Response {
-        let mut pending = self.pending_reset.lock().unwrap_or_else(|e| e.into_inner());
+        self.set_enabled_with(enabled, || {
+            if is_running_as_system() && current_session() == Some(0) {
+                verify_tailscale_ready().map(Some)
+            } else {
+                Ok(None)
+            }
+        })
+    }
+
+    fn set_enabled_with(
+        &self,
+        enabled: bool,
+        probe: impl FnOnce() -> Result<Option<(String, Ipv4Addr)>, ServiceError>,
+    ) -> Response {
+        let mut transition = self.transition.lock().unwrap_or_else(|e| e.into_inner());
+        transition.generation = transition.generation.wrapping_add(1);
+        let generation = transition.generation;
         if !enabled {
             // Stop the listener even when either data store is busy or read-only.
             let persisted = {
@@ -614,8 +636,8 @@ impl HostManager {
                 self.stop_worker();
             }
             self.wake();
-            *pending = self.store.retire_after_stop().is_err();
-            if *pending {
+            transition.pending_reset = self.store.retire_after_stop().is_err();
+            if transition.pending_reset {
                 return Self::device_error();
             }
             return if persisted.is_ok() {
@@ -630,22 +652,31 @@ impl HostManager {
                 }
             };
         }
-        if *pending && self.store.invalidate_device_grants().is_err()
+        if transition.pending_reset && self.store.invalidate_device_grants().is_err()
             || self.store.finish_device_reset().is_err()
         {
             return Self::device_error();
         }
-        *pending = false;
-        if is_running_as_system() && current_session() == Some(0) {
-            let (host_name, ip) = match verify_tailscale_ready() {
-                Ok(pair) => pair,
-                Err(_) => {
-                    return Response::Error {
-                        code: ErrorCode::Internal,
-                        message: "Tailscale is offline or unavailable".into(),
-                    };
+        transition.pending_reset = false;
+        // A stop must not wait on the CLI or be undone by an old probe.
+        drop(transition);
+        let ready = match probe() {
+            Ok(value) => value,
+            Err(_) => {
+                return Response::Error {
+                    code: ErrorCode::Internal,
+                    message: "Tailscale is offline or unavailable".into(),
                 }
+            }
+        };
+        let transition = self.transition.lock().unwrap_or_else(|e| e.into_inner());
+        if transition.generation != generation {
+            return Response::Ack {
+                ok: false,
+                detail: "host request superseded".into(),
             };
+        }
+        if let Some((host_name, ip)) = ready {
             if self.store.load_or_create_identity(&host_name, ip).is_err() {
                 return Response::Error {
                     code: ErrorCode::Internal,
@@ -667,13 +698,14 @@ impl HostManager {
             *cfg = next;
         }
 
+        drop(transition);
         if is_running_as_system() && current_session() == Some(0) {
             if self.ensure_worker_running(&self.stop_flag).is_err() {
                 tracing::warn!("host worker start deferred to supervisor");
             } else {
                 // Wait briefly for the worker listener to report bind_ip ready.
                 let deadline = Instant::now() + Duration::from_secs(3);
-                while Instant::now() < deadline {
+                while Instant::now() < deadline && self.is_enabled() {
                     if let Some(WorkerReply::Snapshot {
                         bind_ip: Some(_), ..
                     }) =
@@ -832,6 +864,22 @@ mod tests {
             std::env::temp_dir().join(format!("tnd-svc-mgr-{tag}-{:016x}", rand::random::<u64>()));
         let store = HostStore::for_dir(dir.clone(), false);
         (dir, HostManager::new(store))
+    }
+
+    #[test]
+    fn disable_during_probe_supersedes_the_pending_enable() {
+        let (dir, manager) = temp_manager("probe");
+        let result = manager.set_enabled_with(true, || {
+            assert!(manager.transition.try_lock().is_ok());
+            assert!(matches!(
+                manager.set_host_enabled(false),
+                Response::Ack { ok: true, .. }
+            ));
+            Ok(None)
+        });
+        assert!(matches!(result, Response::Ack { ok: false, .. }));
+        assert!(!manager.is_enabled());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

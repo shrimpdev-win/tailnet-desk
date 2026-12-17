@@ -53,17 +53,21 @@ pub fn cancel_connect(window: WebviewWindow, state: State<'_, AppState>, peer_id
     window.label() == "main" && state.cancel_connect(&peer_id)
 }
 
-#[tauri::command(async)]
-pub fn get_pending_approvals(
+#[tauri::command]
+pub async fn get_pending_approvals(
     app: AppHandle,
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> R<Vec<PendingApprovalDto>> {
-    main_only(&window)?;
-    match host::bridge::run(&app, |_| None)? {
-        Some((snapshot, _)) => Ok(snapshot.pending),
-        None => state.pending_approvals(),
-    }
+    let state = state.inner().clone();
+    blocking(move || {
+        main_only(&window)?;
+        match host::bridge::run(&app, |_| None)? {
+            Some((snapshot, _)) => Ok(snapshot.pending),
+            None => state.pending_approvals(),
+        }
+    })
+    .await
 }
 
 #[tauri::command]
@@ -99,36 +103,42 @@ fn read_app_state(app: AppHandle) -> R<AppStateDto> {
     let bridge = host::bridge::run(&app, |_| None);
     let mut snapshot = state.snapshot(
         status,
-        get_service_status(app.clone()),
-        get_virtual_display_status(),
+        read_service_status(app.clone()),
+        probe_display_inventory(),
         MfH264Encoder::probe_hardware(),
     )?;
     snapshot.device_access = crate::device_access::snapshot(&app, &snapshot.tailnet, bridge);
     Ok(snapshot)
 }
 
-#[tauri::command(async)]
-pub fn refresh_peers(app: AppHandle) -> Result<TailnetStatus, String> {
-    let status = tailnet_status();
-    app.emit("tailnet://peers-updated", &status)
-        .map_err(|e| e.to_string())?;
-    Ok(status)
+#[tauri::command]
+pub async fn refresh_peers(app: AppHandle) -> Result<TailnetStatus, String> {
+    blocking(move || {
+        let status = tailnet_status();
+        app.emit("tailnet://peers-updated", &status)
+            .map_err(|e| e.to_string())?;
+        Ok(status)
+    })
+    .await
 }
 
-#[tauri::command(async)]
-pub fn ping_peer(peer_ip: String) -> Result<PeerPingDto, String> {
-    let ip = peer_address(&peer_ip, DEFAULT_PORT)?;
-    let client = CliTailscaleClient::new();
-    let peer = client.verify_peer(ip).map_err(|e| e.to_string())?;
-    if peer.tailscale_ip != ip || peer.is_expired(now_unix()?) {
-        return Err("Peer not verified".into());
-    }
-    let (connection_kind, latency_ms) = client.ping_peer(ip).map_err(|e| e.to_string())?;
-    Ok(PeerPingDto {
-        peer_ip,
-        connection_kind,
-        latency_ms,
+#[tauri::command]
+pub async fn ping_peer(peer_ip: String) -> Result<PeerPingDto, String> {
+    blocking(move || {
+        let ip = peer_address(&peer_ip, DEFAULT_PORT)?;
+        let client = CliTailscaleClient::new();
+        let peer = client.verify_peer(ip).map_err(|e| e.to_string())?;
+        if peer.tailscale_ip != ip || peer.is_expired(now_unix()?) {
+            return Err("Peer not verified".into());
+        }
+        let (connection_kind, latency_ms) = client.ping_peer(ip).map_err(|e| e.to_string())?;
+        Ok(PeerPingDto {
+            peer_ip,
+            connection_kind,
+            latency_ms,
+        })
     })
+    .await
 }
 
 #[tauri::command]
@@ -149,11 +159,15 @@ pub async fn set_host_enabled(
     {
         return Ok(snapshot.config);
     }
-    let result = match host::request_local(&app, state.inner(), enabled) {
-        Ok(g) if enabled => host::enable(app.clone(), state.inner().clone(), g).await,
-        Ok(_) => Ok(state.lock()?.config()),
-        Err(e) => Err(e),
-    };
+    let handle = app.clone();
+    let result =
+        match blocking(move || host::request_local(&handle, &handle.state::<AppState>(), enabled))
+            .await
+        {
+            Ok(g) if enabled => host::enable(app.clone(), state.inner().clone(), g).await,
+            Ok(_) => Ok(state.lock()?.config()),
+            Err(e) => Err(e),
+        };
     host_changed(&app);
     result
 }
@@ -185,7 +199,8 @@ pub async fn set_unattended_pin(
     if let Some((snapshot, _)) = service {
         return Ok(snapshot.config);
     }
-    let _devices = crate::device_access::invalidate_local(&app)?;
+    let handle = app.clone();
+    let _devices = blocking(move || crate::device_access::invalidate_local(&handle)).await?;
     let g = state.begin_pin(enabled)?;
     host_changed(&app);
     if !enabled {
@@ -216,8 +231,8 @@ pub async fn set_unattended_pin(
     result
 }
 
-#[tauri::command(async)]
-pub fn respond_approval(
+#[tauri::command]
+pub async fn respond_approval(
     app: AppHandle,
     window: WebviewWindow,
     state: State<'_, AppState>,
@@ -225,18 +240,22 @@ pub fn respond_approval(
     allow: bool,
     remember: Option<bool>,
 ) -> R<bool> {
-    main_only(&window)?;
-    let remember = remember.unwrap_or(false);
-    if let Some((_, ok)) = host::bridge::run(&app, |_| {
-        Some(ServiceIpcRequest::RespondApproval {
-            request_id: request_id.clone(),
-            allow,
-            remember,
-        })
-    })? {
-        return Ok(ok);
-    }
-    state.respond_approval(&request_id, allow, remember)
+    let state = state.inner().clone();
+    blocking(move || {
+        main_only(&window)?;
+        let remember = remember.unwrap_or(false);
+        if let Some((_, ok)) = host::bridge::run(&app, |_| {
+            Some(ServiceIpcRequest::RespondApproval {
+                request_id: request_id.clone(),
+                allow,
+                remember,
+            })
+        })? {
+            return Ok(ok);
+        }
+        state.respond_approval(&request_id, allow, remember)
+    })
+    .await
 }
 
 pub(crate) fn session_changed(app: &AppHandle, session: &SessionInfoDto) {
@@ -287,33 +306,44 @@ pub(crate) fn finish(app: &AppHandle, id: &str) -> bool {
     false
 }
 
-#[tauri::command(async)]
-pub fn disconnect_session(app: AppHandle, window: WebviewWindow, session_id: String) -> bool {
-    let allowed = window.label() == "main"
-        || app
-            .state::<AppState>()
-            .lock()
-            .is_ok_and(|s| s.check_viewer(window.label(), &session_id).is_ok());
-    allowed && finish(&app, &session_id)
+#[tauri::command]
+pub async fn disconnect_session(
+    app: AppHandle,
+    window: WebviewWindow,
+    session_id: String,
+) -> R<bool> {
+    blocking(move || {
+        let allowed = window.label() == "main"
+            || app
+                .state::<AppState>()
+                .lock()
+                .is_ok_and(|s| s.check_viewer(window.label(), &session_id).is_ok());
+        Ok(allowed && finish(&app, &session_id))
+    })
+    .await
 }
 
-#[tauri::command(async)]
-pub fn disconnect_host_session(
+#[tauri::command]
+pub async fn disconnect_host_session(
     app: AppHandle,
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> R<bool> {
-    main_only(&window)?;
-    if let Some((_, ok)) =
-        host::bridge::run(&app, |_| Some(ServiceIpcRequest::DisconnectHostSession))?
-    {
-        return Ok(ok);
-    }
-    let Some(info) = state.disconnect_host()? else {
-        return Ok(false);
-    };
-    session_changed(&app, &info);
-    Ok(true)
+    let state = state.inner().clone();
+    blocking(move || {
+        main_only(&window)?;
+        if let Some((_, ok)) =
+            host::bridge::run(&app, |_| Some(ServiceIpcRequest::DisconnectHostSession))?
+        {
+            return Ok(ok);
+        }
+        let Some(info) = state.disconnect_host()? else {
+            return Ok(false);
+        };
+        session_changed(&app, &info);
+        Ok(true)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -325,7 +355,7 @@ pub async fn send_session_control(
     command: ControlCommand,
 ) -> Result<bool, String> {
     if matches!(command, ControlCommand::Disconnect { .. }) {
-        return Ok(disconnect_session(app, window, session_id));
+        return disconnect_session(app, window, session_id).await;
     }
     crate::viewer::authorize(&*state.lock()?, window.label(), &session_id)?;
     let change = match command {
@@ -364,23 +394,31 @@ pub fn send_session_input(
     }
 }
 
-#[tauri::command(async)]
-pub fn sync_clipboard(
+#[tauri::command]
+pub async fn sync_clipboard(
     window: WebviewWindow,
     state: State<'_, AppState>,
     session_id: String,
     text: String,
 ) -> Result<bool, String> {
-    state.lock()?.check_viewer(window.label(), &session_id)?;
-    if !window.is_focused().unwrap_or(false) {
-        return Ok(false);
-    }
-    // The legacy queue checks sequence and digest together under the native lock.
-    state.clipboard(&session_id, text)
+    let state = state.inner().clone();
+    blocking(move || {
+        state.lock()?.check_viewer(window.label(), &session_id)?;
+        if !window.is_focused().unwrap_or(false) {
+            return Ok(false);
+        }
+        // The legacy queue checks sequence and digest together under the native lock.
+        state.clipboard(&session_id, text)
+    })
+    .await
 }
 
-#[tauri::command(async)]
-pub fn get_service_status(app: AppHandle) -> ServiceStatusSnapshot {
+#[tauri::command]
+pub async fn get_service_status(app: AppHandle) -> R<ServiceStatusSnapshot> {
+    blocking(move || Ok(read_service_status(app))).await
+}
+
+fn read_service_status(app: AppHandle) -> ServiceStatusSnapshot {
     if let Ok(ServiceIpcResponse::Status {
         running_as_system,
         active_session_id,
@@ -409,24 +447,17 @@ pub fn get_service_status(app: AppHandle) -> ServiceStatusSnapshot {
     collect_local_service_snapshot()
 }
 
-#[tauri::command(async)]
-pub fn get_virtual_display_status() -> VirtualDisplayStatus {
-    probe_display_inventory()
+#[tauri::command]
+pub async fn get_virtual_display_status() -> R<VirtualDisplayStatus> {
+    blocking(|| Ok(probe_display_inventory())).await
 }
 
 pub(crate) fn frame_ready(
     app: &AppHandle,
     session_id: &str,
     frame: &EncodedFrame,
+    label: String,
 ) -> tauri::Result<()> {
-    let label = app.state::<AppState>().lock().ok().and_then(|inner| {
-        inner
-            .viewer(session_id)
-            .ok()?
-            .owner(frame.monitor_id)
-            .map(str::to_owned)
-    });
-    let Some(label) = label else { return Ok(()) };
     app.emit_to(
         label,
         "tailnet://frame-ready",
@@ -538,24 +569,28 @@ pub fn get_ui_preferences(
     Ok(state.lock()?.window_preferences(window.label()))
 }
 
-#[tauri::command(async)]
-pub fn update_ui_preferences(
+#[tauri::command]
+pub async fn update_ui_preferences(
     app: AppHandle,
     window: WebviewWindow,
     state: State<'_, AppState>,
     prefs: UiPreferencesDto,
 ) -> R<UiPreferencesDto> {
-    main_only(&window)?;
-    let mut theme_changed = false;
-    let saved = persist_preferences(&app, &state, |inner| {
-        theme_changed = inner.prefs.theme != prefs.theme;
-        Ok(launcher_preferences(inner, prefs))
-    })?;
-    // Queue native window work only after the preferences gate is released.
-    if theme_changed {
-        let _ = crate::native_theme::refresh(&app);
-    }
-    Ok(saved)
+    let state = state.inner().clone();
+    blocking(move || {
+        main_only(&window)?;
+        let mut theme_changed = false;
+        let saved = persist_preferences(&app, &state, |inner| {
+            theme_changed = inner.prefs.theme != prefs.theme;
+            Ok(launcher_preferences(inner, prefs))
+        })?;
+        // Queue native window work only after the preferences gate is released.
+        if theme_changed {
+            let _ = crate::native_theme::refresh(&app);
+        }
+        Ok(saved)
+    })
+    .await
 }
 
 fn launcher_preferences(inner: &Inner, mut next: UiPreferencesDto) -> UiPreferencesDto {
@@ -569,38 +604,46 @@ fn launcher_preferences(inner: &Inner, mut next: UiPreferencesDto) -> UiPreferen
     next
 }
 
-#[tauri::command(async)]
-pub fn set_auto_start(
+#[tauri::command]
+pub async fn set_auto_start(
     app: AppHandle,
     window: WebviewWindow,
     state: State<'_, AppState>,
     enabled: bool,
 ) -> R<UiPreferencesDto> {
-    main_only(&window)?;
-    let _gate = state
-        .preferences_gate
-        .lock()
-        .map_err(|_| "Preferences unavailable")?;
-    crate::autostart::change(enabled, || {
-        persist_locked(&app, &state, |inner| {
-            let mut prefs = inner.prefs.clone();
-            prefs.auto_start_with_windows = enabled;
-            Ok(prefs)
+    let state = state.inner().clone();
+    blocking(move || {
+        main_only(&window)?;
+        let _gate = state
+            .preferences_gate
+            .lock()
+            .map_err(|_| "Preferences unavailable")?;
+        crate::autostart::change(enabled, || {
+            persist_locked(&app, &state, |inner| {
+                let mut prefs = inner.prefs.clone();
+                prefs.auto_start_with_windows = enabled;
+                Ok(prefs)
+            })
         })
     })
+    .await
 }
 
-#[tauri::command(async)]
-pub fn update_viewer_toolbar(
+#[tauri::command]
+pub async fn update_viewer_toolbar(
     app: AppHandle,
     window: WebviewWindow,
     state: State<'_, AppState>,
     hidden_toolbar_items: Vec<String>,
 ) -> R<UiPreferencesDto> {
-    set_viewer_preference(&app, &window, &state, |prefs| {
-        prefs.hidden_toolbar_items = hidden_toolbar_items;
-        prefs.toolbar_defaults_v2 = true;
+    let state = state.inner().clone();
+    blocking(move || {
+        set_viewer_preference(&app, &window, &state, |prefs| {
+            prefs.hidden_toolbar_items = hidden_toolbar_items;
+            prefs.toolbar_defaults_v2 = true;
+        })
     })
+    .await
 }
 
 pub(crate) fn update_preferences(
@@ -614,44 +657,55 @@ pub(crate) fn update_preferences(
     })
 }
 
-#[tauri::command(async)]
-pub fn set_peer_alias(
+#[tauri::command]
+pub async fn set_peer_alias(
     app: AppHandle,
     window: WebviewWindow,
     peer_id: String,
     alias: Option<String>,
 ) -> R<UiPreferencesDto> {
-    main_only(&window)?;
-    update_preferences(&app, |p| {
-        if let Some(value) = alias {
-            p.peer_aliases.insert(peer_id, value);
-        } else {
-            p.peer_aliases.remove(&peer_id);
-        }
-        Ok(())
+    blocking(move || {
+        main_only(&window)?;
+        update_preferences(&app, |p| {
+            if let Some(value) = alias {
+                p.peer_aliases.insert(peer_id, value);
+            } else {
+                p.peer_aliases.remove(&peer_id);
+            }
+            Ok(())
+        })
     })
+    .await
 }
 
-#[tauri::command(async)]
-pub fn set_magnetic_snap(
+#[tauri::command]
+pub async fn set_magnetic_snap(
     app: AppHandle,
     window: WebviewWindow,
     state: State<'_, AppState>,
     enabled: bool,
 ) -> R<UiPreferencesDto> {
-    set_viewer_preference(&app, &window, &state, |prefs| prefs.magnetic_snap = enabled)
+    let state = state.inner().clone();
+    blocking(move || {
+        set_viewer_preference(&app, &window, &state, |prefs| prefs.magnetic_snap = enabled)
+    })
+    .await
 }
 
-#[tauri::command(async)]
-pub fn set_toolbar_click_only(
+#[tauri::command]
+pub async fn set_toolbar_click_only(
     app: AppHandle,
     window: WebviewWindow,
     state: State<'_, AppState>,
     enabled: bool,
 ) -> R<UiPreferencesDto> {
-    set_viewer_preference(&app, &window, &state, |prefs| {
-        prefs.toolbar_click_only = enabled
+    let state = state.inner().clone();
+    blocking(move || {
+        set_viewer_preference(&app, &window, &state, |prefs| {
+            prefs.toolbar_click_only = enabled
+        })
     })
+    .await
 }
 
 fn set_viewer_preference(

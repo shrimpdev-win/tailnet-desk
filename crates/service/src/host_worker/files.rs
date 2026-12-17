@@ -1004,6 +1004,26 @@ pub(super) fn handle_file_offer(
     });
 }
 
+// A closed producer means cancellation, including for an empty transfer.
+// Only an explicit Finish can authorize verification and publication.
+enum DiskWrite {
+    Chunk(u64, Vec<u8>),
+    Finish,
+}
+
+fn consume_writes(
+    mut rx: mpsc::Receiver<DiskWrite>,
+    mut append: impl FnMut(u64, &[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    while let Some(write) = rx.blocking_recv() {
+        match write {
+            DiskWrite::Chunk(offset, bytes) => append(offset, &bytes)?,
+            DiskWrite::Finish => return Ok(()),
+        }
+    }
+    Err("Transfer stopped".into())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_receive_transfer(
     slot: &ReceiveSlot,
@@ -1022,64 +1042,101 @@ async fn run_receive_transfer(
     if !receive_permitted(shared, snapshot) {
         return Err("Receive not permitted".into());
     }
-    let name_owned = safe_name.to_owned();
-    let (mut partial, initial_saved) = tokio::task::spawn_blocking(move || {
-        let actor = FileActor::query_active_console_user()?;
-        PartialFile::create(actor, &name_owned, size_bytes)
-    })
-    .await
-    .map_err(|_| "File init task stopped".to_owned())??;
-
-    if !receive_permitted(shared, snapshot) || registry.is_cancelled(transfer_id, instance_id) {
-        return Err("Receive cancelled".into());
-    }
-
-    let mut stream =
-        accept_and_attach(slot, responses, initial_saved, attach_rx, accepted_sent).await?;
-
-    let mut received: u64 = 0;
-    while received < size_bytes {
-        let (offset, bytes) = read_file_chunk(&mut stream).await?;
-        let chunk_len = bytes.len() as u64;
-        if !receive_permitted(shared, snapshot) || registry.is_cancelled(transfer_id, instance_id) {
-            return Err("Receive interrupted".into());
-        }
-        partial = tokio::task::spawn_blocking(move || {
-            partial.append(offset, &bytes)?;
-            Ok::<_, String>(partial)
-        })
-        .await
-        .map_err(|_| "File write task stopped".to_owned())??;
-        received = received
-            .checked_add(chunk_len)
-            .ok_or_else(|| "File size overflow".to_owned())?;
-    }
-
-    let hash_owned = sha256_hex.to_owned();
-    let name_for_publish = safe_name.to_owned();
-    let shared_c = shared.clone();
-    let snap_c = snapshot.clone();
-    let reg_c = registry.clone();
-    let tid_c = transfer_id.to_owned();
-    tokio::task::spawn_blocking(move || {
-        if !receive_permitted(&shared_c, &snap_c) || reg_c.is_cancelled(&tid_c, instance_id) {
-            return Err("Receive cancelled before verify".into());
-        }
-        partial.verify(&hash_owned)?;
-        partial.publish(&name_for_publish, || {
-            if !receive_permitted(&shared_c, &snap_c) {
-                return Err("Desktop or session state changed".into());
+    let (ready, init) = oneshot::channel();
+    let (tx, rx) = mpsc::channel(4);
+    let name = safe_name.to_owned();
+    let hash = sha256_hex.to_owned();
+    let owner = shared.clone();
+    let desktop = snapshot.clone();
+    let transfers = registry.clone();
+    let id = transfer_id.to_owned();
+    let worker = tokio::task::spawn_blocking(move || {
+        let check = || {
+            if receive_permitted(&owner, &desktop) && !transfers.is_cancelled(&id, instance_id) {
+                Ok(())
+            } else {
+                Err("Receive cancelled".to_owned())
             }
-            reg_c.begin_commit(&shared_c.session_id, &tid_c, instance_id)
+        };
+        check()?;
+        let actor = FileActor::query_active_console_user()?;
+        let (mut partial, saved) = PartialFile::create(actor, &name, size_bytes)?;
+        ready.send(saved).map_err(|_| "Transfer stopped")?;
+        consume_writes(rx, |offset, bytes| {
+            check()?;
+            partial.append(offset, bytes)
+        })?;
+        check()?;
+        partial.verify(&hash)?;
+        partial.publish(&name, || {
+            check()?;
+            transfers.begin_commit(&owner.session_id, &id, instance_id)
         })
-    })
-    .await
-    .map_err(|_| "File commit task stopped".to_owned())?
+    });
+
+    let feed = async {
+        // If the writer stopped, propagate its original disk error via try_join.
+        let Ok(saved) = init.await else {
+            return Ok::<_, String>(());
+        };
+        if !receive_permitted(shared, snapshot) || registry.is_cancelled(transfer_id, instance_id) {
+            return Err("Receive cancelled".into());
+        }
+        let mut stream =
+            accept_and_attach(slot, responses, saved, attach_rx, accepted_sent).await?;
+        let mut received = 0;
+        while received < size_bytes {
+            let (offset, bytes) = read_file_chunk(&mut stream).await?;
+            let n = bytes.len() as u64;
+            if offset != received || n == 0 || n > size_bytes - received {
+                return Err("Invalid file chunk".into());
+            }
+            if tx.send(DiskWrite::Chunk(offset, bytes)).await.is_err() {
+                return Ok(());
+            }
+            received += n;
+        }
+        let _ = tx.send(DiskWrite::Finish).await;
+        Ok(())
+    };
+    let ((), saved) = tokio::try_join!(feed, async {
+        worker.await.map_err(|_| "File worker stopped".to_owned())?
+    })?;
+    Ok(saved)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn disk_worker_preserves_order_and_requires_explicit_finish() {
+        for finish in [true, false] {
+            let (tx, rx) = mpsc::channel(2);
+            let writer = tokio::task::spawn_blocking(move || {
+                let mut received = Vec::new();
+                consume_writes(rx, |offset, data| {
+                    assert_eq!(offset as usize, received.len());
+                    received.extend_from_slice(data);
+                    Ok(())
+                })?;
+                Ok::<_, String>(received)
+            });
+            for i in 0..32 {
+                tx.send(DiskWrite::Chunk(i, vec![i as u8])).await.unwrap();
+            }
+            if finish {
+                tx.send(DiskWrite::Finish).await.unwrap();
+            }
+            drop(tx);
+            let result = writer.await.unwrap();
+            if finish {
+                assert_eq!(result.unwrap(), (0..32).collect::<Vec<_>>());
+            } else {
+                assert!(result.is_err());
+            }
+        }
+    }
 
     fn temp_actor(tag: &str) -> (PathBuf, FileActor) {
         let dir = std::env::temp_dir().join(format!(

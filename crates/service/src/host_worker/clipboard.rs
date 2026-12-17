@@ -171,6 +171,53 @@ impl OutboundClipBatch {
     }
 }
 
+#[derive(Default)]
+struct LatestClipboard {
+    pending: Mutex<Option<(OutboundClipBatch, [u8; 32])>>,
+    echo: Mutex<EchoSuppressor>,
+    ready: tokio::sync::Notify,
+}
+
+impl LatestClipboard {
+    fn replace(&self, batch: OutboundClipBatch, digest: [u8; 32]) {
+        let old = self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace((batch, digest));
+        self.ready.notify_one();
+        // Wipe the superseded batch outside the slot lock.
+        drop(old);
+    }
+
+    async fn forward(&self, outbound: &mpsc::Sender<OutboundClipBatch>) {
+        loop {
+            self.ready.notified().await;
+            // Reserve first so a slow socket cannot pin an obsolete auto copy.
+            let Ok(permit) = outbound.reserve().await else {
+                return;
+            };
+            let pending = self
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some((batch, digest)) = pending {
+                permit.send(batch);
+                self.echo
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .record_sent(digest, true, Instant::now());
+            }
+        }
+    }
+}
+
+enum Destination<'a> {
+    Auto(&'a LatestClipboard),
+    Pull(mpsc::OwnedPermit<OutboundClipBatch>),
+}
+
 enum ClipJob {
     Receive {
         clip_epoch: u64,
@@ -178,6 +225,7 @@ enum ClipJob {
         payload: SensitivePayload,
     },
     ServePull {
+        permit: mpsc::OwnedPermit<OutboundClipBatch>,
         clip_epoch: u64,
         display_epoch: u64,
         allow_images: bool,
@@ -311,10 +359,9 @@ impl PollState {
 struct ClipboardThread {
     shared: Arc<SessionShared>,
     snapshot: watch::Receiver<Arc<SessionSnapshot>>,
-    outbound: mpsc::Sender<OutboundClipBatch>,
+    latest: Arc<LatestClipboard>,
     counters: Arc<Counters>,
     bridge: Win32ClipboardBridge,
-    echo: Mutex<EchoSuppressor>,
 }
 
 impl ClipboardThread {
@@ -345,7 +392,7 @@ impl ClipboardThread {
                 } => {
                     handle_receive(
                         &self.bridge,
-                        &self.echo,
+                        &self.latest.echo,
                         &self.shared,
                         &self.snapshot,
                         clip_epoch,
@@ -354,21 +401,21 @@ impl ClipboardThread {
                     );
                 }
                 ClipJob::ServePull {
+                    permit,
                     clip_epoch,
                     display_epoch,
                     allow_images,
                 } => {
                     let _ = handle_send(
                         &self.bridge,
-                        &self.echo,
+                        &self.latest.echo,
                         &self.shared,
                         &self.snapshot,
-                        &self.outbound,
+                        Destination::Pull(permit),
                         clip_epoch,
                         display_epoch,
                         allow_images,
                         clipboard_sequence(),
-                        false,
                     );
                 }
                 ClipJob::Poll { allow_images, .. } => {
@@ -404,20 +451,21 @@ impl ClipboardThread {
         let display_epoch = self.snapshot.borrow().epoch;
         handle_send(
             &self.bridge,
-            &self.echo,
+            &self.latest.echo,
             &self.shared,
             &self.snapshot,
-            &self.outbound,
+            Destination::Auto(&self.latest),
             epoch,
             display_epoch,
             allow_images,
             seq,
-            true,
         )
     }
 }
 
 pub(super) struct ClipboardWorker {
+    outbound: mpsc::Sender<OutboundClipBatch>,
+    latest: Arc<LatestClipboard>,
     tx: mpsc::Sender<ClipJob>,
     poll_slot: Arc<tokio::sync::Semaphore>,
     counters: Arc<Counters>,
@@ -431,13 +479,13 @@ impl ClipboardWorker {
     ) -> Result<Self, String> {
         let (tx, rx) = mpsc::channel::<ClipJob>(8);
         let counters = Arc::<Counters>::default();
+        let latest = Arc::<LatestClipboard>::default();
         let worker = ClipboardThread {
             shared,
             snapshot,
-            outbound,
+            latest: latest.clone(),
             counters: counters.clone(),
             bridge: Win32ClipboardBridge::new(),
-            echo: Mutex::default(),
         };
         thread::Builder::new()
             .name("svc-host-clipboard".into())
@@ -445,6 +493,8 @@ impl ClipboardWorker {
             .map_err(|_| "Clipboard thread unavailable".to_owned())?;
         Ok(Self {
             tx,
+            latest,
+            outbound,
             counters,
             poll_slot: Arc::new(tokio::sync::Semaphore::new(1)),
         })
@@ -493,7 +543,20 @@ impl ClipboardWorker {
         display_epoch: u64,
         allow_images: bool,
     ) -> Result<(), QueueError> {
+        // Explicit pulls are never overwritten. Report pressure at admission.
+        let permit = self
+            .outbound
+            .clone()
+            .try_reserve_owned()
+            .map_err(|e| match e {
+                mpsc::error::TrySendError::Full(_) => {
+                    self.counters.queue_full.fetch_add(1, Ordering::Relaxed);
+                    QueueError::Full
+                }
+                mpsc::error::TrySendError::Closed(_) => QueueError::Closed,
+            })?;
         self.enqueue(ClipJob::ServePull {
+            permit,
             clip_epoch,
             display_epoch,
             allow_images,
@@ -519,12 +582,13 @@ fn handle_receive(
         return;
     }
     let digest = clipboard_digest(&payload.0);
-    let mut guard = echo.lock().unwrap_or_else(|e| e.into_inner());
     let before = clipboard_sequence();
     let mut committed = false;
     let allow = || {
         if on_default_desktop(snapshot) && shared.allows_clipboard_receive(clip_epoch) {
-            guard.record_received(None, digest, Instant::now());
+            echo.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_received(None, digest, Instant::now());
             committed = true;
             true
         } else {
@@ -550,7 +614,9 @@ fn handle_receive(
     }
     let after = clipboard_sequence();
     if result.is_ok() || after != before {
-        guard.record_received(Some(after), digest, Instant::now());
+        echo.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_received(Some(after), digest, Instant::now());
     }
 }
 
@@ -613,13 +679,13 @@ fn handle_send(
     echo: &Mutex<EchoSuppressor>,
     shared: &SessionShared,
     snapshot: &watch::Receiver<Arc<SessionSnapshot>>,
-    outbound: &mpsc::Sender<OutboundClipBatch>,
+    destination: Destination<'_>,
     clip_epoch: u64,
     display_epoch: u64,
     allow_images: bool,
     sequence: u32,
-    is_auto: bool,
 ) -> Result<(), PollError> {
+    let is_auto = matches!(destination, Destination::Auto(_));
     if !on_default_desktop(snapshot) || (!is_auto && snapshot.borrow().epoch != display_epoch) {
         return Err(PollError::Stopped);
     }
@@ -630,7 +696,6 @@ fn handle_send(
         return Err(PollError::Changed);
     }
     let mut payload = {
-        let _lock = echo.lock().unwrap_or_else(|e| e.into_inner());
         let Some(data) = ordinary_payload(
             bridge.read_file_drop(),
             || bridge.read_clipboard(),
@@ -670,22 +735,35 @@ fn handle_send(
     {
         return Err(PollError::Stopped);
     }
-    outbound
-        .blocking_send(OutboundClipBatch {
-            clip_epoch,
-            display_epoch,
-            is_auto,
-            frames,
-            next: 0,
-        })
-        .map_err(|_| PollError::Stopped)?;
-    echo.lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .record_sent(digest, is_auto, Instant::now());
+    let batch = OutboundClipBatch {
+        clip_epoch,
+        display_epoch,
+        is_auto,
+        frames,
+        next: 0,
+    };
+    match destination {
+        Destination::Auto(slot) => slot.replace(batch, digest),
+        Destination::Pull(permit) => {
+            permit.send(batch);
+            echo.lock().unwrap_or_else(|e| e.into_inner()).record_sent(
+                digest,
+                false,
+                Instant::now(),
+            );
+        }
+    }
     Ok(())
 }
 
 pub(super) async fn watch_clipboard(worker: Arc<ClipboardWorker>, allow_images: bool) {
+    tokio::select! {
+        _ = worker.latest.forward(&worker.outbound) => (),
+        _ = poll_clipboard(&worker,allow_images) => (),
+    }
+}
+
+async fn poll_clipboard(worker: &ClipboardWorker, allow_images: bool) {
     let mut timer = tokio::time::interval(POLL_INTERVAL);
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -895,11 +973,43 @@ mod tests {
         assert_eq!(counters.read_failed.load(Ordering::Relaxed), 1);
     }
 
+    #[tokio::test]
+    async fn blocked_writer_delivers_only_the_latest_automatic_copy() {
+        let slot = LatestClipboard::default();
+        let (tx, mut rx) = mpsc::channel(1);
+        let batch = |epoch| OutboundClipBatch {
+            clip_epoch: epoch,
+            display_epoch: 1,
+            is_auto: true,
+            frames: vec![],
+            next: 0,
+        };
+        tx.try_send(batch(0)).unwrap();
+        slot.replace(batch(1), [1; 32]);
+        tokio::select! {
+            _=slot.forward(&tx)=>panic!(),
+            _=async {
+                tokio::task::yield_now().await;
+                slot.replace(batch(2), [2;32]);
+                assert!(!slot.echo.lock().unwrap().should_suppress_auto(3,[1;32],Instant::now()));
+                slot.replace(batch(3), [1;32]);
+                assert_eq!(rx.recv().await.unwrap().clip_epoch,0);
+                assert_eq!(rx.recv().await.unwrap().clip_epoch,3);
+                assert!(slot.echo.lock().unwrap().should_suppress_auto(3,[1;32],Instant::now()));
+                assert!(!slot.echo.lock().unwrap().should_suppress_auto(3,[2;32],Instant::now()));
+                assert!(rx.is_empty());
+            }=>()
+        }
+    }
+
     #[test]
     fn stalled_poll_coalesces_and_explicit_requests_report_full_and_closed() {
         let (tx, mut rx) = mpsc::channel(8);
+        let (outbound, _receiver) = mpsc::channel(8);
         let worker = ClipboardWorker {
             tx,
+            outbound,
+            latest: Arc::default(),
             counters: Arc::default(),
             poll_slot: Arc::new(tokio::sync::Semaphore::new(1)),
         };

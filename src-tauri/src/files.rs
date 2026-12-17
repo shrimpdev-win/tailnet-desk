@@ -31,7 +31,7 @@ use tailnet_desk_tailnet::{TailnetTlsClient, TailnetTlsStream, VerifiedPeer};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 use tokio::{
     io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
-    sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore},
+    sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore},
     time::timeout,
 };
 use zeroize::Zeroizing;
@@ -326,6 +326,34 @@ impl TransferGate {
 
     fn check(&self) -> R<()> {
         self.check_on(interactive())
+    }
+
+    fn begin_commit(&self) -> R<()> {
+        // Serialize the decision with revocation and IPC cancellation. Release
+        // both locks before the filesystem rename.
+        let mut inner = self.state.lock()?;
+        let session = inner.session(&self.session_id)?;
+        if !permitted(session)
+            || !interactive()
+            || self.tx.is_closed()
+            || self.cancel.has_changed().is_err()
+            || session
+                .sender
+                .as_ref()
+                .is_none_or(|live| !live.same_channel(&self.tx))
+        {
+            return Err("Transfer permission revoked".into());
+        }
+        self.state
+            .transfers
+            .0
+            .lock()
+            .map_err(|_| "Transfers unavailable")?
+            .active
+            .get_mut(&self.transfer_id)
+            .filter(|p| p.allowed(session))
+            .ok_or("Unknown transfer")?
+            .begin_commit()
     }
 
     fn check_on(&self, default_desktop: bool) -> R<()> {
@@ -854,7 +882,27 @@ async fn read_chunk(
     Ok((offset, bytes))
 }
 
-async fn receive(job: &mut Job, source: Incoming) -> R<Partial> {
+// A closed producer means cancellation, including for an empty transfer.
+// Only an explicit Finish can authorize verification and publication.
+enum DiskWrite {
+    Chunk(u64, Vec<u8>),
+    Finish,
+}
+
+fn consume_writes(
+    mut rx: mpsc::Receiver<DiskWrite>,
+    mut append: impl FnMut(u64, &[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    while let Some(write) = rx.blocking_recv() {
+        match write {
+            DiskWrite::Chunk(offset, bytes) => append(offset, &bytes)?,
+            DiskWrite::Finish => return Ok(()),
+        }
+    }
+    Err("Transfer stopped".into())
+}
+
+async fn receive(job: &mut Job, source: Incoming) -> R<Option<String>> {
     let (sha256_hex, connected) = match source {
         Incoming::Upload(digest) => (digest, None),
         Incoming::Requested(target, token) => {
@@ -866,63 +914,81 @@ async fn receive(job: &mut Job, source: Incoming) -> R<Partial> {
     let size = job.dto.total_bytes;
     let service_inbox = job.service_inbox;
     let receive_dir = job.receive_dir.take();
-    let gate = Arc::new(job.gate());
-    let create_gate = gate.clone();
-    let (mut partial, saved) = blocking(move || {
-        create_gate.check()?;
+    let gate = job.gate();
+    let (ready, init) = oneshot::channel();
+    let (tx, rx) = mpsc::channel(4);
+    let worker = tokio::task::spawn_blocking(move || {
+        gate.check()?;
         let dir = Downloads::for_receiver(receive_dir.as_deref(), service_inbox)
             .map_err(|_| disk::UNAVAILABLE)?;
-        create_gate.check()?;
-        Partial::create(dir, &name, size)
-    })
-    .await?;
-    gate.check()?;
-    job.root_dir = Some(partial.root().clone());
-    let acceptance = WireMessage::FileAccept {
-        transfer_id: job.dto.transfer_id.clone(),
-        accepted: true,
-        reason: None,
-        saved_name: Some(saved.clone()),
-    };
-    let requested = connected.is_some();
-    let mut stream = if let Some(mut stream) = connected {
-        write(&mut stream, acceptance).await?;
-        job.dto.saved_name = Some(saved);
-        stream
-    } else {
-        send_control(&job.tx, acceptance).await?;
-        job.dto.saved_name = Some(saved);
-        let Reply::Attached(stream) = job.reply().await? else {
-            return Err("Missing file stream".into());
-        };
-        *stream
-    };
-    job.dto.state = "transferring";
-    job.emit();
-    job.started = Instant::now();
-    while job.dto.bytes_sent < size {
-        let (offset, bytes) = read_chunk(
-            &mut stream,
-            requested.then_some(job.dto.transfer_id.as_str()),
-        )
-        .await?;
-        let n = bytes.len();
         gate.check()?;
-        let append_gate = gate.clone();
-        partial = blocking(move || {
-            append_gate.check()?;
-            partial.append(offset, &bytes)?;
-            Ok(partial)
-        })
-        .await?;
-        job.advance(n);
-    }
-    blocking(move || {
+        let (mut partial, saved) = Partial::create(dir, &name, size)?;
+        ready
+            .send((partial.root().clone(), saved))
+            .map_err(|_| "Transfer stopped")?;
+        consume_writes(rx, |offset, bytes| {
+            gate.check()?;
+            partial.append(offset, bytes)
+        })?;
         gate.check()?;
         partial.verify(&sha256_hex)?;
-        Ok(partial)
-    })
-    .await
+        let folder = partial.root().path.clone();
+        let saved = partial.publish(&name, || gate.begin_commit())?;
+        Ok::<_, String>((folder, saved))
+    });
+
+    let feed = async {
+        // A closed channel means the worker has a more specific error.
+        let Ok((root, saved)) = init.await else {
+            return Ok::<_, String>(());
+        };
+        job.gate().check()?;
+        job.root_dir = Some(root);
+        let acceptance = WireMessage::FileAccept {
+            transfer_id: job.dto.transfer_id.clone(),
+            accepted: true,
+            reason: None,
+            saved_name: Some(saved.clone()),
+        };
+        let requested = connected.is_some();
+        let mut stream = if let Some(mut stream) = connected {
+            write(&mut stream, acceptance).await?;
+            job.dto.saved_name = Some(saved);
+            stream
+        } else {
+            send_control(&job.tx, acceptance).await?;
+            job.dto.saved_name = Some(saved);
+            let Reply::Attached(stream) = job.reply().await? else {
+                return Err("Missing file stream".into());
+            };
+            *stream
+        };
+        job.dto.state = "transferring";
+        job.emit();
+        job.started = Instant::now();
+        while job.dto.bytes_sent < size {
+            let (offset, bytes) = read_chunk(
+                &mut stream,
+                requested.then_some(job.dto.transfer_id.as_str()),
+            )
+            .await?;
+            let n = bytes.len();
+            if offset != job.dto.bytes_sent || n == 0 || n as u64 > size - job.dto.bytes_sent {
+                return Err("Invalid file chunk".into());
+            }
+            if tx.send(DiskWrite::Chunk(offset, bytes)).await.is_err() {
+                return Ok(());
+            }
+            job.advance(n);
+        }
+        let _ = tx.send(DiskWrite::Finish).await;
+        Ok(())
+    };
+    let ((), (folder, saved)) = tokio::try_join!(feed, async {
+        worker.await.map_err(|_| "File worker stopped".to_owned())?
+    })?;
+    job.local_path = Some(folder.join(&saved));
+    Ok(Some(saved))
 }
 
 fn validate_offer(offer: &Offer, hash: &str) -> R<()> {
@@ -972,55 +1038,10 @@ fn spawn_receive(mut job: Job, source: Incoming) {
             None
         };
         let mut cancel = job.cancel.clone();
-        let partial = tokio::select! {
+        let result = tokio::select! {
             biased;
             _ = cancel.wait_for(|v| *v) => Err("Cancelled".into()),
             result = receive(&mut job, source) => result,
-        };
-        let result = match partial {
-            Ok(partial) => {
-                let folder = partial.root().path.clone();
-                let name = job.dto.file_name.clone();
-                let state = job.app.state::<AppState>().inner().clone();
-                let id = job.dto.session_id.clone();
-                let transfer_id = job.dto.transfer_id.clone();
-                let tx = job.tx.clone();
-                let published = blocking(move || {
-                    partial.publish(&name, || {
-                        // Serialize the final decision with revocation and IPC cancellation.
-                        // No session or registry lock is held during the filesystem rename.
-                        let mut inner = state.lock()?;
-                        let session = inner.session(&id)?;
-                        if !permitted(session)
-                            || !interactive()
-                            || tx.is_closed()
-                            || session
-                                .sender
-                                .as_ref()
-                                .is_none_or(|live| !live.same_channel(&tx))
-                        {
-                            return Err("Transfer permission revoked".into());
-                        }
-                        let mut registry = state
-                            .transfers
-                            .0
-                            .lock()
-                            .map_err(|_| "Transfers unavailable")?;
-                        registry
-                            .active
-                            .get_mut(&transfer_id)
-                            .filter(|p| p.allowed(session))
-                            .ok_or("Unknown transfer")?
-                            .begin_commit()
-                    })
-                })
-                .await;
-                published.map(|name| {
-                    job.local_path = Some(folder.join(&name));
-                    Some(name)
-                })
-            }
-            Err(e) => Err(e),
         };
         job.finish(result).await;
         drop(slot);
@@ -1285,46 +1306,57 @@ pub(crate) async fn pick_file_receive_dir(
     Ok(Some(display))
 }
 
-#[tauri::command(async)]
-pub(crate) fn set_file_receive_dir(
+#[tauri::command]
+pub(crate) async fn set_file_receive_dir(
     app: AppHandle,
     window: WebviewWindow,
     state: State<'_, AppState>,
     dir: Option<String>,
 ) -> R<UiPreferencesDto> {
-    let owner = picker::owner(&window, true)?;
-    let selected = {
-        let mut registry = state
-            .transfers
-            .0
-            .lock()
-            .map_err(|_| "Transfers unavailable")?;
-        picker::Candidate::consume(&mut registry.candidate, owner, dir.as_deref())?
-    };
-    let folder = Downloads::open_configured(dir.as_deref().map(Path::new))?;
-    if selected.is_some_and(|root| root != folder.root) {
-        return Err(disk::UNAVAILABLE.into());
-    }
-    folder.root.probe()?;
-    // Keep the directory tree locked through the preference commit.
-    crate::commands::update_preferences(&app, |prefs| {
-        prefs.file_receive_dir = dir;
-        Ok(())
+    let state = state.inner().clone();
+    blocking(move || {
+        let owner = picker::owner(&window, true)?;
+        let selected = {
+            let mut registry = state
+                .transfers
+                .0
+                .lock()
+                .map_err(|_| "Transfers unavailable")?;
+            picker::Candidate::consume(&mut registry.candidate, owner, dir.as_deref())?
+        };
+        let folder = Downloads::open_configured(dir.as_deref().map(Path::new))?;
+        if selected.is_some_and(|root| root != folder.root) {
+            return Err(disk::UNAVAILABLE.into());
+        }
+        folder.root.probe()?;
+        // Keep the directory tree locked through the preference commit.
+        crate::commands::update_preferences(&app, |prefs| {
+            prefs.file_receive_dir = dir;
+            Ok(())
+        })
     })
+    .await
 }
 
-#[tauri::command(async)]
-pub(crate) fn open_downloads_folder(window: WebviewWindow, state: State<'_, AppState>) -> R<bool> {
-    picker::owner(&window, true)?;
-    let (selected, service) = {
-        let inner = state.lock()?;
-        (
-            inner.prefs.file_receive_dir.clone(),
-            inner.service_host.is_some(),
-        )
-    };
-    let dir = Downloads::for_receiver(selected.as_deref().map(Path::new), service)?;
-    explorer(&dir.root.path, false)
+#[tauri::command]
+pub(crate) async fn open_downloads_folder(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> R<bool> {
+    let state = state.inner().clone();
+    blocking(move || {
+        picker::owner(&window, true)?;
+        let (selected, service) = {
+            let inner = state.lock()?;
+            (
+                inner.prefs.file_receive_dir.clone(),
+                inner.service_host.is_some(),
+            )
+        };
+        let dir = Downloads::for_receiver(selected.as_deref().map(Path::new), service)?;
+        explorer(&dir.root.path, false)
+    })
+    .await
 }
 
 const OPEN_FOLDER_ERROR: &str = "Cannot open transfer folder";
@@ -1339,12 +1371,11 @@ fn explorer_command(executable: R<PathBuf>, path: &Path, select: bool) -> R<std:
 }
 
 fn explorer(path: &Path, select: bool) -> R<bool> {
-    let mut child = explorer_command(history::explorer_path(), path, select)?
+    // Windows closes the process handle on drop. Explorer runs independently.
+    let child = explorer_command(history::explorer_path(), path, select)?
         .spawn()
         .map_err(|_| OPEN_FOLDER_ERROR)?;
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
+    drop(child);
     Ok(true)
 }
 
@@ -1361,22 +1392,24 @@ fn copy_local_text(text: &str) -> R<bool> {
     })
 }
 
-#[tauri::command(async)]
-pub(crate) fn open_transfer_folder(
+#[tauri::command]
+pub(crate) async fn open_transfer_folder(
     window: WebviewWindow,
     state: State<'_, AppState>,
     transfer_id: String,
 ) -> R<bool> {
-    history::reveal(&state, window.label(), &transfer_id)
+    let state = state.inner().clone();
+    blocking(move || history::reveal(&state, window.label(), &transfer_id)).await
 }
 
-#[tauri::command(async)]
-pub(crate) fn copy_transfer_path(
+#[tauri::command]
+pub(crate) async fn copy_transfer_path(
     window: WebviewWindow,
     state: State<'_, AppState>,
     transfer_id: String,
 ) -> R<bool> {
-    history::copy(&state, window.label(), &transfer_id)
+    let state = state.inner().clone();
+    blocking(move || history::copy(&state, window.label(), &transfer_id)).await
 }
 
 #[cfg(test)]
@@ -1384,6 +1417,35 @@ mod tests {
     use super::*;
     use crate::state::SessionInfoDto;
     use tailnet_desk_protocol::QualityProfile;
+
+    #[tokio::test]
+    async fn disk_worker_preserves_order_and_requires_explicit_finish() {
+        for finish in [true, false] {
+            let (tx, rx) = mpsc::channel(2);
+            let writer = tokio::task::spawn_blocking(move || {
+                let mut received = Vec::new();
+                consume_writes(rx, |offset, data| {
+                    assert_eq!(offset as usize, received.len());
+                    received.extend_from_slice(data);
+                    Ok(())
+                })?;
+                Ok::<_, String>(received)
+            });
+            for i in 0..32 {
+                tx.send(DiskWrite::Chunk(i, vec![i as u8])).await.unwrap();
+            }
+            if finish {
+                tx.send(DiskWrite::Finish).await.unwrap();
+            }
+            drop(tx);
+            let result = writer.await.unwrap();
+            if finish {
+                assert_eq!(result.unwrap(), (0..32).collect::<Vec<_>>());
+            } else {
+                assert!(result.is_err());
+            }
+        }
+    }
 
     pub(super) fn pending() -> Pending {
         Pending {

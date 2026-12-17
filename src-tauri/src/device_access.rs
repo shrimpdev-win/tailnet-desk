@@ -145,27 +145,33 @@ fn mutate_policy(app: &AppHandle, request: ServiceIpcRequest) -> R<DeviceAccess>
         .map_err(|_| UNAVAILABLE.into())
 }
 
-#[tauri::command(async)]
-pub(crate) fn set_remember_policy(
+#[tauri::command]
+pub(crate) async fn set_remember_policy(
     app: AppHandle,
     window: WebviewWindow,
     enabled: bool,
 ) -> R<DeviceAccess> {
-    main_only(&window)?;
-    mutate_policy(&app, ServiceIpcRequest::SetRememberPolicy { enabled })
+    crate::transport::blocking(move || {
+        main_only(&window)?;
+        mutate_policy(&app, ServiceIpcRequest::SetRememberPolicy { enabled })
+    })
+    .await
 }
 
-#[tauri::command(async)]
-pub(crate) fn revoke_remembered_device(
+#[tauri::command]
+pub(crate) async fn revoke_remembered_device(
     app: AppHandle,
     window: WebviewWindow,
     id: String,
 ) -> R<DeviceAccess> {
-    main_only(&window)?;
-    if id.len() != 32 || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
-        return Err(UNAVAILABLE.into());
-    }
-    mutate_policy(&app, ServiceIpcRequest::RevokeRememberedDevice { id })
+    crate::transport::blocking(move || {
+        main_only(&window)?;
+        if id.len() != 32 || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return Err(UNAVAILABLE.into());
+        }
+        mutate_policy(&app, ServiceIpcRequest::RevokeRememberedDevice { id })
+    })
+    .await
 }
 
 #[derive(Serialize, Deserialize)]
@@ -426,13 +432,16 @@ pub(crate) fn remove_for_pin(pin: &Path) -> R<bool> {
     }
 }
 
-#[tauri::command(async)]
-pub(crate) fn forget_device(app: AppHandle, window: WebviewWindow, id: String) -> R<bool> {
-    main_only(&window)?;
-    if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(UNAVAILABLE.into());
-    }
-    remove_for_pin(&storage::directory(&app)?.join(format!("peer-{id}.sha256")))
+#[tauri::command]
+pub(crate) async fn forget_device(app: AppHandle, window: WebviewWindow, id: String) -> R<bool> {
+    crate::transport::blocking(move || {
+        main_only(&window)?;
+        if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(UNAVAILABLE.into());
+        }
+        remove_for_pin(&storage::directory(&app)?.join(format!("peer-{id}.sha256")))
+    })
+    .await
 }
 
 pub(crate) fn proof(

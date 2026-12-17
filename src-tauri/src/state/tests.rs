@@ -840,6 +840,62 @@ fn positioned_input_keeps_order_and_checks_ownership_before_both_events() {
 }
 
 #[test]
+fn independent_monitors_do_not_share_recovery_throttle_or_clipboard_gates() {
+    let state = AppState::default();
+    let (id, mut rx) = viewer_with_monitors(&state, "a", &[0, 1]);
+    let (other, _rx) = viewer_with_monitors(&state, "b", &[0]);
+    let mut inner = state.lock().unwrap();
+    let other_gate = inner.viewer(&other).unwrap().clipboard_gate.clone();
+    let s = inner.session(&id).unwrap();
+    let _held = other_gate.try_lock().unwrap();
+    assert!(s.clipboard_gate.try_lock().is_ok());
+    for mid in [0, 1, 0, 1] {
+        assert!(!s.queue_frame(mid, 2, false, vec![1]).unwrap());
+    }
+    for _ in 0..2 {
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(WireMessage::SessionControl(ControlCommand::RequestKeyframe))
+        ));
+    }
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn polling_defers_when_session_state_is_busy_and_rechecks_ownership() {
+    let state = AppState::default();
+    let (id, _rx) = viewer_with_monitors(&state, "a", &[0]);
+    let label = viewer_label(&id, 0);
+    {
+        let mut inner = state.lock().unwrap();
+        inner
+            .session(&id)
+            .unwrap()
+            .queue_frame(0, 1, true, vec![7])
+            .unwrap();
+        assert!(state.try_poll(&label, &id, None).is_none());
+    }
+    assert!(state.try_poll("another", &id, None).unwrap().is_err());
+    assert_eq!(state.try_poll(&label, &id, None).unwrap().unwrap(), [7]);
+}
+
+#[test]
+fn frame_delay_uses_nearest_rank_and_resets_after_five_seconds() {
+    let mut samples: Vec<_> = (1..=100).rev().collect();
+    assert_eq!(latency_percentiles(&mut samples), [50, 95, 99]);
+    let mut queue = FrameQueue {
+        since: Instant::now() - Duration::from_secs(5),
+        ..Default::default()
+    };
+    queue.pending.push_back(QueuedFrame {
+        received: Instant::now(),
+        data: vec![42],
+    });
+    assert_eq!(queue.pop(0), [42]);
+    assert_eq!(queue.count, 0);
+}
+
+#[test]
 fn pending_deltas_and_keyframe_recovery_are_monitor_local() {
     let state = AppState::default();
     let (id, mut rx) = viewer_with_monitors(&state, "a", &[0, 1]);
@@ -849,10 +905,10 @@ fn pending_deltas_and_keyframe_recovery_are_monitor_local() {
         assert!(session.queue_frame(mid, 1, true, vec![mid as u8]).unwrap());
         assert!(session.queue_frame(mid, 2, false, vec![8]).unwrap());
     }
-    for seq in 3..=5 {
+    for seq in 3..=10 {
         assert_eq!(
             session.queue_frame(1, seq, false, vec![9]).unwrap(),
-            seq < 5
+            seq < 10
         );
     }
     assert!(matches!(
@@ -862,7 +918,7 @@ fn pending_deltas_and_keyframe_recovery_are_monitor_local() {
     assert!(session.poll(1).is_empty());
     assert_eq!(session.poll(0), vec![0]);
     assert_eq!(session.poll(0), vec![8]);
-    assert!(session.queue_frame(1, 6, true, vec![6]).unwrap());
+    assert!(session.queue_frame(1, 11, true, vec![6]).unwrap());
     assert_eq!(session.poll(1), vec![6]);
 }
 #[test]
@@ -880,7 +936,7 @@ fn reconnect_clears_streams_senders_and_pending_changes_but_keeps_windows() {
         s.queue_frame(0, 1, true, vec![1]).unwrap();
         s.suspend_viewer(1);
         assert_eq!(s.info.state, "reconnecting");
-        assert!(s.frames.is_empty() && s.streams.is_empty() && s.subscribed.is_empty());
+        assert!(s.last_request.is_empty() && s.streams.is_empty() && s.subscribed.is_empty());
         assert_eq!(s.info.open_monitor_ids, [0, 1]);
         assert_eq!(s.owner(0), Some(label.as_str()));
     }

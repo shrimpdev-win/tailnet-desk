@@ -350,11 +350,68 @@ pub(crate) fn viewer_label(id: &str, index: u32) -> String {
     format!("viewer-{id}-w{index}")
 }
 
-#[derive(Default)]
+const MAX_QUEUED_FRAMES: usize = 1 + 8;
+const LATENCY_SAMPLES: usize = 512;
+
+struct QueuedFrame {
+    received: Instant,
+    data: Vec<u8>,
+}
+
 struct FrameQueue {
-    tail: VecDeque<Vec<u8>>,
+    pending: VecDeque<QueuedFrame>,
     last: Option<u64>,
     waiting: bool,
+    samples: [u32; LATENCY_SAMPLES],
+    count: usize,
+    since: Instant,
+}
+
+impl Default for FrameQueue {
+    fn default() -> Self {
+        Self {
+            pending: VecDeque::with_capacity(MAX_QUEUED_FRAMES),
+            last: None,
+            waiting: false,
+            samples: [0; LATENCY_SAMPLES],
+            count: 0,
+            since: Instant::now(),
+        }
+    }
+}
+
+impl FrameQueue {
+    fn pop(&mut self, mid: u32) -> Vec<u8> {
+        let Some(frame) = self.pending.pop_front() else {
+            return Vec::new();
+        };
+        let now = Instant::now();
+        self.samples[self.count % LATENCY_SAMPLES] = now
+            .duration_since(frame.received)
+            .as_micros()
+            .min(u32::MAX as u128) as u32;
+        self.count += 1;
+        if now.duration_since(self.since) >= Duration::from_secs(5) {
+            let samples = &mut self.samples[..self.count.min(LATENCY_SAMPLES)];
+            let [p50_us, p95_us, p99_us] = latency_percentiles(samples);
+            tracing::debug!(
+                monitor_id = mid,
+                frames = self.count,
+                p50_us,
+                p95_us,
+                p99_us,
+                "Viewer receive to pop"
+            );
+            self.count = 0;
+            self.since = now;
+        }
+        frame.data
+    }
+}
+
+fn latency_percentiles(samples: &mut [u32]) -> [u32; 3] {
+    samples.sort_unstable();
+    [50, 95, 99].map(|p| samples[(samples.len() * p).div_ceil(100) - 1])
 }
 
 type VddReply = oneshot::Sender<R<Option<u32>>>;
@@ -406,6 +463,7 @@ pub(crate) struct Session {
     pub clipboard_pull: Option<Instant>,
     pub clipboard_epoch: u64,
     pub clipboard_sent: crate::clipboard::Sent,
+    pub clipboard_gate: Arc<tokio::sync::Mutex<()>>,
     pub request_reconnect: Option<oneshot::Sender<()>>,
     stop: Option<oneshot::Sender<()>>,
     pub host_input: Option<crate::host::HostSessionGuard>,
@@ -417,9 +475,8 @@ pub(crate) struct Session {
     pub subscribed: Vec<u32>,
     pub window_gate: Arc<tokio::sync::Mutex<()>>,
     pub change: Option<oneshot::Sender<R<Vec<u32>>>>,
-    frames: HashMap<u32, Vec<u8>>,
-    streams: HashMap<u32, FrameQueue>,
-    last_request: Option<Instant>,
+    streams: HashMap<u32, Arc<Mutex<FrameQueue>>>,
+    last_request: HashMap<u32, Instant>,
     input_owner: Option<String>,
     pub window_monitors: WindowMonitors,
     next_window: u32,
@@ -454,16 +511,16 @@ impl Session {
             clipboard_pull: None,
             clipboard_epoch: 0,
             clipboard_sent: Default::default(),
+            clipboard_gate: Arc::default(),
             request_reconnect: None,
             stop: Some(stop),
             host_input: None,
             peer: None,
             endpoint: None,
-            frames: HashMap::new(),
             streams: HashMap::new(),
             window_gate: Arc::default(),
             change: None,
-            last_request: None,
+            last_request: HashMap::new(),
             input_owner: None,
             window_monitors: WindowMonitors::new(),
             next_window: 0,
@@ -472,10 +529,9 @@ impl Session {
     pub fn reset_display(&mut self) {
         self.motion.take();
         self.window_moves.revoke();
-        self.frames.clear();
         self.streams.clear();
         self.input_owner = None;
-        self.last_request = None;
+        self.last_request.clear();
         if let Some(tx) = self.change.take() {
             let _ = tx.send(Err("Monitor layout changed".into()));
         }
@@ -548,55 +604,80 @@ impl Session {
     }
     pub fn apply_subscription(&mut self, ids: Vec<u32>) -> R<()> {
         self.validate_ids(&ids)?;
-        self.frames.retain(|mid, _| ids.contains(mid));
+        self.last_request.retain(|mid, _| ids.contains(mid));
         self.streams.retain(|mid, _| ids.contains(mid));
         self.info.active_monitor_id = ids[0];
         self.subscribed = ids;
         Ok(())
     }
-    // Keep dependent deltas in order. Only a keyframe can supersede the queue.
+    #[cfg(test)]
     pub fn queue_frame(&mut self, mid: u32, seq: u64, key: bool, data: Vec<u8>) -> R<bool> {
+        self.queue_received(mid, seq, key, data, Instant::now())
+    }
+
+    // Keep dependent deltas in order. Only a keyframe can supersede the queue.
+    pub(crate) fn queue_received(
+        &mut self,
+        mid: u32,
+        seq: u64,
+        key: bool,
+        data: Vec<u8>,
+        received: Instant,
+    ) -> R<bool> {
         let continuous = self.multi();
-        let stream = self.streams.entry(mid).or_default();
+        let mut stream = self
+            .streams
+            .entry(mid)
+            .or_default()
+            .lock()
+            .map_err(|_| "Frame queue unavailable")?;
         if key {
-            stream.tail.clear();
+            stream.pending.clear();
             stream.waiting = false;
-            self.frames.remove(&mid);
         } else if stream.waiting
             || stream.last.is_none()
             || (continuous && stream.last.and_then(|last| last.checked_add(1)) != Some(seq))
-            || (self.frames.contains_key(&mid) && stream.tail.len() >= 3)
-            || stream.tail.iter().map(Vec::len).sum::<usize>()
-                + self.frames.get(&mid).map_or(0, Vec::len)
-                + data.len()
+            || stream.pending.len() >= MAX_QUEUED_FRAMES
+            || stream.pending.iter().map(|f| f.data.len()).sum::<usize>() + data.len()
                 > 64 * 1024 * 1024
         {
             stream.waiting = true;
-            self.frames.remove(&mid);
-            stream.tail.clear();
-            self.retry_keyframe();
+            stream.pending.clear();
+            drop(stream);
+            self.request_keyframe(mid);
             return Ok(false);
         }
         stream.last = Some(seq);
-        if let std::collections::hash_map::Entry::Vacant(slot) = self.frames.entry(mid) {
-            slot.insert(data);
-        } else {
-            stream.tail.push_back(data);
-        }
+        stream.pending.push_back(QueuedFrame { received, data });
         Ok(true)
     }
-    pub fn retry_keyframe(&mut self) {
-        if self.streams.values().any(|stream| stream.waiting)
-            && self
-                .last_request
-                .is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
+
+    fn request_keyframe(&mut self, mid: u32) {
+        if self
+            .last_request
+            .get(&mid)
+            .is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
             && self
                 .send(WireMessage::SessionControl(ControlCommand::RequestKeyframe))
                 .is_ok()
         {
-            self.last_request = Some(Instant::now());
+            self.last_request.insert(mid, Instant::now());
         }
     }
+
+    pub fn retry_keyframe(&mut self) {
+        for i in 0..self.subscribed.len() {
+            let mid = self.subscribed[i];
+            if self
+                .streams
+                .get(&mid)
+                .is_some_and(|queue| queue.lock().is_ok_and(|s| s.waiting))
+            {
+                self.request_keyframe(mid);
+            }
+        }
+    }
+
     pub(crate) fn request_recovery(&mut self) -> bool {
         let Some(request) = self.request_reconnect.take() else {
             return false;
@@ -630,10 +711,9 @@ impl Session {
         self.request_reconnect.take();
         self.vdd_request.take();
         self.input_owner = None;
-        self.frames.clear();
         self.streams.clear();
         self.subscribed.clear();
-        self.last_request = None;
+        self.last_request.clear();
         if let Some(change) = self.change.take() {
             let _ = change.send(Err("Monitor subscription interrupted".into()));
         }
@@ -653,13 +733,13 @@ impl Session {
         for (label, monitors) in &windows {
             for &mid in monitors {
                 if self.owner(mid).is_some_and(|old| old != label) {
-                    self.frames.remove(&mid);
+                    self.last_request.remove(&mid);
                     self.streams.insert(
                         mid,
-                        FrameQueue {
+                        Arc::new(Mutex::new(FrameQueue {
                             waiting: true,
                             ..Default::default()
-                        },
+                        })),
                     );
                 }
             }
@@ -738,16 +818,12 @@ impl Session {
         self.send_input(InputEvent::ReleaseAllKeys)?;
         Ok(true)
     }
-    fn poll(&mut self, mid: u32) -> Vec<u8> {
-        let data = self.frames.remove(&mid).unwrap_or_default();
-        if let Some(next) = self
-            .streams
-            .get_mut(&mid)
-            .and_then(|stream| stream.tail.pop_front())
-        {
-            self.frames.insert(mid, next);
-        }
-        data
+    #[cfg(test)]
+    fn poll(&self, mid: u32) -> Vec<u8> {
+        self.streams
+            .get(&mid)
+            .map(|q| q.lock().unwrap().pop(mid))
+            .unwrap_or_default()
     }
 }
 
@@ -760,6 +836,7 @@ pub(crate) struct Inner {
     pub pin_generation: u64,
     pub host: Option<Host>,
     pub service_host: Option<crate::host::bridge::Snapshot>,
+    pub service_failures: u8,
     pub firewall: Option<Scope>,
     pub credential: Option<(Scope, Arc<PinCredential>)>,
     pending: Vec<Pending>,
@@ -899,7 +976,7 @@ impl Inner {
             s.info.active_monitor_id = first;
         }
         for mid in removed {
-            s.frames.remove(&mid);
+            s.last_request.remove(&mid);
             s.streams.remove(&mid);
         }
         Some(s.info.clone())
@@ -1032,6 +1109,7 @@ impl Default for AppState {
                 pin_generation: 0,
                 host: None,
                 service_host: None,
+                service_failures: 0,
                 firewall: None,
                 credential: None,
                 pending: vec![],
@@ -1346,10 +1424,31 @@ impl AppState {
         }
         Ok(info)
     }
+    pub(crate) fn try_poll(
+        &self,
+        label: &str,
+        id: &str,
+        requested: Option<u32>,
+    ) -> Option<R<Vec<u8>>> {
+        let state = self.inner.try_lock().ok()?;
+        Some(Self::poll_authorized(state, label, id, requested))
+    }
+
     pub(crate) fn poll(&self, label: &str, id: &str, requested: Option<u32>) -> R<Vec<u8>> {
-        let mut state = self.lock()?;
-        let ids = state.check_viewer(label, id)?;
-        if ids.is_empty() || state.viewer(id)?.desktop_held.get() {
+        Self::poll_authorized(self.lock()?, label, id, requested)
+    }
+
+    fn poll_authorized(
+        state: MutexGuard<'_, Inner>,
+        label: &str,
+        id: &str,
+        requested: Option<u32>,
+    ) -> R<Vec<u8>> {
+        // Authorize against the live window layout without cloning its monitor list.
+        // Each replacement owner receives a new queue, never this handle.
+        let session = state.viewer(id)?;
+        let ids = session.window_monitors.get(label).ok_or("Wrong viewer")?;
+        if ids.is_empty() || session.desktop_held.get() {
             return Ok(Vec::new());
         }
         let mid = match (requested, ids.as_slice()) {
@@ -1357,11 +1456,15 @@ impl AppState {
             (None, [only]) => *only,
             _ => return Err("Missing or unauthorized monitor".into()),
         };
-        let s = state.session(id)?;
-        if !s.subscribed.contains(&mid) {
+        if !session.subscribed.contains(&mid) {
             return Ok(Vec::new());
         }
-        Ok(s.poll(mid))
+        let Some(queue) = session.streams.get(&mid).cloned() else {
+            return Ok(Vec::new());
+        };
+        drop(state);
+        let mut stream = queue.lock().map_err(|_| "Frame queue unavailable")?;
+        Ok(stream.pop(mid))
     }
     pub(crate) fn control(
         &self,

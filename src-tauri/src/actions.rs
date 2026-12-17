@@ -568,19 +568,23 @@ fn peer_key(state: &AppState, label: &str, peer_id: &str) -> R<String> {
     Err("Wrong viewer".into())
 }
 
-#[tauri::command(async)]
-pub fn get_quick_actions(
+#[tauri::command]
+pub async fn get_quick_actions(
     app: AppHandle,
     window: WebviewWindow,
     state: State<'_, AppState>,
     peer_id: String,
 ) -> R<QuickActionsConfigDto> {
-    let key = peer_key(&state, window.label(), &peer_id)?;
-    config_at(&path(&app)?, &key, window.label(), Access::Read)
+    let state = state.inner().clone();
+    crate::transport::blocking(move || {
+        let key = peer_key(&state, window.label(), &peer_id)?;
+        config_at(&path(&app)?, &key, window.label(), Access::Read)
+    })
+    .await
 }
 
-#[tauri::command(async)]
-pub fn save_quick_actions(
+#[tauri::command]
+pub async fn save_quick_actions(
     app: AppHandle,
     window: WebviewWindow,
     state: State<'_, AppState>,
@@ -588,78 +592,87 @@ pub fn save_quick_actions(
     config: QuickActionsConfigDto,
     expected: QuickActionsConfigDto,
 ) -> R<QuickActionsConfigDto> {
-    let key = peer_key(&state, window.label(), &peer_id)?;
-    let mut expected = expected;
-    expected.validate()?;
-    let saved = config_at(
-        &path(&app)?,
-        &key,
-        window.label(),
-        Access::Save(Box::new(config), digest(&expected)?),
-    )?;
-    if ClientShortcuts::from_config(&expected) != ClientShortcuts::from_config(&saved) {
-        // Each viewer reloads only its own peer data. No peer ID or binding
-        // values are shared between connections in this notification.
-        let _ = app.emit(
-            "tailnet://quick-actions-changed",
-            serde_json::json!({ "shared": true }),
-        );
-        return Ok(saved);
-    }
-    let mut targets = vec![String::from("main")];
-    if let Ok(inner) = state.lock() {
-        for session in inner.viewers.values() {
-            if session.peer.as_ref().is_some_and(|peer| {
-                peer.peer_id == peer_id && storage::key(&peer.tailnet_name, &peer.peer_id) == key
-            }) {
-                targets.extend(session.window_monitors.keys().cloned());
+    let state = state.inner().clone();
+    crate::transport::blocking(move || {
+        let key = peer_key(&state, window.label(), &peer_id)?;
+        let mut expected = expected;
+        expected.validate()?;
+        let saved = config_at(
+            &path(&app)?,
+            &key,
+            window.label(),
+            Access::Save(Box::new(config), digest(&expected)?),
+        )?;
+        if ClientShortcuts::from_config(&expected) != ClientShortcuts::from_config(&saved) {
+            // Each viewer reloads only its own peer data. No peer ID or binding
+            // values are shared between connections in this notification.
+            let _ = app.emit(
+                "tailnet://quick-actions-changed",
+                serde_json::json!({ "shared": true }),
+            );
+            return Ok(saved);
+        }
+        let mut targets = vec![String::from("main")];
+        if let Ok(inner) = state.lock() {
+            for session in inner.viewers.values() {
+                if session.peer.as_ref().is_some_and(|peer| {
+                    peer.peer_id == peer_id
+                        && storage::key(&peer.tailnet_name, &peer.peer_id) == key
+                }) {
+                    targets.extend(session.window_monitors.keys().cloned());
+                }
             }
         }
-    }
-    // A window closing after the commit must not turn a successful save into an error.
-    let payload = serde_json::json!({ "peerId": peer_id });
-    for label in targets {
-        let _ = app.emit_to(label, "tailnet://quick-actions-changed", &payload);
-    }
-    Ok(saved)
+        // A window closing after the commit must not turn a successful save into an error.
+        let payload = serde_json::json!({ "peerId": peer_id });
+        for label in targets {
+            let _ = app.emit_to(label, "tailnet://quick-actions-changed", &payload);
+        }
+        Ok(saved)
+    })
+    .await
 }
 
-#[tauri::command(async)]
-pub fn run_quick_action(
+#[tauri::command]
+pub async fn run_quick_action(
     app: AppHandle,
     window: WebviewWindow,
     state: State<'_, AppState>,
     session_id: String,
     action_id: String,
 ) -> R<bool> {
-    let key = {
-        let guard = state.lock()?;
-        guard.check_viewer(window.label(), &session_id)?;
-        let session = guard.viewer(&session_id)?;
-        if !session.allows_input() || session.info.active_desktop != DesktopKind::Default {
-            return Err("Remote control unavailable".into());
+    let state = state.inner().clone();
+    crate::transport::blocking(move || {
+        let key = {
+            let guard = state.lock()?;
+            guard.check_viewer(window.label(), &session_id)?;
+            let session = guard.viewer(&session_id)?;
+            if !session.allows_input() || session.info.active_desktop != DesktopKind::Default {
+                return Err("Remote control unavailable".into());
+            }
+            if !session
+                .info
+                .capabilities
+                .iter()
+                .any(|c| c == EXT_QUICK_ACTION_CHORD)
+            {
+                return Err("Host does not support quick actions".into());
+            }
+            let peer = session.peer.as_ref().ok_or("Missing verified peer")?;
+            storage::key(&peer.tailnet_name, &peer.peer_id)
+        };
+        let action = config_at(&path(&app)?, &key, window.label(), Access::Run)?
+            .actions
+            .into_iter()
+            .find(|item| item.id == action_id)
+            .ok_or("Unknown quick action")?;
+        if !window.is_focused().map_err(|e| e.to_string())? {
+            return Err("Focused viewer required".into());
         }
-        if !session
-            .info
-            .capabilities
-            .iter()
-            .any(|c| c == EXT_QUICK_ACTION_CHORD)
-        {
-            return Err("Host does not support quick actions".into());
-        }
-        let peer = session.peer.as_ref().ok_or("Missing verified peer")?;
-        storage::key(&peer.tailnet_name, &peer.peer_id)
-    };
-    let action = config_at(&path(&app)?, &key, window.label(), Access::Run)?
-        .actions
-        .into_iter()
-        .find(|item| item.id == action_id)
-        .ok_or("Unknown quick action")?;
-    if !window.is_focused().map_err(|e| e.to_string())? {
-        return Err("Focused viewer required".into());
-    }
-    state.lock()?.check_viewer(window.label(), &session_id)?;
-    state.input(&session_id, InputEvent::KeyChord { steps: action.keys })
+        state.lock()?.check_viewer(window.label(), &session_id)?;
+        state.input(&session_id, InputEvent::KeyChord { steps: action.keys })
+    })
+    .await
 }
 
 #[cfg(test)]

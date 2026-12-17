@@ -152,8 +152,17 @@ fn detach(hwnd: HWND) {
     });
 }
 
+// Destruction messages may reenter the subclass or run during TLS teardown.
+fn cleanup<T: 'static>(key: &'static std::thread::LocalKey<RefCell<T>>, edit: impl FnOnce(&mut T)) {
+    let _ = key.try_with(|cell| {
+        if let Ok(mut value) = cell.try_borrow_mut() {
+            edit(&mut value);
+        }
+    });
+}
+
 fn end(hwnd: HWND) {
-    DRAG.with_borrow_mut(|drag| {
+    cleanup(&DRAG, |drag| {
         if let Some(active) = drag {
             if active.leader == hwnd {
                 *drag = None;
@@ -176,8 +185,8 @@ fn remember_normal(hwnd: HWND) {
 }
 
 fn forget(hwnd: HWND) {
-    LAST_NORMAL.with_borrow_mut(|cache| cache.retain(|m| m.hwnd != hwnd));
-    MINIMIZED_GROUPS.with_borrow_mut(|groups| {
+    cleanup(&LAST_NORMAL, |cache| cache.retain(|m| m.hwnd != hwnd));
+    cleanup(&MINIMIZED_GROUPS, |groups| {
         groups.retain_mut(|g| {
             g.retain(|&w| w != hwnd);
             g.len() > 1
@@ -341,7 +350,7 @@ unsafe extern "system" fn subclass(
         WM_NCDESTROY => {
             end(hwnd);
             forget(hwnd);
-            let _ = VIEWERS.try_with(|windows| windows.borrow_mut().retain(|&w| w != hwnd));
+            cleanup(&VIEWERS, |windows| windows.retain(|&w| w != hwnd));
             let _ = RemoveWindowSubclass(hwnd, Some(subclass), id);
         }
         WM_WINDOWPOSCHANGING if !MOVING_GROUP.get() && !SYNCING_STATE.get() => {
@@ -525,6 +534,14 @@ fn consider(best: &mut Option<(i32, i32)>, opposite: [i32; 2], parallel: [i32; 2
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reentrant_destroy_skips_busy_tls_without_panicking() {
+        let hwnd = tile(1, 0, 0).hwnd;
+        DRAG.with_borrow_mut(|_| end(hwnd));
+        LAST_NORMAL.with_borrow_mut(|_| forget(hwnd));
+        MINIMIZED_GROUPS.with_borrow_mut(|_| forget(hwnd));
+    }
 
     fn snap(
         outer: RECT,
