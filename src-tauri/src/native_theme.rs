@@ -61,8 +61,8 @@ fn caption_colors(theme: Option<Theme>, high_contrast: bool) -> (u32, u32) {
     // The opaque --mat-chrome and --fg channels from ui/styles/tokens.css.
     let rgb = |r, g, b| u32::from_le_bytes([r, g, b, 0]);
     match theme {
-        Some(Theme::Dark) if !high_contrast => (rgb(24, 26, 31), rgb(245, 245, 247)),
-        Some(Theme::Light) if !high_contrast => (rgb(246, 246, 248), rgb(29, 29, 31)),
+        Some(Theme::Dark) if !high_contrast => (rgb(13, 15, 19), rgb(243, 244, 246)),
+        Some(Theme::Light) if !high_contrast => (rgb(251, 251, 252), rgb(15, 23, 42)),
         _ => (DWMWA_COLOR_DEFAULT, DWMWA_COLOR_DEFAULT),
     }
 }
@@ -101,11 +101,11 @@ mod tests {
     fn explicit_caption_colors_use_windows_colorref_order() {
         assert_eq!(
             caption_colors(preferred("dark"), false),
-            (0x1f1a18, 0xf7f5f5)
+            (0x130f0d, 0xf6f4f3)
         );
         assert_eq!(
             caption_colors(preferred("light"), false),
-            (0xf8f6f6, 0x1f1d1d)
+            (0xfcfbfb, 0x2a170f)
         );
     }
 

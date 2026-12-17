@@ -72,6 +72,14 @@ async function audit(page, name) {
   const issues = await page.evaluate(() => {
     const problems = [];
     if (document.documentElement.scrollWidth > innerWidth + 1) problems.push('horizontal overflow');
+    const panel = document.querySelector('#settings-panel');
+    if (panel) {
+      if (panel.querySelector('.set-title')) problems.push('duplicate settings tab title');
+      const heading = document.querySelector('.settings .dlg-h').getBoundingClientRect();
+      if (heading.height > document.querySelector('.td-title').getBoundingClientRect().height) problems.push('oversized settings header');
+      if (panel.getAttribute('aria-labelledby') !== document.querySelector('.set-nav [aria-selected=true]')?.id)
+        problems.push('incorrect settings tab label');
+    }
     for (const img of document.images) if (!img.complete || !img.naturalWidth) problems.push('broken image');
     const nodes = 'main,section,iframe,[role=tabpanel],.remember-box,.remember-check,.remember-policy,.remember-policy button,.dlg-f button';
     for (const el of document.querySelectorAll(nodes)) {
@@ -83,7 +91,8 @@ async function audit(page, name) {
     // The initial choice and host policy must be visible without scrolling.
     for (const el of document.querySelectorAll('.remember-check, .remember-policy')) {
       if (!el.checkVisibility()) continue;
-      const r = el.getBoundingClientRect(), panel = el.closest('.dlg-b, .set-pane').getBoundingClientRect();
+      const r = el.getBoundingClientRect(), panel = el.closest('.dlg-b, .dlg-f, .set-pane').getBoundingClientRect();
+      if (el.classList.contains('remember-check') && r.height > 30) problems.push('oversize remember checkbox ' + r.height);
       if (r.top < panel.top - 1 || r.bottom > panel.bottom + 1) problems.push('choice offscreen ' + el.className);
     }
     for (const btn of document.querySelectorAll('.dlg-f button')) {
@@ -117,9 +126,11 @@ async function showConnect(page, view = false, pin = false) {
   await check.waitFor();
   assert.equal(await check.isChecked(), false);
   assert.equal(await check.isEnabled(), true);
+  assert.equal(await check.evaluate(input => !!input.closest('.dlg-f')), true);
   assert.equal(await page.locator('#remember-viewer-title').innerText(), await page.evaluate(() => TD.t('24시간 인증 유지')));
   const hostSettings = await page.evaluate(() => TD.t('호스트 보안'));
   assert((await page.locator('#remember-viewer-hint').innerText()).includes(hostSettings));
+  assert((await page.locator('.connect .remember-check').getAttribute('data-tip')).includes(hostSettings));
   return check;
 }
 async function connect(page, view = false, pin = false, remember = false) {

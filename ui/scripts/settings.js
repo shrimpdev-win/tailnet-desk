@@ -537,11 +537,10 @@
     const actId = act && panel.contains(act) ? act.id : null;
     const fi = same ? focusable().indexOf(act) : -1;
     panel.setAttribute('aria-labelledby', tabId);
-    const title = h('h3', { class: 'set-title', text: t(TABS.find((x) => x.id === cur).label) });
     const make = { host: hostPanel, system: systemPanel, display: displayPanel, about: aboutPanel };
     const body = app ? make[cur](app) : [group(t('불러오는 중'), [kv(t('상태'), null, TD.badge(t('불러오는 중'), 'busy'))])];
     const top = panel.scrollTop;
-    panel.replaceChildren(title, ...body);
+    panel.replaceChildren(...body);
     panel.scrollTop = same ? top : 0;
     const byId = actId ? panel.querySelector('#' + CSS.escape(actId)) : null;
     if (byId && !byId.disabled) byId.focus({ preventScroll: true });

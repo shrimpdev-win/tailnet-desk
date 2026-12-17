@@ -1,7 +1,4 @@
-/* TailnetDesk v0.2.1 공통 — LivingScape 무채색 글래스.
- * 버튼: 기본 = 글래스 고스트 / 주 동작 = 14% --primary-bg / 위험 = 투명 빨간 글자. 채운 채도 버튼 0개.
- * 선택 = --sel-bg + --sel-ring + 600. 상태색은 점 · 작은 아이콘 · 글자에만. 굵기 400 · 500 · 600.
- * CSP: 인라인 style 0 · 툴팁 좌표는 이 파일의 #td-tip 규칙(CSSStyleRule)에만 씁니다. */
+/* Shared controls. Tooltip coordinates are written to the #td-tip CSS rule. */
 
 *,
 *::before,
@@ -360,7 +357,7 @@ kbd {
   color: var(--warn);
 }
 
-/* ---------- 무채색 스위치 (ON = 흰 / 차콜) ---------- */
+/* Switches */
 .switch {
   position: relative;
   display: inline-flex;
@@ -413,7 +410,8 @@ kbd {
   height: 28px;
   padding: 2px;
   border-radius: 8px;
-  background: var(--fill);
+  background: var(--bg-track);
+  box-shadow: inset 0 0 0 1px var(--border-hairline);
 }
 .seg > button {
   display: inline-flex;
@@ -437,9 +435,9 @@ kbd {
 }
 .seg > button[aria-pressed="true"],
 .seg > button[aria-checked="true"] {
-  background: var(--sel-bg);
-  box-shadow: inset 0 0 0 0.5px var(--sel-ring);
-  color: var(--fg);
+  background: var(--bg-pill-active);
+  box-shadow: inset 0 0 0 1px var(--border-pill-active), var(--shadow-pill);
+  color: var(--text-strong);
   font-weight: 600;
 }
 
@@ -458,7 +456,7 @@ kbd {
 }
 .field:focus-visible,
 .field:focus {
-  box-shadow: inset 0 0 0 1.5px var(--focus);
+  box-shadow: inset 0 0 0 1px var(--accent-primary), var(--accent-ring);
 }
 .field::placeholder {
   color: var(--fg3);
@@ -509,7 +507,7 @@ body.viewer .dlg-back {
   background: var(--mat-sheet);
   -webkit-backdrop-filter: var(--blur-sheet);
   backdrop-filter: var(--blur-sheet);
-  box-shadow: 0 0 0 0.5px var(--edge-c), var(--specular), var(--sh-3);
+  box-shadow: 0 0 0 1px var(--border-hairline), var(--shadow-modal);
   color: var(--fg);
 }
 .dlg.sm:not(.btn) {

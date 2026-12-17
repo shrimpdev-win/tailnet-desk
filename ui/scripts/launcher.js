@@ -461,8 +461,8 @@
     const label = input.id + '-title', hint = input.id + '-hint';
     input.setAttribute('aria-labelledby', label);
     input.setAttribute('aria-describedby', hint);
-    return h('label', { class: 'remember-check' }, [
-      input, h('span', {}, [h('strong', { id: label, text: title }), h('small', { id: hint, text: detail })]),
+    return h('label', { class: 'remember-check', data: { tip: detail, tipPos: 'top' } }, [
+      input, h('span', { id: label, text: title }), h('small', { id: hint, class: 'sr-only', text: detail }),
     ]);
   }
   // Consent belongs to a single connection attempt. Only a negotiated offer
@@ -518,10 +518,13 @@
       savedBox?.classList.toggle('previous', hasPrevious);
       lede.hidden = hasPrevious;
       rememberRow.hidden = useSaved;
-      $('small', rememberRow).textContent = remember.disabled
+      const hint = remember.disabled
         ? t('잠금 또는 로그인 화면에서는 인증을 유지할 수 없습니다.')
         : usePin ? t('상대 PC의 설정 › 호스트 보안에서 허용하면 같은 계정으로 다시 연결할 때 PIN 입력을 건너뜁니다.')
           : t('상대 PC의 설정 › 호스트 보안에서 허용하고 연결 승인 시에도 선택해야 합니다.');
+      rememberRow.dataset.tip = hint;
+      $('small', rememberRow).textContent = hint;
+      if (remember.disabled) rememberRow.tabIndex = 0;
       pinBox.hidden = useSaved || !usePin;
       modeRow.hidden = useSaved;
       goBtn.textContent = useSaved ? t('연결') : usePin ? t('PIN으로 연결') : t('승인 요청');
@@ -595,11 +598,15 @@
       body: h('div', { class: 'dlg-b' }, [
         h('div', { class: 'conn-peer' }, [h('span', { class: 'dot ' + (p.connectionKind === 'derp' ? 'vio' : 'ok'), attrs: { 'aria-hidden': 'true' } }), h('span', { class: 'mono', text: p.tailscaleIp }), h('span', { text: '· ' + (aliasOf(p.peerId) ? p.hostName + ' · ' : '') + pathText + (p.unattendedReady ? ' · ' + t('무인 PIN 설정됨') : '') })]),
         lede,
-        savedBox, modeRow, pinBox, rememberRow,
+        savedBox, modeRow, pinBox,
         h('div', { class: 'conn-layout' }, [h('span', { class: 'lbl', text: t('화면 배치') }), segWrap]),
         err,
       ]),
-      foot: h('div', { class: 'dlg-f' }, [h('button', { class: 'btn dlg ghost', type: 'button', text: t('취소'), on: { click: () => d.close('cancel') } }), goBtn]),
+      foot: h('div', { class: 'dlg-f' }, [
+        rememberRow,
+        h('button', { class: 'btn dlg ghost', type: 'button', text: t('취소'), on: { click: () => d.close('cancel') } }),
+        goBtn,
+      ]),
       initialFocus: !useSaved && usePin ? input : goBtn,
     });
   }
