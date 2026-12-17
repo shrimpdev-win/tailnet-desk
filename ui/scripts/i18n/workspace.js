@@ -24,6 +24,8 @@
     ['아래 필름 띠', 'Bottom strip', '底部横条', '下部ストリップ'],
     ['좌 3단 / 우 1', 'Three on left', '左三右一', '左3段・右1'],
     ['배치 초기화', 'Reset layout', '重置布局', '配置をリセット'],
+    ['스플릿 종료', 'End split view', '结束分屏', '分割表示を終了'],
+    ['완료', 'Done', '完成', '完了'],
     ['모니터 구성이 달라져 기본 배치로 열었습니다', 'The displays changed. Opened the default layout.', '显示器配置已更改，已打开默认布局。', 'モニター構成が変わったため、既定の配置で開きました。'],
     ['이전 배치를 불러올 수 없어 기본 배치로 열었습니다', 'Could not restore the last layout. Opened the default layout.', '无法恢复上次布局，已打开默认布局。', '前回の配置を復元できないため、既定の配置で開きました。'],
     ['화면 교체', 'Replace screen', '替换屏幕', '画面を入れ替え'],

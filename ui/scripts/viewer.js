@@ -737,6 +737,14 @@
       K.swallow.add(resolveCode(e));
       return;
     }
+    if (S.pop === 'split' && e.key === 'Enter' && !e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey &&
+        !e.isComposing && !TD.dialogOpen() && !TD.monitorMenu.active() && !picker.active()) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      K.swallow.add(resolveCode(e));
+      if (!e.repeat) closeSplitEditor();
+      return;
+    }
     if (e.key !== 'Escape' || e.ctrlKey || e.shiftKey || e.altKey || e.metaKey ||
         TD.dialogOpen() || TD.monitorMenu.active() || picker.active() || toolbarTools.dragging()) return;
     if (paneDrag) cancelPaneDrag();
@@ -1130,6 +1138,11 @@
     }
     paintRatios(); saveSplit();
   }
+  function closeSplitEditor() {
+    setPop(null);
+    TD.tooltip.hide();
+    focusCanvas();
+  }
   function renderSplit() {
     if (S.pop !== 'split') return;
     const box = $('#split-pop');
@@ -1157,25 +1170,31 @@
         const ids = S.winIds.slice(1).concat(S.winIds[0]);
         reorder(ids, S.activeMid);
       } } }, [TD.icon('sync'), t('순서 순환')]);
-    const controls = [
-      h('button', { class: 'btn ghost sm', type: 'button', data: { v: 'layout-reset' }, text: t('배치 초기화'),
-        on: { click: () => {
-          TD.layout.reset(S.info.peerId, mons());
-          orderRevision++;
-          layoutPanes(splitOrder(S.winIds)); rememberLayout(); renderSeg(); setTitle();
-        } } }),
-      h('button', { class: 'btn ghost sm', type: 'button', data: { v: 'reset' }, text: t('비율 초기화'),
-        on: { click: () => { installLayout(template); renderSplit(); } } }),
-      h('button', { class: 'btn sm', type: 'button', data: { v: 'end' }, text: t('스플릿 끝내기'),
-        on: { click: async () => { if (await setMonitors([S.activeMid])) { setPop(null); focusCanvas(); } } } }),
-    ];
+    const resetLayout = h('button', { class: 'btn ghost sm', type: 'button', data: { v: 'layout-reset' }, text: t('배치 초기화'),
+      on: { click: () => {
+        TD.layout.reset(S.info.peerId, mons());
+        orderRevision++;
+        layoutPanes(splitOrder(S.winIds)); rememberLayout(); renderSeg(); setTitle();
+      } } });
+    const resetSize = h('button', { class: 'btn ghost sm', type: 'button', data: { v: 'reset' }, text: t('비율 초기화'),
+      on: { click: () => { installLayout(template); renderSplit(); } } });
+    const end = h('button', { class: 'btn ghost sm', type: 'button', data: { v: 'end' },
+      attrs: { 'data-tip': t('스플릿 끝내기 · 이 패널만 보기') }, disabled: !!pendingWinIds || detaching,
+      on: { click: async () => { if (await setMonitors([S.activeMid]) && S.pop === 'split') closeSplitEditor(); } } },
+    [TD.icon('window-close', true), t('스플릿 종료')]);
+    const done = h('button', { class: 'btn sm', type: 'button', data: { v: 'done' },
+      attrs: { 'aria-keyshortcuts': 'Enter' }, on: { click: closeSplitEditor } },
+    [t('완료'), h('kbd', { text: 'Enter', attrs: { 'aria-hidden': 'true' } })]);
     updateChoices(box, [
       h('div', { class: 'split-heading' }, [h('strong', { text: t('배치 변경') }),
-        TD.ib('close', t('닫기'), () => { setPop(null); focusCanvas(); })]),
+        ...(isSplit() ? [resetSize] : []), TD.ib('close', t('닫기'), closeSplitEditor)]),
       h('div', { class: 'split-options' }, choices),
       h('div', { class: 'split-line' }, [h('span', { text: t('스플릿에 넣을 모니터') }), h('div', { class: 'split-slots' }, slots)]),
-      h('div', { class: 'split-line' }, [h('span', { text: t('칸 순서') + ' · ' + S.winIds.map(id => monLabel(monById(id))).join(' → ') }), rotate]),
-      ...(isSplit() ? [h('div', { class: 'split-footer' }, controls)] : []),
+      h('div', { class: 'split-line split-order' }, [
+        h('span', { text: t('칸 순서') + ' · ' + S.winIds.map(id => monLabel(monById(id))).join(' → ') }),
+        h('div', { class: 'split-actions' }, isSplit() ? [resetLayout, rotate] : [rotate]),
+      ]),
+      h('div', { class: 'split-footer' }, isSplit() ? [end, done] : [done]),
     ]);
   }
   $('#b-split').addEventListener('click', guardDisabled($('#b-split'), async () => {

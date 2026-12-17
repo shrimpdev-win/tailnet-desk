@@ -227,6 +227,58 @@ async function guard(ctx) {
   console.log('Input: ordinary drags, guarded activation, menu keys, cancellation, focus loss, secure desktop and unsupported peers passed.');
 }
 
+async function splitEditor(ctx) {
+  const p = await viewer(ctx, 'monitors=3', 'ko', 'dark');
+  const open = async () => {
+    await toolbar(p);
+    await p.click('#b-split');
+    await p.waitForSelector('#split-pop [data-v="done"]');
+  };
+  const verify = async () => {
+    const controls = p.locator('#split-pop .split-footer button');
+    assert.deepEqual(await controls.evaluateAll(els => els.map(el => el.dataset.v)), ['end', 'done']);
+    assert.deepEqual(await p.locator('.split-order button').evaluateAll(els => els.map(el => el.dataset.v)), ['layout-reset', 'rotate']);
+    const [end, done, reset, rotate] = await Promise.all(['end', 'done', 'layout-reset', 'rotate'].map(
+      id => p.locator('#split-pop button[data-v="' + id + '"]').boundingBox()));
+    assert.ok(end.x + end.width < done.x && Math.abs(end.y - done.y) < 1);
+    assert.ok(rotate.y + rotate.height < done.y && reset.x + reset.width < rotate.x);
+    assert.ok(await p.locator('#split-pop').evaluate(el => el.scrollWidth === el.clientWidth));
+    assert.equal(await p.getAttribute('.split-footer [data-v=done]', 'aria-keyshortcuts'), 'Enter');
+    assert.equal(await p.locator('.split-footer .btn.primary, .split-footer .btn.danger').count(), 0);
+  };
+  await open();
+  await untilOrder(p, [1,2,3]);
+  await verify();
+  await shot(p, 'split-editor');
+  await p.click('#split-pop [data-v=rotate]');
+  await untilOrder(p, [2,3,1]);
+  await p.evaluate(() => { trace.input = []; trace.monitors = []; });
+  await p.keyboard.press('Enter');
+  await p.waitForSelector('#split-pop', { state: 'hidden' });
+  assert.deepEqual((await state(p)).winIds, [2,3,1]);
+  for (const selector of ['.split-footer [data-v=done]', '.split-heading .ib']) {
+    await open();
+    await p.click(selector);
+    assert.equal(await p.isVisible('#split-pop'), false);
+    assert.deepEqual((await state(p)).winIds, [2,3,1]);
+  }
+  assert.deepEqual(await p.evaluate(() => trace.monitors), []);
+  assert.deepEqual(await p.evaluate(() => trace.input.filter(e => e.kind === 'key')), []);
+  await p.setViewportSize({ width: 480, height: 480 });
+  await open();
+  await verify();
+  await shot(p, 'split-editor-small');
+  await p.click('#split-pop [data-v=layout-reset]');
+  await untilOrder(p, [1,2,3]);
+  const active = (await state(p)).activeMid;
+  await p.click('.split-footer [data-v=end]');
+  await untilOrder(p, [active]);
+  await p.waitForSelector('#split-pop', { state: 'hidden' });
+  assert.equal((await state(p)).ended, false);
+  await p.close();
+  console.log('Split editor: placement, Enter, Done, Close, reset, rotate and explicit exit passed.');
+}
+
 async function arrange(ctx) {
   const p = await viewer(ctx);
   await toolbar(p);
@@ -792,7 +844,7 @@ async function matrix(ctx) {
 async function run() {
   const browser = await launch();
   try {
-    const scenarios = [moving, foreground, guard, arrange, tools, limits, interruptions, reconciliation, delays, editor, launchLayouts, fallback, matrix];
+    const scenarios = [moving, foreground, guard, splitEditor, arrange, tools, limits, interruptions, reconciliation, delays, editor, launchLayouts, fallback, matrix];
     assert(!process.env.TND_CASE || scenarios.some(s => s.name === process.env.TND_CASE), 'Unknown TND_CASE');
     for (const scenario of scenarios) {
       if (process.env.TND_CASE && scenario.name !== process.env.TND_CASE) continue;
