@@ -3,14 +3,17 @@
 use rand::{rngs::OsRng, RngCore};
 use std::{
     collections::VecDeque,
+    future::Future,
+    sync::{Arc, Weak},
     time::{Duration, Instant},
 };
 use tailnet_desk_input::{WindowMoveError, WindowTarget};
 use tailnet_desk_protocol::{
     window_title_char, MonitorInfo, WindowMoveCode as Code, WindowMoveOperation as Op,
-    WindowMoveRequest as Request, WindowMoveResult as Reply, MAX_ACTIVE_MONITORS,
+    WindowMoveRequest as Request, WindowMoveResult as Reply, WireMessage, MAX_ACTIVE_MONITORS,
     WINDOW_TITLE_LIMIT,
 };
+use tokio::sync::{mpsc, watch};
 
 const TTL: Duration = Duration::from_secs(30);
 const HISTORY: usize = 32;
@@ -31,8 +34,165 @@ pub struct MoveScope {
     pub active_ids: Vec<u32>,
 }
 
+struct Job {
+    request: Arc<Request>,
+    scope: MoveScope,
+    allowed: Box<dyn Fn() -> bool + Send>,
+    lease: watch::Receiver<()>,
+    high_water: u64,
+    responses: mpsc::Sender<WireMessage>,
+}
+
+/// The reader owns the sender and polls the worker alongside its socket.
+/// Neither queued work nor the worker can outlive this session.
+pub struct MoveQueue {
+    jobs: mpsc::Sender<Job>,
+    revoke: watch::Sender<()>,
+    pending: Vec<Weak<Request>>,
+    high_water: u64,
+    active: bool,
+}
+
+impl MoveQueue {
+    pub fn revoke(&mut self) {
+        if self.active {
+            self.active = false;
+            self.revoke.send_replace(());
+            self.pending.clear();
+        }
+    }
+
+    pub fn submit(
+        &mut self,
+        request: Request,
+        scope: MoveScope,
+        responses: &mpsc::Sender<WireMessage>,
+        allowed: impl Fn() -> bool + Send + 'static,
+    ) -> Result<(), String> {
+        let id = request.request_id;
+        let reject = |code| {
+            responses
+                .try_send(WireMessage::WindowMoveResult {
+                    result: Reply::new(id, code),
+                })
+                .map_err(|_| "Window move response unavailable".to_owned())
+        };
+        let status = matches!(request.operation, Op::Status { .. });
+        // Carry the prior watermark in wire order. A rejected ID must never
+        // execute on retry, nor preempt earlier operations still in the queue.
+        let high_water = self.high_water;
+        if !request.valid() || !scope.allowed {
+            self.revoke();
+            self.high_water = high_water.max(id);
+            return reject(Code::Forbidden);
+        }
+        if request.epoch != scope.epoch {
+            self.high_water = high_water.max(id);
+            return reject(Code::Changed);
+        }
+        self.pending.retain(|p| p.strong_count() != 0);
+        if self.pending.iter().filter_map(Weak::upgrade).any(|p| {
+            *p == request
+                || (status
+                    && p.request_id == id
+                    && p.epoch == request.epoch
+                    && p.operation.source() == request.operation.source())
+        }) {
+            // A probe must not answer Busy before the actual result arrives.
+            return Ok(());
+        }
+        if !status {
+            self.high_water = high_water.max(id);
+        }
+        let request = Arc::new(request);
+        let pending = Arc::downgrade(&request);
+        match self.jobs.try_send(Job {
+            request,
+            scope,
+            responses: responses.clone(),
+            allowed: Box::new(allowed),
+            lease: self.revoke.subscribe(),
+            high_water,
+        }) {
+            Ok(()) => {
+                self.active = true;
+                self.pending.push(pending);
+                Ok(())
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                reject(if status { Code::Unknown } else { Code::Busy })
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => Err("Session ended".into()),
+        }
+    }
+}
+
 impl WindowMoves {
-    // This reader executes requests in wire order. No session lock is held
+    pub fn queue() -> (MoveQueue, impl Future<Output = Result<(), String>>) {
+        let (jobs, rx) = mpsc::channel(4);
+        let (revoke, changes) = watch::channel(());
+        let queue = MoveQueue {
+            jobs,
+            revoke,
+            pending: Vec::new(),
+            high_water: 0,
+            active: false,
+        };
+        (queue, Self::default().run(rx, changes))
+    }
+
+    async fn run(
+        mut self,
+        mut jobs: mpsc::Receiver<Job>,
+        mut changes: watch::Receiver<()>,
+    ) -> Result<(), String> {
+        loop {
+            let job = tokio::select! {
+                biased;
+                change = changes.changed() => {
+                    if change.is_err() { return Ok(()); }
+                    self.revoke();
+                    continue;
+                }
+                job = jobs.recv() => {
+                    let Some(job) = job else { return Ok(()); };
+                    job
+                }
+                _ = tokio::time::sleep(Duration::from_secs(1)), if !self.0.history.is_empty() || !self.0.targets.is_empty() => {
+                    self.expire();
+                    continue;
+                }
+            };
+            let Job {
+                request,
+                scope,
+                allowed,
+                lease,
+                high_water,
+                responses,
+            } = job;
+            self.0.high_water = self.0.high_water.max(high_water);
+            let id = request.request_id;
+            let mut result = if lease.has_changed().unwrap_or(true) {
+                Reply::new(id, Code::Forbidden)
+            } else {
+                let live = lease.clone();
+                self.process((*request).clone(), scope, move || {
+                    !live.has_changed().unwrap_or(true)
+                        && allowed()
+                        && !live.has_changed().unwrap_or(true)
+                })
+                .await
+            };
+            let slot = responses.reserve().await.map_err(|_| "Session ended")?;
+            if lease.has_changed().unwrap_or(true) {
+                result = Reply::new(id, Code::Forbidden);
+            }
+            slot.send(WireMessage::WindowMoveResult { result });
+        }
+    }
+
+    // The worker executes requests in wire order. No session lock is held
     // while Windows checks the foreground window and applies the placement.
     pub async fn process(
         &mut self,
