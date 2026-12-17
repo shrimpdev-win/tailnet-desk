@@ -226,7 +226,10 @@
     const capabilities = ['dirtyRectBgra', 'dirtyRectZlib', 'clipboardText', 'multiMonitor', 'multiMonitorStream', 'fileTransfer'].concat(P.get('sas') === '1' ? ['sendSas'] : []);
     if (P.get('desktopState') !== '0') capabilities.push('desktopState');
     if (P.get('actions') !== '0') capabilities.push('quickActionChord');
-    if (P.get('windowMove') !== '0' && capabilities.includes('desktopState')) capabilities.push('moveWindow');
+    if (P.get('windowMove') !== '0' && capabilities.includes('desktopState')) {
+      capabilities.push('moveWindow');
+      if (P.get('windowMove') !== 'legacy') capabilities.push('moveForegroundWindow');
+    }
     if (supportsRemember) capabilities.push('rememberDevice');
     const reason = P.get('remotevdd') || 'notInstalled';
     const remote = reason === '1' && !viewOnly;
@@ -539,13 +542,17 @@
       const info = getSession(sessionId), owner = myLabel(sessionId);
       if (!owner || info?.state !== 'connected' || info.viewOnly || info.activeDesktop !== 'default' ||
           info.displayState !== 'ready' || info.uipiBlocked || !info.capabilities.includes('moveWindow')) return { code: 'forbidden' };
-      if (kind !== 'undo' && !winsOf(sessionId)[owner]?.includes(sourceId)) return { code: 'wrongMonitor' };
+      const foreground = info.capabilities.includes('moveForegroundWindow');
+      if ((kind === 'inspect' || (!foreground && kind === 'move')) && !winsOf(sessionId)[owner]?.includes(sourceId)) return { code: 'wrongMonitor' };
       const key = crypto.randomUUID().replaceAll('-', '');
       const valid = id => info.monitors.some(m => m.id === id);
       if (!valid(sourceId)) return { code: 'unavailable' };
       if (kind === 'inspect') {
-        selections.set(key, { sessionId, sourceId, owner, epoch: info.epoch, at: Date.now() });
-        return { code: 'ready', token: key, title: 'TailnetDesk · Notes' };
+        const active = P.has('foreground') ? Number(P.get('foreground')) : sourceId;
+        if (!valid(active)) return { code: 'noWindow' };
+        if (!foreground && active !== sourceId) return { code: 'wrongMonitor' };
+        selections.set(key, { sessionId, sourceId: active, owner, epoch: info.epoch, at: Date.now() });
+        return { code: 'ready', token: key, title: 'TailnetDesk · Notes', ...(foreground && { sourceId: active }) };
       }
       const selection = selections.get(token);
       if (!selection || selection.sessionId !== sessionId || selection.owner !== owner || selection.sourceId !== sourceId ||
@@ -859,7 +866,7 @@
       } else {
         if (!info.monitors.length) { const wl = Object.keys(r.wins)[0]; if (wl) return focusOld(wl, { monitorId: null }); ids = []; } // 0모니터 → 대기 창
         else {
-          const mid = valid(monitorId) ? monitorId : (unionOf(r)[0] != null ? unionOf(r)[0] : info.monitors[0].id);
+          const mid = valid(monitorId) ? monitorId : (unionOf(r)[0] ?? info.monitors.find(m => m.isPrimary)?.id ?? info.monitors[0].id);
           const own = ownerOf(r, mid);
           if (own && own === myLabel(sessionId) && r.wins[own].length === 1 && valid(replacement) && !ownerOf(r, replacement)) {
             r.wins[own] = [replacement];

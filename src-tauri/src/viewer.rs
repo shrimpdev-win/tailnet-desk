@@ -224,7 +224,21 @@ fn plan(s: &mut Session, caller: &str, change: Change) -> R<Plan> {
             // An empty launch request may race the automatic first display.
             let requested = requested.filter(|ids| !ids.is_empty());
             let explicit = requested.is_some();
-            let ids = requested.unwrap_or_else(|| vec![s.info.active_monitor_id]);
+            let ids = requested.unwrap_or_else(|| {
+                // On the first open a rejected saved layout may have left a
+                // stale subscription. Resolve the primary under the same lock.
+                let id = if caller == "main" && windows.is_empty() {
+                    s.info
+                        .monitors
+                        .iter()
+                        .find(|m| m.is_primary)
+                        .unwrap_or(&s.info.monitors[0])
+                        .id
+                } else {
+                    s.info.active_monitor_id
+                };
+                vec![id]
+            });
             s.validate_ids(&ids)?;
             if let Some(owner) = s.owner(ids[0]) {
                 let current = &windows[owner];
@@ -838,6 +852,22 @@ mod tests {
             vdd_unavailable_reason: None,
         };
         Session::new(info, None, oneshot::channel().0)
+    }
+
+    #[test]
+    fn default_open_resolves_the_current_primary_after_a_layout_change() {
+        let mut s = session();
+        s.info.active_monitor_id = 99;
+        s.info.monitors[0].is_primary = false;
+        s.info.monitors[2].is_primary = true;
+        let planned = plan(&mut s, "main", Change::Open(None)).unwrap();
+        assert_eq!(planned.windows.values().next().unwrap(), &[2]);
+        s.info.monitors[2].is_primary = false;
+        let planned = plan(&mut s, "main", Change::Open(None)).unwrap();
+        assert_eq!(planned.windows.values().next().unwrap(), &[0]);
+        s.info.monitors.clear();
+        let waiting = plan(&mut s, "main", Change::Open(None)).unwrap();
+        assert!(waiting.windows.values().next().unwrap().is_empty());
     }
 
     #[test]

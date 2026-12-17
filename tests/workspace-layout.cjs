@@ -82,8 +82,27 @@ test('reconnect honors primary, saved identity and user order without sorting th
   assert.deepEqual(layout.initial(peer, changed, 'split').ids, [4, 21, 1, 46]);
   const recent = { mode: 'split', ...layout.snapshot(host, [20, 45]) };
   assert.deepEqual(layout.initial(peer, changed, 'last', recent), { kind: 'split', ids: [21, 46] });
-  assert.deepEqual(layout.initial(peer, changed.slice(0, 3), 'last', recent), { kind: 'primary', ids: [21] });
+  assert.deepEqual(layout.initial(peer, changed.slice(0, 3), 'last', recent), { kind: 'primary', ids: [4], fallback: 'changed' });
   const single = { mode: 'primary', ...layout.snapshot(host, [0]) };
   assert.deepEqual(layout.initial(peer, changed, 'last', single).ids, [1]);
   assert.deepEqual(layout.initial(peer, changed.slice(1), 'last', single).ids, [4]);
+});
+
+test('last layout detects added, removed or changed displays, including hidden ones', () => {
+  const peer = 'reconnect';
+  const host = screens.map((m, i) => ({ ...m, isPrimary: i === 1 }));
+  layout.remember(peer, host, [3, 45], [3, 45]);
+  const last = window.TD.peerSetting(layout.LAST_KEY, peer);
+  const open = list => layout.initial(peer, list, 'last', last);
+  const fallback = { kind: 'primary', ids: [20], fallback: 'changed' };
+  assert.deepEqual(open([...host].reverse()), { kind: 'split', ids: [3, 45] });
+  assert.deepEqual(open(host.map(m => ({ ...m, id: m.id + 10 }))), { kind: 'split', ids: [13, 55] });
+  assert.deepEqual(open(host.slice(1)), fallback);
+  assert.deepEqual(open(host.slice(0, 3)), fallback);
+  assert.deepEqual(open(host.concat({ ...host[3], id: 57, originX: 9600 })), fallback);
+  assert.deepEqual(open([{ ...host[0], width: 2560 }, ...host.slice(1)]), fallback);
+  assert.deepEqual(open(host.map((m, i) => ({ ...m, isPrimary: i === 0 }))), { ...fallback, ids: [0] });
+  assert.deepEqual(open([]), { ...fallback, ids: [] });
+  assert.deepEqual(layout.initial(peer, host.slice(0, 2), 'last', { mode: 'split', ids: [5,6,7] }), fallback);
+  assert.deepEqual(layout.initial(peer, host, 'last', null), { kind: 'primary', ids: [20] });
 });

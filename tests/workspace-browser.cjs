@@ -127,6 +127,40 @@ async function moving(ctx) {
   console.log('Move: tap, hold, repeat, click, two keyboard paths, undo, view and hidden-stream isolation passed.');
 }
 
+async function foreground(ctx) {
+  const p = await viewer(ctx, 'foreground=3');
+  await select(p);
+  await inside(p, 1);
+  assert.equal(await p.getAttribute(target(3), 'aria-current'), 'true');
+  assert.equal(await p.getAttribute(target(1), 'aria-current'), 'false');
+  assert.equal(await p.locator('.move-screen.chosen').getAttribute('data-id'), '1');
+  await shot(p, 'bring-active-window');
+  await p.keyboard.press('Enter');
+  await p.waitForFunction(() => TD.mock.windowMoves.length === 1);
+  assert.deepEqual(await moves(p), [{ sourceId: 3, destinationId: 1 }]);
+  await p.locator('.toast.ok .btn').nth(1).click();
+  await p.waitForFunction(() => TD.mock.windowMoves.length === 2);
+  assert.deepEqual((await moves(p))[1], { undo: 3 });
+  await select(p);
+  await p.click(target(4));
+  await p.waitForFunction(() => TD.mock.windowMoves.length === 3);
+  assert.deepEqual((await moves(p))[2], { sourceId: 3, destinationId: 4 });
+  assert.deepEqual(await p.evaluate(() => [trace.monitors, trace.frames, TD.viewerState().winIds]), [[], [1], [1]]);
+  await p.close();
+  const old = await viewer(ctx, 'windowMove=legacy');
+  await select(old);
+  await old.click(target(2));
+  await old.waitForFunction(() => TD.mock.windowMoves.length === 1);
+  assert.deepEqual(await moves(old), [{ sourceId: 1, destinationId: 2 }]);
+  await old.close();
+  const legacy = await viewer(ctx, 'windowMove=legacy&foreground=3');
+  await legacy.keyboard.press(hotkey);
+  await legacy.locator('.toast.warn').filter({ hasText: '업데이트' }).waitFor();
+  assert.deepEqual(await moves(legacy), []);
+  await legacy.close();
+  console.log('Foreground: off-screen move here, move elsewhere, undo, unchanged streams and legacy fallback passed.');
+}
+
 async function guard(ctx) {
   const p = await viewer(ctx);
   for (const y of [100, 156, 239, 380]) {
@@ -643,6 +677,59 @@ async function launchLayouts(ctx) {
   console.log('Launcher: restored matching screens across reassigned IDs, legacy mode and count only passed.');
 }
 
+async function fallback(ctx) {
+  const peer = 'nT7kQ2CNTRL';
+  for (const situation of ['removed', 'added', 'race', 'waiting']) {
+    const p = await ctx.newPage();
+    await p.addInitScript(() => { if (location.pathname === '/index.html') localStorage.clear(); });
+    const count = situation === 'waiting' ? 0 : 3;
+    await p.goto(origin + '/index.html?mock=1&qaconnect=1&monitors=' + count + '&lang=ko');
+    await p.waitForSelector('#list .prow[data-peer]');
+    await p.evaluate(({ peer, situation }) => {
+      const invoke = TD.mock.invoke;
+      window.layoutLog = [];
+      TD.mock.invoke = async (cmd, args) => {
+        if (cmd === 'open_viewer_window') {
+          layoutLog.push([args.monitorId, args.monitorIds]);
+          if (situation === 'race' && args.monitorIds) throw 'Invalid or unsupported monitor selection';
+        }
+        if (cmd === 'disconnect_session') layoutLog.push('disconnect');
+        const result = await invoke(cmd, args);
+        if (cmd === 'connect_peer') {
+          const previous = result.monitors.slice();
+          if (situation === 'removed' || situation === 'waiting') {
+            previous.push({ id: 9, name: 'Old', isPrimary: false, width: 1920, height: 1080, originX: -1920, originY: 0, dpiScalePercent: 100 });
+          }
+          if (situation === 'added') previous.pop();
+          const ids = previous.slice(-2).map(m => m.id);
+          TD.layout.remember(peer, previous, ids, ids);
+        }
+        return result;
+      };
+    }, { peer, situation });
+    await p.click('[data-fk="' + peer + ':connect"]');
+    await p.click('.conn-layout [data-v="last"]');
+    if (await p.locator('.conn-pin input').isVisible()) await p.click('.conn-mode .switch');
+    const popup = p.waitForEvent('popup');
+    await p.click('.connect .dlg-f .primary');
+    const v = await popup;
+    const notice = v.locator('.toast').filter({ hasText: '기본 배치로 열었습니다' });
+    await notice.waitFor();
+    if (situation !== 'race') assert.match(await notice.innerText(), /모니터 구성이 달라져/);
+    if (situation === 'removed') await shot(v, 'layout-fallback');
+    if (count) await untilOrder(v, [1]);
+    else await v.waitForFunction(() => TD.viewerState().display === 'waitingDisplay');
+    const log = await p.evaluate(() => layoutLog);
+    assert.deepEqual(log.at(-1), [null, null]);
+    assert.equal(log.length, situation === 'race' ? 2 : 1);
+    assert.equal(await v.evaluate(() => TD.viewerState().ended), false);
+    assert.equal(await p.evaluate(peer => TD.peerSetting('td.layoutNotice', peer), peer), null);
+    await v.close();
+    await p.close();
+  }
+  console.log('Last layout: changed inventory, stale split and no monitors open a default viewer with a one-time notice.');
+}
+
 async function matrix(ctx) {
   const empty = await viewer(ctx, 'monitors=0');
   await empty.keyboard.press(hotkey);
@@ -705,7 +792,7 @@ async function matrix(ctx) {
 async function run() {
   const browser = await launch();
   try {
-    const scenarios = [moving, guard, arrange, tools, limits, interruptions, reconciliation, delays, editor, launchLayouts, matrix];
+    const scenarios = [moving, foreground, guard, arrange, tools, limits, interruptions, reconciliation, delays, editor, launchLayouts, fallback, matrix];
     assert(!process.env.TND_CASE || scenarios.some(s => s.name === process.env.TND_CASE), 'Unknown TND_CASE');
     for (const scenario of scenarios) {
       if (process.env.TND_CASE && scenario.name !== process.env.TND_CASE) continue;

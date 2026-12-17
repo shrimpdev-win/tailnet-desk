@@ -5,6 +5,7 @@
   const ORDER_KEY = 'td.monitorOrder';
   const SPLIT_KEY = 'td.splitLayout';
   const LAST_KEY = 'td.lastLayout';
+  const NOTICE_KEY = 'td.layoutNotice';
 
   function zone(rect, x, y) {
     if (!(rect.width > 0 && rect.height > 0)) return null;
@@ -66,14 +67,31 @@
     return [...new Set([...known, ...monitors.map(m => m.id)])];
   }
 
+  // Track all connected outputs, not just tiles that were streaming last time.
+  // Re-enumeration and different capture IDs do not change the physical layout.
+  function inventory(monitors) {
+    return monitors.map(m => (m.isPrimary ? '1' : '0') + key(m)).sort();
+  }
+
+  function primary(monitors) {
+    const main = monitors.find(m => m.isPrimary) || monitors[0];
+    return { kind: 'primary', ids: main ? [main.id] : [] };
+  }
+
   function initial(peer, monitors, preset, saved) {
     const last = preset === 'last' ? saved : null;
     const kind = last?.mode || preset;
     const restored = restore(monitors, last);
+    if (last) {
+      const changed = last.inventory !== undefined && JSON.stringify(last.inventory) !== JSON.stringify(inventory(monitors));
+      const incomplete = last.screens !== undefined && (!Array.isArray(last.screens) || !restored.length ||
+        restored.length !== last.screens.length || (last.ids?.length && restored.length !== last.ids.length));
+      if (changed || incomplete || last.ids?.length > monitors.length) {
+        return { ...primary(monitors), fallback: 'changed' };
+      }
+    }
     if (kind !== 'split' && kind !== 'allWindows') {
-      const primary = monitors.find(m => m.isPrimary) || monitors[0];
-      const id = restored[0] ?? primary?.id;
-      return { kind: 'primary', ids: Number.isInteger(id) ? [id] : [] };
+      return restored.length ? { kind: 'primary', ids: [restored[0]] } : primary(monitors);
     }
     // Older preferences carry a mode and count, but no monitor identity.
     const count = Math.min(4, last?.ids?.length || 4);
@@ -103,8 +121,24 @@
     const active = new Set([...mine, ...opened]);
     const ids = order(peer, monitors).filter(id => active.has(id)).slice(0, 4);
     const mode = ids.length > mine.length ? 'allWindows' : mine.length > 1 ? 'split' : 'primary';
-    TD.savePeerSetting(LAST_KEY, peer, { mode, ...snapshot(monitors, ids) });
+    TD.savePeerSetting(LAST_KEY, peer, { mode, ...snapshot(monitors, ids), inventory: inventory(monitors) });
   }
 
-  TD.layout = { ORDER_KEY, SPLIT_KEY, LAST_KEY, zone, rearrange, snapshot, restore, order, initial, place, replace, reset, remember };
+  // A newly opened viewer covers the launcher. Hand the notice to that session
+  // before creating its first window, then consume it once in the foreground.
+  function notify(peer, sessionId, reason) {
+    TD.savePeerSetting(NOTICE_KEY, peer, reason ? { sessionId, reason, until: Date.now() + 60000 } : null);
+    return TD.peerSetting(NOTICE_KEY, peer)?.sessionId === sessionId;
+  }
+  function showNotice(peer, sessionId) {
+    const notice = TD.peerSetting(NOTICE_KEY, peer);
+    if (!notice || notice.sessionId !== sessionId) return;
+    notify(peer, sessionId, null);
+    if (notice.until > Date.now()) TD.toast(TD.t(noticeText(notice.reason)), 'info', { key: 'layout-fallback', ms: 4600 });
+  }
+  const noticeText = reason => reason === 'changed'
+    ? '모니터 구성이 달라져 기본 배치로 열었습니다'
+    : '이전 배치를 불러올 수 없어 기본 배치로 열었습니다';
+
+  TD.layout = { ORDER_KEY, SPLIT_KEY, LAST_KEY, zone, rearrange, snapshot, restore, order, primary, initial, place, replace, reset, remember, notify, showNotice, noticeText };
 })();

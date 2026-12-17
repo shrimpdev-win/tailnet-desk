@@ -379,7 +379,7 @@
     const mode = typeof saved === 'string' ? saved : saved?.mode;
     if (!['primary', 'split', 'allWindows'].includes(mode)) return null;
     const ids = Array.isArray(saved.ids) ? [...new Set(saved.ids.filter(Number.isInteger))] : [];
-    return { mode, ids, screens: saved.screens };
+    return { mode, ids, screens: saved.screens, inventory: saved.inventory };
   }
   function presetOf(p) { const v = (prefs().peerConnectPresets || {})[p.peerId]; return PRESETS.some((x) => x.value === v) ? v : 'primary'; }
   async function savePreset(p, v) {
@@ -397,19 +397,44 @@
   /* 반환: 실제로 연 창 수 (0 이면 예외 · 부분 성공은 성공으로 · 모니터 0개면 대기 창 하나) */
   async function openLayout(info, preset, peerId, alive) {
     const last = preset === 'last' ? readLastLayout(peerId) : null;
-    const { kind, ids } = TD.layout.initial(peerId, info.monitors || [], preset, last);
-    if (kind === 'split') { await ipc.openViewerWindow(info.sessionId, null, ids); return 1; }
+    const { kind, ids, fallback } = TD.layout.initial(peerId, info.monitors || [], preset, last);
+    const openDefault = async (reason) => {
+      if (!alive()) return 0;
+      const sent = TD.layout.notify(peerId, info.sessionId, reason);
+      try {
+        // Resolve the active display in the backend, even if another monitor
+        // was removed after the handshake or no display is attached yet.
+        await ipc.openViewerWindow(info.sessionId, null);
+      } catch (error) {
+        TD.layout.notify(peerId, info.sessionId, null);
+        throw error;
+      }
+      if (!sent) TD.toast(t(TD.layout.noticeText(reason)), 'info', { key: 'layout-fallback' });
+      return 1;
+    };
+    if (fallback) return openDefault(fallback);
+    if (last && ids.length > 1 && !info.capabilities?.includes('multiMonitorStream')) return openDefault('unavailable');
     if (kind === 'allWindows') {
-      let n = 0, last = null;
+      let n = 0, error = null;
       for (const mid of ids) {
         if (!alive()) return n;
-        try { await ipc.openViewerWindow(info.sessionId, mid); n += 1; } catch (e) { last = e; }
+        try { await ipc.openViewerWindow(info.sessionId, mid); n += 1; }
+        catch (e) {
+          if (!n && last) return openDefault('unavailable');
+          error = e;
+        }
       }
-      if (!n && last) throw last;
-      if (last) TD.toast(t('일부 모니터 창을 열지 못했습니다') + ' · ' + ipc.errText(last), 'warn', { key: 'open-partial' });
+      if (!n && error) throw error;
+      if (error) TD.toast(t('일부 모니터 창을 열지 못했습니다') + ' · ' + ipc.errText(error), 'warn', { key: 'open-partial' });
       return n;
     }
-    await ipc.openViewerWindow(info.sessionId, ids.length ? ids[0] : null);
+    try {
+      if (kind === 'split') await ipc.openViewerWindow(info.sessionId, null, ids);
+      else await ipc.openViewerWindow(info.sessionId, ids[0] ?? null);
+    } catch (error) {
+      if (last) return openDefault('unavailable');
+      throw error;
+    }
     return 1;
   }
 

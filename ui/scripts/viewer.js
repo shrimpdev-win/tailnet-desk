@@ -2086,6 +2086,7 @@
     }
     if (!info || info.state === 'disconnected') { ended(() => ({ title: t('세션을 찾을 수 없습니다'), actions: [closeBtn] })); return; }
     adopt(info);
+    TD.layout.showNotice(info.peerId, sessionId);
     toolbarTools.connect(info.peerId);
     quick.connect(info.peerId).catch(() => TD.toast(t('빠른 액션을 불러오지 못했습니다'), 'err'));
     drawCard();

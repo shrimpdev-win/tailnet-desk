@@ -41,11 +41,11 @@
 }
 .move-screen b { font: 650 17px/1.1 var(--font); font-variant-numeric: tabular-nums; }
 .move-screen span { max-width: 100%; font-size: 11px; line-height: 1.2; }
-.move-screen[aria-current="true"] { border-style: dashed; border-color: var(--fg2); cursor: grab; }
+.move-screen[aria-current="true"] { border-color: var(--line-2); background: var(--fill-hi); cursor: grab; }
 .move-screen:is(.chosen, :focus-visible) {
-  outline: 2px solid var(--fg);
+  outline: 2px solid var(--accent);
   outline-offset: -2px;
-  background: color-mix(in srgb, var(--fg) 13%, transparent);
+  background: var(--accent-tint);
 }
 .move-panel[aria-busy="true"] .move-screen { opacity: .6; cursor: progress; }
 .carrying { cursor: grabbing; }

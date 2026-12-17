@@ -4,9 +4,9 @@
   const TD = window.TD;
   const { h, t } = TD;
   const tell = (code) => t(({
-    noWindow: '이 화면에서 옮길 창을 먼저 선택하세요',
-    wrongMonitor: '이 화면에서 옮길 창을 먼저 선택하세요',
-    protected: '보호된 창은 옮길 수 없습니다',
+    noWindow: '원격 PC에 옮길 수 있는 활성 창이 없습니다',
+    wrongMonitor: '다른 화면의 창을 가져오려면 원격 PC의 TailnetDesk를 업데이트하세요',
+    protected: '현재 권한으로 이 창을 옮길 수 없습니다',
     changed: '창이나 화면이 변경됐습니다. 다시 선택하세요',
     expired: '시간이 지났습니다. 창을 다시 선택하세요',
     unavailable: '화면을 사용할 수 없습니다. 모니터 연결을 확인하세요',
@@ -52,7 +52,7 @@
       if (restore) focus();
     }
     function check() {
-      if (picker && (block(picker.source) || version() !== picker.version)) {
+      if (picker && (block(picker.anchor) || version() !== picker.version)) {
         dismiss(false);
         TD.toast(tell('changed'), 'warn', { key: 'move-changed' });
       }
@@ -88,11 +88,11 @@
       } catch { TD.toast(tell('unknown'), 'warn', { key: 'move-error' }); }
       finally { clearTimeout(timer); wait?.close(); busy = false; }
     }
-    async function open(source) {
+    async function open(anchor) {
       if (picker || TD.dialogOpen()) return;
-      const reason = block(source);
+      const reason = block(anchor);
       if (busy || reason) { TD.toast(busy ? tell('busy') : reason, 'warn', { key: 'move-block' }); return; }
-      const area = rect(source);
+      const area = rect(anchor);
       if (!area || !area.width || !area.height) return;
       const list = screens().slice(), generation = version();
       beforeOpen();
@@ -107,9 +107,10 @@
         grid, hint,
       ]);
       const layer = h('div', { class: 'move-back' }, [panel]);
-      const p = picker = { source, version: generation, controller, layer };
-      let selected = -1, captured = null;
-      const current = list.findIndex(m => m.id === source);
+      // The visible pane anchors the picker. Only the host knows which screen
+      // currently owns the foreground window, even outside this viewer.
+      const p = picker = { anchor, version: generation, controller, layer };
+      let selected = -1, captured = null, current = -1;
       function highlight(index, keyboard = false) {
         const screen = list[index];
         dimensions.textContent = screen ? screen.width + '×' + screen.height : '';
@@ -124,14 +125,14 @@
         check();
         if (picker !== p) return;
         dismiss();
-        execute({ kind: 'move', sourceId: source, destinationId: list[index].id, token: p.token }, generation, list[index]);
+        execute({ kind: 'move', sourceId: list[current].id, destinationId: list[index].id, token: p.token }, generation, list[index]);
       }
       const buttons = list.map((m, i) => {
         const kind = t(m.isVirtual ? '가상' : '물리');
-        const tooltip = [label(m), kind, m.width + '×' + m.height, i === current ? t('현재') : ''].filter(Boolean).join(' · ');
+        const tooltip = [label(m), kind, m.width + '×' + m.height].join(' · ');
         const b = h('button', { type: 'button', class: 'move-screen', data: { id: m.id },
-          attrs: { 'aria-label': tooltip, 'aria-current': String(i === current), 'aria-disabled': 'true' } }, [
-          h('b', { text: String(i + 1) }), h('span', { class: 'ell', text: (i === current ? t('현재') + ' · ' : '') + kind }),
+          attrs: { 'aria-label': tooltip, 'aria-disabled': 'true' } }, [
+          h('b', { text: String(i + 1) }), h('span', { class: 'ell', text: kind }),
         ]);
         b.addEventListener('pointermove', e => { if (!captured && (e.movementX || e.movementY)) highlight(i); });
         b.addEventListener('pointerleave', () => { if (!captured && selected === i) highlight(-1); });
@@ -144,7 +145,7 @@
       panel.style.maxHeight = area.height - 2 * inset + 'px';
       document.body.append(layer);
       arrange(grid, list);
-      const box = panel.getBoundingClientRect(), last = points.get(source);
+      const box = panel.getBoundingClientRect(), last = points.get(anchor);
       const pos = last && last.x >= area.left && last.x <= area.right && last.y >= area.top && last.y <= area.bottom ?
         last : { x: area.left + area.width / 2, y: area.top + area.height / 2 };
       panel.style.left = Math.max(area.left + inset, Math.min(pos.x - box.width / 2, area.right - inset - box.width)) + 'px';
@@ -195,7 +196,7 @@
       document.addEventListener('visibilitychange', () => { if (document.hidden) cancel(); }, options);
       document.addEventListener('focusin', e => { if (!layer.contains(e.target)) cancel(); }, options);
       let result;
-      try { result = await request({ kind: 'inspect', sourceId: source }); }
+      try { result = await request({ kind: 'inspect', sourceId: anchor }); }
       catch { /* A timed out request cannot authorize a later move. */ }
       if (p !== picker) return;
       check();
@@ -205,12 +206,28 @@
         TD.toast(tell(result?.code || 'unavailable'), 'warn', { key: 'move-error' });
         return;
       }
+      const source = result.sourceId ?? anchor;
+      current = list.findIndex(m => m.id === source);
+      if (current < 0) {
+        dismiss();
+        TD.toast(tell('changed'), 'warn', { key: 'move-changed' });
+        return;
+      }
       p.token = result.token;
       title.textContent = TD.safeDisplay(result.title || t('활성 창'));
       if (title.scrollWidth > title.clientWidth) title.dataset.tip = title.textContent;
       panel.setAttribute('aria-label', t('창 옮기기') + ' · ' + title.textContent);
       panel.setAttribute('aria-busy', 'false');
-      for (const b of buttons) b.removeAttribute('aria-disabled');
+      for (const [i, b] of buttons.entries()) {
+        b.removeAttribute('aria-disabled');
+        b.setAttribute('aria-current', String(i === current));
+        const marker = i === current ? t('창 위치') : list[i].id === anchor ? t('이 화면') : '';
+        if (marker) {
+          b.querySelector('span').textContent = marker;
+          b.setAttribute('aria-label', b.getAttribute('aria-label') + ' · ' + marker);
+        }
+      }
+      if (source !== anchor && selected < 0) highlight(list.findIndex(m => m.id === anchor));
       p.expiry = setTimeout(() => { dismiss(); TD.toast(tell('expired'), 'warn'); }, 30000);
     }
     return { open, point, check, dismiss, active: () => !!picker, busy: () => busy };
