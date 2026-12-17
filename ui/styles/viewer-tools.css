@@ -1,0 +1,171 @@
+/* The toolbar retains its dimensions when hidden. Its handle moves separately
+   once the toolbar reaches a screen edge. Coordinates are written via CSSOM. */
+#ov.tools {
+  display: block;
+  width: max-content;
+  max-width: calc(100vw - 16px);
+  left: var(--vt-left, 8px);
+  top: var(--vt-top, 16px);
+  translate: none;
+}
+body:has(#ov.moved) #hot { pointer-events: none; }
+#ov.tools #handle {
+  top: -16px;
+  left: var(--vt-handle, 0);
+  translate: none;
+  display: grid;
+  place-items: center;
+  width: 64px;
+  height: 16px;
+  border-radius: 6px;
+  opacity: 1;
+  pointer-events: auto;
+  background: transparent;
+  box-shadow: none;
+  z-index: 1;
+}
+#ov.tools #handle::after {
+  position: static;
+  width: 50px;
+  height: 5px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, .82);
+  box-shadow: 0 0 0 .5px rgba(0, 0, 0, .48), 0 1px 4px rgba(0, 0, 0, .28);
+}
+#ov.tools #handle:is(:hover, :focus-visible, .moving)::after { background: white; }
+#ov.tools #handle:focus-visible { outline-offset: -2px; }
+#ov.tools #handle, #ov.tools #chip, #perf-panel, #perf-grip {
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+}
+#ov.tools .moving, #perf-panel.moving, #perf-panel.moving #perf-grip { cursor: grabbing; }
+#ov.tools #tb {
+  height: auto;
+  min-height: 40px;
+  padding: 6px;
+  flex-wrap: wrap;
+  justify-content: center;
+  row-gap: 4px;
+}
+#ov.tools #chip {
+  flex: none;
+  padding: 0 2px;
+  max-width: 100%;
+  gap: 5px;
+}
+#ov.tools #c-name {
+  display: inline-block;
+  max-width: min(150px, 18vw);
+}
+#ov.tools .c-num, #perf-panel .c-num {
+  display: block;
+  flex: none;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  text-align: center;
+}
+#ov.tools #c-ms, #perf-panel #c-ms { min-width: 54px; }
+#ov.tools #c-fps, #perf-panel #c-fps { min-width: 44px; }
+#ov.tools .c-sep { display: inline; }
+#ov.tools .c-num:empty, #perf-panel .c-num:empty,
+#ov.tools .c-sep:has(+ .c-num:empty), #perf-panel .c-sep:has(+ .c-num:empty) { display: none; }
+#ov.tools #b-perf { width: 24px; }
+#ov.tools #chip > .i-grip, #ov.tools #b-perf { color: var(--fg2); }
+
+/* Anchor open menus to their buttons without changing the toolbar's box. */
+#ov.tools > .pop {
+  position: absolute;
+  bottom: auto;
+  top: calc(100% + 6px);
+  left: var(--vt-pop-x, 0);
+  max-width: calc(100vw - 16px);
+  max-height: var(--vt-pop-height, calc(100vh - 72px));
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+#ov.tools.above > .pop { top: auto; bottom: calc(100% + 22px); }
+#ov.tools #pop { width: max-content; }
+#ov.tools .panel-pop { align-content: start; }
+.vt-options {
+  display: grid;
+  gap: 6px;
+  padding: 0 7px 9px;
+  border-bottom: var(--edge);
+}
+.vt-options > div {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+}
+.vt-options .switch { flex: none; }
+#custom-reset-position {
+  justify-self: start;
+  padding: 3px 6px;
+  height: auto;
+  min-height: 26px;
+  white-space: normal;
+  text-align: left;
+  line-height: 1.4;
+}
+
+/* Detached metrics keep the same nodes and reserve room for both controls. */
+#perf-panel {
+  position: fixed;
+  left: var(--vt-left, 8px);
+  top: var(--vt-top, 72px);
+  z-index: 9;
+  display: flex;
+  align-items: center;
+  max-width: calc(100vw - 16px);
+  color: var(--fg);
+  font-size: 12px;
+}
+#perf-panel .perf-values, #perf-panel:is(:hover, :focus-within, .moving) {
+  border-radius: 12px;
+  background: var(--mat-float);
+  backdrop-filter: var(--blur);
+  box-shadow: 0 0 0 .5px var(--edge-c), var(--specular), var(--sh-2);
+}
+#perf-panel .perf-values {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 8px;
+  height: 32px;
+  min-width: 0;
+}
+#perf-panel .c-num { color: var(--fg); }
+#perf-panel .c-fps.idle { color: var(--fg2); }
+#perf-panel .c-fps.uac { font-weight: 650; }
+#perf-panel:is(:hover, :focus-within, .moving) .perf-values {
+  background: transparent;
+  backdrop-filter: none;
+  box-shadow: none;
+}
+#perf-panel .ib { margin-inline: 2px; }
+#perf-panel:focus-within { z-index: 11; }
+
+@media (hover: hover) {
+  #ov.tools #tb:not(:hover, :focus-within) :is(#chip > .i-grip, #b-perf),
+  #perf-panel:not(:hover, :focus-within, .moving) .ib { opacity: 0; }
+}
+
+@media (max-width: 900px) {
+  #ov.tools #tb { column-gap: 1px; }
+  #ov.tools #tb .tsep { margin-inline: 3px; }
+  #ov.tools #chip { gap: 3px; }
+  #ov.tools #c-name { max-width: min(90px, 16vw); }
+}
+@media (min-width: 680px) and (max-width: 780px) {
+  #ov.tools #tb { column-gap: 0; padding-inline: 4px; }
+  #ov.tools #tb .ib { width: 26px; }
+  #ov.tools #tb .tsep { margin-inline: 2px; }
+  #ov.tools #c-name { max-width: 76px; }
+}
+@media (max-width: 520px) {
+  #ov.tools .pop-opts { grid-auto-flow: row; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  #ov.tools #pop { padding-block: 6px; }
+}
