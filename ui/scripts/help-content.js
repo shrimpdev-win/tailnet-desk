@@ -1,5 +1,4 @@
-/* 도움말 본문 — 런처 도움말 시트(F1)와 뷰어 툴바 도움말 팝오버가 같은 문구를 씁니다. 원 모양 ? 버튼 0개.
- * v0.3: 문구는 한국어 원문으로 두고 그릴 때 TD.t 로 번역합니다(언어를 바꾸면 다시 그림). */
+/* Launcher help. The viewer edits its per-peer shortcuts directly. */
 (function () {
   'use strict';
   const TD = window.TD;
@@ -25,14 +24,6 @@
     ['Ctrl+,', '설정'],
     ['F1', '도움말'],
   ];
-  const VIEWER_KEYS = [
-    ['Ctrl+Alt+Home', '툴바 열기 · 닫기'],
-    ['Ctrl+Alt+M', '모니터 순환'],
-    ['Ctrl+Alt+Shift+1~4', '모니터 선택'],
-    ['Ctrl+Alt+Q', '독 표시 전환'],
-    ['Ctrl+Alt+Space', '빠른 액션 검색 및 편집'],
-    ['Alt+드래그', '붙은 창 분리'],
-  ];
   const HOST = [
     ['shield', '연결 받기', '원격 허용을 켜면 Tailscale 주소(100.64.0.0/10)에서만 수신합니다. LAN · 인터넷에는 열리지 않습니다.'],
     ['lock', '지문 확인', '처음 연결한 PC의 인증서 지문을 저장해 두고, 바뀌면 연결 전에 알려 줍니다.'],
@@ -56,12 +47,6 @@
       sec('호스트 보안 · VDD', HOST.map(row)),
     ];
   }
-  function viewerKeys(moveShortcut) {
-    const lines = VIEWER_KEYS.slice();
-    if (moveShortcut) lines.splice(2, 0, [moveShortcut, '창 옮기기']);
-    return keys(lines.concat([['', '로컬 단축키는 원격 PC로 보내지 않습니다.']]));
-  }
-
   /* 런처: 오른쪽 360px 글래스 시트 (Esc · ×) */
   let sheet = null;
   function openSheet() {
@@ -82,5 +67,5 @@
     const b = sheet.el.querySelector('.guide-body'); if (b) b.replaceChildren(...launcherSections());
   });
 
-  TD.guide = { launcherSections, viewerKeys, VIEWER_KEYS, openSheet };
+  TD.guide = { launcherSections, openSheet };
 })();

@@ -13,6 +13,17 @@
     ['keyboard', '키보드'], ['star', '별'], ['window', '창 옮기기']];
   const maxActions = 16;
   const defaultMoveKey = 'F8';
+  const defaultViewer = Object.freeze({
+    toolbar: 'Ctrl+Alt+Home', cycle: 'Ctrl+Alt+KeyM', dock: 'Ctrl+Alt+KeyQ', search: 'Ctrl+Alt+Space',
+    monitor1: 'Ctrl+Alt+Shift+Digit1', monitor2: 'Ctrl+Alt+Shift+Digit2',
+    monitor3: 'Ctrl+Alt+Shift+Digit3', monitor4: 'Ctrl+Alt+Shift+Digit4', detach: 'Alt',
+  });
+  const viewerCommands = Object.keys(defaultViewer).filter(k => k !== 'detach');
+  const keyLabel = id => /^monitor[1-4]$/.test(id) ? t('모니터 {n}', { n: id.slice(-1) }) : t({
+    toolbar: '툴바 열기 · 닫기', cycle: '모니터 순환', dock: '독 표시 전환', search: '빠른 액션 검색 및 편집',
+    move: '창 옮기기', detach: '붙은 창 분리',
+  }[id]);
+  const detachKeys = ['Alt', 'Ctrl', 'Shift'];
   const functionKeys = Array.from({ length: 12 }, (_, i) => 'F' + (i + 1));
   const defaultMove = () => ({ position: 0, label: '창 옮기기', icon: 'window', localShortcut: defaultMoveKey });
   const isMove = a => Object.hasOwn(a, 'position');
@@ -35,7 +46,8 @@
     if (typeof raw !== 'string') return null;
     if (functionKeys.includes(raw)) return raw;
     const s = raw.replace(/^Ctrl\+Alt\+([1-9])$/, 'Ctrl+Alt+Digit$1').replace(/^Ctrl\+Alt\+G$/, 'Ctrl+Alt+KeyG');
-    return /^(?:Ctrl\+Alt\+(?:Digit[1-9]|KeyG)|Ctrl\+Alt\+Shift\+(?:Key[A-Z]|Digit[5-9])|(?:Ctrl\+Alt(?:\+Shift)?|(?:Ctrl|Alt)\+Shift)\+F(?:[1-9]|1[0-2]))$/.test(s) ? s : null;
+    if (/^(Ctrl|Alt)\+F(?:[1-35-9]|1[0-2])$/.test(s)) return s;
+    return /^(?:Ctrl\+Alt(?:\+Shift)?|(?:Ctrl|Alt)\+Shift)\+(?:Digit[0-9]|Key[A-Z]|Home|Space|F(?:[1-9]|1[0-2]))$/.test(s) ? s : null;
   }
   function shortcutOf(e) {
     if (e.metaKey || e.isComposing || e.getModifierState?.('AltGraph')) return null;
@@ -63,11 +75,25 @@
     return '';
   }
   function normalize(config) {
-    if (exact(config, 'actions columns mode side')) config = { ...config, moveWindow: defaultMove() };
-    if (!exact(config, 'actions columns mode moveWindow side') || !['drawer', 'pinned', 'hidden'].includes(config.mode)
+    if (exact(config, 'actions columns mode side') || exact(config, 'actions columns mode side viewerShortcuts'))
+      config = { ...config, moveWindow: defaultMove() };
+    if (exact(config, 'actions columns mode moveWindow side')) config = { ...config, viewerShortcuts: defaultViewer };
+    if (!exact(config, 'actions columns mode moveWindow side viewerShortcuts') || !['drawer', 'pinned', 'hidden'].includes(config.mode)
       || !['right', 'left'].includes(config.side) || ![1, 2].includes(config.columns)
       || !Array.isArray(config.actions) || config.actions.length > maxActions) throw Error('빠른 액션을 저장하지 못했습니다');
     const ids = new Set(), assigned = new Set();
+    function unique(value) {
+      if (value === null) return null;
+      const key = canonical(value);
+      if (!key) throw Error('지원하지 않는 단축키입니다');
+      if (assigned.has(key)) throw Error('이미 사용 중인 단축키입니다');
+      assigned.add(key);
+      return key;
+    }
+    if (!exact(config.viewerShortcuts, Object.keys(defaultViewer).sort().join(' ')) || !detachKeys.includes(config.viewerShortcuts.detach))
+      throw Error('지원하지 않는 단축키입니다');
+    const viewerShortcuts = { ...config.viewerShortcuts };
+    for (const id of viewerCommands) viewerShortcuts[id] = unique(viewerShortcuts[id]);
     function validated(a, fields) {
       if (!a || typeof a !== 'object' || !text(a.icon, 64) || !/^[a-zA-Z0-9_-]+$/.test(a.icon))
         throw Error('빠른 액션을 저장하지 못했습니다');
@@ -77,11 +103,7 @@
       }
       if (!exact(a, fields)) throw Error('빠른 액션을 저장하지 못했습니다');
       if (!text(a.label, 64)) throw Error('이름을 1~64자로 입력하세요');
-      const localShortcut = canonical(a.localShortcut);
-      if (a.localShortcut !== null && !localShortcut) throw Error('지원하지 않는 단축키입니다');
-      if (localShortcut && assigned.has(localShortcut)) throw Error('이미 사용 중인 단축키입니다');
-      if (localShortcut) assigned.add(localShortcut);
-      return { ...a, localShortcut };
+      return { ...a, localShortcut: unique(a.localShortcut) };
     }
     const moveWindow = validated(config.moveWindow, 'icon label localShortcut position');
     if (!Number.isInteger(moveWindow.position) || moveWindow.position < 0 || moveWindow.position > config.actions.length)
@@ -95,12 +117,12 @@
       ids.add(a.id);
       return a;
     });
-    return { ...config, actions, moveWindow };
+    return { ...config, actions, moveWindow, viewerShortcuts };
   }
   // Mock storage predates the native version envelope. Only upgrade reads,
   // so a user can still explicitly reassign the old default after migration.
   function fromStored({ version = 2, ...config }) {
-    if (![1, 2, 3].includes(version)) throw Error('빠른 액션을 불러오지 못했습니다');
+    if (![1, 2, 3, 4].includes(version)) throw Error('빠른 액션을 불러오지 못했습니다');
     if (version < 3 && canonical(config.moveWindow?.localShortcut) === 'Ctrl+Alt+KeyG') {
       config.moveWindow = { ...config.moveWindow, localShortcut: defaultMoveKey };
     }
@@ -116,7 +138,7 @@
     return chord(parts, key === 'Esc' ? 'Escape' : key.length === 1 ? 'Key' + key : key);
   }
   function defaults() {
-    return { mode: 'drawer', side: 'right', columns: 1, moveWindow: defaultMove(), actions: presets.slice(0, 6).map(([id, label, keys], i) =>
+    return { mode: 'drawer', side: 'right', columns: 1, moveWindow: defaultMove(), viewerShortcuts: { ...defaultViewer }, actions: presets.slice(0, 6).map(([id, label, keys], i) =>
       ({ id, label, icon: id, ...preset(keys), localShortcut: 'Ctrl+Alt+Digit' + (i + 1), doubleClickConfirm: id === 'window-close' })) };
   }
 
@@ -656,6 +678,8 @@
         }
         function assignShortcut(next) {
           if (!next) { validateKey('지원하지 않는 단축키입니다'); return; }
+          const command = viewerCommands.find(id => draft.viewerShortcuts[id] === next);
+          if (command) { validateKey('‘{name}’에서 이미 사용하는 단축키입니다.', { name: keyLabel(command) }); return; }
           const conflict = ordered(draft).find(other => other !== a && canonical(other.localShortcut) === next);
           if (conflict) { validateKey('‘{name}’에서 이미 사용하는 단축키입니다.', { name: displayName(conflict) || t('새 액션') }); return; }
           a.localShortcut = next;
@@ -763,6 +787,24 @@
       },
       reload: load, sync, toggle, openPalette, moveShortcut,
       relabel: draw,
+      viewerKey: id => pretty((config?.viewerShortcuts || defaultViewer)[id]),
+      command(e) {
+        const key = shortcutOf(e);
+        const keys = config?.viewerShortcuts || defaultViewer;
+        return key && viewerCommands.find(id => keys[id] === key);
+      },
+      shortcuts() {
+        if (!config) return null;
+        const original = config;
+        return {
+          bindings: { ...original.viewerShortcuts, move: original.moveWindow.localShortcut },
+          reserved: new Map(original.actions.filter(a => a.localShortcut).map(a => [a.localShortcut, displayName(a)])),
+          current: () => config === original,
+          save: ({ move, ...viewerShortcuts }) => save({
+            ...original, viewerShortcuts, moveWindow: { ...original.moveWindow, localShortcut: move },
+          }, original),
+        };
+      },
       shortcut(e) {
         const value = shortcutOf(e);
         if (!value) return null;
@@ -772,5 +814,6 @@
       },
     };
   }
-  TD.quick = { create, defaults, normalize, fromStored };
+  TD.quick = { create, defaults, normalize, fromStored,
+    keys: { defaults: () => ({ ...defaultViewer, move: defaultMoveKey }), detachKeys, name: keyLabel, pretty, shortcutOf } };
 })();

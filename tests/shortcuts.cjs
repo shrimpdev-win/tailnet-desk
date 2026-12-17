@@ -1,0 +1,226 @@
+// Exercise local key routing and the same per-peer snapshots as quick actions.
+'use strict';
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const { origin, launch, context } = require('./browser-support.cjs');
+
+const errors = [];
+const shots = process.env.TND_SHORTCUT_SHOTS;
+const row = id => '#hpop [data-shortcut="' + id + '"]';
+const saved = () => JSON.parse(localStorage.getItem('td.mock.actions.nT7kQ2CNTRL'));
+const ready = p => p.waitForFunction(() => window.TD?.viewerState?.().canInput && TD.viewerState().clickOnly &&
+  !TD.$('#qa-dock').hidden && TD.$('#b-actions').hasAttribute('aria-keyshortcuts'));
+const capture = async (p, id, key) => { await p.click(row(id)); await p.keyboard.press(key); };
+const shot = async (p, name) => {
+  if (shots) await p.screenshot({ path: path.join(shots, 'after-shortcuts-' + name + '.png'), animations: 'disabled' });
+};
+let seq = 0;
+async function viewer(ctx, peer = 'nT7kQ2CNTRL', lang = 'ko', theme = 'dark') {
+  const p = await ctx.newPage();
+  await p.addInitScript(prefs => localStorage.setItem('td.mock.prefs', JSON.stringify(prefs)),
+    { theme, language: lang, toolbarClickOnly: true, toolbarDefaultsV2: true });
+  await p.goto(origin + '/viewer.html?mock=1&peer=' + peer + '&lang=' + lang +
+    '&sessionId=sess-shortcuts-' + ++seq + '&monitorId=1&monitors=4');
+  await ready(p);
+  await p.evaluate(() => {
+    window.events = [];
+    const invoke = TD.mock.invoke;
+    TD.mock.invoke = (cmd, args) => {
+      if (cmd === 'send_session_input' && args.event.kind === 'key') events.push(args.event);
+      return invoke(cmd, args);
+    };
+  });
+  return p;
+}
+
+async function open(p) {
+  // Hold the initial toolbar peek while Playwright waits for actionability.
+  if (await p.evaluate(() => {
+    if (!TD.$('#tb').inert) TD.$('#chip').focus();
+    return TD.$('#tb').inert;
+  })) {
+    await p.keyboard.press(await p.getAttribute('#handle', 'aria-keyshortcuts'));
+  }
+  await p.hover('#tb:not([inert]) #chip');
+  await p.click('#b-custom');
+  await p.click('.cp-help');
+  await p.waitForSelector(row('toolbar'));
+}
+async function save(p) {
+  await p.click('#sk-save');
+  await p.waitForSelector('#hpop', { state: 'hidden' });
+}
+
+async function changes(browser) {
+  const ctx = await context(browser, errors);
+  const earlier = await viewer(ctx);
+  await open(earlier);
+  await capture(earlier, 'toolbar', 'F11');
+  const p = await viewer(ctx);
+  await open(p);
+  // v3 had a separate move shortcut and no viewer command map.
+  assert.deepEqual(await p.evaluate(() => {
+    const data = TD.quick.defaults();
+    delete data.viewerShortcuts;
+    data.moveWindow.localShortcut = 'Ctrl+Alt+KeyG';
+    const upgraded = TD.quick.fromStored({ version: 3, ...data });
+    return [upgraded.moveWindow.localShortcut, upgraded.viewerShortcuts.toolbar, upgraded.viewerShortcuts.detach];
+  }), ['Ctrl+Alt+KeyG', 'Ctrl+Alt+Home', 'Alt']);
+  await p.focus(row('toolbar'));
+  await p.keyboard.press('Enter');
+  assert.equal(await p.getAttribute(row('toolbar'), 'aria-pressed'), 'true');
+  await p.keyboard.press('Tab');
+  assert.equal(await p.getAttribute(row('toolbar'), 'aria-pressed'), 'false');
+  assert.equal(await p.evaluate(() => document.activeElement.dataset.shortcut), 'cycle');
+  await p.click(row('move'));
+  await p.keyboard.down('Control');
+  await p.keyboard.down('F10');
+  await p.click('#sk-cancel');
+  await p.focus('.pane.active canvas');
+  await p.keyboard.up('F10');
+  await p.keyboard.up('Control');
+  assert.deepEqual(await p.evaluate(() => events), []);
+  await open(p);
+  await capture(p, 'move', 'Control+Alt+1');
+  assert.match(await p.innerText('#sk-note'), /바탕화면/);
+  assert(await p.isDisabled('#sk-save'));
+  await p.keyboard.press('Control+Alt+q');
+  assert.match(await p.innerText('#sk-note'), /독 표시 전환/);
+  assert.deepEqual(await p.evaluate(() => TD.mock.runs), []);
+  await p.keyboard.press('x');
+  assert.match(await p.innerText('#sk-note'), /F12/);
+  await p.keyboard.press('Escape');
+  assert.equal(await p.innerText(row('move') + ' kbd'), 'F8');
+  assert(await p.isDisabled('#sk-save'));
+  await capture(p, 'move', 'F7');
+  await capture(p, 'cycle', 'F7');
+  assert.match(await p.innerText('#sk-note'), /창 옮기기/);
+  await p.keyboard.press('F6');
+  await capture(p, 'toolbar', 'F2');
+  await capture(p, 'dock', 'Control+Alt+k');
+  await capture(p, 'search', 'F3');
+  await p.click('.sk-monitors summary');
+  await capture(p, 'monitor1', 'Backspace');
+  await capture(p, 'monitor2', 'F9');
+  await capture(p, 'monitor3', 'Control+Shift+F9');
+  await capture(p, 'monitor4', 'Alt+F6');
+  await p.selectOption('#sk-detach', 'Ctrl');
+  await shot(p, 'custom');
+  await save(p);
+  const store = await p.evaluate(saved);
+  assert.equal(store.version, 4);
+  assert.equal(store.moveWindow.localShortcut, 'F7');
+  assert.deepEqual(store.viewerShortcuts, {
+    toolbar: 'F2', cycle: 'F6', dock: 'Ctrl+Alt+KeyK', search: 'F3',
+    monitor1: null, monitor2: 'F9', monitor3: 'Ctrl+Shift+F9', monitor4: 'Alt+F6', detach: 'Ctrl',
+  });
+  assert.equal(await p.getAttribute('#handle', 'aria-keyshortcuts'), 'F2');
+  assert.equal(await p.getAttribute('#b-actions', 'aria-keyshortcuts'), 'Control+Alt+K');
+  assert.match(await p.getAttribute('#b-snap', 'data-tip'), /Ctrl/);
+  await earlier.waitForSelector('#sk-reload');
+  assert.equal(await earlier.isVisible('#sk-save'), false);
+  await earlier.click('#sk-reload');
+  assert.equal(await earlier.innerText(row('toolbar') + ' kbd'), 'F2');
+  await earlier.close();
+  assert.deepEqual(await p.evaluate(() => events), []);
+
+  await p.keyboard.press('F2');
+  assert(await p.locator('#tb').evaluate(el => el.inert));
+  await p.mouse.click(400, 220);
+  await p.keyboard.press('Control+Alt+k');
+  await p.waitForSelector('#qa-dock.open');
+  await p.keyboard.press('Control+Alt+k');
+  await p.waitForSelector('#qa-dock:not(.open)');
+  await p.keyboard.press('F3');
+  await p.click('#qpal-edit');
+  await p.click('#qa-shortcut');
+  await p.keyboard.press('F2');
+  assert.match(await p.innerText('.qa-error'), /툴바/);
+  assert(await p.isDisabled('#qa-save'));
+  await p.click('#qa-cancel');
+  await p.keyboard.press('F7');
+  await p.waitForSelector('.move-panel');
+  await p.keyboard.press('Escape');
+  for (const [key, mid] of [['F6', 2], ['Control+Shift+F9', 3], ['Alt+F6', 4], ['F9', 2]]) {
+    await p.keyboard.press(key);
+    await p.waitForFunction(id => TD.viewerState().activeMid === id && TD.viewerState().canInput, mid);
+  }
+  assert.deepEqual(await p.evaluate(() => events), []);
+  await p.focus('.pane.active canvas');
+  await p.keyboard.press('F8');
+  await p.keyboard.press('Control+Alt+Shift+1');
+  await p.waitForFunction(() => events.length === 10);
+  assert.deepEqual(await p.evaluate(() => events.map(e => e.scancode * (e.pressed ? 1 : -1))),
+    [66, -66, 29, 56, 42, 2, -2, -42, -56, -29]);
+  await p.reload();
+  await ready(p);
+  assert.equal(await p.getAttribute('#b-move', 'aria-keyshortcuts'), 'F7');
+  const other = await viewer(ctx, 'rP5m2DCNTRL');
+  assert.equal(await other.getAttribute('#b-move', 'aria-keyshortcuts'), 'F8');
+  await other.close();
+  await open(p);
+  await p.click('#sk-reset');
+  await p.click('#sk-cancel');
+  assert.deepEqual(await p.evaluate(saved), store);
+  await open(p);
+  await p.click('#sk-reset');
+  await p.evaluate(() => {
+    const invoke = TD.mock.invoke;
+    TD.mock.invoke = (cmd, args) => {
+      if (cmd === 'save_quick_actions') { TD.mock.invoke = invoke; throw Error('Disk unavailable'); }
+      return invoke(cmd, args);
+    };
+  });
+  await p.click('#sk-save');
+  await p.waitForSelector('#sk-note.error');
+  assert.deepEqual(await p.evaluate(saved), store);
+  await save(p);
+  assert.equal((await p.evaluate(saved)).moveWindow.localShortcut, 'F8');
+  await open(p);
+  await capture(p, 'move', 'Delete');
+  await save(p);
+  assert.equal((await p.evaluate(saved)).moveWindow.localShortcut, null);
+  assert.equal(await p.getAttribute('#b-move', 'aria-keyshortcuts'), null);
+  await open(p);
+  assert(await p.locator(row('move')).evaluate(el => el.classList.contains('empty')));
+  await p.keyboard.press('Escape');
+  assert.equal(await p.isVisible('#hpop'), false);
+  await ctx.close();
+  console.log('Shortcuts: editable commands, collision checks, local capture, remote release, per-peer persistence, stale saves and retry passed.');
+}
+
+async function matrix(browser) {
+  for (const lang of ['ko', 'en', 'zh', 'ja']) for (const theme of ['light', 'dark']) {
+    const ctx = await context(browser, errors, { colorScheme: theme });
+    const p = await viewer(ctx, 'nT7kQ2CNTRL', lang, theme);
+    await open(p);
+    for (const [width, height] of [[480, 360], [960, 640], [1280, 800], [1600, 920]]) {
+      await p.setViewportSize({ width, height });
+      await p.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+      if (width === 960) await shot(p, lang + '-' + theme);
+      for (const expanded of [true, false]) {
+        await p.click('.sk-monitors summary');
+        const audit = await p.evaluate(() => {
+          const h = TD.$('#hpop'), r = h.getBoundingClientRect();
+          return { expanded: TD.$('.sk-monitors').open, missing: TD.i18n.missing,
+            visible: r.left >= 0 && r.top >= 0 && r.bottom <= innerHeight && r.right <= innerWidth,
+            intact: document.documentElement.scrollWidth <= innerWidth &&
+              [h, ...h.querySelectorAll('.sk-list, .sk-row, .sk-footer')].filter(e => e.offsetWidth)
+                .every(e => e.scrollWidth <= e.clientWidth + 1 && e.offsetHeight > 0) };
+        });
+        assert.deepEqual(audit, { expanded, missing: [], visible: true, intact: true }, [lang, theme, width].join('-'));
+      }
+    }
+    await ctx.close();
+  }
+  console.log('Shortcut editor: four languages × two themes × four viewports, folded and expanded monitor groups passed.');
+}
+
+(async () => {
+  const browser = await launch();
+  try {
+    await changes(browser);
+    await matrix(browser);
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+})().catch(e => { console.error(e); process.exitCode = 1; });

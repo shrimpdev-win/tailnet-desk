@@ -571,7 +571,7 @@
       const current = TD.quick.normalize(checkedActions(peerId));
       if (JSON.stringify(current) !== JSON.stringify(expected)) throw 'Quick actions changed';
       const saved = TD.quick.normalize(config);
-      const json = JSON.stringify({ ...saved, version: 3 });
+      const json = JSON.stringify({ ...saved, version: 4 });
       localStorage.setItem(ACTION_KEY + peerId, json);
       snapshots.set(peerId, json);
       emit('tailnet://quick-actions-changed', { peerId });
