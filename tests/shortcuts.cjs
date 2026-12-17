@@ -189,6 +189,62 @@ async function changes(browser) {
   console.log('Shortcuts: editable commands, collision checks, local capture, remote release, per-peer persistence, stale saves and retry passed.');
 }
 
+async function heldModifiers(browser) {
+  const ctx = await context(browser, errors);
+  const p = await viewer(ctx);
+  const scan = {
+    ControlLeft: [29, false], ControlRight: [29, true], AltLeft: [56, false], AltRight: [56, true],
+    ShiftLeft: [42, false], ShiftRight: [54, false],
+  };
+  const take = () => p.evaluate(() => events.splice(0).map(e => [e.scancode * (e.pressed ? 1 : -1), e.extended]));
+  for (const [chord, trigger, cases] of [
+    ['Control+F5', 'F5', [['ControlLeft'], ['ControlRight']]],
+    ['Alt+F5', 'F5', [['AltLeft'], ['AltRight']]],
+    ['Alt+Shift+f', 'KeyF', [['ShiftLeft', 'AltRight'], ['AltLeft', 'ShiftRight']]],
+    ['Control+Shift+F5', 'F5', [['ShiftRight', 'ControlLeft'], ['ControlRight', 'ShiftLeft']]],
+  ]) {
+    await open(p);
+    await capture(p, 'dock', chord);
+    await save(p);
+    await p.focus('.pane.active canvas');
+    for (const keys of cases) {
+      for (const code of keys) await p.keyboard.down(code);
+      await p.keyboard.press(trigger);
+      await p.waitForSelector('#qa-dock.open');
+      await p.keyboard.press(trigger);
+      await p.waitForSelector('#qa-dock:not(.open)');
+      assert.deepEqual(await p.evaluate(() => events), [], keys.join('+') + ' leaked to the remote');
+      await p.keyboard.press('KeyX');
+      for (const code of [...keys].reverse()) await p.keyboard.up(code);
+      const down = [...keys.map(code => scan[code]), [45, false]];
+      const up = [...down].reverse().map(([n, ext]) => [-n, ext]);
+      assert.deepEqual(await take(), [...down, ...up], keys.join('+') + ' then X');
+    }
+  }
+  await p.keyboard.down('ControlRight');
+  await p.keyboard.press('ShiftRight+F5');
+  await p.keyboard.press('KeyX');
+  await p.keyboard.up('ControlRight');
+  assert.deepEqual(await take(), [[29, true], [45, false], [-45, false], [-29, true]]);
+
+  // A missing Control keyup and a Shift keyup without a location must not leave either key stuck.
+  await p.evaluate(() => {
+    const key = (type, code, key, flags) => document.activeElement.dispatchEvent(new KeyboardEvent(type,
+      { bubbles: true, cancelable: true, code, key, ...flags }));
+    key('keydown', 'ShiftRight', 'Shift', { shiftKey: true });
+    key('keydown', 'ControlLeft', 'Control', { shiftKey: true, ctrlKey: true });
+    key('keydown', 'F5', 'F5', { shiftKey: true, ctrlKey: true });
+    key('keyup', 'F5', 'F5', { shiftKey: true, ctrlKey: true });
+    key('keydown', 'KeyX', 'X', { shiftKey: true });
+    key('keyup', 'KeyX', 'X', { shiftKey: true });
+    key('keyup', '', 'Shift');
+  });
+  await p.keyboard.press('KeyX');
+  assert.deepEqual(await take(), [[54, false], [45, false], [-45, false], [-54, false], [45, false], [-45, false]]);
+  await ctx.close();
+  console.log('Shortcuts: repeated local commands stay local and held left/right modifiers reach the next remote key exactly once.');
+}
+
 async function matrix(browser) {
   for (const lang of ['ko', 'en', 'zh', 'ja']) for (const theme of ['light', 'dark']) {
     const ctx = await context(browser, errors, { colorScheme: theme });
@@ -219,6 +275,7 @@ async function matrix(browser) {
 (async () => {
   const browser = await launch();
   try {
+    await heldModifiers(browser);
     await changes(browser);
     await matrix(browser);
     assert.deepEqual(errors, []);
