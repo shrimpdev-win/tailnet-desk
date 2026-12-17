@@ -16,7 +16,8 @@ use std::{
 use tailnet_desk_protocol::{DesktopKind, InputEvent, KeyChordStep, EXT_QUICK_ACTION_CHORD};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 
-const STORE_VERSION: u8 = 2;
+const STORE_VERSION: u8 = 3;
+const DEFAULT_MOVE_KEY: &str = "F8";
 const MAX_ACTIONS: usize = 16;
 const MAX_ICON_BASE64: usize = 32 * 1024;
 const ICON_SIZE: u32 = 64;
@@ -56,7 +57,7 @@ impl Default for MoveWindowDto {
             label: "창 옮기기".into(),
             icon: "window".into(),
             icon_png: None,
-            local_shortcut: Some("Ctrl+Alt+KeyG".into()),
+            local_shortcut: Some(DEFAULT_MOVE_KEY.into()),
         }
     }
 }
@@ -181,12 +182,13 @@ fn valid_icon(name: &str, encoded: Option<&str>) -> bool {
 }
 
 fn canonical_shortcut(raw: &str) -> R<String> {
-    let (mods, code) = raw.rsplit_once('+').ok_or("Invalid local shortcut")?;
+    let (mods, code) = raw.rsplit_once('+').unwrap_or(("", raw));
     let function = matches!(
         code.as_bytes(),
         [b'F', b'1'..=b'9'] | [b'F', b'1', b'0'..=b'2']
     );
     let valid = match mods {
+        "" => function && code == raw,
         "Ctrl+Alt" => {
             if matches!(code, "G" | "KeyG") {
                 return Ok("Ctrl+Alt+KeyG".into());
@@ -264,6 +266,28 @@ struct Store {
     peers: BTreeMap<String, QuickActionsConfigDto>,
 }
 
+impl Store {
+    fn upgrade(&mut self) -> R<()> {
+        match self.version {
+            STORE_VERSION => return Ok(()),
+            1 | 2 => {}
+            _ => return Err("Unsupported quick actions version".into()),
+        }
+        // A save writes the whole book. Upgrade all peers before hashing any
+        // snapshot so another viewer can save independently without losing edits.
+        for config in self.peers.values_mut() {
+            if matches!(
+                config.move_window.local_shortcut.as_deref(),
+                Some("Ctrl+Alt+KeyG" | "Ctrl+Alt+G")
+            ) {
+                config.move_window.local_shortcut = Some(DEFAULT_MOVE_KEY.into());
+            }
+        }
+        self.version = STORE_VERSION;
+        Ok(())
+    }
+}
+
 struct Snapshot {
     peer: String,
     label: String,
@@ -307,9 +331,8 @@ fn config_at(path: &Path, peer: &str, label: &str, access: Access) -> R<QuickAct
         Err(e) => return Err(e.to_string()),
         Ok(data) => serde_json::from_slice(&data).map_err(|_| "Unreadable quick actions file")?,
     };
-    if !matches!(store.version, 1 | STORE_VERSION) {
-        return Err("Unsupported quick actions version".into());
-    }
+    // Keep reads side-effect free. Migration is committed with the next save.
+    store.upgrade()?;
     let mut config = store.peers.remove(peer).unwrap_or_default();
     config.validate()?;
     let previous = snapshots
@@ -328,9 +351,6 @@ fn config_at(path: &Path, peer: &str, label: &str, access: Access) -> R<QuickAct
         config = *update;
         config.validate()?;
         hash = digest(&config)?;
-        // Upgrade only when the user saves. Opening or cancelling never
-        // changes an existing JSON file, including old per-peer settings.
-        store.version = STORE_VERSION;
         store.peers.insert(peer.to_owned(), config);
         storage::save(
             path,
@@ -493,11 +513,13 @@ mod tests {
     #[test]
     fn move_shortcut_is_local_unique_and_editable() {
         let mut config = QuickActionsConfigDto::default();
-        assert_eq!(
-            config.move_window.local_shortcut.as_deref(),
-            Some("Ctrl+Alt+KeyG")
-        );
+        assert_eq!(config.move_window.local_shortcut.as_deref(), Some("F8"));
+        config.actions[0].local_shortcut = Some("F8".into());
+        assert!(config.validate().is_err());
+        config.move_window.local_shortcut = None;
+        config.validate().unwrap();
         config.actions[0].local_shortcut = Some("Ctrl+Alt+G".into());
+        config.move_window.local_shortcut = Some("Ctrl+Alt+KeyG".into());
         assert!(config.validate().is_err());
         config.move_window.local_shortcut = None;
         config.validate().unwrap();
@@ -541,6 +563,7 @@ mod tests {
         let mut a = access("a", Access::Read).unwrap();
         let original = digest(&a).unwrap();
         assert_eq!(a.actions.len(), MAX_ACTIONS);
+        assert_eq!(a.move_window.local_shortcut.as_deref(), Some("F8"));
         assert_eq!(serde_json::to_value(&a.actions).unwrap(), old["actions"]);
         assert_eq!(fs::read(&path).unwrap(), disk);
         a.move_window.position = 16;
@@ -571,6 +594,60 @@ mod tests {
     }
 
     #[test]
+    fn v2_upgrades_only_the_move_default_across_viewers_and_peers() {
+        let path =
+            std::env::temp_dir().join(format!("tnd-actions-{}.json", rand::random::<u128>()));
+        let mut preset = QuickActionsConfigDto::default();
+        preset.validate().unwrap();
+        let mut old = serde_json::to_value(preset).unwrap();
+        old["moveWindow"]["localShortcut"] = "Ctrl+Alt+KeyG".into();
+        old["moveWindow"]["label"] = "Personal label".into();
+        old["moveWindow"]["position"] = 2.into();
+        old["moveWindow"]["iconPng"] = icon_png(64, 64).into();
+        old["mode"] = "hidden".into();
+        old["side"] = "left".into();
+        old["columns"] = 2.into();
+        let mut alias = old.clone();
+        alias["moveWindow"]["localShortcut"] = "Ctrl+Alt+G".into();
+        let mut cleared = old.clone();
+        cleared["moveWindow"]["localShortcut"] = serde_json::Value::Null;
+        cleared["actions"][0]["localShortcut"] = "Ctrl+Alt+KeyG".into();
+        let mut custom = cleared.clone();
+        custom["moveWindow"]["localShortcut"] = "Ctrl+Shift+F9".into();
+        let disk = serde_json::to_vec(&serde_json::json!({
+            "version": 2, "peers": { "a": old, "b": alias, "c": cleared, "d": custom }
+        }))
+        .unwrap();
+        fs::write(&path, &disk).unwrap();
+        let access = |peer, label, op| config_at(&path, peer, label, op);
+        let mut a = access("a", "v2-a", Access::Read).unwrap();
+        let b = access("b", "v2-b", Access::Read).unwrap();
+        let revision = digest(&a).unwrap();
+        old["moveWindow"]["localShortcut"] = "F8".into();
+        assert_eq!(serde_json::to_value(&a).unwrap(), old);
+        assert_eq!(serde_json::to_value(&b).unwrap(), old);
+        access("a", "v2-stale", Access::Read).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), disk);
+
+        // Explicitly setting the former default after migration must survive reload.
+        a.move_window.local_shortcut = Some("Ctrl+Alt+KeyG".into());
+        access("a", "v2-a", Access::Save(Box::new(a), revision)).unwrap();
+        assert!(matches!(access("a", "v2-stale", Access::Run), Err(e) if e == RELOAD));
+        access("b", "v2-b", Access::Save(Box::new(b), revision)).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["version"], 3);
+        assert_eq!(saved["peers"]["b"], old);
+        assert_eq!(saved["peers"]["c"], cleared);
+        assert_eq!(saved["peers"]["d"], custom);
+        let a = access("a", "v2-a", Access::Read).unwrap();
+        assert_eq!(
+            a.move_window.local_shortcut.as_deref(),
+            Some("Ctrl+Alt+KeyG")
+        );
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn default_presets_and_forbidden_chords() {
         let mut config = QuickActionsConfigDto::default();
         config.validate().unwrap();
@@ -589,6 +666,10 @@ mod tests {
 
     #[test]
     fn shortcuts_are_canonical_and_reserved_keys_are_not_bindable() {
+        for f in 1..=12 {
+            let key = format!("F{f}");
+            assert_eq!(canonical_shortcut(&key).unwrap(), key);
+        }
         for key in [
             "Ctrl+Alt+F12",
             "Ctrl+Alt+Digit9",
@@ -612,7 +693,12 @@ mod tests {
             "Ctrl+Alt+Tab",
             "Ctrl+Alt+End",
             "Win+F1",
-            "F3",
+            "F0",
+            "F01",
+            "F13",
+            "+F8",
+            "KeyG",
+            "G",
             "Ctrl+Alt+F13",
             "Ctrl+Shift+F01",
             "Ctrl+Alt+Digit0",

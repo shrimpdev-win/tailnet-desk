@@ -1,3 +1,128 @@
+/* The dock never participates in the canvas layout. */
+#qa-dock {
+  --qa-edge: 1;
+  --qa-cols: 1;
+  position: fixed;
+  z-index: 9;
+  top: 50%;
+  right: 0;
+  translate: 0 -50%;
+  padding: 8px;
+  pointer-events: none;
+}
+#qa-dock[data-side="left"] { left: 0; right: auto; --qa-edge: -1; }
+#qa-dock[data-columns="2"] { --qa-cols: 2; }
+#qa-dock[data-mode="hidden"] { visibility: hidden; }
+#qa-dock[data-mode="drawer"][data-side="right"] { padding-right: 30px; }
+#qa-dock[data-mode="drawer"][data-side="left"] { padding-left: 30px; }
+#rail-hot { display: none; }
+#rail-tab, #rail, #rail-pop {
+  border-radius: 15px;
+  background: var(--mat-float);
+  backdrop-filter: var(--blur);
+  box-shadow: 0 0 0 .5px var(--edge-c), var(--specular), var(--sh-2);
+  color: var(--fg);
+}
+#rail-tab {
+  position: absolute;
+  z-index: 1;
+  top: 50%;
+  right: 0;
+  translate: 0 -50%;
+  pointer-events: auto;
+  width: 24px;
+  height: min(64px, 50vh);
+  border: 0;
+  border-radius: 12px 0 0 12px;
+  padding: 0;
+  cursor: pointer;
+  transition: color var(--m-fast), box-shadow var(--m-fast);
+}
+#qa-dock[data-side="left"] #rail-tab { left: 0; right: auto; border-radius: 0 12px 12px 0; }
+#rail-tab:is(:hover, :focus-visible) {
+  color: var(--primary-fg);
+  box-shadow: inset 0 0 0 1px var(--primary-ring), inset 0 0 0 40px var(--primary-hover), var(--sh-2);
+}
+#qa-dock.open #rail-tab { opacity: 1; }
+#rail-tab::before {
+  content: "";
+  display: block;
+  width: 8px;
+  height: 8px;
+  margin: auto;
+  border-radius: 1px;
+  border-left: 2px solid;
+  border-bottom: 2px solid;
+  background: none;
+  box-shadow: none;
+  transform: scaleX(var(--qa-edge)) translateX(2px) rotate(45deg);
+  transition: transform var(--m-enter) var(--ease-out);
+}
+#qa-dock.held #rail-tab::before { transform: scaleX(calc(-1 * var(--qa-edge))) translateX(2px) rotate(45deg); }
+#rail {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 5px;
+  max-height: calc(100vh - 108px);
+  translate: calc(var(--qa-edge) * (100% + 30px)) 0;
+  opacity: 0;
+  visibility: hidden;
+  transition: translate var(--m-sheet) var(--ease-out), opacity var(--m-enter), visibility 0s var(--m-sheet);
+}
+#qa-dock.open #rail {
+  translate: 0 0;
+  pointer-events: auto;
+  opacity: 1;
+  visibility: visible;
+  transition-delay: 0s;
+}
+.qa-grid, .qa-tools {
+  display: grid;
+  grid-template-columns: repeat(var(--qa-cols), 32px);
+  gap: 2px;
+}
+.qa-grid { min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+.qa-tools { flex: none; }
+.qa-grid:not([hidden]) + .qa-tools { padding-top: 5px; border-top: 1px solid var(--line-2); }
+#rail .ib { width: 32px; height: 32px; border-radius: 9px; }
+#rail .qa-action { color: var(--fg); }
+.qa-action.armed, #rail .qa-action.armed {
+  background: var(--primary-bg);
+  box-shadow: inset 0 0 0 1px var(--accent);
+  color: var(--primary-fg);
+}
+#rail-pop {
+  position: absolute;
+  top: 50%;
+  right: calc(100% + 2px);
+  translate: 0 -50%;
+  width: min(320px, calc(100vw - 136px));
+  max-height: calc(100vh - 24px);
+  overflow: auto;
+  padding: 14px;
+  pointer-events: auto;
+  display: grid;
+  gap: 12px;
+  transition: opacity var(--m-enter), translate var(--m-enter) var(--ease-out), display var(--m-enter) allow-discrete;
+}
+#rail-pop[hidden] { opacity: 0; translate: calc(var(--qa-edge) * 8px) -50%; pointer-events: none; }
+@starting-style {
+  #rail-pop:not([hidden]) { opacity: 0; translate: calc(var(--qa-edge) * 8px) -50%; }
+}
+#qa-dock[data-side="left"] #rail-pop { right: auto; left: calc(100% + 2px); }
+.qa-setting { display: grid; gap: 6px; min-width: 0; font-size: 12px; color: var(--fg2); }
+.qa-setting .seg > button { flex: 1 1 auto; padding-inline: 8px; }
+@media (max-width: 460px) {
+  #rail-pop .seg { flex-wrap: wrap; }
+  #rail-pop .seg > button { padding-inline: 4px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  #rail, #rail-tab, #rail-tab::before, #rail-pop { transition: none; }
+}
+
 /* Compact per-PC action editor, shared by the viewer and detached windows. */
 .qa-image {
   flex: none;
@@ -70,7 +195,10 @@
 }
 .qa-icon-select .note { font-size: 11.5px; }
 #qa-chords { display: grid; gap: 8px; }
-#qa-shortcut[aria-invalid="true"] { box-shadow: inset 0 0 0 1px var(--bad); }
+#qa-function { flex: none; padding-inline: 8px; min-width: 64px; }
+#qa-function option { background: var(--win-bg); color: var(--fg); }
+#qa-clear { padding-inline: 8px; }
+:is(#qa-shortcut, #qa-function)[aria-invalid="true"] { box-shadow: inset 0 0 0 1px var(--bad); }
 .qa-form .qa-line .qa-capture {
   display: block;
   text-align: left;

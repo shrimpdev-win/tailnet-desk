@@ -3,6 +3,12 @@
   'use strict';
   const rows = [
     ['창 옮기기', 'Move window', '移动窗口', 'ウィンドウを移動'],
+    ['빠른 액션 닫기', 'Close quick actions', '关闭快捷操作', 'クイックアクションを閉じる'],
+    ['빠른 액션 열어 두기', 'Keep quick actions open', '保持快捷操作展开', 'クイックアクションを開いたままにする'],
+    ['F키 선택', 'Choose a function key', '选择功能键', 'ファンクションキーを選択'],
+    ['F키', 'F key', 'F 键', 'Fキー'],
+    ['키 입력', 'Set key', '设置按键', 'キーを設定'],
+    ['키를 누르세요', 'Press a key', '请按键', 'キーを押してください'],
     ['실행할 작업', 'Action', '操作', '操作'],
     ['활성 창을 옮길 모니터 선택', 'Choose a monitor for the active window', '选择活动窗口要移到的显示器', 'アクティブなウィンドウの移動先モニターを選択'],
     ['기본 명령', 'Built-in command', '内置命令', '組み込みコマンド'],

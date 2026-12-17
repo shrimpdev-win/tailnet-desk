@@ -12,7 +12,9 @@
   const icons = [...presets.map(p => [p[0], p[1]]), ['search', '검색'], ['settings', '설정'],
     ['keyboard', '키보드'], ['star', '별'], ['window', '창 옮기기']];
   const maxActions = 16;
-  const defaultMove = () => ({ position: 0, label: '창 옮기기', icon: 'window', localShortcut: 'Ctrl+Alt+KeyG' });
+  const defaultMoveKey = 'F8';
+  const functionKeys = Array.from({ length: 12 }, (_, i) => 'F' + (i + 1));
+  const defaultMove = () => ({ position: 0, label: '창 옮기기', icon: 'window', localShortcut: defaultMoveKey });
   const isMove = a => Object.hasOwn(a, 'position');
   function ordered(config) {
     const items = config.actions.slice();
@@ -31,6 +33,7 @@
 
   function canonical(raw) {
     if (typeof raw !== 'string') return null;
+    if (functionKeys.includes(raw)) return raw;
     const s = raw.replace(/^Ctrl\+Alt\+([1-9])$/, 'Ctrl+Alt+Digit$1').replace(/^Ctrl\+Alt\+G$/, 'Ctrl+Alt+KeyG');
     return /^(?:Ctrl\+Alt\+(?:Digit[1-9]|KeyG)|Ctrl\+Alt\+Shift\+(?:Key[A-Z]|Digit[5-9])|(?:Ctrl\+Alt(?:\+Shift)?|(?:Ctrl|Alt)\+Shift)\+F(?:[1-9]|1[0-2]))$/.test(s) ? s : null;
   }
@@ -94,6 +97,15 @@
     });
     return { ...config, actions, moveWindow };
   }
+  // Mock storage predates the native version envelope. Only upgrade reads,
+  // so a user can still explicitly reassign the old default after migration.
+  function fromStored({ version = 2, ...config }) {
+    if (![1, 2, 3].includes(version)) throw Error('빠른 액션을 불러오지 못했습니다');
+    if (version < 3 && canonical(config.moveWindow?.localShortcut) === 'Ctrl+Alt+KeyG') {
+      config.moveWindow = { ...config.moveWindow, localShortcut: defaultMoveKey };
+    }
+    return normalize(config);
+  }
   function chord(mods, code) {
     const down = [...mods.map(m => modifiers[m]), code].map(c => ({ ...scancodes.fromCode(c), pressed: true }));
     return { keys: down.concat(down.slice().reverse().map(k => ({ ...k, pressed: false }))),
@@ -128,25 +140,40 @@
   const actionData = a => ({ normal: tooltip(a), ...(isMove(a) ? { command: 'moveWindow' } : { aid: a.id }) });
   const nameSpan = a => h('span', { class: 'ell', text: displayName(a) });
 
-  function create({ blocked, run, focusCanvas, closeTop, moveWindow, moveBlock, onMoveShortcut, peerName }) {
-    const dock = $('#qa-dock'), rail = $('#rail'), hot = $('#rail-hot'), tab = $('#rail-tab'), pop = $('#rail-pop');
+  function create({ blocked, run, focusCanvas, closeTop, moveWindow, moveBlock, onMoveShortcut, peerName, canReveal = () => true }) {
+    const dock = $('#qa-dock'), rail = $('#rail'), tab = $('#rail-tab'), pop = $('#rail-pop'), launcher = $('#b-actions');
     let peer, config, sequence = 0, loading = false, saving = false, running = false, armed = null, timer, grace;
-    let palette, editor, previous = 'drawer';
+    let palette, editor, previous = 'drawer', heldOpen = false, hoverTimer;
     const note = (message, tone = 'warn') => TD.toast(t(message), tone, { key: 'actions' });
     const moveShortcut = () => pretty(config?.moveWindow.localShortcut);
     const reason = local => (local ? moveBlock() : t(blocked())) || (loading || saving || running ? t('처리 중…') : '');
-    function expand(open) {
+    function expand(open, keep = false) {
+      clearTimeout(hoverTimer);
       clearTimeout(grace);
-      if (!config) return;
-      const shown = config.mode === 'pinned' || (open && config.mode === 'drawer');
+      const shown = config?.mode === 'pinned' || (open && config?.mode === 'drawer');
+      heldOpen = shown && keep && config.mode === 'drawer';
+      if (!shown) {
+        pop.hidden = true;
+        $('#rail-settings')?.setAttribute('aria-expanded', 'false');
+      }
       dock.classList.toggle('open', shown);
+      dock.classList.toggle('held', heldOpen);
       rail.inert = !shown;
-      tab.setAttribute('aria-expanded', String(shown));
+      for (const button of [tab, launcher]) {
+        if (!button) continue;
+        const label = !shown ? '빠른 액션 열기'
+          : button === tab && !heldOpen ? '빠른 액션 열어 두기' : '빠른 액션 닫기';
+        button.setAttribute('aria-expanded', String(shown));
+        button.setAttribute('aria-controls', 'rail');
+        button.setAttribute('aria-label', t(label));
+        button.dataset.tip = t(label);
+      }
     }
     function leave() {
       clearTimeout(grace);
+      if (heldOpen || config?.mode !== 'drawer') return;
       grace = setTimeout(() => {
-        if (pop.hidden && !dock.matches(':hover') && !rail.querySelector(':focus-visible')) expand(false);
+        if (!heldOpen && pop.hidden && !dock.matches(':hover') && !rail.querySelector(':focus-visible')) expand(false);
       }, 180);
     }
     function closePop() {
@@ -174,15 +201,31 @@
         b.dataset.tip = b.dataset.normal;
       }
     }
+    function showSettings() {
+      closeTop();
+      expand(true, true);
+      pop.replaceChildren(...settings(config, (field, value) => {
+        if (config[field] !== value) save({ ...config, [field]: value });
+      }));
+      pop.hidden = false;
+      $('#rail-settings').setAttribute('aria-expanded', 'true');
+    }
     function draw() {
       if (!config) return;
       const { mode, side, columns } = config;
       const hidden = mode === 'hidden';
+      const wasOpen = dock.classList.contains('open');
+      const keepSettings = !hidden && !pop.hidden;
+      const active = document.activeElement;
+      const field = pop.contains(active) && active.closest('[data-field]')?.dataset.field;
+      const focusLost = dock.contains(active) && active !== tab;
       dock.dataset.mode = mode;
       dock.dataset.side = side;
       dock.dataset.columns = columns;
-      dock.hidden = rail.hidden = hidden;
-      hot.hidden = tab.hidden = mode !== 'drawer';
+      dock.hidden = false;
+      dock.inert = hidden;
+      tab.hidden = mode !== 'drawer';
+      tab.dataset.tipPos = side === 'right' ? 'left' : 'right';
       const grid = h('div', { class: 'qa-grid pop-scroll' }, ordered(config).map(a => {
         const b = ib(actionIcon(a), tooltip(a), () => execute(a), { cls: 'qa-action', data: actionData(a),
           attrs: { 'data-tip-pos': side === 'right' ? 'left' : 'right' } });
@@ -191,25 +234,28 @@
       }));
       rail.replaceChildren(grid, h('div', { class: 'qa-tools' }, [
         ib('edit', t('편집'), openEditor, { id: 'rail-edit', attrs: { 'aria-haspopup': 'dialog' } }),
-        ib('settings', t('독 설정'), () => {
+        ib('settings', t('독 설정'), e => {
           if (!pop.hidden) { closePop(); return; }
-          closeTop();
-          pop.replaceChildren(...settings(config, (field, value) => {
-            if (config[field] !== value) save({ ...config, [field]: value });
-          }));
-          pop.hidden = false;
-          $('#rail-settings').setAttribute('aria-expanded', 'true');
+          showSettings();
+          if (!e.detail) $('[aria-pressed="true"]', pop)?.focus();
         }, { id: 'rail-settings', attrs: { 'aria-expanded': 'false', 'aria-haspopup': 'dialog', 'aria-controls': 'rail-pop' } }),
       ]));
-      pop.hidden = true;
-      expand(!hidden && dock.matches(':hover'));
+      expand(wasOpen, heldOpen);
       sync();
+      if (keepSettings) {
+        showSettings();
+        if (field) $('[data-field="' + field + '"] [aria-pressed="true"]', pop)?.focus();
+      } else if (focusLost || (active === tab && tab.hidden)) {
+        if (rail.inert) focusCanvas();
+        else $('#rail button:enabled')?.focus();
+      }
       palette?.render();
     }
     function adopt(next) {
       // A matching snapshot must keep the action references held by the existing buttons.
       if (JSON.stringify(next) === JSON.stringify(config)) { sync(); return; }
       config = next;
+      if (next.mode !== 'hidden') previous = next.mode;
       onMoveShortcut(moveShortcut());
       disarm(); draw(); editor?.changed();
     }
@@ -225,9 +271,9 @@
       } catch {
         if (seq !== sequence) return;
         loading = false;
-        clearTimeout(grace);
         disarm();
         config = null;
+        expand(false);
         onMoveShortcut('');
         dock.hidden = true;
         palette?.close();
@@ -246,6 +292,7 @@
       try {
         const saved = await ipc.saveQuickActions(peer, checked, expected);
         if (seq === sequence) adopt(normalize(saved));
+        else await load(); // A change event may arrive before the save response.
         return true;
       } catch {
         note('빠른 액션을 저장하지 못했습니다', 'err');
@@ -258,7 +305,7 @@
       if (a === config.moveWindow) {
         const why = reason(true);
         if (why) { TD.toast(why, 'warn', { key: 'actions-move' }); return; }
-        disarm(); palette?.close(); closePop(); closeTop(); focusCanvas();
+        disarm(); palette?.close(); closePop(); expand(false); closeTop(); focusCanvas();
         return moveWindow();
       }
       if (!config.actions.includes(a) || reason(false)) return;
@@ -286,30 +333,69 @@
     }
     async function toggle() {
       if (!config) { await load(); if (!config) return; }
-      if (config.mode !== 'hidden') previous = config.mode;
       const mode = config.mode === 'hidden' ? previous : 'hidden';
       if (await save({ ...config, mode })) {
+        expand(mode !== 'hidden', true);
         focusCanvas();
-        if (mode === 'drawer') { expand(true); leave(); }
       }
     }
-    hot.addEventListener('pointerenter', () => expand(true));
-    tab.addEventListener('pointerenter', () => expand(true));
-    tab.addEventListener('click', () => { expand(true); $('#rail button:enabled')?.focus(); });
-    dock.addEventListener('pointerenter', () => expand(true));
+    async function toggleDrawer(e) {
+      const fromEdge = e.currentTarget === tab;
+      if (!config) { await load(); if (!config) return; }
+      // A hover preview is transient. Clicking its tab keeps it open even
+      // when the pointer leaves. The next click closes it in place.
+      const open = rail.inert || (fromEdge && !heldOpen);
+      closeTop();
+      closePop();
+      if (config.mode !== 'drawer' && !await save({ ...config, mode: 'drawer' })) return;
+      expand(open, open);
+      if (open && !e.detail) $('#rail button:enabled')?.focus();
+      else focusCanvas();
+    }
+    tab.addEventListener('click', toggleDrawer);
+    launcher?.addEventListener('click', toggleDrawer);
+    tab.addEventListener('pointerenter', e => {
+      if (e.pointerType !== 'mouse' || e.buttons || !rail.inert || !canReveal()) return;
+      hoverTimer = setTimeout(() => {
+        if (tab.matches(':hover') && !TD.dialogOpen() && canReveal()) expand(true);
+      }, 120);
+    });
+    tab.addEventListener('pointerleave', () => clearTimeout(hoverTimer));
     dock.addEventListener('pointerleave', leave);
     dock.addEventListener('focusout', leave);
-    dock.addEventListener('keydown', e => {
-      if (e.key === 'Escape') {
-        e.preventDefault(); e.stopPropagation();
-        if (!pop.hidden) { closePop(); $('#rail-settings').focus(); }
-        else { focusCanvas(); expand(false); }
-      }
+    rail.addEventListener('keydown', e => {
+      if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      const buttons = $$('button:enabled', rail);
+      const index = buttons.indexOf(e.target);
+      if (index < 0) return;
+      const next = { ArrowDown: index + 1, ArrowUp: index - 1, Home: 0, End: buttons.length - 1 }[e.key];
+      if (next === undefined) return;
+      e.preventDefault();
+      buttons[(next + buttons.length) % buttons.length].focus();
     });
+    // Handle Escape before tooltips and remote key forwarding.
+    window.addEventListener('keydown', e => {
+      if (e.key !== 'Escape' || e.ctrlKey || e.altKey || e.metaKey || e.shiftKey || e.repeat || e.defaultPrevented) return;
+      if (!(e.target instanceof Element) || TD.dialogOpen() || !canReveal()) return;
+      const inDock = dock.contains(e.target);
+      if (pop.hidden && !inDock && (rail.inert || config?.mode !== 'drawer' ||
+        !(e.target.matches('canvas.rc, body') || launcher?.contains(e.target)))) return;
+      // Let the viewer track the prevented key until keyup, including repeats.
+      e.preventDefault();
+      TD.tooltip.hide();
+      if (!pop.hidden) { closePop(); $('#rail-settings').focus(); }
+      else { disarm(); expand(false); focusCanvas(); }
+    }, true);
     document.addEventListener('pointerdown', e => {
-      if (!pop.hidden && !pop.contains(e.target) && !$('#rail-settings')?.contains(e.target)) closePop();
-      if (!dock.contains(e.target) && !e.target.closest('#qpal')) disarm();
-    });
+      if (!pop.hidden && !pop.contains(e.target) && !$('#rail-settings')?.contains(e.target)) {
+        closePop();
+        // Dismissing local settings must not press a remote mouse button.
+        if (e.target.matches('canvas.rc')) { e.preventDefault(); e.stopPropagation(); focusCanvas(); }
+      }
+      if (dock.contains(e.target) || e.target.closest('#qpal')) return;
+      disarm();
+      if (!launcher?.contains(e.target) && !TD.dialogOpen() && !rail.inert) expand(false);
+    }, true);
     window.addEventListener('blur', disarm);
     async function openPalette() {
       if (!config && !loading && peer) await load();
@@ -524,7 +610,14 @@
         const modButtons = h('div', { class: 'qa-mods' });
         const remote = h('button', { type: 'button', class: 'btn qa-capture', id: 'qa-key', attrs: { 'aria-label': t('원격 키 조합') } });
         const local = h('button', { type: 'button', class: 'btn qa-capture', id: 'qa-shortcut', attrs: { 'aria-label': t('내 PC 단축키') } });
+        const functionKey = h('select', { id: 'qa-function', class: 'btn', attrs: { 'aria-label': t('F키 선택') } }, [
+          h('option', { text: t('F키'), disabled: true, attrs: { value: '' } }),
+          ...functionKeys.map(key => h('option', { text: key, attrs: { value: key } })),
+        ]);
+        functionKey.addEventListener('change', () => assignShortcut(canonical(functionKey.value)));
         const clear = button('지우기', () => { a.localShortcut = null; validateKey(); }, 'qa-clear', 'ghost');
+        const recordLabel = () => !a.localShortcut || functionKeys.includes(a.localShortcut)
+          ? t('키 입력') : pretty(a.localShortcut);
         const selectedMods = () => a.keys.slice(0, a.keys.length / 2 - 1).map(k => modScan.get(k.scancode));
         function update() {
           if (!invalidShortcut) error('');
@@ -532,7 +625,8 @@
             remote.textContent = a.keysDisplay;
             for (const b of modButtons.children) b.setAttribute('aria-pressed', String(selectedMods().includes(b.textContent)));
           }
-          local.textContent = pretty(a.localShortcut) || t('클릭 후 조합 입력');
+          local.textContent = recordLabel();
+          functionKey.value = functionKeys.includes(a.localShortcut) ? a.localShortcut : '';
           local.classList.toggle('empty', !a.localShortcut);
           clear.disabled = !a.localShortcut && !invalidShortcut;
           for (const b of $$('.ib', picker)) b.setAttribute('aria-pressed', String(!a.iconPng && b.dataset.icon === a.icon));
@@ -542,8 +636,16 @@
         function validateKey(message, vars) {
           invalidShortcut = !!message;
           local.setAttribute('aria-invalid', String(invalidShortcut));
+          functionKey.setAttribute('aria-invalid', String(invalidShortcut));
           syncSave(); update();
           if (message) error(message, vars);
+        }
+        function assignShortcut(next) {
+          if (!next) { validateKey('지원하지 않는 단축키입니다'); return; }
+          const conflict = ordered(draft).find(other => other !== a && canonical(other.localShortcut) === next);
+          if (conflict) { validateKey('‘{name}’에서 이미 사용하는 단축키입니다.', { name: displayName(conflict) || t('새 액션') }); return; }
+          a.localShortcut = next;
+          validateKey();
         }
         function setChord(next) {
           const reason = chordError(next.keys);
@@ -567,12 +669,12 @@
         for (const b of localCommand ? [local] : [remote, local]) {
           const stop = () => {
             b.classList.remove('recording');
-            b.textContent = b === remote ? a.keysDisplay : pretty(a.localShortcut) || t('클릭 후 조합 입력');
+            b.textContent = b === remote ? a.keysDisplay : recordLabel();
           };
           b.addEventListener('click', () => {
             b.focus();
             b.classList.add('recording');
-            b.textContent = t('조합을 누르세요');
+            b.textContent = t(b === remote ? '조합을 누르세요' : '키를 누르세요');
           });
           b.addEventListener('blur', stop);
           b.addEventListener('keydown', e => {
@@ -585,14 +687,7 @@
             if (b === remote) {
               if (!scancodes.fromCode(e.code)) { error('수정키와 일반 키를 함께 선택하세요'); return; }
               setChord(chord(mods.length ? mods : selectedMods(), e.code));
-            } else {
-              const next = shortcutOf(e);
-              if (!next) { validateKey('지원하지 않는 단축키입니다'); return; }
-              const conflict = ordered(draft).find(other => other !== a && canonical(other.localShortcut) === next);
-              if (conflict) { validateKey('‘{name}’에서 이미 사용하는 단축키입니다.', { name: displayName(conflict) || t('새 액션') }); return; }
-              a.localShortcut = next;
-              validateKey();
-            }
+            } else assignShortcut(shortcutOf(e));
           });
         }
         const chips = h('div', { class: 'qa-presets' }, presets.map(([, , value]) =>
@@ -614,7 +709,7 @@
         if (!localCommand) form.append(extra);
         form.append(field('표시 이름', name), field('아이콘', h('div', { class: 'qa-icon-select' }, [
           picker, h('span', { class: 'note', text: 'PNG · JPEG · WebP · ICO · 5 MiB' }),
-        ])), field('내 PC 단축키', row(local, clear)));
+        ])), field('내 PC 단축키', row(local, functionKey, clear)));
         if (!localCommand) form.append(field('두 번 눌러 실행', confirm));
         update();
       }
@@ -657,11 +752,11 @@
       shortcut(e) {
         const value = shortcutOf(e);
         if (!value) return null;
-        if (!config && value === 'Ctrl+Alt+KeyG') return () => note(loading ? '처리 중…' : '빠른 액션을 불러오지 못했습니다');
+        if (!config && value === defaultMoveKey) return () => note(loading ? '처리 중…' : '빠른 액션을 불러오지 못했습니다');
         const a = config && ordered(config).find(item => item.localShortcut === value);
         return a ? () => execute(a) : null;
       },
     };
   }
-  TD.quick = { create, defaults, normalize };
+  TD.quick = { create, defaults, normalize, fromStored };
 })();
