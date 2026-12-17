@@ -307,7 +307,7 @@ impl AdaptiveEncoder {
     pub fn new_tiles_only(tile_size: u32, use_zlib: bool) -> Self {
         Self {
             video: None,
-            tiles: DirtyRectEncoder::new(tile_size, use_zlib),
+            tiles: DirtyRectEncoder::for_stream(tile_size, use_zlib),
             profile: QualityProfile::Auto,
             reset: true,
             fallback: None,
@@ -427,6 +427,7 @@ mod tests {
         let key = encoder.encode(&frame, false).unwrap();
         assert_eq!(key.codec, VideoCodec::DirtyRectBgraZlib);
         assert!(key.is_keyframe && encoder.fallback_reason().is_some());
+        assert_eq!(key.rects.len(), 2);
         assert!(encoder.encode(&frame, false).unwrap().rects.is_empty());
         encoder.set_profile(QualityProfile::SharpText, 60);
         assert_eq!(encoder.codec(), VideoCodec::DirtyRectBgraZlib);
