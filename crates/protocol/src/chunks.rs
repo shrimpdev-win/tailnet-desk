@@ -252,7 +252,7 @@ impl MultiMonitorChunkAssembler {
             return Err(invalid());
         }
 
-        // Reserve the entire declared body before the decoder sees a header.
+        // Charge the declared body against the budget without allocating it.
         // Recomputing over <=4 entries also accounts for completion and errors.
         let other: usize = self
             .slots
@@ -267,6 +267,7 @@ impl MultiMonitorChunkAssembler {
             last_progress: now,
         });
         if slot.last_sequence.is_some_and(|last| sequence <= last) {
+            slot.assembler.pending = None;
             return Err(invalid());
         }
         let assembler = &mut slot.assembler;
@@ -290,6 +291,36 @@ impl MultiMonitorChunkAssembler {
         }
     }
 }
+
+#[cfg(test)]
+#[test]
+fn tiny_tagged_chunk_does_not_allocate_the_declared_frame() {
+    let max_rects = (MAX_ASSEMBLED_BYTES - VIDEO_HEADER) / codec::RECT_SIZE;
+    for count in [0, max_rects] {
+        let mut wire = vec![0; FRAME_HEADER_LEN];
+        wire.put_u64(1);
+        wire.put_u32(0);
+        wire.put_u32(MAX_ASSEMBLED_BYTES as u32);
+        wire.put_u32(7);
+        wire.put_u64(1);
+        wire.put_u32(7);
+        wire.put_u32(1);
+        wire.put_u32(1);
+        wire.put_u64(0);
+        wire.extend_from_slice(&[1, 1]);
+        wire.put_u32(count as u32);
+        wire.push(0);
+        header(&mut wire, FrameKind::Video);
+        wire[7] = FRAME_FLAG_CHUNKED | FRAME_FLAG_MONITOR_TAGGED;
+        assert_eq!(wire.len(), 67);
+        let mut multi = MultiMonitorChunkAssembler::default();
+        assert!(multi.push_wire_frame(&wire).unwrap().is_none());
+        let part = multi.slots[&7].assembler.pending.as_ref().unwrap();
+        let (rects, payload) = part.decoder.capacities();
+        assert!(rects <= 1024 && payload <= 256 * 1024);
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn stalled_monitor_releases_all_reservations() {

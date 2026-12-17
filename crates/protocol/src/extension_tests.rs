@@ -511,6 +511,37 @@ fn video(monitor_id: u32) -> EncodedFrame {
 }
 
 #[test]
+fn stale_sequence_discards_partial_frame_and_allows_clean_restart() {
+    for stale in [0, 1] {
+        let mut multi = MultiMonitorChunkAssembler::default();
+        let mut frame = video(7);
+        let first = encode_encoded_frame(&frame).unwrap();
+        assert_eq!(multi.push_wire_frame(&first).unwrap(), Some(frame.clone()));
+        frame.sequence = 2;
+        let parts = split_encoded_frame_chunks_tagged(&frame, 200).unwrap();
+        assert!(multi.push_wire_frame(&parts[0]).unwrap().is_none());
+        let mut replay = first.clone();
+        replay[FRAME_HEADER_LEN..FRAME_HEADER_LEN + 8].copy_from_slice(&u64::to_be_bytes(stale));
+        assert!(multi.push_wire_frame(&replay).is_err());
+        assert!(multi.push_wire_frame(&parts[0]).unwrap().is_none());
+        assert_eq!(multi.push_wire_frame(&parts[1]).unwrap(), Some(frame));
+    }
+}
+
+#[test]
+fn incremental_video_growth_accepts_large_tables_and_payloads() {
+    let mut frame = video(7);
+    frame.rects.resize(4097, frame.rects[0]);
+    frame.payload.resize(1024 * 1024 + 1, 42);
+    let mut multi = MultiMonitorChunkAssembler::default();
+    let mut decoded = None;
+    for chunk in split_encoded_frame_chunks_tagged(&frame, 4096).unwrap() {
+        decoded = multi.push_wire_frame(&chunk).unwrap();
+    }
+    assert_eq!(decoded, Some(frame));
+}
+
+#[test]
 fn tagged_chunks_interleave_equal_sequences_and_preserve_legacy() {
     let a = video(7);
     let b = video(9);

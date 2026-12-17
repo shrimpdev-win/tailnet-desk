@@ -1,6 +1,7 @@
 use super::*;
 
 pub(crate) mod desktop;
+mod recovery;
 
 mod chord {
     use super::*;

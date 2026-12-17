@@ -132,10 +132,14 @@ pub(super) fn chord_changes(steps: &[KeyChordStep]) -> Result<Vec<(Held, bool)>,
 // Compare that DOWN against the destination queue's last transition, even if
 // the caller reused an epoch number. Other queues' transitions do not veto it.
 static TRANSITION_SERIAL: AtomicU64 = AtomicU64::new(0);
+const MAX_PHYSICAL: usize = 128;
+const MAX_UNICODE: usize = 16;
 
 #[derive(Debug, Default)]
 pub struct ModifierTracker {
     held: HashSet<Held>,
+    // submit_with_policy records only the prefix accepted by SendInput.
+    pub(super) recorded_down: bool,
     // A distinct allocation also prevents an old injector from surviving an epoch reset.
     owner: Option<Arc<ReleaseScope>>,
     first_down_serial: u64,
@@ -163,8 +167,75 @@ impl ModifierTracker {
             .count()
     }
 
+    fn can_press(&self, key: Held) -> bool {
+        if matches!(key, Held::Scan(0, _)) {
+            return false;
+        }
+        if self.held.contains(&key) {
+            return true;
+        }
+        if let Held::Unicode(ch, _) = key {
+            // A partially released surrogate pair can have only its low unit left.
+            self.held.contains(&Held::Unicode(ch, 0))
+                || self.held.contains(&Held::Unicode(ch, 1))
+                || self
+                    .held
+                    .iter()
+                    .filter(|unit| match unit {
+                        Held::Unicode(_, 0) => true,
+                        Held::Unicode(c, _) => !self.held.contains(&Held::Unicode(*c, 0)),
+                        _ => false,
+                    })
+                    .count()
+                    < MAX_UNICODE
+        } else {
+            self.held.len() < MAX_PHYSICAL
+                || self
+                    .held
+                    .iter()
+                    .filter(|unit| !matches!(unit, Held::Unicode(..)))
+                    .count()
+                    < MAX_PHYSICAL
+        }
+    }
+
+    // Validate before native submission so every accepted DOWN remains releasable.
+    pub(super) fn validate(&self, event: &InputEvent) -> Result<(), InputError> {
+        let down = match *event {
+            InputEvent::Key {
+                virtual_key: Some(vk @ (0x15 | 0x19)),
+                pressed,
+                ..
+            } => pressed.then_some(Held::Toggle(vk)),
+            InputEvent::Key { scancode: 0, .. } => {
+                return Err(InputError::Win32("Invalid scan code".into()))
+            }
+            InputEvent::Key {
+                scancode,
+                extended,
+                pressed: true,
+                ..
+            } => Some(Held::scan(scancode, extended)),
+            InputEvent::MouseButton {
+                button,
+                pressed: true,
+            } => Some(Held::Button(button)),
+            InputEvent::UnicodeChar { ch, pressed: true } => Some(Held::Unicode(ch, 0)),
+            _ => None,
+        };
+        if down.is_some_and(|key| !self.can_press(key)) {
+            return Err(InputError::Win32("Too many held inputs".into()));
+        }
+        Ok(())
+    }
+
     pub(super) fn record(&mut self, key: Held, pressed: bool) {
         if pressed {
+            // Standalone trackers may be fed directly without an injector.
+            if !self.can_press(key) {
+                return;
+            }
+            self.recorded_down = true;
             if self.owner.is_none() && self.held.is_empty() {
                 self.first_down_serial = TRANSITION_SERIAL.load(Ordering::SeqCst);
             }
@@ -289,6 +360,9 @@ impl ModifierTracker {
             return 0;
         }
         let before = pending.tracker.held.len();
+        if !self.held.is_empty() {
+            pending.uipi_only = false;
+        }
         pending
             .tracker
             .held
@@ -298,15 +372,23 @@ impl ModifierTracker {
 
     /// Transfer only the failed event's outstanding units. An unrelated key
     /// held during typing or a drag must stay with this injector.
-    pub(super) fn defer_failed(&mut self, event: &InputEvent, queue: &PendingReleaseQueue) {
+    pub(super) fn defer_failed(
+        &mut self,
+        event: &InputEvent,
+        queue: &PendingReleaseQueue,
+        error: &InputError,
+    ) {
         let mut pending = queue.lock();
         if !pending.owns(self) {
             self.held.clear();
             return;
         }
+        let denied = (!pending.tracker.has_pressed_inputs() || pending.uipi_only)
+            && error.send_access_denied();
         for (key, _) in self.changes(event) {
             if self.held.remove(&key) && !self.other_shift_held(key) {
                 pending.tracker.held.insert(key.host_key());
+                pending.uipi_only = denied;
             }
         }
     }
@@ -321,6 +403,8 @@ struct Pending {
     chord_ups: Vec<Held>,
     allow_secure_desktop: bool,
     process_default: bool,
+    uipi_only: bool,
+    foreground_elevated: fn() -> bool,
 }
 
 impl Pending {
@@ -337,6 +421,8 @@ impl Pending {
             chord_ups: Vec::new(),
             allow_secure_desktop: allow_secure_desktop && !process_default,
             process_default,
+            uipi_only: false,
+            foreground_elevated: super::is_foreground_elevated,
         }
     }
 
@@ -373,6 +459,13 @@ impl Default for PendingReleaseQueue {
 }
 
 impl PendingReleaseQueue {
+    #[cfg(test)]
+    pub(super) fn simulated_process(foreground_elevated: fn() -> bool) -> Self {
+        let mut pending = Pending::new_with_policy(0, false, true);
+        pending.foreground_elevated = foreground_elevated;
+        Self(Arc::new(Mutex::new(pending)))
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -457,11 +550,34 @@ impl PendingReleaseQueue {
     pub(super) fn run_input(
         &self,
         tracker: &mut ModifierTracker,
+        recovery: Option<&InputEvent>,
         submit: impl FnOnce(&mut ModifierTracker) -> Result<(), InputError>,
     ) -> Result<(), InputError> {
         let pending = self.lock();
-        pending.check_input(tracker)?;
+        let can_recover = match recovery {
+            Some(InputEvent::MouseMove { .. }) => true,
+            Some(InputEvent::MouseButton { button, .. }) => {
+                !pending.tracker.held.contains(&Held::Button(*button))
+            }
+            _ => false,
+        };
+        if can_recover && pending.uipi_only {
+            if !pending.owns(tracker)
+                || pending.owner.as_deref() != ReleaseScope::current(pending.epoch).as_ref()
+            {
+                return Err(scope_error());
+            }
+        } else {
+            pending.check_input(tracker)?;
+        }
         submit(tracker)
+    }
+
+    /// A host may keep routing focus moves and clicks while UIPI blocks cleanup.
+    /// The injector still checks ownership, desktop policy and button ordering.
+    pub fn allows_pointer_recovery(&self) -> bool {
+        let pending = self.lock();
+        pending.uipi_only && (pending.foreground_elevated)()
     }
 
     pub fn len(&self) -> usize {
@@ -509,6 +625,7 @@ impl PendingReleaseQueue {
         let mut pending = self.lock();
         pending.check_input(tracker)?;
         tracker.prepare_chord(changes.len())?;
+        pending.uipi_only = false;
         pending.tracker.held.reserve(changes.len() / 2);
         pending.chord_ups.reserve(changes.len() / 2);
         let result = submit();
@@ -554,6 +671,8 @@ impl PendingReleaseQueue {
             return Ok(0);
         }
         let mut first_error = None;
+        let mut denied_only = true;
+        pending.uipi_only = false;
         let mut count = 0;
         // Serialize retries and remove only successfully inserted UPs. Try the rest
         // even if one fails, keeping every rejected transition in the owner's queue.
@@ -574,10 +693,12 @@ impl PendingReleaseQueue {
                     count += 1;
                 }
                 Err((_, error)) => {
+                    denied_only &= error.send_access_denied();
                     first_error.get_or_insert(error);
                 }
             }
         }
+        pending.uipi_only = first_error.is_some() && denied_only;
         first_error.map_or(Ok(count), Err)
     }
 }
@@ -694,11 +815,11 @@ mod scope_tests {
         tracker.record_key(0x1d, false, true);
         queue.set_desktop_epoch(2);
         assert!(queue
-            .run_input(&mut tracker, |_| panic!("stale submission"))
+            .run_input(&mut tracker, None, |_| panic!("stale submission"))
             .is_err());
         assert_eq!(tracker.drain_into_queue(&queue), 0);
         queue.prepare_input(&mut tracker).unwrap();
         assert!(!tracker.has_pressed_inputs());
-        queue.run_input(&mut tracker, |_| Ok(())).unwrap();
+        queue.run_input(&mut tracker, None, |_| Ok(())).unwrap();
     }
 }

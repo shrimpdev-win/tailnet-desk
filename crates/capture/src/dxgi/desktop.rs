@@ -107,10 +107,10 @@ pub(super) fn frame_action(
     cached: bool,
     emit_pointer: bool,
 ) -> FrameAction {
-    // The first acquisition (including after recovery) establishes the clean baseline.
-    if !cached || info.LastPresentTime != 0 {
+    // A pointer-only acquisition has no valid desktop to establish a baseline.
+    if info.LastPresentTime != 0 {
         FrameAction::Update
-    } else if emit_pointer {
+    } else if cached && emit_pointer {
         FrameAction::Reuse
     } else {
         FrameAction::Skip
@@ -264,14 +264,15 @@ mod tests {
     use windows::Win32::Graphics::Dxgi::Common::DXGI_MODE_ROTATION_IDENTITY;
 
     #[test]
-    fn pointer_only_frames_reuse_or_skip_only_after_a_baseline() {
+    fn pointer_only_frames_never_establish_a_baseline() {
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         assert_eq!(frame_action(&info, true, false), FrameAction::Skip);
         assert_eq!(frame_action(&info, true, true), FrameAction::Reuse);
         for enabled in [false, true] {
             info.LastPresentTime = 0;
-            assert_eq!(frame_action(&info, false, enabled), FrameAction::Update);
+            assert_eq!(frame_action(&info, false, enabled), FrameAction::Skip);
             info.LastPresentTime = 1;
+            assert_eq!(frame_action(&info, false, enabled), FrameAction::Update);
             assert_eq!(frame_action(&info, true, enabled), FrameAction::Update);
         }
     }
