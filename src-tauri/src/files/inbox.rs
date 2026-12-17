@@ -70,19 +70,19 @@ impl Location {
 
     fn list(&self, state: &AppState) -> R<Inbox> {
         let custom = matches!(self, Self::Custom(_));
-        let mut files = Vec::new();
+        let mut files: Vec<ReceivedFile> = Vec::new();
         if let Some(dir) = Downloads::if_present(&self.path())? {
+            let known = state
+                .transfers
+                .0
+                .lock()
+                .map_err(|_| disk::UNAVAILABLE)?
+                .history
+                .received_in(&dir.root);
             if custom {
                 // A user-selected directory can contain unrelated data. Never enumerate it.
-                let known = state
-                    .transfers
-                    .0
-                    .lock()
-                    .map_err(|_| disk::UNAVAILABLE)?
-                    .history
-                    .received_in(&dir.root);
                 for (name, size_bytes) in known {
-                    if !files.iter().any(|f: &ReceivedFile| f.name == name)
+                    if !files.iter().any(|f| f.name == name)
                         && inspect(&dir, &name).is_some_and(|(_, size)| size == size_bytes)
                     {
                         files.push(ReceivedFile { name, size_bytes });
@@ -92,7 +92,7 @@ impl Location {
                     }
                 }
             } else {
-                files = recent(&dir)?;
+                files = recent(&dir, &known)?;
             }
         }
         Ok(Inbox { files, custom })
@@ -103,14 +103,6 @@ impl Location {
 // metadata on a direct child without following links or opening file contents.
 fn inspect(dir: &Downloads, name: &str) -> Option<(u64, u64)> {
     let name = sanitize_transfer_filename(name).ok()?;
-    if name.rsplit_once('.').is_some_and(|(_, ext)| {
-        matches!(
-            ext.to_ascii_lowercase().as_str(),
-            "part" | "partial" | "tmp" | "crdownload"
-        )
-    }) {
-        return None;
-    }
     let file = OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES.0)
         .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
@@ -135,7 +127,17 @@ fn inspect(dir: &Downloads, name: &str) -> Option<(u64, u64)> {
     (size <= MAX_FILE_TRANSFER_BYTES).then_some((modified, size))
 }
 
-fn recent(dir: &Downloads) -> R<Vec<ReceivedFile>> {
+// Both receivers use a random 128-bit hex name; the local write probe uses
+// the same stem with .tmp. These suffixes alone are valid transfer names.
+fn staging_name(name: &str) -> bool {
+    name.rsplit_once('.').is_some_and(|(stem, ext)| {
+        stem.len() == 32
+            && stem.bytes().all(|b| b.is_ascii_hexdigit())
+            && (ext.eq_ignore_ascii_case("part") || ext.eq_ignore_ascii_case("tmp"))
+    })
+}
+
+fn recent(dir: &Downloads, known: &[(String, u64)]) -> R<Vec<ReceivedFile>> {
     // Keep at most LIMIT candidates, even in a very large inbox. A directory
     // entry's cached timestamp can only skip work; the handle decides inclusion.
     let mut newest = BTreeSet::<(u64, String, u64)>::new();
@@ -151,6 +153,13 @@ fn recent(dir: &Downloads) -> R<Vec<ReceivedFile>> {
             continue;
         };
         if let Some((modified, size)) = inspect(dir, &name) {
+            if staging_name(&name)
+                && !known
+                    .iter()
+                    .any(|(saved, bytes)| *saved == name && *bytes == size)
+            {
+                continue;
+            }
             newest.insert((modified, name, size));
             if newest.len() > LIMIT {
                 newest.pop_first();
@@ -305,7 +314,11 @@ mod tests {
             file.set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000 + i * 10))
                 .unwrap();
         }
-        for name in ["a.part", "b.TMP", "c.partial", "d.crdownload", "bad..name"] {
+        for name in [
+            "0123456789abcdef0123456789abcdef.part",
+            "0123456789abcdef0123456789abcdef.TMP",
+            "bad..name",
+        ] {
             fs::write(dir.root.path.join(name), b"skip").unwrap();
         }
         for (name, attr) in [
@@ -326,12 +339,68 @@ mod tests {
         fs::create_dir(&sub).unwrap();
         fs::write(sub.join("secret.txt"), b"skip").unwrap();
         assert!(inspect(&dir, r"..\private.txt").is_none());
-        let items = recent(&dir).unwrap();
+        let items = recent(&dir, &[]).unwrap();
         assert_eq!(items.len(), LIMIT);
         for (i, item) in items.iter().enumerate() {
             assert_eq!(item.name, format!("file-{}.txt", 24 - i));
             assert_eq!(item.size_bytes, 0);
         }
+    }
+
+    #[test]
+    fn completed_files_may_have_temporary_looking_names() {
+        use sha2::{Digest, Sha256};
+
+        let home = Profile::new();
+        let loc = Location::Profile(home.0.clone());
+        let custom = Location::Custom(loc.path());
+        let state = AppState::default();
+        let hash = format!("{:x}", Sha256::digest([]));
+        let ordinary = [
+            "report.tmp",
+            "notes.part",
+            "video.partial",
+            "copy.crdownload",
+        ];
+        let exact = "0123456789abcdef0123456789abcdef.part";
+        let dir = loc.open().unwrap();
+        for name in ordinary.into_iter().chain([exact]) {
+            let (partial, _) = disk::Partial::create(loc.open().unwrap(), name, 0).unwrap();
+            partial.verify(&hash).unwrap();
+            assert_eq!(partial.publish(name, || Ok(())).unwrap(), name);
+        }
+        let names = |location: &Location| {
+            location
+                .list(&state)
+                .unwrap()
+                .files
+                .into_iter()
+                .map(|file| file.name)
+                .collect::<BTreeSet<_>>()
+        };
+        assert_eq!(names(&loc), BTreeSet::from(ordinary.map(String::from)));
+        assert!(names(&custom).is_empty());
+        for name in ordinary.into_iter().chain([exact]) {
+            let mut dto = pending().dto;
+            dto.state = "done";
+            dto.total_bytes = 0;
+            dto.saved_name = Some(name.into());
+            state.transfers.0.lock().unwrap().history.push(
+                dto,
+                Some(loc.path().join(name)),
+                Some(dir.root.clone()),
+            );
+        }
+        let expected: BTreeSet<_> = ordinary
+            .into_iter()
+            .chain([exact])
+            .map(String::from)
+            .collect();
+        assert_eq!(names(&loc), expected);
+        assert_eq!(names(&custom), expected);
+        fs::write(loc.path().join(exact), b"replacement").unwrap();
+        assert!(!names(&loc).contains(exact));
+        assert!(!names(&custom).contains(exact));
     }
 
     #[test]
@@ -344,7 +413,7 @@ mod tests {
         let dir = loc.open().unwrap();
         match symlink_file(&outside, loc.path().join("link")) {
             Ok(()) => {
-                assert!(recent(&dir).unwrap().is_empty());
+                assert!(recent(&dir, &[]).unwrap().is_empty());
                 let link = home.0.join("other");
                 symlink_dir(&target.0, &link).unwrap();
                 let other = Location::Service(link);

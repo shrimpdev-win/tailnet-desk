@@ -209,18 +209,28 @@ impl Downloads {
     }
 
     pub(super) fn service_inbox(path: PathBuf) -> R<Self> {
+        if path.parent().is_none() {
+            let target = path.join("TailnetDesk");
+            let _volume = policy::pin_service_drive(&target)?;
+            Self::create_directory(&target)?;
+            return Self::existing(&target);
+        }
         Self::create_under(path, &["TailnetDesk"])
+    }
+
+    fn create_directory(path: &Path) -> R<()> {
+        match fs::create_dir(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(()),
+            Err(_) => Err("Cannot create downloads directory".into()),
+        }
     }
 
     fn create_under(mut path: PathBuf, parts: &[&str]) -> R<Self> {
         let (_, mut locks) = Root::open(&path)?;
         for part in parts {
             path.push(part);
-            match fs::create_dir(&path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
-                Err(_) => return Err("Cannot create downloads directory".into()),
-            }
+            Self::create_directory(&path)?;
             locks.push(lock_directory(&path)?);
         }
         Self::existing(&path)
@@ -421,6 +431,20 @@ pub(super) mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn service_drive_guard_only_pins_the_parent_of_the_dedicated_folder() {
+        let home = Profile::new();
+        let drive = home.0.ancestors().last().unwrap();
+        // Only lock the volume of the temporary test fixture. Do not inspect
+        // or create a real folder immediately below it.
+        let target = drive.join("TailnetDesk");
+        assert!(policy::pin_service_drive(&target).is_ok());
+        assert!(policy::pin_service_drive(&drive.join("other")).is_err());
+        assert!(policy::pin_service_drive(&home.0.join("TailnetDesk")).is_err());
+        assert!(Root::open(drive).is_err());
+        assert!(Downloads::open_configured(Some(drive)).is_err());
     }
 
     #[test]
