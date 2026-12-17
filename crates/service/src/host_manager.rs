@@ -340,6 +340,7 @@ pub struct HostManager {
     config: Mutex<HostConfig>,
     worker: Mutex<Option<RunningWorker>>,
     lifecycle: Mutex<()>,
+    pending_reset: Mutex<bool>,
     wake_lock: Mutex<u64>,
     wake_cv: Condvar,
     stop_flag: AtomicBool,
@@ -347,12 +348,16 @@ pub struct HostManager {
 
 impl HostManager {
     pub fn new(store: HostStore) -> Self {
-        let config = store.load_config().unwrap_or_default();
+        let mut config = store.load_config().unwrap_or_default();
+        if store.device_reset_pending().unwrap_or(true) {
+            config.enabled = false;
+        }
         Self {
             store,
             config: Mutex::new(config),
             worker: Mutex::new(None),
             lifecycle: Mutex::new(()),
+            pending_reset: Mutex::new(false),
             wake_lock: Mutex::new(0),
             wake_cv: Condvar::new(),
             stop_flag: AtomicBool::new(false),
@@ -553,7 +558,8 @@ impl HostManager {
         let device_access = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .ok()
-            .and_then(|elapsed| self.store.device_access(elapsed.as_secs()).ok());
+            .and_then(|elapsed| self.store.device_access(elapsed.as_secs()).ok())
+            .map(Box::new);
         if enabled {
             if let Some(WorkerReply::Snapshot {
                 bind_ip,
@@ -592,7 +598,42 @@ impl HostManager {
     }
 
     pub fn set_host_enabled(&self, enabled: bool) -> Response {
-        if enabled && is_running_as_system() && current_session() == Some(0) {
+        let mut pending = self.pending_reset.lock().unwrap_or_else(|e| e.into_inner());
+        if !enabled {
+            // Stop the listener even when either data store is busy or read-only.
+            let persisted = {
+                let mut cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
+                cfg.enabled = false;
+                self.store.save_config(&cfg)
+            };
+            {
+                let _guard = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+                self.stop_worker();
+            }
+            self.wake();
+            *pending = self.store.retire_after_stop().is_err();
+            if *pending {
+                return Self::device_error();
+            }
+            return if persisted.is_ok() {
+                Response::Ack {
+                    ok: true,
+                    detail: "host disabled".into(),
+                }
+            } else {
+                Response::Error {
+                    code: ErrorCode::Internal,
+                    message: "failed to persist host configuration".into(),
+                }
+            };
+        }
+        if *pending && self.store.invalidate_device_grants().is_err()
+            || self.store.finish_device_reset().is_err()
+        {
+            return Self::device_error();
+        }
+        *pending = false;
+        if is_running_as_system() && current_session() == Some(0) {
             let (host_name, ip) = match verify_tailscale_ready() {
                 Ok(pair) => pair,
                 Err(_) => {
@@ -610,15 +651,7 @@ impl HostManager {
             }
         }
 
-        let _devices = if !enabled {
-            let Ok(guard) = self.store.invalidate_device_grants() else {
-                return Self::device_error();
-            };
-            Some(guard)
-        } else {
-            None
-        };
-        let updated = {
+        {
             let mut cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
             let mut next = cfg.clone();
             next.enabled = enabled;
@@ -629,43 +662,30 @@ impl HostManager {
                 };
             }
             *cfg = next;
-            cfg.enabled
-        };
+        }
 
-        if updated {
-            if is_running_as_system() && current_session() == Some(0) {
-                if self.ensure_worker_running(&self.stop_flag).is_err() {
-                    tracing::warn!("host worker start deferred to supervisor");
-                } else {
-                    // Wait briefly for the worker listener to report bind_ip ready.
-                    let deadline = Instant::now() + Duration::from_secs(3);
-                    while Instant::now() < deadline {
-                        if let Some(WorkerReply::Snapshot {
-                            bind_ip: Some(_), ..
-                        }) = self
-                            .worker_exchange(&WorkerCommand::GetSnapshot, Duration::from_secs(2))
-                        {
-                            break;
-                        }
-                        std::thread::sleep(Duration::from_millis(60));
+        if is_running_as_system() && current_session() == Some(0) {
+            if self.ensure_worker_running(&self.stop_flag).is_err() {
+                tracing::warn!("host worker start deferred to supervisor");
+            } else {
+                // Wait briefly for the worker listener to report bind_ip ready.
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while Instant::now() < deadline {
+                    if let Some(WorkerReply::Snapshot {
+                        bind_ip: Some(_), ..
+                    }) =
+                        self.worker_exchange(&WorkerCommand::GetSnapshot, Duration::from_secs(2))
+                    {
+                        break;
                     }
+                    std::thread::sleep(Duration::from_millis(60));
                 }
             }
-            self.wake();
-            Response::Ack {
-                ok: true,
-                detail: "host enabled".into(),
-            }
-        } else {
-            {
-                let _guard = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
-                self.stop_worker();
-            }
-            self.wake();
-            Response::Ack {
-                ok: true,
-                detail: "host disabled".into(),
-            }
+        }
+        self.wake();
+        Response::Ack {
+            ok: true,
+            detail: "host enabled".into(),
         }
     }
 
@@ -976,6 +996,42 @@ mod tests {
         ));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disabling_stops_host_and_revokes_even_while_another_process_owns_the_book() {
+        let (dir, mgr) = temp_manager("blocked-device");
+        assert!(matches!(
+            mgr.set_remember_policy(true),
+            Response::Ack { ok: true, .. }
+        ));
+        assert!(matches!(
+            mgr.set_host_enabled(true),
+            Response::Ack { ok: true, .. }
+        ));
+        let guard = mgr.store.invalidate_device_grants().unwrap();
+        assert!(matches!(
+            mgr.set_host_enabled(false),
+            Response::Ack { ok: true, .. }
+        ));
+        assert!(!mgr.is_enabled());
+        assert!(!mgr.store.load_config().unwrap().enabled);
+        let restarted = HostManager::new(mgr.store.clone());
+        assert!(restarted.store.device_reset_pending().unwrap());
+        assert!(restarted.store.device_access(0).is_err());
+        assert!(matches!(
+            restarted.set_host_enabled(true),
+            Response::Error { .. }
+        ));
+        assert!(!restarted.is_enabled());
+        drop(guard);
+        assert!(matches!(
+            restarted.set_host_enabled(true),
+            Response::Ack { ok: true, .. }
+        ));
+        assert!(!restarted.store.device_reset_pending().unwrap());
+        assert!(restarted.store.device_access(0).unwrap().devices.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

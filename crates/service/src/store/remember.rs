@@ -17,6 +17,7 @@ use zeroize::Zeroizing;
 
 const FILE: &str = "remembered-host.bin";
 const LOCK: &str = "remembered-host.lock";
+const RETIRED: &str = "remembered-host.revoked";
 const MAX_DEVICES: usize = 32;
 
 fn unavailable() -> ServiceError {
@@ -109,7 +110,21 @@ impl HostStore {
         Ok(DeviceChangeGuard { _file: file })
     }
 
+    pub fn device_reset_pending(&self) -> Result<bool, ServiceError> {
+        reject_reparse_point(&self.dir)?;
+        let flag = self.dir.join(RETIRED);
+        reject_reparse_point(&flag)?;
+        flag.try_exists().map_err(|_| unavailable())
+    }
+
     fn device_book(&self) -> Result<Book, ServiceError> {
+        if self.device_reset_pending()? {
+            return Err(unavailable());
+        }
+        self.read_device_book()
+    }
+
+    fn read_device_book(&self) -> Result<Book, ServiceError> {
         let Some(mut cipher) = self.read_file(FILE)? else {
             return Ok(Book::default());
         };
@@ -156,17 +171,35 @@ impl HostStore {
 
     pub fn invalidate_device_grants(&self) -> Result<DeviceChangeGuard, ServiceError> {
         let guard = self.lock_devices()?;
-        if self.read_file(FILE)?.is_none() {
-            return Ok(guard);
+        if self.read_file(FILE)?.is_some() {
+            let book = self.read_device_book().unwrap_or_default();
+            // Rotate even an empty policy. A consent prompt may still be open.
+            self.save_device_book(&Book {
+                enabled: book.enabled,
+                generation: random_id()?,
+                grants: Vec::new(),
+            })?;
         }
-        let book = self.device_book().unwrap_or_default();
-        // Rotate even an empty policy. A consent prompt may still be open.
-        self.save_device_book(&Book {
-            enabled: book.enabled,
-            generation: random_id()?,
-            grants: Vec::new(),
-        })?;
+        if self.device_reset_pending()? {
+            std::fs::remove_file(self.dir.join(RETIRED)).map_err(|_| unavailable())?;
+        }
         Ok(guard)
+    }
+
+    /// Called after the listener stops. If another process still owns the book,
+    /// invalidate every proof with a durable fence, including across restarts.
+    pub fn retire_after_stop(&self) -> Result<(), ServiceError> {
+        if self.invalidate_device_grants().is_err() {
+            self.write_atomic(RETIRED, b"1")?;
+        }
+        Ok(())
+    }
+
+    pub fn finish_device_reset(&self) -> Result<(), ServiceError> {
+        if self.device_reset_pending()? {
+            let _guard = self.invalidate_device_grants()?;
+        }
+        Ok(())
     }
 
     pub fn revoke_remembered_device(&self, id: &str) -> Result<(), ServiceError> {
@@ -305,7 +338,8 @@ impl DeviceAuth {
             return AuthStatus::Rejected;
         }
         self.approved = decision == ApprovalDecision::AllowRemember && self.can_remember();
-        self.session.view_only_limit = self.approved && self.view_only;
+        // Approval scope is independent from permission to remember this device.
+        self.session.view_only_limit = self.view_only;
         AuthStatus::Accepted
     }
 
@@ -458,6 +492,19 @@ mod tests {
             dns_name: String::new(),
             verified_at_unix: now,
             ttl_secs: 300,
+        }
+    }
+
+    #[test]
+    fn view_only_approval_remains_restricted_without_a_remember_offer() {
+        for view_only in [true, false] {
+            for decision in [ApprovalDecision::Once, ApprovalDecision::AllowRemember] {
+                let mut auth = DeviceAuth::new(AuthMode::HostApprovalPopup, view_only, None);
+                assert_eq!(auth.approve(decision), AuthStatus::Accepted);
+                let (session, offer) = auth.authenticated(START);
+                assert!(offer.is_none());
+                assert_eq!(session.view_only(), view_only);
+            }
         }
     }
 
