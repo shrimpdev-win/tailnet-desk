@@ -52,8 +52,15 @@ fn rows(rect: &DirtyRect, stride: usize) -> impl Iterator<Item = std::ops::Range
     })
 }
 
+// The wire format accepts rectangles of any size. Keep 64-pixel change
+// detection, but avoid a separate zlib stream for every adjacent tile.
+const STREAM_TILE: u32 = 64;
+const BLOCK_WIDTH: u32 = 512;
+const BLOCK_HEIGHT: u32 = 512;
+
 pub struct DirtyRectEncoder {
     tile_size: u32,
+    group_tiles: bool,
     use_zlib: bool,
     previous: Option<RawFrame>,
     compression: Compression,
@@ -63,9 +70,17 @@ impl DirtyRectEncoder {
     pub fn new(tile_size: u32, use_zlib: bool) -> Self {
         Self {
             tile_size: tile_size.max(1),
+            group_tiles: false,
             use_zlib,
             previous: None,
             compression: Compression::fast(),
+        }
+    }
+
+    pub(super) fn for_stream(tile_size: u32, use_zlib: bool) -> Self {
+        Self {
+            group_tiles: tile_size == STREAM_TILE,
+            ..Self::new(tile_size, use_zlib)
         }
     }
 }
@@ -142,55 +157,38 @@ impl DirtyRectEncoder {
             !force_keyframe
                 && (old.monitor_id, old.width, old.height) == (frame.monitor_id, width, height)
         });
+        let mut rects = self.regions(frame, previous, limit)?;
         let mut payload = Vec::new();
-        let mut rects = Vec::new();
         let mut tile = Vec::new();
         let mut compressor = None;
         let mut compressed = Vec::new();
-        let step = self.tile_size as usize;
-        for y in (0..height).step_by(step) {
-            for x in (0..width).step_by(step) {
-                let mut rect = DirtyRect {
-                    x,
-                    y,
-                    width: self.tile_size.min(width - x),
-                    height: self.tile_size.min(height - y),
-                    data_offset: payload.len() as u32,
-                    data_len: 0,
-                };
-                // Move rectangles and cursor-only updates make dirty hints insufficient on their own.
-                if previous.is_some_and(|old| {
-                    rows(&rect, stride)
-                        .zip(rows(&rect, old.stride as usize))
-                        .all(|(a, b)| frame.bgra[a] == old.bgra[b])
-                }) {
-                    continue;
+        let count = rects.len();
+        for rect in &mut rects {
+            rect.data_offset = payload.len() as u32;
+            if self.use_zlib {
+                tile.clear();
+                tile.reserve(image_len(rect.width, rect.height)?);
+                for row in rows(rect, stride) {
+                    tile.extend_from_slice(&frame.bgra[row]);
                 }
-                if self.use_zlib {
-                    tile.clear();
-                    for row in rows(&rect, stride) {
-                        tile.extend_from_slice(&frame.bgra[row]);
-                    }
-                    let writer = compressor
-                        .get_or_insert_with(|| ZlibEncoder::new(Vec::new(), self.compression));
-                    writer
-                        .write_all(&tile)
-                        .map_err(|e| invalid(&e.to_string()))?;
-                    // Reset ends one independent stream while retaining the compressor's workspace.
-                    compressed = writer
-                        .reset(std::mem::take(&mut compressed))
-                        .map_err(|e| invalid(&e.to_string()))?;
-                    payload.extend_from_slice(&compressed);
-                    compressed.clear();
-                } else {
-                    for row in rows(&rect, stride) {
-                        payload.extend_from_slice(&frame.bgra[row]);
-                    }
+                let writer = compressor
+                    .get_or_insert_with(|| ZlibEncoder::new(Vec::new(), self.compression));
+                writer
+                    .write_all(&tile)
+                    .map_err(|e| invalid(&e.to_string()))?;
+                // Reset ends one independent stream while retaining the compressor's workspace.
+                compressed = writer
+                    .reset(std::mem::take(&mut compressed))
+                    .map_err(|e| invalid(&e.to_string()))?;
+                payload.extend_from_slice(&compressed);
+                compressed.clear();
+            } else {
+                for row in rows(rect, stride) {
+                    payload.extend_from_slice(&frame.bgra[row]);
                 }
-                check_wire_size(rects.len() + 1, payload.len(), limit)?;
-                rect.data_len = (payload.len() - rect.data_offset as usize) as u32;
-                rects.push(rect);
             }
+            check_wire_size(count, payload.len(), limit)?;
+            rect.data_len = (payload.len() - rect.data_offset as usize) as u32;
         }
         let is_keyframe = previous.is_none();
         Ok(EncodedFrame {
@@ -204,6 +202,94 @@ impl DirtyRectEncoder {
             rects,
             payload,
         })
+    }
+
+    fn regions(
+        &self,
+        frame: &RawFrame,
+        previous: Option<&RawFrame>,
+        limit: usize,
+    ) -> Result<Vec<DirtyRect>, CaptureError> {
+        let (width, height, stride) = (frame.width, frame.height, frame.stride as usize);
+        // Every tile is known to be dirty on a keyframe. Emit blocks directly.
+        let (step_x, step_y) = if self.group_tiles && previous.is_none() {
+            (BLOCK_WIDTH, BLOCK_HEIGHT)
+        } else {
+            (self.tile_size, self.tile_size)
+        };
+        let merge = self.group_tiles && previous.is_some();
+        let mut above = if merge {
+            vec![usize::MAX; width.div_ceil(step_x) as usize]
+        } else {
+            Vec::new()
+        };
+        let mut rects: Vec<DirtyRect> = Vec::new();
+        let mut append = |span: DirtyRect| -> Result<(), CaptureError> {
+            // Vertical merging requires an identical horizontal run immediately
+            // above. A hole or mismatched width always starts a fresh rectangle.
+            if let Some(index) = above.get_mut((span.x / step_x) as usize) {
+                if let Some(prior) = rects.get_mut(*index) {
+                    if prior.y + prior.height == span.y
+                        && prior.width == span.width
+                        && prior.height + span.height <= BLOCK_HEIGHT
+                    {
+                        prior.height += span.height;
+                        return Ok(());
+                    }
+                }
+                *index = rects.len();
+            }
+            check_wire_size(rects.len() + 1, 0, limit)?;
+            rects.push(span);
+            Ok(())
+        };
+        for y in (0..height).step_by(step_y as usize) {
+            let h = step_y.min(height - y);
+            if let Some(old) = previous.filter(|old| merge && old.stride == frame.stride) {
+                // Skip unchanged bands with one contiguous comparison. Different
+                // padding only causes a fallback to the exact per-pixel checks.
+                let band = y as usize * stride..(y + h) as usize * stride;
+                if frame.bgra[band.clone()] == old.bgra[band] {
+                    continue;
+                }
+            }
+            let mut run: Option<DirtyRect> = None;
+            for x in (0..width).step_by(step_x as usize) {
+                let tile = DirtyRect {
+                    x,
+                    y,
+                    width: step_x.min(width - x),
+                    height: h,
+                    data_offset: 0,
+                    data_len: 0,
+                };
+                // Cursor-only updates and move rectangles can escape dirty hints.
+                if previous.is_some_and(|old| {
+                    rows(&tile, stride)
+                        .zip(rows(&tile, old.stride as usize))
+                        .all(|(a, b)| frame.bgra[a] == old.bgra[b])
+                }) {
+                    continue;
+                }
+                if !merge {
+                    append(tile)?;
+                    continue;
+                }
+                if let Some(span) = &mut run {
+                    if span.x + span.width == x && span.width + tile.width <= BLOCK_WIDTH {
+                        span.width += tile.width;
+                        continue;
+                    }
+                }
+                if let Some(span) = run.replace(tile) {
+                    append(span)?;
+                }
+            }
+            if let Some(span) = run {
+                append(span)?;
+            }
+        }
+        Ok(rects)
     }
 
     fn commit(&mut self, frame: &RawFrame, encoded: &EncodedFrame) {
@@ -308,4 +394,184 @@ pub fn decode_dirty_rect_frame(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::AdaptiveEncoder;
+    use tailnet_desk_protocol::{
+        decode_encoded_frame, encode_encoded_frame, MultiMonitorChunkAssembler,
+    };
+
+    fn image(width: u32, height: u32, padding: u32) -> RawFrame {
+        let stride = width * 4 + padding;
+        let mut bgra = vec![0; (stride * height) as usize];
+        for (y, line) in bgra.chunks_exact_mut(stride as usize).enumerate() {
+            for (x, pixel) in line.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                *pixel = [x as u8, y as u8, 42, 255];
+            }
+        }
+        RawFrame {
+            monitor_id: 2,
+            sequence: 1,
+            timestamp_ms: 10,
+            width,
+            height,
+            stride,
+            bgra,
+            dirty_rects: Vec::new(),
+            cursor: None,
+        }
+    }
+
+    fn verify(frame: &EncodedFrame, canvas: &mut [u8], raw: &RawFrame) {
+        let wire = encode_encoded_frame(frame).unwrap();
+        let (packet, used) = decode_encoded_frame(&wire).unwrap();
+        assert_eq!(used, wire.len());
+        assert_eq!(&packet, frame);
+        let mut offset = 0;
+        for r in &packet.rects {
+            assert!(r.width <= BLOCK_WIDTH && r.height <= BLOCK_HEIGHT);
+            assert_eq!(r.data_offset, offset);
+            offset += r.data_len;
+        }
+        assert_eq!(offset as usize, packet.payload.len());
+        decode_dirty_rect_frame(&packet, canvas, raw.width, raw.height).unwrap();
+        let bytes = raw.width as usize * 4;
+        for (pixels, row) in canvas
+            .chunks_exact(bytes)
+            .zip(raw.bgra.chunks_exact(raw.stride as usize))
+        {
+            assert_eq!(pixels, &row[..bytes]);
+        }
+    }
+
+    #[test]
+    fn streaming_blocks_preserve_pixels_across_stride_and_keyframe_changes() {
+        for zlib in [false, true] {
+            let mut encoder = AdaptiveEncoder::new_tiles_only(64, zlib);
+            let mut f = image(1027, 579, 3);
+            let mut canvas = vec![0; image_len(f.width, f.height).unwrap()];
+            let key = encoder.encode(&f, false).unwrap();
+            assert!(key.is_keyframe);
+            assert_eq!(
+                key.rects.len() as u32,
+                f.width.div_ceil(BLOCK_WIDTH) * f.height.div_ceil(BLOCK_HEIGHT)
+            );
+            verify(&key, &mut canvas, &f);
+            let legacy = DirtyRectEncoder::new(64, zlib).encode(&f, true).unwrap();
+            assert_eq!(legacy.rects.len(), 170);
+            assert!(key.rects.len() < legacy.rects.len());
+            f.bgra[f.width as usize * 4] = 99;
+            assert!(encoder.encode(&f, false).unwrap().rects.is_empty());
+            f = image(f.width, f.height, 0);
+            assert!(encoder.encode(&f, false).unwrap().rects.is_empty());
+            f.bgra.fill(7);
+            let delta = encoder.encode(&f, false).unwrap();
+            assert!(!delta.is_keyframe);
+            assert_eq!(delta.rects.len(), key.rects.len());
+            verify(&delta, &mut canvas, &f);
+            assert!(encoder.encode(&f, false).unwrap().rects.is_empty());
+            let reset = encoder.encode(&f, true).unwrap();
+            assert!(reset.is_keyframe);
+            verify(&reset, &mut canvas, &f);
+            f.monitor_id += 1;
+            assert!(encoder.encode(&f, false).unwrap().is_keyframe);
+            let mut resized = image(230, 333, 1);
+            resized.monitor_id = f.monitor_id;
+            assert!(encoder.encode(&resized, false).unwrap().is_keyframe);
+        }
+    }
+
+    #[test]
+    fn streaming_deltas_cover_only_dirty_tiles_and_retry_failed_splits() {
+        let mut encoder = AdaptiveEncoder::new_tiles_only(64, true);
+        let mut f = image(13 * 64 + 3, 7 * 64 + 9, 1);
+        let mut canvas = vec![0; image_len(f.width, f.height).unwrap()];
+        assert!(encoder.encode_chunks_tagged(&f, false, 32, true).is_err());
+        let key = encoder.encode(&f, false).unwrap();
+        assert!(key.is_keyframe);
+        verify(&key, &mut canvas, &f);
+        f.sequence += 1;
+        // Vertical and horizontal neighbors, holes, a long run and a partial bottom-right tile.
+        let mut dirty = vec![
+            (1, 0),
+            (2, 0),
+            (1, 1),
+            (2, 1),
+            (4, 1),
+            (4, 2),
+            (4, 4),
+            (7, 3),
+            (8, 3),
+            (7, 4),
+            (13, 7),
+        ];
+        dirty.extend((0..12).map(|x| (x, 6)));
+        for &(x, y) in &dirty {
+            f.bgra[((y * 64) * f.stride + x * 64 * 4) as usize] ^= 1;
+        }
+        assert!(encoder.encode_chunks_tagged(&f, false, 32, true).is_err());
+        let packets = encoder
+            .encode_chunks_tagged(&f, false, 16 * 1024, true)
+            .unwrap();
+        assert!(packets.len() > 1);
+        let mut assembler = MultiMonitorChunkAssembler::default();
+        let mut complete = None;
+        for packet in packets {
+            assert!(packet.len() <= 16 * 1024);
+            complete = assembler.push_wire_frame(&packet).unwrap();
+        }
+        let delta = complete.unwrap();
+        assert!(!delta.is_keyframe);
+        verify(&delta, &mut canvas, &f);
+        let mut sent = vec![];
+        for r in &delta.rects {
+            for y in (r.y..r.y + r.height).step_by(64) {
+                for x in (r.x..r.x + r.width).step_by(64) {
+                    sent.push((x / 64, y / 64));
+                }
+            }
+        }
+        sent.sort_unstable();
+        dirty.sort_unstable();
+        assert_eq!(sent, dirty);
+        assert!(delta
+            .rects
+            .iter()
+            .any(|r| r.width == 128 && r.height == 128));
+        assert!(encoder.encode(&f, false).unwrap().rects.is_empty());
+    }
+
+    #[test]
+    fn streaming_raw_blocks_span_wire_packets_without_advancing_on_oversize() {
+        // A 2048-square raw frame fills the payload cap before headers are added.
+        let mut f = image(2048, 2048, 0);
+        let mut encoder = AdaptiveEncoder::new_tiles_only(64, false);
+        assert!(encoder.encode(&f, false).is_err());
+        let mut assembler = MultiMonitorChunkAssembler::default();
+        let mut complete = None;
+        let packets = encoder
+            .encode_chunks_tagged(&f, false, 16 * 1024, true)
+            .unwrap();
+        assert!(packets.len() > 1024);
+        for packet in packets {
+            assert!(packet.len() <= 16 * 1024);
+            complete = assembler.push_wire_frame(&packet).unwrap();
+        }
+        let key = complete.unwrap();
+        assert!(key.is_keyframe);
+        assert_eq!(key.rects.len(), 16);
+        assert_eq!(key.payload.len(), MAX_FRAME_PAYLOAD_BYTES);
+        let mut canvas = vec![0; f.bgra.len()];
+        decode_dirty_rect_frame(&key, &mut canvas, f.width, f.height).unwrap();
+        assert!(canvas == f.bgra);
+        f.bgra[3] = 1;
+        let delta = encoder.encode(&f, false).unwrap();
+        assert!(!delta.is_keyframe);
+        assert_eq!(delta.rects.len(), 1);
+        assert_eq!(delta.payload.len(), 64 * 64 * 4);
+        verify(&delta, &mut canvas, &f);
+    }
 }
