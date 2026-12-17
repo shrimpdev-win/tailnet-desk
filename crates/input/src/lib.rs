@@ -35,6 +35,15 @@ pub enum InputError {
 }
 
 impl InputError {
+    fn send_access_denied(&self) -> bool {
+        // The Win32 sender embeds std::io::Error in its diagnostic. Match the
+        // OS rendering in the current locale, never a desktop or scope failure.
+        use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
+        matches!(self, Self::Win32(message)
+            if message.starts_with("SendInput inserted ")
+            && message.ends_with(&std::io::Error::from_raw_os_error(ERROR_ACCESS_DENIED.0 as i32).to_string()))
+    }
+
     /// Only a contended OpenClipboard that exhausted its retry budget.
     pub fn is_busy_error(&self) -> bool {
         matches!(self, Self::ClipboardBusy)
@@ -235,21 +244,33 @@ impl InputInjector for Win32InputInjector {
             return result;
         }
         let point = position(event, monitors, bounds)?;
+        self.tracker.validate(event)?;
+        let release = matches!(
+            event,
+            InputEvent::Key { pressed: false, .. }
+                | InputEvent::MouseButton { pressed: false, .. }
+                | InputEvent::UnicodeChar { pressed: false, .. }
+        );
         // Never let a delayed UP cancel a fresh press of the same key.
         let queued_up = self.queue.already_queued_up(event);
-        if let Err(error) = self.retry_pending() {
-            // A failed retry must not swallow an unrelated release that arrived
-            // during the same desktop transition.
-            if matches!(
-                event,
-                InputEvent::Key { pressed: false, .. }
-                    | InputEvent::MouseButton { pressed: false, .. }
-                    | InputEvent::UnicodeChar { pressed: false, .. }
-            ) {
-                self.tracker.defer_failed(event, &self.queue);
+        let recovery = match self.retry_pending() {
+            Ok(_) => false,
+            Err(_)
+                if matches!(
+                    event,
+                    InputEvent::MouseMove { .. } | InputEvent::MouseButton { .. }
+                ) && self.queue.allows_pointer_recovery() =>
+            {
+                true
             }
-            return Err(error);
-        }
+            Err(error) => {
+                // Preserve unrelated releases during a desktop transition.
+                if release {
+                    self.tracker.defer_failed(event, &self.queue, &error);
+                }
+                return Err(error);
+            }
+        };
         if queued_up {
             return Ok(());
         }
@@ -262,8 +283,9 @@ impl InputInjector for Win32InputInjector {
             } else {
                 None
             };
+        self.tracker.recorded_down = false;
         self.queue
-            .run_input(&mut self.tracker, |tracker| {
+            .run_input(&mut self.tracker, recovery.then_some(event), |tracker| {
                 win32::submit_with_policy(
                     event,
                     point,
@@ -272,7 +294,16 @@ impl InputInjector for Win32InputInjector {
                     self.allow_secure_desktop,
                 )
             })
-            .inspect_err(|_| self.tracker.defer_failed(event, &self.queue))
+            .inspect_err(|error| {
+                if release || self.tracker.recorded_down {
+                    self.tracker.defer_failed(event, &self.queue, error);
+                }
+            })?;
+        // A successful click may already have restored an ordinary foreground.
+        if recovery && !self.queue.allows_pointer_recovery() {
+            let _ = self.retry_pending();
+        }
+        Ok(())
     }
 
     fn release_all_stuck_keys(&mut self) -> Result<usize, InputError> {
@@ -344,6 +375,7 @@ impl InputInjector for MockInputInjector {
         if let Some(point) = position(event, monitors, bounds)? {
             self.last_absolute_position = Some(point);
         }
+        self.tracker.validate(event)?;
         let changes = self.tracker.changes(event);
         for &(key, pressed) in &changes {
             self.tracker.record(key, pressed);

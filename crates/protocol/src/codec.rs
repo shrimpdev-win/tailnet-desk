@@ -523,7 +523,30 @@ pub(super) struct VideoDecoder {
     frame: Option<EncodedFrame>,
 }
 
+// Grow only for received data. Cap geometric growth at the validated length
+// so spare capacity cannot exceed the monitor's assembly budget.
+fn reserve_received<T>(
+    items: &mut Vec<T>,
+    additional: usize,
+    limit: usize,
+) -> Result<(), ProtocolError> {
+    let required = items.len() + additional;
+    if required > items.capacity() {
+        let target = required.max(items.capacity().saturating_mul(2)).min(limit);
+        items
+            .try_reserve_exact(target - items.len())
+            .map_err(|_| ProtocolError::Serialization("video allocation failed".into()))?;
+    }
+    Ok(())
+}
+
 impl VideoDecoder {
+    #[cfg(test)]
+    pub(super) fn capacities(&self) -> (usize, usize) {
+        let frame = self.frame.as_ref().unwrap();
+        (frame.rects.capacity(), frame.payload.capacity())
+    }
+
     pub(super) fn new(total: usize) -> Result<Self, ProtocolError> {
         check_len(total, MAX_ASSEMBLED_BYTES)?;
         if total < VIDEO_HEADER {
@@ -549,14 +572,7 @@ impl VideoDecoder {
                         frame.payload.len().saturating_add(input.len()),
                         self.data_len,
                     )?;
-                    if frame.payload.is_empty() {
-                        frame
-                            .payload
-                            .try_reserve_exact(self.data_len)
-                            .map_err(|_| {
-                                ProtocolError::Serialization("payload allocation failed".into())
-                            })?;
-                    }
+                    reserve_received(&mut frame.payload, input.len(), self.data_len)?;
                     frame.payload.extend_from_slice(input);
                     break;
                 }
@@ -580,6 +596,7 @@ impl VideoDecoder {
                     data_len: field.get_u32(),
                 };
                 check_rect(&r, frame.width, frame.height, self.data_len)?;
+                reserve_received(&mut frame.rects, 1, self.count)?;
                 frame.rects.push(r);
             } else {
                 let (frame, count, data_len) = parse_header(field, self.total)?;
@@ -625,10 +642,6 @@ fn parse_header(
         return Err(ProtocolError::TruncatedFrame);
     }
     let data_len = total - VIDEO_HEADER - count * RECT_SIZE;
-    let mut rects = Vec::new();
-    rects
-        .try_reserve_exact(count)
-        .map_err(|_| ProtocolError::Serialization("rectangle allocation failed".into()))?;
     Ok((
         EncodedFrame {
             sequence,
@@ -638,7 +651,7 @@ fn parse_header(
             timestamp_ms,
             codec,
             is_keyframe,
-            rects,
+            rects: Vec::new(),
             payload: Vec::new(),
         },
         count,

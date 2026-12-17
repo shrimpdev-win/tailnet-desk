@@ -10,7 +10,7 @@ use tailnet_desk_protocol::DesktopKind;
 use windows::{
     core::{Error, Interface},
     Win32::{
-        Foundation::{E_ACCESSDENIED, HMODULE, RECT},
+        Foundation::{E_ACCESSDENIED, E_NOINTERFACE, HMODULE, RECT},
         Graphics::{
             Direct3D::D3D_DRIVER_TYPE_UNKNOWN,
             Direct3D11::*,
@@ -72,10 +72,20 @@ impl Session {
             )?;
         }
         let device = required(device)?;
-        let output: IDXGIOutput1 = output.output.cast()?;
         crate::gdi::sync_thread_to_input_desktop(allow_secure_desktop)?;
-        // SAFETY: Device and output belong to the same adapter and remain valid through duplication.
-        let duplication = unsafe { output.DuplicateOutput(&device)? };
+        // Request conversion to the single format supported by the readback path.
+        // SAFETY: Device and output belong to the same adapter and the format slice
+        // remains live throughout the call.
+        let duplication = unsafe {
+            match output.output.cast::<IDXGIOutput5>() {
+                Ok(modern) => modern.DuplicateOutput1(&device, 0, &[DXGI_FORMAT_B8G8R8A8_UNORM])?,
+                Err(error) if error.code() == E_NOINTERFACE => output
+                    .output
+                    .cast::<IDXGIOutput1>()?
+                    .DuplicateOutput(&device)?,
+                Err(error) => return Err(error.into()),
+            }
+        };
         // SAFETY: The freshly created duplication owns the mode descriptor.
         let rotation = unsafe { duplication.GetDesc() }.Rotation;
         Ok(Self {
@@ -374,6 +384,12 @@ fn persistent_unsupported<T>(
 }
 
 impl OutputCapture {
+    fn needs_gdi(&self, error: &CaptureError) -> bool {
+        // An acquired texture with the wrong format cannot be read on this session.
+        matches!(error, CaptureError::UnsupportedFormat(_))
+            || (self.unsupported && matches!(error, CaptureError::UnsupportedDxgi(_)))
+    }
+
     pub(super) fn open_with_policy(
         output: display::Output,
         allow_secure_desktop: bool,
@@ -498,6 +514,7 @@ impl OutputCapture {
                     CaptureError::AccessLost
                     | CaptureError::DesktopSwitchAccessLost
                     | CaptureError::UnsupportedDxgi(_)
+                    | CaptureError::UnsupportedFormat(_)
                     | CaptureError::Backend(_),
                 ) if self.allow_secure_desktop
                     && crate::gdi::sync_thread_to_input_desktop(true).ok()
@@ -509,17 +526,17 @@ impl OutputCapture {
                         .ok_or(CaptureError::AccessLost)?
                         .capture(next, capture_cursor)
                 }
-                Err(CaptureError::UnsupportedDxgi(_)) => {
-                    if !self.unsupported {
-                        self.unsupported = true;
-                        return Ok(None);
-                    }
+                Err(ref error) if self.needs_gdi(error) => {
                     self.close();
                     let monitor = self.monitor.clone().ok_or(CaptureError::NoActiveOutputs)?;
                     self.fallback = Some(crate::gdi::GdiCapture::open_with_policy(
                         monitor,
                         self.allow_secure_desktop,
                     )?);
+                    return Ok(None);
+                }
+                Err(CaptureError::UnsupportedDxgi(_)) => {
+                    self.unsupported = true;
                     return Ok(None);
                 }
                 other => {
@@ -771,6 +788,19 @@ mod tests {
         assert_eq!(bounded_timeout(500), 500);
         assert_eq!(bounded_timeout(1000), 1000);
         assert_eq!(bounded_timeout(u32::MAX), 1000);
+    }
+
+    #[test]
+    fn unsupported_texture_selects_gdi_immediately_without_masking_access_loss() {
+        let mut capture = OutputCapture::default();
+        let format = CaptureError::UnsupportedFormat("R10G10B10A2_UNORM".into());
+        let unsupported = CaptureError::UnsupportedDxgi("test".into());
+        assert!(capture.needs_gdi(&format));
+        assert!(!capture.needs_gdi(&unsupported));
+        capture.unsupported = true;
+        assert!(capture.needs_gdi(&unsupported));
+        assert!(!capture.needs_gdi(&CaptureError::DesktopSwitchAccessLost));
+        assert!(!capture.needs_gdi(&CaptureError::DisplayModeChanged));
     }
 
     #[test]

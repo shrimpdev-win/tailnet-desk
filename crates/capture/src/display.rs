@@ -11,7 +11,7 @@ use windows::{
             GUID_DEVCLASS_DISPLAY, HDEVINFO, SPDRP_HARDWAREID, SP_DEVICE_INTERFACE_DATA,
             SP_DEVINFO_DATA,
         },
-        Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_DATA, ERROR_NO_MORE_ITEMS},
+        Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_DATA, ERROR_NO_MORE_ITEMS, RECT},
         Graphics::{
             Dxgi::{
                 CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput, DXGI_ERROR_NOT_FOUND,
@@ -418,13 +418,31 @@ pub(super) fn physical_dpi() -> Result<DpiGuard, CaptureError> {
     }
     Ok(DpiGuard(previous))
 }
+
+#[derive(Default)]
+struct DesktopSources(HashMap<((i32, u32), String), RECT>);
+
+impl DesktopSources {
+    fn first(&mut self, luid: (i32, u32), name: &str, bounds: RECT) -> Result<bool, CaptureError> {
+        // Cloned targets share one desktop source. Conflicting coordinates
+        // indicate an ambiguous snapshot, not a second copy of the same image.
+        match self.0.insert((luid, name.to_owned()), bounds) {
+            None => Ok(true),
+            Some(previous) if previous == bounds => Ok(false),
+            Some(_) => Err(CaptureError::Backend("ambiguous monitor identity".into())),
+        }
+    }
+}
+
 fn enumerate() -> Result<Vec<Output>, CaptureError> {
     let _guard = physical_dpi()?;
     let gdi = displays(display_adapters());
     let mut outputs = Vec::new();
+    let mut sources = DesktopSources::default();
     for adapter in adapters()? {
         // SAFETY: The enumerated COM adapter remains live for this iteration.
         let desc = unsafe { adapter.GetDesc1()? };
+        let luid = (desc.AdapterLuid.HighPart, desc.AdapterLuid.LowPart);
         let description = wide(&desc.Description);
         if basic(&description) || (desc.VendorId == 0x1414 && desc.DeviceId == 0x8c) {
             continue;
@@ -446,7 +464,7 @@ fn enumerate() -> Result<Vec<Output>, CaptureError> {
                 continue;
             }
             let name = wide(&d.DeviceName);
-            if gdi.excluded.contains(&name) {
+            if gdi.excluded.contains(&name) || !sources.first(luid, &name, r)? {
                 continue;
             }
             let mut mi = MONITORINFO {
@@ -482,7 +500,7 @@ fn enumerate() -> Result<Vec<Output>, CaptureError> {
                 },
             };
             outputs.push(Output {
-                luid: (desc.AdapterLuid.HighPart, desc.AdapterLuid.LowPart),
+                luid,
                 info,
                 adapter: adapter.clone(),
                 output,
@@ -495,6 +513,25 @@ fn enumerate() -> Result<Vec<Output>, CaptureError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cloned_targets_share_one_source_without_hiding_identity_conflicts() {
+        let mut sources = DesktopSources::default();
+        let bounds = RECT {
+            right: 1920,
+            bottom: 1080,
+            ..Default::default()
+        };
+        let name = r"\\.\DISPLAY1";
+        assert!(sources.first((0, 1), name, bounds).unwrap());
+        assert!(!sources.first((0, 1), name, bounds).unwrap());
+        assert!(sources.first((0, 2), name, bounds).unwrap());
+        assert!(sources.first((0, 1), r"\\.\DISPLAY2", bounds).unwrap());
+        assert!(sources
+            .first((0, 1), name, RECT { left: 10, ..bounds })
+            .is_err());
+    }
+
     #[test]
     fn output_ids_survive_reordering_and_retire_after_removal() {
         let mut ids = OutputIds::default();
