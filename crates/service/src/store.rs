@@ -10,6 +10,7 @@ use std::{
     net::Ipv4Addr,
     os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
 };
 use tailnet_desk_protocol::ServiceHostOptions;
 use tailnet_desk_tailnet::{fingerprint_from_der, PinCredential, TlsIdentity};
@@ -361,20 +362,19 @@ fn dpapi_transform(input: &mut [u8], encrypt: bool) -> Result<Zeroizing<Vec<u8>>
 pub struct HostStore {
     dir: PathBuf,
     apply_system_dacl: bool,
+    device_list: Arc<Mutex<Option<remember::DeviceList>>>,
 }
 
 impl HostStore {
     pub fn system_default() -> Result<Self, ServiceError> {
-        Ok(Self {
-            dir: program_data_storage_dir()?,
-            apply_system_dacl: true,
-        })
+        Ok(Self::for_dir(program_data_storage_dir()?, true))
     }
 
     pub fn for_dir(dir: PathBuf, apply_system_dacl: bool) -> Self {
         Self {
             dir,
             apply_system_dacl,
+            device_list: Arc::default(),
         }
     }
 

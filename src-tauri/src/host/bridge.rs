@@ -328,12 +328,33 @@ pub fn tray_action(app: &AppHandle) -> R<()> {
     Ok(())
 }
 
+fn poll_delay(hidden: bool, snapshot: Option<&Snapshot>) -> Duration {
+    // A listening service reports new approvals only through GetHostSnapshot.
+    // While connected the worker rejects concurrent attempts. A reconnecting
+    // peer can request fresh approval, so keep the short interval then too.
+    let idle = snapshot.is_none_or(|s| {
+        s.pending.is_empty()
+            && (!s.config.enabled || s.session.as_ref().is_some_and(|v| v.state == "connected"))
+    });
+    Duration::from_secs(if hidden && idle { 5 } else { 1 })
+}
+
 pub fn start(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         loop {
             let handle = app.clone();
-            let _ = tauri::async_runtime::spawn_blocking(move || run(&handle, |_| None)).await;
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            let delay = tauri::async_runtime::spawn_blocking(move || {
+                let Ok(result) = run(&handle, |_| None) else {
+                    return Duration::from_secs(1);
+                };
+                let hidden = handle
+                    .get_webview_window("main")
+                    .is_some_and(|window| window.is_visible().ok() == Some(false));
+                poll_delay(hidden, result.as_ref().map(|(snapshot, _)| snapshot))
+            })
+            .await
+            .unwrap_or(Duration::from_secs(1));
+            tokio::time::sleep(delay).await;
         }
     });
 }
@@ -375,6 +396,25 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn only_hidden_inactive_or_busy_hosts_without_pending_prompts_poll_less_often() {
+        let fast = Duration::from_secs(1);
+        let slow = Duration::from_secs(5);
+        assert_eq!(poll_delay(false, None), fast);
+        assert_eq!(poll_delay(true, None), slow);
+        let mut s = Snapshot::parse(response(false, &["new"]), false, true).unwrap();
+        assert_eq!(poll_delay(true, Some(&s)), fast);
+        s.pending.clear();
+        assert_eq!(poll_delay(false, Some(&s)), fast);
+        assert_eq!(poll_delay(true, Some(&s)), slow);
+        s.session.as_mut().unwrap().state = "reconnecting".into();
+        assert_eq!(poll_delay(true, Some(&s)), fast);
+        s.session = None;
+        assert_eq!(poll_delay(true, Some(&s)), fast);
+        s.config.enabled = false;
+        assert_eq!(poll_delay(true, Some(&s)), slow);
     }
 
     #[test]

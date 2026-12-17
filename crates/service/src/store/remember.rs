@@ -8,7 +8,10 @@ use crate::host_worker::constant_time_eq;
 use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::sync::{Arc, OnceLock};
+use std::{
+    os::windows::fs::MetadataExt,
+    sync::{atomic::Ordering, Arc, OnceLock},
+};
 use tailnet_desk_protocol::{
     ApprovalDecision, AuthMode, AuthStatus, DeviceAccess, RememberedDevice, DEVICE_GRANT_TTL_SECS,
 };
@@ -129,6 +132,30 @@ pub struct DeviceChangeGuard {
     _file: File,
 }
 
+// This is the exact display DTO. Authentication, revocation and enrollment
+// always read the protected book and resolve the current account themselves.
+pub(super) struct DeviceList {
+    stamp: ListStamp,
+    sampled: u64,
+    refresh_at: u64,
+    display: DeviceAccess,
+}
+
+impl std::fmt::Debug for DeviceList {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DeviceList")
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct ListStamp {
+    file: Option<(u64, u64, u64)>,
+    console: u32,
+    epoch: u64,
+    #[cfg(test)]
+    simulated: tests::Console,
+}
+
 impl HostStore {
     fn device_account(&self) -> Option<Account> {
         #[cfg(test)]
@@ -206,13 +233,59 @@ impl HostStore {
 
     fn save_device_book(&self, book: &Book) -> Result<(), ServiceError> {
         let mut data = Zeroizing::new(serde_json::to_vec(book).map_err(|_| unavailable())?);
-        self.write_atomic(FILE, &dpapi_protect(&mut data)?)
+        self.write_atomic(FILE, &dpapi_protect(&mut data)?)?;
+        self.device_list
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        Ok(())
+    }
+
+    fn list_stamp(&self) -> Result<ListStamp, ServiceError> {
+        if self.device_reset_pending()? {
+            return Err(unavailable());
+        }
+        let file = match std::fs::symlink_metadata(self.dir.join(FILE)) {
+            Ok(m)
+                if m.is_file()
+                    && m.file_attributes() & super::FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 =>
+            {
+                Some((m.creation_time(), m.last_write_time(), m.len()))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            _ => return Err(unavailable()),
+        };
+        Ok(ListStamp {
+            file,
+            console: crate::desktop::query_active_console_session_id(),
+            epoch: crate::helper::EPOCH.load(Ordering::Acquire),
+            #[cfg(test)]
+            simulated: tests::CONSOLE.get(),
+        })
     }
 
     pub fn device_access(&self, now: u64) -> Result<DeviceAccess, ServiceError> {
-        let book = self.device_book()?;
+        let mut cache = self.device_list.lock().map_err(|_| unavailable())?;
+        let previous = cache.take();
+        let stamp = self.list_stamp()?;
+        if let Some(list) =
+            previous.filter(|v| v.stamp == stamp && v.sampled <= now && now < v.refresh_at)
+        {
+            let display = list.display.clone();
+            *cache = Some(list);
+            return Ok(display);
+        }
+        let book = self.read_device_book()?;
         let account = self.device_account().ok_or_else(unavailable)?;
-        Ok(DeviceAccess {
+        // Also re-evaluate future grants after a backwards system clock change.
+        let refresh_at = book
+            .grants
+            .iter()
+            .flat_map(|g| [g.granted_at, g.summary.expires_at_unix])
+            .filter(|&boundary| boundary > now)
+            .min()
+            .unwrap_or(u64::MAX);
+        let display = DeviceAccess {
             enabled: book.enabled,
             devices: book
                 .grants
@@ -220,7 +293,17 @@ impl HostStore {
                 .filter(|g| book.enabled && g.binding.account == account && g.valid_at(now))
                 .map(|g| g.summary)
                 .collect(),
-        })
+        };
+        if stamp != self.list_stamp()? {
+            return Err(unavailable());
+        }
+        *cache = Some(DeviceList {
+            stamp,
+            sampled: now,
+            refresh_at,
+            display: display.clone(),
+        });
+        Ok(display)
     }
 
     pub fn set_remember_policy(&self, enabled: bool) -> Result<(), ServiceError> {
@@ -560,7 +643,7 @@ mod tests {
 
     // Use the normal temporary user store for I/O. Only the account boundary
     // is substituted, so no SYSTEM token or real console switch is needed.
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, PartialEq, Eq)]
     pub(super) enum Console {
         UserStore,
         Service(Option<&'static str>),
@@ -657,6 +740,51 @@ mod tests {
             Some(END)
         );
         session
+    }
+
+    #[test]
+    fn display_cache_tracks_console_clock_policy_worker_updates_and_revocation_fence() {
+        let Temp(ref store) = Temp::new();
+        let console = ConsoleGuard::service();
+        let worker = HostStore::for_dir(store.dir().to_owned(), false);
+        store.set_remember_policy(true).unwrap();
+        let lease = enroll(&worker, "viewer", true);
+        let list = store.device_access(START + 30).unwrap();
+        assert_eq!(list.devices.len(), 1);
+        assert!(store.clone().device_access(START + 31).unwrap() == list);
+        assert_eq!(
+            store.device_list.lock().unwrap().as_ref().unwrap().sampled,
+            START + 30
+        );
+        assert!(store.device_access(START - 1).unwrap().devices.is_empty());
+        assert!(store.device_access(START).unwrap() == list);
+        assert!(store.device_access(END).unwrap().devices.is_empty());
+        assert!(store.device_access(START + 32).unwrap() == list);
+        console.switch(None);
+        assert!(store.device_access(START + 33).is_err());
+        assert!(store.device_list.lock().unwrap().is_none());
+        console.switch(Some(USER_A));
+        assert!(store.device_access(START + 34).unwrap() == list);
+        worker
+            .revoke_remembered_device(&list.devices[0].id)
+            .unwrap();
+        // Authentication must re-read the grant even before the next UI poll.
+        assert!(!lease.permits_resume(START + 35));
+        assert!(store.device_access(START + 35).unwrap().devices.is_empty());
+        enroll(&worker, "other", true);
+        assert_eq!(store.device_access(START + 36).unwrap().devices.len(), 1);
+        worker.write_atomic(RETIRED, b"1").unwrap();
+        assert!(store.device_access(START + 37).is_err());
+        assert!(store.device_list.lock().unwrap().is_none());
+        worker.finish_device_reset().unwrap();
+        assert!(store.device_access(START + 38).unwrap().enabled);
+        store.set_remember_policy(false).unwrap();
+        assert!(store.device_list.lock().unwrap().is_none());
+        assert!(!store.device_access(START + 39).unwrap().enabled);
+        worker.set_remember_policy(true).unwrap();
+        assert!(store.device_access(START + 40).unwrap().enabled);
+        fs::remove_file(store.dir().join(FILE)).unwrap();
+        assert!(!store.device_access(START + 41).unwrap().enabled);
     }
 
     #[test]
