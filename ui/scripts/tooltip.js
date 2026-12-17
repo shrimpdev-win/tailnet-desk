@@ -16,7 +16,7 @@
   const EDGE = 8, GAP = 7, FIRST = 400, NEXT = 60, WARM = 500;
   const opposite = { top: 'bottom', bottom: 'top', left: 'right', right: 'left' };
   const clamp = (p, max) => Math.max(EDGE, Math.min(Math.round(p), max - EDGE));
-  let active = null, last = null, lastHide = -Infinity, timer = 0, frame = 0;
+  let active = null, last = null, lastHide = -Infinity, timer = 0, watchTimer = 0;
 
   function place(target) {
     const r = target.getBoundingClientRect();
@@ -50,7 +50,8 @@
   }
   function hide() {
     clearTimeout(timer);
-    cancelAnimationFrame(frame);
+    timer = 0;
+    if (watchTimer) { clearInterval(watchTimer); watchTimer = 0; }
     if (active && node.classList.contains('is-open')) {
       lastHide = performance.now();
       last = active;
@@ -63,8 +64,7 @@
     tip.style.setProperty('--tip-y', '-9999px');
   }
   function watch() {
-    if (!active || !active.isConnected || !active.getClientRects().length || active.closest('[inert]') || active.dataset.tip !== node.textContent) { hide(); return; }
-    frame = requestAnimationFrame(watch);
+    if (!active || !active.isConnected || !active.getClientRects().length || active.closest('[inert]') || active.dataset.tip !== node.textContent) hide();
   }
   function schedule(el) {
     if (el === active) return;
@@ -80,7 +80,8 @@
       if (!place(el)) { hide(); return; }
       node.classList.add('is-open');
       describe(el, true);
-      frame = requestAnimationFrame(watch);
+      if (watchTimer) clearInterval(watchTimer);
+      watchTimer = setInterval(watch, 150);
     }, warm ? NEXT : FIRST);
   }
   const find = (obj) => (obj instanceof Element ? obj.closest('[data-tip]') : null);
@@ -95,5 +96,6 @@
   }, true);
   for (const name of ['pointerdown', 'scroll']) document.addEventListener(name, hide, true);
   for (const name of ['resize', 'blur', 'pagehide']) window.addEventListener(name, hide);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) hide(); });
   TD.tooltip = { hide, get open() { return node.classList.contains('is-open'); }, node };
 })();

@@ -12,12 +12,16 @@
   function create({ toggle, open, reveal, closePop, focus, canDrag, prepare }) {
     const ov = $('#ov'), tb = $('#tb'), handle = $('#handle'), chip = $('#chip');
     const ms = $('#c-ms'), fps = $('#c-fps'), separator = ms.nextElementSibling;
-    const rules = Array.from($('link[href$="styles/viewer-tools.css"]').sheet.cssRules);
-    const barStyle = rules.find(r => r.selectorText === '#ov.tools').style;
-    const perfStyle = rules.find(r => r.selectorText === '#perf-panel').style;
+    let rules = [];
+    try {
+      const link = $('link[href$="styles/viewer-tools.css"]');
+      rules = Array.from((link && link.sheet && link.sheet.cssRules) || []);
+    } catch (err) { console.warn(err); }
+    const styleFor = (selector, fallbackEl) => rules.find(r => r.selectorText === selector)?.style || fallbackEl.style;
+    const barStyle = styleFor('#ov.tools', ov);
     let editingCenter;
     let peer, pinned = false, detached = false, drag = null, skipClick = false;
-    const glassStyle = rules.find(r => r.selectorText === 'body.viewer').style;
+    const glassStyle = styleFor('body.viewer', document.body);
     let options, perfSwitch, reset;
     const sliders = new Map();
     let level = 32;
@@ -47,6 +51,7 @@
     }, { id: 'perf-close', sm: true });
     const values = h('span', { class: 'perf-values', attrs: { role: 'group', tabindex: '0' } });
     const panel = h('section', { id: 'perf-panel', hidden: true, attrs: { role: 'group' } }, [values, close]);
+    const perfStyle = styleFor('#perf-panel', panel);
     chip.before(collapse);
     chip.after(detach);
     $('#b-custom').before(pin);

@@ -226,16 +226,26 @@
     const a = mk(t('새 PIN'), true), b = mk(t('PIN 확인'), false);
     const err = h('div', { class: 'err-msg', attrs: { 'aria-live': 'polite' } });
     const clearPin = () => { a.value = ''; b.value = ''; };
+    let saving = false;
+    const saveBtn = h('button', { class: 'btn dlg primary', type: 'button', text: t('저장'), on: { click: () => save() } });
     const save = async () => {
+      if (saving) return;
       err.textContent = '';
       if (!/^\d{6,12}$/.test(a.value)) { err.textContent = t('숫자 6~12자리로 입력하세요'); a.focus(); return; }
       if (a.value !== b.value) { err.textContent = t('PIN이 일치하지 않습니다'); b.focus(); return; }
+      saving = true;
+      saveBtn.disabled = true;
+      saveBtn.setAttribute('aria-busy', 'true');
       const pin = a.value;
       clearPin();
       try { const r = await ipc.setUnattendedPin(true, pin); d.close('saved'); TD.toast(t('무인 PIN 저장'), 'ok'); setHost(r); }
       catch (e) { err.textContent = ipc.errText(e).replace(/^invalid pin policy:\s*/, ''); }
+      finally {
+        saving = false;
+        if (saveBtn.isConnected) { saveBtn.disabled = false; saveBtn.removeAttribute('aria-busy'); }
+      }
     };
-    [a, b].forEach((i) => i.addEventListener('keydown', (e) => { if (e.key === 'Enter') save(); }));
+    [a, b].forEach((i) => i.addEventListener('keydown', (e) => { if (e.isComposing || e.keyCode === 229) return; if (e.key === 'Enter') save(); }));
     const d = TD.dialog({
       title: t('무인 PIN'), size: 'sm', onClose: clearPin,
       body: h('div', { class: 'dlg-b' }, [
@@ -245,7 +255,7 @@
       ]),
       foot: h('div', { class: 'dlg-f' }, [
         h('button', { class: 'btn dlg ghost', type: 'button', text: t('취소'), on: { click: () => d.close('cancel') } }),
-        h('button', { class: 'btn dlg primary', type: 'button', text: t('저장'), on: { click: save } }),
+        saveBtn,
       ]),
     });
   }
@@ -383,16 +393,23 @@
   }
   async function refreshSystem() {
     const app = ctx.getApp(); if (!app) return;
-    const [s, v, snapshot] = await Promise.all([
-      ipc.getServiceStatus().catch(() => null),
-      ipc.getVirtualDisplayStatus().catch(() => app.virtualDisplay),
-      ipc.getAppState().catch(() => null),
+    const [sRes, vRes, snapRes] = await Promise.allSettled([
+      ipc.getServiceStatus(),
+      ipc.getVirtualDisplayStatus(),
+      ipc.getAppState(),
     ]);
-    app.service = s; app.virtualDisplay = v;
-    if (snapshot?.host && app.host) app.host.uacControlReady = snapshot.host.uacControlReady;
+    let failed = null;
+    if (sRes.status === 'fulfilled') app.service = sRes.value;
+    else failed = sRes.reason;
+    if (vRes.status === 'fulfilled') app.virtualDisplay = vRes.value;
+    else if (!failed) failed = vRes.reason;
+    if (snapRes.status === 'fulfilled' && snapRes.value?.host && app.host) {
+      app.host.uacControlReady = snapRes.value.host.uacControlReady;
+    }
     ctx.onChange();
     render();
-    TD.toast(t('상태 갱신'), 'ok', { key: 'sys-refresh' });
+    if (failed) TD.toast(ipc.errText(failed), 'err', { key: 'sys-refresh' });
+    else TD.toast(t('상태 갱신'), 'ok', { key: 'sys-refresh' });
   }
 
   /* ---------- 화면 · 언어 ---------- */
@@ -400,25 +417,56 @@
     theme: 'system', closeToTray: true, defaultQuality: 'auto', showRemoteBanner: false, language: 'system', hiddenToolbarItems: TD.DEFAULT_HIDDEN, toolbarDefaultsV2: true, clipboardAutoSync: true, shareClipboardToViewer: true, peerConnectPresets: {},
     toolbarClickOnly: false, fileReceiveDir: null, peerAliases: {}, magneticSnap: true, autoCreateVddOnHeadless: false, allowRemoteVddControl: false, cleanupTempVddOnDisconnect: false, autoStartWithWindows: false,
   };
-  /* 설정 저장(낙관적 표시) — 실패하면 되돌리고 그 행 아래 오류 + [다시 시도] */
-  async function savePrefs(app, patch, key) {
-    const prev = app.uiPreferences;
-    const next = Object.assign({}, DEFAULT_PREFS, prev || {}, patch);
-    if (patch.theme) ipc.applyTheme(patch.theme);
-    if (patch.language) TD.i18n.setPref(patch.language, { user: true });
-    busy.add(key); delete errs[key]; app.uiPreferences = next; render();
-    try {
-      const r = await ipc.updateUiPreferences(next);
-      busy.delete(key);
-      if (r) { app.uiPreferences = r; ipc.applyTheme(r.theme); if (r.language) TD.i18n.setPref(r.language); }
-    } catch (e) {
-      busy.delete(key);
-      app.uiPreferences = prev;
-      if (prev) { ipc.applyTheme(prev.theme); TD.i18n.setPref(prev.language || 'system'); }
-      errs[key] = { msg: ipc.errText(e), retry: () => savePrefs(app, patch, key) };
+  /* 설정 저장(낙관적 표시 · 단일 직렬 큐) — 실패한 필드만 되돌리고 그 행 아래 오류 + [다시 시도] */
+  let prefsTail = Promise.resolve();
+  let prefsApp = null, committedPrefs = null;
+  const queuedPrefs = [];
+  function mergedPrefs() {
+    return Object.assign({}, committedPrefs || DEFAULT_PREFS, ...queuedPrefs.map((item) => item.patch));
+  }
+  function savePrefs(app, patch, key) {
+    if (!queuedPrefs.length || prefsApp !== app) {
+      prefsApp = app;
+      committedPrefs = Object.assign({}, DEFAULT_PREFS, app.uiPreferences || {});
     }
+    const op = { patch: Object.assign({}, patch), key };
+    queuedPrefs.push(op);
+    busy.add(key);
+    delete errs[key];
+    const optimistic = mergedPrefs();
+    app.uiPreferences = optimistic;
+    if (Object.hasOwn(op.patch, 'theme') && op.patch.theme) ipc.applyTheme(op.patch.theme);
+    if (Object.hasOwn(op.patch, 'language') && op.patch.language) TD.i18n.setPref(op.patch.language, { user: true });
     render();
-    if (key === 'language') { const f = document.querySelector('#lang-radios [aria-checked="true"]'); if (f) f.focus(); }
+    const task = prefsTail.then(async () => {
+      const payload = Object.assign({}, DEFAULT_PREFS, committedPrefs || {}, op.patch);
+      try {
+        const r = await ipc.updateUiPreferences(payload);
+        const idx = queuedPrefs.indexOf(op);
+        if (idx >= 0) queuedPrefs.splice(idx, 1);
+        committedPrefs = Object.assign({}, DEFAULT_PREFS, r || payload);
+        delete errs[key];
+        const next = queuedPrefs.length ? mergedPrefs() : (r || committedPrefs);
+        app.uiPreferences = next;
+        ipc.applyTheme(next.theme);
+        if (next.language && TD.i18n.pref !== next.language) TD.i18n.setPref(next.language);
+      } catch (e) {
+        const idx = queuedPrefs.indexOf(op);
+        if (idx >= 0) queuedPrefs.splice(idx, 1);
+        const next = mergedPrefs();
+        app.uiPreferences = next;
+        if (Object.hasOwn(op.patch, 'theme')) ipc.applyTheme(next.theme);
+        if (Object.hasOwn(op.patch, 'language')) TD.i18n.setPref(next.language || 'system');
+        errs[key] = { msg: ipc.errText(e), retry: () => savePrefs(app, patch, key) };
+      } finally {
+        if (!queuedPrefs.some((item) => item.key === key)) busy.delete(key);
+        if (!queuedPrefs.length) { prefsApp = null; committedPrefs = null; }
+      }
+      render();
+      if (key === 'language') { const f = document.querySelector('#lang-radios [aria-checked="true"]'); if (f) f.focus(); }
+    });
+    prefsTail = task.catch(() => {});
+    return task;
   }
   function prefSwitch(app, key, label, field) {
     const p = Object.assign({}, DEFAULT_PREFS, app.uiPreferences || {});
@@ -461,11 +509,19 @@
       langGroup(p.language || 'system', (v) => { if (v !== (p.language || 'system')) save({ language: v }, 'language'); }, busy.has('language')),
     ]);
     const langErr = errs.language ? kv('', null, null, null, 'language')[1] : null;
+    const segControl = (label, options, value, key, onPick) => {
+      const g = TD.seg(label, options, value, (v) => { if (!busy.has(key) && v !== value) onPick(v); });
+      if (busy.has(key)) {
+        g.setAttribute('aria-busy', 'true');
+        for (const button of g.querySelectorAll('button')) button.disabled = true;
+      }
+      return g;
+    };
     return [
       group(t('언어'), [langRow, langErr]),
       group(t('표시'), [
-        kv(t('테마'), t('"시스템"은 Windows 밝게/어둡게 설정을 따라갑니다.'), TD.seg(t('테마'), [{ label: t('시스템'), value: 'system' }, { label: t('밝게'), value: 'light' }, { label: t('어둡게'), value: 'dark' }], p.theme, (v) => save({ theme: v }, 'theme')), null, 'theme'),
-        kv(t('기본 화질'), t('새 연결의 시작 화질입니다. 뷰어 툴바에서 언제든 바꿀 수 있습니다.'), TD.seg(t('기본 화질'), [{ label: t('자동'), value: 'auto' }, { label: t('선명'), value: 'sharpText' }, { label: t('균형'), value: 'balanced' }, { label: t('저대역'), value: 'lowBandwidth' }], p.defaultQuality, (v) => save({ defaultQuality: v }, 'quality')), null, 'quality'),
+        kv(t('테마'), t('"시스템"은 Windows 밝게/어둡게 설정을 따라갑니다.'), segControl(t('테마'), [{ label: t('시스템'), value: 'system' }, { label: t('밝게'), value: 'light' }, { label: t('어둡게'), value: 'dark' }], p.theme, 'theme', (v) => save({ theme: v }, 'theme')), null, 'theme'),
+        kv(t('기본 화질'), t('새 연결의 시작 화질입니다. 뷰어 툴바에서 언제든 바꿀 수 있습니다.'), segControl(t('기본 화질'), [{ label: t('자동'), value: 'auto' }, { label: t('선명'), value: 'sharpText' }, { label: t('균형'), value: 'balanced' }, { label: t('저대역'), value: 'lowBandwidth' }], p.defaultQuality, 'quality', (v) => save({ defaultQuality: v }, 'quality')), null, 'quality'),
       ]),
       group(t('클립보드'), [
         kv(t('클립보드 자동 동기화'), t('원격 PC에 연결하면 텍스트 · 이미지 클립보드를 양방향으로 자동 동기화합니다.\n뷰어 툴바의 클립보드 버튼에서 연결마다 끌 수 있습니다.'), sw('clipAuto', t('클립보드 자동 동기화'), 'clipboardAutoSync'), t('내가 원격 제어할 때 · 텍스트 · 이미지'), 'clipAuto'),

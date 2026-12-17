@@ -74,17 +74,17 @@
     return out;
   }
 
-  // Inflated buffers are private. Raw payloads can be shared by several rects.
+  // Inflated buffers are private. Owned RAW payloads with disjoint rects can also convert in place.
   const littleEndian = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
   function bgraToRgbaInPlace(bytes) {
     if (littleEndian && !(bytes.byteOffset & 3)) {
-      const words = new Uint32Array(bytes.buffer, bytes.byteOffset, bytes.length / 4);
+      const words = new Uint32Array(bytes.buffer, bytes.byteOffset, bytes.length >>> 2);
       for (let i = 0; i < words.length; ++i) {
         const v = words[i];
         words[i] = 0xff000000 | (v & 0xff00) | ((v & 255) << 16) | ((v >>> 16) & 255);
       }
     } else {
-      for (let i = 0; i < bytes.length; i += 4) {
+      for (let i = 0; i + 3 < bytes.length; i += 4) {
         const b = bytes[i];
         bytes[i] = bytes[i + 2];
         bytes[i + 2] = b;
@@ -98,12 +98,33 @@
     return bgraToRgbaInPlace(new Uint8Array(src));
   }
 
-  async function decodeRects(f) {
+  function rawSlicesDisjoint(rects) {
+    if (rects.length <= 1) return true;
+    let ordered = true, prevEnd = 0;
+    for (let i = 0; i < rects.length; i++) {
+      const r = rects[i];
+      if (r.dataOffset < prevEnd) { ordered = false; break; }
+      prevEnd = r.dataOffset + r.dataLen;
+    }
+    if (ordered) return true;
+    const spans = rects.map(r => [r.dataOffset, r.dataOffset + r.dataLen]).sort((a, b) => a[0] - b[0]);
+    for (let i = 1; i < spans.length; i++) if (spans[i][0] < spans[i - 1][1]) return false;
+    return true;
+  }
+
+  async function decodeRects(f, opts) {
+    if (f.codec !== CODEC.ZLIB) {
+      const inPlace = f.codec === CODEC.RAW && !!(opts?.inPlace || f.owned) && rawSlicesDisjoint(f.rects);
+      return f.rects.map(r => {
+        const slice = f.payload.subarray(r.dataOffset, r.dataOffset + r.dataLen);
+        const rgba = inPlace ? bgraToRgbaInPlace(slice) : bgraToRgba(slice);
+        return { x: r.x, y: r.y, width: r.width, height: r.height, rgba };
+      });
+    }
     const out = [];
     const decode = async r => {
       const slice = f.payload.subarray(r.dataOffset, r.dataOffset + r.dataLen);
-      const rgba = f.codec === CODEC.ZLIB
-        ? bgraToRgbaInPlace(await inflate(slice, r.width * r.height * 4)) : bgraToRgba(slice);
+      const rgba = bgraToRgbaInPlace(await inflate(slice, r.width * r.height * 4));
       return { x: r.x, y: r.y, width: r.width, height: r.height, rgba };
     };
     // Bound outstanding streams even for older peers with many small tiles.
@@ -226,7 +247,7 @@
     }
   }
 
-  const api = { HEADER, RECT, CODEC, H264_ACCEL, MAX_DECODE_QUEUE, h264CodecFor, parseFrame, decodeRects, bgraToRgba, inflate, H264Sink };
+  const api = { HEADER, RECT, CODEC, H264_ACCEL, MAX_DECODE_QUEUE, h264CodecFor, parseFrame, decodeRects, bgraToRgba, bgraToRgbaInPlace, inflate, H264Sink };
   root.TD = root.TD || {};
   root.TD.frame = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
