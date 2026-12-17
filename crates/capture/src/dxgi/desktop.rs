@@ -14,8 +14,8 @@ const MAX_METADATA: u32 = 4 * 1024 * 1024;
 
 pub(super) struct Desktop {
     desc: D3D11_TEXTURE2D_DESC,
-    staging: [ID3D11Texture2D; 2],
-    next: usize,
+    staging: ID3D11Texture2D,
+    metadata: Metadata,
     last_full: Instant,
     surface: Surface,
     pub(super) pixels: Vec<u8>,
@@ -31,68 +31,79 @@ fn texture(
     required(staging)
 }
 
-fn regions(
-    surface: Surface,
-    moves: &[DXGI_OUTDUPL_MOVE_RECT],
-    dirty: &[RECT],
-) -> Option<Vec<RECT>> {
-    let mut result = Vec::with_capacity(moves.len() + dirty.len());
-    // Read move destinations from the completed GPU image before processing dirty rectangles.
-    // No in-place CPU move is needed, including for overlapping sources and destinations.
-    for r in moves
-        .iter()
-        .map(|m| m.DestinationRect)
-        .chain(dirty.iter().copied())
-    {
-        surface.hint(r)?;
-        result.push(r);
-    }
-    (!result.is_empty()).then_some(result)
+#[derive(Default)]
+struct Metadata {
+    moves: Vec<DXGI_OUTDUPL_MOVE_RECT>,
+    dirty: Vec<RECT>,
 }
 
-fn metadata(
-    duplication: &IDXGIOutputDuplication,
-    surface: Surface,
-    bytes: u32,
-) -> Result<Option<Vec<RECT>>, CaptureError> {
-    if bytes == 0 || bytes > MAX_METADATA {
-        return Ok(None);
+impl Metadata {
+    fn regions(&self) -> impl Iterator<Item = RECT> + '_ {
+        // Read move destinations from the completed GPU image before the dirty regions.
+        self.moves
+            .iter()
+            .map(|m| m.DestinationRect)
+            .chain(self.dirty.iter().copied())
     }
-    let mut moves = vec![
-        DXGI_OUTDUPL_MOVE_RECT::default();
-        (bytes as usize).div_ceil(size_of::<DXGI_OUTDUPL_MOVE_RECT>())
-    ];
-    let mut dirty = vec![RECT::default(); (bytes as usize).div_ceil(size_of::<RECT>())];
-    let (mut move_size, mut dirty_size) = (0, 0);
-    // SAFETY: The frame remains acquired and each aligned vector covers the entire metadata budget.
-    let status = unsafe {
-        duplication
-            .GetFrameMoveRects(bytes, moves.as_mut_ptr(), &mut move_size)
-            .and_then(|()| {
-                duplication.GetFrameDirtyRects(bytes, dirty.as_mut_ptr(), &mut dirty_size)
-            })
-    };
-    if let Err(e) = status {
-        if matches!(
-            e.code(),
-            DXGI_ERROR_ACCESS_LOST
-                | DXGI_ERROR_ACCESS_DENIED
-                | windows::Win32::Foundation::E_ACCESSDENIED
-                | DXGI_ERROR_MODE_CHANGE_IN_PROGRESS
-        ) {
-            return Err(e.into());
+
+    fn prepare(&mut self, bytes: u32) {
+        self.moves.resize(
+            (bytes as usize).div_ceil(size_of::<DXGI_OUTDUPL_MOVE_RECT>()),
+            Default::default(),
+        );
+        self.dirty.resize(
+            (bytes as usize).div_ceil(size_of::<RECT>()),
+            Default::default(),
+        );
+    }
+
+    fn valid(&self, surface: Surface) -> bool {
+        !(self.moves.is_empty() && self.dirty.is_empty())
+            && self.regions().all(|rect| surface.hint(rect).is_some())
+    }
+
+    fn read(
+        &mut self,
+        duplication: &IDXGIOutputDuplication,
+        surface: Surface,
+        bytes: u32,
+    ) -> Result<bool, CaptureError> {
+        if bytes == 0 || bytes > MAX_METADATA {
+            return Ok(false);
         }
-        return Ok(None);
+        self.prepare(bytes);
+        let (mut move_size, mut dirty_size) = (0, 0);
+        // SAFETY: The frame remains acquired and each aligned vector covers the entire metadata budget.
+        let status = unsafe {
+            duplication
+                .GetFrameMoveRects(bytes, self.moves.as_mut_ptr(), &mut move_size)
+                .and_then(|()| {
+                    duplication.GetFrameDirtyRects(bytes, self.dirty.as_mut_ptr(), &mut dirty_size)
+                })
+        };
+        if let Err(e) = status {
+            if matches!(
+                e.code(),
+                DXGI_ERROR_ACCESS_LOST
+                    | DXGI_ERROR_ACCESS_DENIED
+                    | windows::Win32::Foundation::E_ACCESSDENIED
+                    | DXGI_ERROR_MODE_CHANGE_IN_PROGRESS
+            ) {
+                return Err(e.into());
+            }
+            return Ok(false);
+        }
+        if move_size.checked_add(dirty_size) != Some(bytes)
+            || !(move_size as usize).is_multiple_of(size_of::<DXGI_OUTDUPL_MOVE_RECT>())
+            || !(dirty_size as usize).is_multiple_of(size_of::<RECT>())
+        {
+            return Ok(false);
+        }
+        self.moves
+            .truncate(move_size as usize / size_of::<DXGI_OUTDUPL_MOVE_RECT>());
+        self.dirty.truncate(dirty_size as usize / size_of::<RECT>());
+        Ok(self.valid(surface))
     }
-    if move_size.checked_add(dirty_size) != Some(bytes)
-        || !(move_size as usize).is_multiple_of(size_of::<DXGI_OUTDUPL_MOVE_RECT>())
-        || !(dirty_size as usize).is_multiple_of(size_of::<RECT>())
-    {
-        return Ok(None);
-    }
-    moves.truncate(move_size as usize / size_of::<DXGI_OUTDUPL_MOVE_RECT>());
-    dirty.truncate(dirty_size as usize / size_of::<RECT>());
-    Ok(regions(surface, &moves, &dirty))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -152,11 +163,8 @@ impl Desktop {
             let len = image_len(desc.Width, desc.Height)?;
             *cache = Some(Self {
                 desc,
-                staging: [
-                    texture(&session.device, &desc)?,
-                    texture(&session.device, &desc)?,
-                ],
-                next: 0,
+                staging: texture(&session.device, &desc)?,
+                metadata: Metadata::default(),
                 last_full: Instant::now(),
                 surface,
                 pixels: vec![0; len],
@@ -166,28 +174,25 @@ impl Desktop {
         let full = new_surface
             || (info.AccumulatedFrames > 1
                 && desktop.last_full.elapsed() >= Duration::from_secs(1));
-        let rects = if full {
-            None
-        } else {
-            metadata(
+        let partial = !full
+            && desktop.metadata.read(
                 &session.duplication,
                 desktop.surface,
                 info.TotalMetadataBufferSize,
-            )?
-        };
-        desktop.copy(&session.context, &source, rects)
+            )?;
+        desktop.copy(&session.context, &source, partial)
     }
 
     fn copy(
         &mut self,
         context: &ID3D11DeviceContext,
         source: &ID3D11Texture2D,
-        rects: Option<Vec<RECT>>,
+        partial: bool,
     ) -> Result<Vec<RectHint>, CaptureError> {
-        let staging = &self.staging[self.next];
-        self.next ^= 1;
-        let regions = if let Some(rects) = rects {
-            for rect in &rects {
+        // Map and Unmap complete before the next acquire, so one texture suffices.
+        let staging = &self.staging;
+        if partial {
+            for rect in self.metadata.regions() {
                 let area = D3D11_BOX {
                     left: rect.left as u32,
                     top: rect.top as u32,
@@ -210,18 +215,19 @@ impl Desktop {
                     )
                 };
             }
-            rects
         } else {
             // SAFETY: Resources are distinct and have matching dimensions and formats.
             unsafe { context.CopyResource(staging, source) };
             self.last_full = Instant::now();
-            vec![RECT {
+            self.metadata.moves.clear();
+            self.metadata.dirty.clear();
+            self.metadata.dirty.push(RECT {
                 left: 0,
                 top: 0,
                 right: self.surface.width as i32,
                 bottom: self.surface.height as i32,
-            }]
-        };
+            });
+        }
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         // SAFETY: The chosen staging buffer supports CPU reads and is currently unmapped.
         unsafe { context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))? };
@@ -236,8 +242,10 @@ impl Desktop {
         {
             return Err(CaptureError::Backend("invalid mapped resource".into()));
         }
-        let mut hints = Vec::with_capacity(regions.len());
-        for rect in regions {
+        // Reserve room for both cursor bounds in the outgoing frame.
+        let mut hints =
+            Vec::with_capacity(self.metadata.moves.len() + self.metadata.dirty.len() + 2);
+        for rect in self.metadata.regions() {
             let hint = self
                 .surface
                 .hint(rect)
@@ -262,6 +270,21 @@ impl Desktop {
 mod tests {
     use super::*;
     use windows::Win32::Graphics::Dxgi::Common::DXGI_MODE_ROTATION_IDENTITY;
+
+    #[test]
+    fn metadata_buffers_survive_smaller_frames_and_regrowth() {
+        let mut metadata = Metadata::default();
+        metadata.prepare(4096);
+        let original = (metadata.moves.as_ptr(), metadata.dirty.as_ptr());
+        metadata.moves.clear();
+        metadata.dirty.truncate(1);
+        for bytes in [128, 4096] {
+            metadata.prepare(bytes);
+            assert_eq!(original, (metadata.moves.as_ptr(), metadata.dirty.as_ptr()));
+            assert!(size_of_val(metadata.moves.as_slice()) >= bytes as usize);
+            assert!(size_of_val(metadata.dirty.as_slice()) >= bytes as usize);
+        }
+    }
 
     #[test]
     fn pointer_only_frames_never_establish_a_baseline() {
@@ -296,11 +319,16 @@ mod tests {
             right: 1,
             bottom: 1,
         };
-        let moves = [DXGI_OUTDUPL_MOVE_RECT {
+        let moves = vec![DXGI_OUTDUPL_MOVE_RECT {
             DestinationRect: moved,
             ..Default::default()
         }];
-        let rects = regions(surface, &moves, &[dirty]).unwrap();
+        let mut metadata = Metadata {
+            moves,
+            dirty: vec![dirty],
+        };
+        assert!(metadata.valid(surface));
+        let rects: Vec<_> = metadata.regions().collect();
         assert_eq!(rects, [moved, dirty]);
         let mut desktop = [1, 2, 3, 4, 5, 6].map(|n| [n; 4]).concat();
         for r in rects {
@@ -313,7 +341,8 @@ mod tests {
             );
         }
         assert_eq!(desktop, [9, 1, 2, 4, 5, 6].map(|n| [n; 4]).concat());
-        assert!(regions(surface, &moves, &[RECT { right: 4, ..dirty }]).is_none());
-        assert!(regions(surface, &[], &[]).is_none());
+        metadata.dirty[0].right = 4;
+        assert!(!metadata.valid(surface));
+        assert!(!Metadata::default().valid(surface));
     }
 }

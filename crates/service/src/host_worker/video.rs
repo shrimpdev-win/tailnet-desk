@@ -16,6 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tailnet_desk_capture::{
+    pipeline::{self, FrameSample, PipelineStats},
     AdaptiveEncoder, CaptureError, MultiMonitorCaptureManager, RawFrame, VideoEncoder,
 };
 use tailnet_desk_protocol::{
@@ -70,6 +71,7 @@ struct QueuedSnapshot {
 }
 
 struct PendingFrame {
+    capture_us: u64,
     image: RawFrame,
     key: bool,
     profile: QualityProfile,
@@ -92,27 +94,41 @@ impl Drop for FrameQueue {
 }
 
 impl FrameQueue {
+    fn can_coalesce(&self, id: u32) -> bool {
+        self.pending.as_ref().is_some_and(|slot| {
+            slot.lock().is_ok_and(|current| {
+                current
+                    .as_ref()
+                    .is_some_and(|old| !old.key && old.image.monitor_id == id)
+            })
+        })
+    }
+
     fn push(
         &mut self,
         tx: &mpsc::Sender<QueuedSnapshot>,
-        frame: PendingFrame,
-    ) -> Result<(), String> {
+        mut frame: PendingFrame,
+    ) -> Result<bool, String> {
         if let Some(slot) = &self.pending {
             let mut current = slot.lock().map_err(|_| "Frame slot unavailable")?;
-            if current.as_ref().is_some_and(|old| !old.key) {
+            if let Some(old) = current.as_ref().filter(|old| !old.key) {
+                frame.image.include_skipped_damage(&old.image);
                 *current = Some(frame);
-                return Ok(());
+                return Ok(true);
             }
         }
         let slot = Arc::new(Mutex::new(Some(frame)));
-        tx.try_send(QueuedSnapshot {
+        match tx.try_send(QueuedSnapshot {
             epoch: self.epoch,
             slot: slot.clone(),
             retired: self.retired.clone(),
-        })
-        .map_err(|_| "Session ended".to_owned())?;
-        self.pending = Some(slot);
-        Ok(())
+        }) {
+            Ok(()) => self.pending = Some(slot),
+            // The encoder may take the coalescible slot during capture.
+            Err(mpsc::error::TrySendError::Full(_)) => return Ok(false),
+            Err(mpsc::error::TrySendError::Closed(_)) => return Err("Session ended".into()),
+        }
+        Ok(true)
     }
 }
 
@@ -191,6 +207,7 @@ impl CaptureLoop {
             return;
         }
         self.desktop = state.desktop;
+        self.source.set_expected_desktop(self.desktop);
         self.active.clone_from(&state.active_ids);
         self.layout.clone_from(&state.monitors);
         if self.allow_uac != state.allow_uac {
@@ -310,22 +327,25 @@ impl CaptureLoop {
         Ok(())
     }
 
-    fn poll(&mut self, id: u32, profile: QualityProfile, fps: u8) -> Result<(), String> {
-        if self.output.frames.capacity() == 0 {
-            return Ok(());
+    fn poll(&mut self, id: u32, profile: QualityProfile, fps: u8) -> Result<bool, String> {
+        if self.output.frames.capacity() == 0
+            && !self.queues.get(&id).is_some_and(|q| q.can_coalesce(id))
+        {
+            return Ok(false);
         }
         if let Some(&not_before) = self.retry.get(&id) {
             if Instant::now() < not_before {
-                return Ok(());
+                return Ok(false);
             }
             if self.source.recover_monitor(id).is_err() {
                 self.retry
                     .insert(id, Instant::now() + Duration::from_millis(100));
-                return Ok(());
+                return Ok(false);
             }
             self.retry.remove(&id);
             self.keys.insert(id);
         }
+        let started = Instant::now();
         let key = self.keys.contains(&id);
         let cached = if key {
             self.source.snapshot_or_gdi_frame(id).ok()
@@ -338,7 +358,7 @@ impl CaptureLoop {
             let wait_ms = if self.active.len() == 1 { 16 } else { 0 };
             match self.source.capture_next(id, wait_ms) {
                 Ok(Some(image)) => image,
-                Ok(None) => return Ok(()),
+                Ok(None) => return Ok(false),
                 Err(
                     CaptureError::DesktopSwitchAccessLost
                     | CaptureError::DisplayModeChanged
@@ -346,28 +366,28 @@ impl CaptureLoop {
                     | CaptureError::MonitorNotFound(_),
                 ) => {
                     self.invalidate();
-                    return Ok(());
+                    return Ok(false);
                 }
                 Err(_) => {
                     self.retry
                         .insert(id, Instant::now() + Duration::from_millis(100));
-                    return Ok(());
+                    return Ok(false);
                 }
             }
         };
-        let live_desktop = crate::query_active_input_desktop().unwrap_or(DesktopKind::Unknown);
-        if live_desktop != self.desktop
-            || !is_desktop_controllable(live_desktop, self.allow_uac)
-            || image.monitor_id != id
+        // The capture manager guards the desktop before and after acquisition.
+        let capture_us = started.elapsed().as_micros() as u64;
+        if image.monitor_id != id
             || !self
                 .layout
                 .iter()
                 .any(|m| m.id == id && m.width == image.width && m.height == image.height)
         {
             self.invalidate();
-            return Ok(());
+            return Ok(false);
         }
-        self.queues
+        let queued = self
+            .queues
             .entry(id)
             .or_insert_with(|| FrameQueue {
                 epoch: self.epoch,
@@ -377,14 +397,20 @@ impl CaptureLoop {
             .push(
                 &self.output.frames,
                 PendingFrame {
+                    capture_us,
                     image,
                     key,
                     profile,
                     fps,
                 },
             )?;
-        self.keys.remove(&id);
-        Ok(())
+        if queued {
+            self.keys.remove(&id);
+        } else {
+            // A skipped acquisition breaks the next delta's damage chain.
+            self.keys.insert(id);
+        }
+        Ok(queued)
     }
 }
 
@@ -434,6 +460,7 @@ pub(super) fn spawn_capture_thread(
             source.set_view_only(params.view_only);
             source.set_allow_secure_desktop(params.allow_uac);
             let initial = bridge.snapshot.borrow().clone();
+            source.set_expected_desktop(initial.desktop);
             let mut cap = CaptureLoop {
                 source,
                 output,
@@ -528,33 +555,26 @@ pub(super) fn spawn_capture_thread(
                     continue;
                 }
 
-                for _ in 0..cap.active.len() {
-                    if !cap.ready
-                        || cap.output.frames.capacity() == 0
-                        || bridge.snapshot.borrow().epoch != cap.epoch
-                    {
+                let outputs = cap.active.len();
+                let profile = pipeline::profile(params.h264, quality);
+                let mut produced = false;
+                for offset in 0..outputs {
+                    if !cap.ready || bridge.snapshot.borrow().epoch != cap.epoch {
                         break;
                     }
-                    let index = cursor % cap.active.len();
-                    cursor = index + 1;
-                    let id = cap.active[index];
-                    let profile = if params.h264 && index == 0 {
-                        quality
-                    } else {
-                        QualityProfile::SharpText
-                    };
-                    if cap.poll(id, profile, fps).is_err() {
-                        return;
+                    let id = cap.active[(cursor + offset) % outputs];
+                    match cap.poll(id, profile, fps) {
+                        Ok(queued) => produced |= queued,
+                        Err(_) => return,
                     }
                     if !cap.ready {
                         next_check = Instant::now() + Duration::from_millis(100);
                     }
                 }
-
-                let frame_budget = Duration::from_secs(1) / u32::from(fps.max(1));
-                let sleep_for = frame_budget.saturating_sub(start.elapsed());
-                if !sleep_for.is_zero() {
-                    thread::park_timeout(sleep_for);
+                cursor = (cursor + 1) % outputs;
+                let delay = pipeline::capture_delay(outputs, produced, fps, start.elapsed());
+                if !delay.is_zero() {
+                    thread::park_timeout(delay);
                 }
             }
         })
@@ -573,12 +593,18 @@ struct Encoders {
 }
 
 struct PacketBatch {
+    sample: FrameSample,
     epoch: u64,
     retired: Arc<AtomicBool>,
     packets: std::vec::IntoIter<Vec<u8>>,
 }
 
 impl PacketBatch {
+    // Only an already-started legacy transfer may outlive its subscription.
+    fn into_pending(self) -> Option<Self> {
+        (!self.retired.load(Ordering::Acquire)).then_some(self)
+    }
+
     fn next(&mut self, tagged: bool, epoch: u64) -> Option<Vec<u8>> {
         if self.epoch != epoch || (tagged && self.retired.load(Ordering::Acquire)) {
             None
@@ -589,15 +615,32 @@ impl PacketBatch {
 }
 
 impl Encoders {
-    fn align(&mut self, snapshot: &SessionSnapshot) {
-        if self.epoch != snapshot.epoch {
+    async fn align(&mut self, snapshot: Arc<SessionSnapshot>) -> Result<(), String> {
+        let reset = self.epoch != snapshot.epoch;
+        if reset {
             self.epoch = snapshot.epoch;
-            self.encoders.clear();
             self.sequences.clear();
-        } else {
-            self.encoders
-                .retain(|id, _| snapshot.active_ids.contains(id));
         }
+        if self.encoders.is_empty()
+            || (!reset
+                && self
+                    .encoders
+                    .keys()
+                    .all(|id| snapshot.active_ids.contains(id)))
+        {
+            return Ok(());
+        }
+
+        // Retiring an MF encoder can wait on its driver thread. Finish cleanup
+        // before allocating replacement GPU sessions, off the TLS event loop.
+        let mut encoders = std::mem::take(&mut self.encoders);
+        self.encoders = tokio::task::spawn_blocking(move || {
+            encoders.retain(|id, _| !reset && snapshot.active_ids.contains(id));
+            encoders
+        })
+        .await
+        .map_err(|_| "Encoder cleanup stopped".to_owned())?;
+        Ok(())
     }
 
     async fn next(
@@ -607,17 +650,24 @@ impl Encoders {
         mut state: watch::Receiver<Arc<SessionSnapshot>>,
     ) -> Result<PacketBatch, String> {
         loop {
-            self.align(&state.borrow_and_update());
+            let current = state.borrow_and_update().clone();
+            self.align(current).await?;
             let QueuedSnapshot {
                 epoch,
                 slot,
                 retired,
             } = tokio::select! {
                 biased;
-                _ = state.changed() => continue,
+                changed = state.changed() => {
+                    changed.map_err(|_| "Session ended")?;
+                    continue;
+                }
                 frame = source.recv() => frame.ok_or_else(|| "Capture ended".to_owned())?,
             };
-            self.align(&state.borrow());
+            if state.has_changed().map_err(|_| "Session ended")? {
+                let current = state.borrow_and_update().clone();
+                self.align(current).await?;
+            }
             if epoch != self.epoch || retired.load(Ordering::Acquire) {
                 continue;
             }
@@ -632,11 +682,12 @@ impl Encoders {
             if epoch != state.borrow().epoch || retired.load(Ordering::Acquire) {
                 continue;
             }
-            let packets = packets?;
+            let (packets, sample) = packets?;
             if packets.is_empty() {
                 return Err("Empty encoded frame".into());
             }
             return Ok(PacketBatch {
+                sample,
                 epoch,
                 retired,
                 packets: packets.into_iter(),
@@ -644,12 +695,17 @@ impl Encoders {
         }
     }
 
-    fn encode(&mut self, slot: FrameSlot, tagged: bool) -> Result<Vec<Vec<u8>>, String> {
+    fn encode(
+        &mut self,
+        slot: FrameSlot,
+        tagged: bool,
+    ) -> Result<(Vec<Vec<u8>>, FrameSample), String> {
         let mut frame = slot
             .lock()
             .map_err(|_| "Frame slot unavailable")?
             .take()
             .ok_or("Missing frame")?;
+        let started = Instant::now();
         let id = frame.image.monitor_id;
         let use_video = frame.profile != QualityProfile::SharpText;
         if self
@@ -678,9 +734,15 @@ impl Encoders {
         } else {
             MAX_FRAME_PAYLOAD_BYTES
         };
-        encoder
+        let packets = encoder
             .encode_chunks_tagged(&frame.image, frame.key, max_wire, tagged)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        let sample = FrameSample {
+            capture_us: frame.capture_us,
+            encode_us: started.elapsed().as_micros() as u64,
+            wire_bytes: 0,
+        };
+        Ok((packets, sample))
     }
 }
 
@@ -693,16 +755,30 @@ pub(super) async fn write_session_packets(
     tagged: bool,
     mut clipboard: mpsc::Receiver<OutboundClipBatch>,
 ) -> Result<(), String> {
-    let mut encoders = Encoders::default();
-    let mut beat = tokio::time::interval(Duration::from_secs(3));
-    beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut last_clip = false;
-    let mut pending_clip: Option<OutboundClipBatch> = None;
-    let mut announced = 0u64;
+    // Reserve before encoding: at most one batch is ahead of the writer,
+    // even when a single TLS write is blocked for the entire frame budget.
+    let (tx, mut encoded_next) = mpsc::channel(1);
+    let encode = async {
+        let mut encoders = Encoders::default();
+        while let Ok(permit) = tx.reserve().await {
+            let batch = encoders
+                .next(&mut input.frames, tagged, snapshot.subscribe())
+                .await;
+            let failed = batch.is_err();
+            permit.send(batch);
+            if failed {
+                break;
+            }
+        }
+    };
+    let send = async {
+        let mut stats = PipelineStats::default();
+        let mut beat = tokio::time::interval(Duration::from_secs(3));
+        beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut last_clip = false;
+        let mut pending_clip: Option<OutboundClipBatch> = None;
+        let mut announced = 0u64;
 
-    loop {
-        let next = encoders.next(&mut input.frames, tagged, snapshot.subscribe());
-        tokio::pin!(next);
         let mut pending: Option<PacketBatch> = None;
         loop {
             tokio::select! {
@@ -750,8 +826,8 @@ pub(super) async fn write_session_packets(
                         shared.apply_subscription(epoch, ids.clone(), &snapshot);
                     }
                 }
-                batch = &mut next, if pending.is_none() => {
-                    pending = Some(batch?);
+                batch = encoded_next.recv(), if pending.is_none() => {
+                    pending = batch.ok_or("Encoder stopped")??.into_pending();
                 }
                 clip = async {
                     match pending_clip.take() {
@@ -778,18 +854,108 @@ pub(super) async fn write_session_packets(
                         || cur.epoch < announced
                         || cur.active_ids.is_empty()
                     {
-                        break;
+                        pending = None;
+                        continue;
                     }
-                    let Some(packet) = pending.as_mut().and_then(|p| p.next(tagged, cur.epoch)) else {
-                        break;
+                    let batch = pending.as_mut().expect("guarded by pending.is_some()");
+                    let Some(packet) = batch.next(tagged, cur.epoch) else {
+                        pending = None;
+                        continue;
                     };
                     timeout(Duration::from_secs(5), writer.write_all(&packet))
                         .await
                         .map_err(|_| "Frame timeout".to_owned())?
                         .map_err(|_| "Frame send failed".to_owned())?;
+                    batch.sample.wire_bytes += packet.len() as u64;
+                    if batch.packets.len() == 0 {
+                        stats.record(batch.sample);
+                        pending = None;
+                    }
                     last_clip = false;
                 }
             }
         }
+    };
+    tokio::pin!(send);
+    tokio::select! {
+        biased;
+        () = encode => send.await,
+        result = &mut send => result,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tailnet_desk_capture::{FrameSource, MockFrameSource, RectHint};
+
+    fn pending(sequence: u64, key: bool) -> PendingFrame {
+        let mut source = MockFrameSource::new(16, 16);
+        source.select_monitor(0).unwrap();
+        let mut image = source.capture_frame(0).unwrap().unwrap();
+        image.sequence = sequence;
+        image.dirty_rects = vec![RectHint {
+            x: sequence as u32,
+            y: 0,
+            width: 1,
+            height: 1,
+        }];
+        PendingFrame {
+            image,
+            key,
+            capture_us: 8,
+            profile: QualityProfile::SharpText,
+            fps: 30,
+        }
+    }
+
+    #[test]
+    fn saturated_queue_replaces_only_its_own_pending_delta_and_keeps_damage() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut q = FrameQueue::default();
+        assert!(q.push(&tx, pending(1, false)).unwrap());
+        assert_eq!(tx.capacity(), 0);
+        assert!(q.can_coalesce(0));
+        assert!(!q.can_coalesce(1));
+        assert!(q.push(&tx, pending(2, false)).unwrap());
+        let slot = rx.try_recv().unwrap().slot;
+        let latest = slot.lock().unwrap().take().unwrap().image;
+        assert_eq!(latest.sequence, 2);
+        assert_eq!(latest.dirty_rects.len(), 2);
+        assert!(!q.can_coalesce(0));
+        assert!(q.push(&tx, pending(3, true)).unwrap());
+        assert!(!q.can_coalesce(0));
+        assert!(!q.push(&tx, pending(4, false)).unwrap());
+        assert!(
+            rx.try_recv()
+                .unwrap()
+                .slot
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap()
+                .key
+        );
+    }
+
+    #[tokio::test]
+    async fn lookahead_keeps_capture_measurement_and_obeys_epoch_and_retirement() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut q = FrameQueue::default();
+        let (state, _) = watch::channel(Arc::new(SessionSnapshot::initial(
+            MockFrameSource::new(16, 16).list_monitors().unwrap(),
+            false,
+        )));
+        let mut encoders = Encoders::default();
+        assert!(q.push(&tx, pending(1, true)).unwrap());
+        let mut batch = encoders
+            .next(&mut rx, true, state.subscribe())
+            .await
+            .unwrap();
+        assert_eq!(batch.sample.capture_us, 8);
+        assert!(batch.next(true, 1).is_none());
+        drop(q);
+        assert!(batch.next(true, 0).is_none());
+        assert!(batch.into_pending().is_none());
     }
 }

@@ -1,6 +1,11 @@
 //! Load mfplat only on demand. N/KN installations may not have it at process start.
-use super::{failure, Result};
-use std::{ffi::c_void, ptr};
+use super::{failure, Result, WorkerExit};
+use std::{
+    ffi::c_void,
+    ptr,
+    sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
+    time::Instant,
+};
 use windows::{
     core::{s, w, GUID, HRESULT},
     Win32::{
@@ -208,4 +213,65 @@ pub fn read_buffer(sample: &IMFSample) -> Result<Vec<u8>> {
     }
     // SAFETY: Copy exactly the initialized prefix before releasing the lock.
     Ok(unsafe { std::slice::from_raw_parts(data, length as usize) }.to_vec())
+}
+
+// SAFETY: This private wrapper only moves the event interface from the encoder's MTA
+// to another thread in the same MTA. Only the event thread calls GetEvent.
+struct EventSource(IMFMediaEventGenerator);
+unsafe impl Send for EventSource {}
+
+impl EventSource {
+    fn run(self, tx: &SyncSender<Result<u32>>) -> Result<()> {
+        // Retain the MF runtime in case a stalled driver outlives the encoder.
+        let _mf = Media::start()?;
+        let source = self.0;
+        loop {
+            // SAFETY: The interface is live in this MTA. ShutdownObject releases a
+            // pending blocking GetEvent when the parent transform is retired.
+            let kind = unsafe {
+                let event = source.GetEvent(MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0))?;
+                event.GetStatus()?.ok()?;
+                event.GetType()?
+            };
+            if kind == MEError.0 as u32 {
+                return Err(failure("MFT reported a stream error"));
+            }
+            if tx.send(Ok(kind)).is_err() {
+                return Ok(());
+            }
+        }
+    }
+}
+
+pub(super) struct Events {
+    rx: Receiver<Result<u32>>,
+    // Disconnect the receiver before joining a potentially blocked sender.
+    _worker: WorkerExit,
+}
+
+impl Events {
+    pub fn start(generator: IMFMediaEventGenerator) -> Result<Self> {
+        let source = EventSource(generator);
+        let (tx, rx) = mpsc::sync_channel(16);
+        let worker = WorkerExit::spawn("tailnet-mf-events", move || {
+            if let Err(e) = source.run(&tx) {
+                let _ = tx.send(Err(e));
+            }
+        })?;
+        Ok(Self {
+            rx,
+            _worker: worker,
+        })
+    }
+
+    pub fn until(&self, deadline: Instant) -> Result<Option<u32>> {
+        match self
+            .rx
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            Ok(event) => event.map(Some),
+            Err(RecvTimeoutError::Timeout) => Ok(None),
+            Err(RecvTimeoutError::Disconnected) => Err(failure("MFT event thread stopped")),
+        }
+    }
 }

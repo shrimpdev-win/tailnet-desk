@@ -2,7 +2,7 @@ use super::{failure, Result};
 use crate::RawFrame;
 
 /// BT.709 limited range. Round once per 2x2 chroma block and extend odd edges.
-pub(super) fn nv12(frame: &RawFrame) -> Result<(u32, u32, Vec<u8>)> {
+pub(super) fn nv12(frame: &RawFrame, out: &mut Vec<u8>) -> Result<(u32, u32)> {
     let (w, h, stride) = (
         frame.width as usize,
         frame.height as usize,
@@ -25,33 +25,45 @@ pub(super) fn nv12(frame: &RawFrame) -> Result<(u32, u32, Vec<u8>)> {
     if pixels > 8192 * 4320 {
         return Err(failure("NV12 image too large"));
     }
-    let mut out = vec![0; pixels + pixels / 2];
+    out.resize(pixels + pixels / 2, 0);
     let (luma, uv) = out.split_at_mut(pixels);
-    for y in (0..height).step_by(2) {
-        for x in (0..width).step_by(2) {
+    let mut convert_rows = |y: usize, bottom: usize| {
+        let rows = [y, bottom].map(|row| &frame.bgra[row * stride..][..w * 4]);
+        let ys = &mut luma[y * width..][..width * 2];
+        let chroma = &mut uv[y / 2 * width..][..width];
+        let mut block = |x: usize, right: usize| {
             let (mut red, mut green, mut blue) = (0i32, 0i32, 0i32);
-            for dy in 0..2 {
-                let row = (y + dy).min(h - 1) * stride;
-                for dx in 0..2 {
-                    let p = row + (x + dx).min(w - 1) * 4;
-                    let b = i32::from(frame.bgra[p]);
-                    let g = i32::from(frame.bgra[p + 1]);
-                    let r = i32::from(frame.bgra[p + 2]);
-                    luma[(y + dy) * width + x + dx] =
+            for (dy, row) in rows.iter().enumerate() {
+                for (dx, pixel) in [x, right].into_iter().enumerate() {
+                    let p = pixel * 4;
+                    let b = i32::from(row[p]);
+                    let g = i32::from(row[p + 1]);
+                    let r = i32::from(row[p + 2]);
+                    ys[dy * width + x + dx] =
                         (16 + ((11966 * r + 40254 * g + 4064 * b + 32768) >> 16)) as u8;
                     red += r;
                     green += g;
                     blue += b;
                 }
             }
-            let offset = y / 2 * width + x;
-            uv[offset] =
-                (128 + ((-6596 * red - 22188 * green + 28784 * blue + 131072) >> 18)) as u8;
-            uv[offset + 1] =
+            chroma[x] = (128 + ((-6596 * red - 22188 * green + 28784 * blue + 131072) >> 18)) as u8;
+            chroma[x + 1] =
                 (128 + ((28784 * red - 26145 * green - 2639 * blue + 131072) >> 18)) as u8;
+        };
+        for x in (0..w - 1).step_by(2) {
+            block(x, x + 1);
         }
+        if w != width {
+            block(w - 1, w - 1);
+        }
+    };
+    for y in (0..h - 1).step_by(2) {
+        convert_rows(y, y + 1);
     }
-    Ok((width as u32, height as u32, out))
+    if h != height {
+        convert_rows(h - 1, h - 1);
+    }
+    Ok((width as u32, height as u32))
 }
 
 const START: [u8; 4] = [0, 0, 0, 1];
@@ -200,6 +212,7 @@ mod tests {
     }
     #[test]
     fn bt709_limited_range_odd_edges_and_stride() {
+        let mut data = Vec::new();
         for (pixel, y, u, v) in [
             ([0, 0, 0, 255], 16, 128, 128),
             ([255; 4], 235, 128, 128),
@@ -208,7 +221,7 @@ mod tests {
             ([0, 255, 0, 255], 173, 42, 26),
             ([255, 0, 0, 1], 32, 240, 118),
         ] {
-            let (w, h, data) = nv12(&image(pixel)).unwrap();
+            let (w, h) = nv12(&image(pixel), &mut data).unwrap();
             assert_eq!((w, h), (2, 2));
             assert_eq!(data, [y, y, y, y, u, v]);
         }
@@ -216,10 +229,33 @@ mod tests {
         frame.width = 2;
         frame.height = 2;
         frame.bgra = vec![0, 0, 255, 255, 0, 255, 0, 255, 255, 0, 0, 255, 0, 0, 0, 0];
-        assert_eq!(nv12(&frame).unwrap().2, [63, 173, 32, 16, 128, 128]);
+        nv12(&frame, &mut data).unwrap();
+        assert_eq!(data, [63, 173, 32, 16, 128, 128]);
         frame.stride = 7;
-        assert!(nv12(&frame).is_err());
+        assert!(nv12(&frame, &mut data).is_err());
     }
+    #[test]
+    fn nv12_reuses_storage_and_replicates_only_odd_edges() {
+        let mut frame = image([0; 4]);
+        frame.width = 3;
+        frame.height = 3;
+        frame.stride = 16;
+        frame.bgra = (0..48).map(|n| n * 5).collect();
+        let mut data = Vec::with_capacity(24);
+        let ptr = data.as_ptr();
+        assert_eq!(nv12(&frame, &mut data).unwrap(), (4, 4));
+        let odd = data.clone();
+        for row in frame.bgra.as_chunks_mut::<16>().0 {
+            row.copy_within(8..12, 12);
+        }
+        frame.bgra.extend_from_within(32..48);
+        frame.width = 4;
+        frame.height = 4;
+        nv12(&frame, &mut data).unwrap();
+        assert_eq!(data, odd);
+        assert_eq!(ptr, data.as_ptr());
+    }
+
     #[test]
     fn idr_requires_headers_and_repeats_them() {
         let mut headers = Headers::default();

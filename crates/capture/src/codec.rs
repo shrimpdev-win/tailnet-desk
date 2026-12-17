@@ -58,6 +58,35 @@ const STREAM_TILE: u32 = 64;
 const BLOCK_WIDTH: u32 = 512;
 const BLOCK_HEIGHT: u32 = 512;
 
+// DXGI supplies both the erased and newly composited pointer bounds. A
+// discontinuity or incomplete metadata from another source needs a full diff.
+fn usable_hints(old: &RawFrame, frame: &RawFrame) -> bool {
+    let hints = &frame.dirty_rects;
+    if hints.is_empty()
+        || hints.len() > 4096
+        || frame.sequence != old.sequence.wrapping_add(1)
+        || hints.iter().any(|r| {
+            r.width == 0
+                || r.height == 0
+                || r.x.checked_add(r.width).is_none_or(|x| x > frame.width)
+                || r.y.checked_add(r.height).is_none_or(|y| y > frame.height)
+        })
+    {
+        return false;
+    }
+    [old.cursor, frame.cursor].into_iter().flatten().all(|p| {
+        if !p.visible {
+            return true;
+        }
+        let (x, y) = (p.x.max(0) as u32, p.y.max(0) as u32);
+        x >= frame.width
+            || y >= frame.height
+            || hints
+                .iter()
+                .any(|r| (r.x..r.x + r.width).contains(&x) && (r.y..r.y + r.height).contains(&y))
+    })
+}
+
 pub struct DirtyRectEncoder {
     tile_size: u32,
     group_tiles: bool,
@@ -221,6 +250,7 @@ impl DirtyRectEncoder {
     ) -> Result<Vec<DirtyRect>, CaptureError> {
         let (width, height, stride) = (frame.width, frame.height, frame.stride as usize);
         let previous = self.previous.as_ref().filter(|_| !is_keyframe);
+        let hinted = previous.is_some_and(|old| usable_hints(old, frame));
         // Every tile is known to be dirty on a keyframe. Emit blocks directly.
         let (step_x, step_y) = if self.group_tiles && previous.is_none() {
             (BLOCK_WIDTH, BLOCK_HEIGHT)
@@ -261,34 +291,30 @@ impl DirtyRectEncoder {
         for y in (0..height).step_by(step_y as usize) {
             let h = step_y.min(height - y);
             if let Some(old) = previous {
-                // Walk pixels once in row order, excluding padding. Cursor and
-                // move updates can escape dirty hints. Skip columns already marked.
-                dirty.fill(false);
-                let mut changed = 0;
-                let tile_bytes = step_x.min(width) as usize * 4;
-                let row_bytes = width as usize * 4;
-                for row in y as usize..(y + h) as usize {
-                    let a = row * stride;
-                    let b = row * old.stride as usize;
-                    let current = &frame.bgra[a..a + row_bytes];
-                    let prior = &old.bgra[b..b + row_bytes];
-                    for (tx, marked) in dirty.iter_mut().enumerate() {
-                        if *marked {
-                            continue;
+                // Mark each candidate tile once, even for overlapping move,
+                // dirty and pointer rectangles. Compare only visible bytes.
+                dirty.fill(!hinted);
+                if hinted {
+                    for r in &frame.dirty_rects {
+                        if r.y < y + h && r.y + r.height > y {
+                            let start = (r.x / step_x) as usize;
+                            let end = (r.x + r.width).div_ceil(step_x) as usize;
+                            dirty[start..end].fill(true);
                         }
-                        let start = tx * tile_bytes;
-                        let end = (start + tile_bytes).min(row_bytes);
-                        if current[start..end] != prior[start..end] {
-                            *marked = true;
-                            changed += 1;
-                        }
-                    }
-                    if changed == columns {
-                        break;
                     }
                 }
-                if changed == 0 {
-                    continue;
+                for (tx, candidate) in dirty.iter_mut().enumerate() {
+                    if !*candidate {
+                        continue;
+                    }
+                    let x = tx as u32 * step_x;
+                    let offset = x as usize * 4;
+                    let bytes = step_x.min(width - x) as usize * 4;
+                    *candidate = (y as usize..(y + h) as usize).any(|row| {
+                        let a = row * stride + offset;
+                        let b = row * old.stride as usize + offset;
+                        frame.bgra[a..a + bytes] != old.bgra[b..b + bytes]
+                    });
                 }
             }
             let mut run: Option<DirtyRect> = None;
@@ -326,7 +352,17 @@ impl DirtyRectEncoder {
     }
 
     fn commit(&mut self, frame: &RawFrame, encoded: &EncodedFrame) {
-        if let Some(old) = self.previous.as_mut().filter(|_| !encoded.is_keyframe) {
+        if let Some(old) = self.previous.as_mut() {
+            old.sequence = frame.sequence;
+            old.cursor = frame.cursor;
+            if encoded.is_keyframe {
+                old.monitor_id = frame.monitor_id;
+                old.width = frame.width;
+                old.height = frame.height;
+                old.stride = frame.stride;
+                old.bgra.clone_from(&frame.bgra);
+                return;
+            }
             for rect in &encoded.rects {
                 for (a, b) in rows(rect, frame.stride as usize).zip(rows(rect, old.stride as usize))
                 {
@@ -477,6 +513,81 @@ mod tests {
             .zip(raw.bgra.chunks_exact(raw.stride as usize))
         {
             assert_eq!(pixels, &row[..bytes]);
+        }
+    }
+
+    #[test]
+    fn sparse_hints_cover_coalesced_deltas_and_reuse_key_storage() {
+        use crate::RectHint;
+        let mut encoder = DirtyRectEncoder::for_stream(64, true);
+        let mut f = image(257, 130, 3);
+        let mut canvas = vec![0; image_len(f.width, f.height).unwrap()];
+        verify(&encoder.encode(&f, false).unwrap(), &mut canvas, &f);
+        let ptr = encoder.previous.as_ref().unwrap().bgra.as_ptr();
+        f.sequence += 1;
+        f.dirty_rects = vec![RectHint {
+            x: 63,
+            y: 63,
+            width: 2,
+            height: 2,
+        }];
+        f.bgra[(63 * f.stride + 63 * 4) as usize] ^= 1;
+        f.bgra[(64 * f.stride + 64 * 4) as usize] ^= 1;
+        let skipped = f.clone();
+        f.sequence += 1;
+        f.dirty_rects = vec![RectHint {
+            x: 256,
+            y: 129,
+            width: 1,
+            height: 1,
+        }];
+        f.bgra[(129 * f.stride + 256 * 4) as usize] ^= 1;
+        f.include_skipped_damage(&skipped);
+        // Host assigns contiguous wire sequence numbers after coalescing.
+        f.sequence -= 1;
+        assert!(usable_hints(encoder.previous.as_ref().unwrap(), &f));
+        let delta = encoder.encode(&f, false).unwrap();
+        assert_eq!(delta.rects.len(), 3);
+        verify(&delta, &mut canvas, &f);
+        verify(&encoder.encode(&f, true).unwrap(), &mut canvas, &f);
+        assert_eq!(ptr, encoder.previous.as_ref().unwrap().bgra.as_ptr());
+    }
+
+    #[test]
+    fn missing_pointer_bounds_invalid_hints_and_gaps_trigger_full_comparison() {
+        use crate::{CursorState, RectHint};
+        let mut encoder = DirtyRectEncoder::new(16, false);
+        let mut f = image(65, 32, 0);
+        let mut canvas = vec![0; f.bgra.len()];
+        f.cursor = Some(CursorState {
+            x: 0,
+            y: 0,
+            visible: true,
+        });
+        verify(&encoder.encode(&f, false).unwrap(), &mut canvas, &f);
+        let hint = RectHint {
+            x: 64,
+            y: 0,
+            width: 1,
+            height: 1,
+        };
+        for (step, damage) in [
+            (1, hint),
+            (
+                1,
+                RectHint {
+                    x: u32::MAX,
+                    ..hint
+                },
+            ),
+            (2, hint),
+        ] {
+            f.cursor = None;
+            f.sequence += step;
+            f.dirty_rects = vec![damage];
+            f.bgra[0] ^= 1;
+            assert!(!usable_hints(encoder.previous.as_ref().unwrap(), &f));
+            verify(&encoder.encode(&f, false).unwrap(), &mut canvas, &f);
         }
     }
 

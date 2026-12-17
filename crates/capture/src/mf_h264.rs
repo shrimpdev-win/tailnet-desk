@@ -9,6 +9,7 @@ use super::{
 };
 use media::Media;
 use std::{
+    collections::VecDeque,
     sync::mpsc::{self, Receiver, Sender, SyncSender},
     thread,
     time::{Duration, Instant},
@@ -25,16 +26,37 @@ fn failure(s: &str) -> CaptureError {
 struct Format {
     width: u32,
     height: u32,
-    monitor: u32,
     fps: u32,
     bitrate: u32,
+}
+
+impl Format {
+    fn size(self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+}
+
+#[derive(Default)]
+struct FailedSizes(VecDeque<(u32, u32)>);
+
+impl FailedSizes {
+    fn remember(&mut self, format: Format) {
+        if self.0.len() == 8 {
+            self.0.pop_front();
+        }
+        self.0.push_back(format.size());
+    }
+
+    fn contains(&self, format: Format) -> bool {
+        self.0.contains(&format.size())
+    }
 }
 
 struct Request {
     format: Format,
     nv12: Vec<u8>,
     force: bool,
-    response: Sender<Result<Picture>>,
+    response: Sender<(Vec<u8>, Result<Picture>)>,
 }
 struct Picture {
     payload: Vec<u8>,
@@ -63,16 +85,18 @@ fn vendor(object: &IMFActivate) -> Option<String> {
 struct Candidate {
     object: IMFActivate,
     hardware: bool,
+    failed: FailedSizes,
 }
 
 fn enumerate(mf: &Media) -> Result<Vec<Candidate>> {
     let mut candidates = Vec::new();
     for hardware in [true, false] {
         match mf.encoders(hardware) {
-            Ok(list) => candidates.extend(
-                list.into_iter()
-                    .map(|object| Candidate { object, hardware }),
-            ),
+            Ok(list) => candidates.extend(list.into_iter().map(|object| Candidate {
+                object,
+                hardware,
+                failed: FailedSizes::default(),
+            })),
             Err(e) => tracing::debug!(%e,hardware,"H.264 enumeration failed"),
         }
     }
@@ -91,7 +115,7 @@ fn run(rx: Receiver<Request>, ready: Sender<Result<HardwareEncoderInfo>>) {
             return;
         }
     };
-    let candidates = match enumerate(&mf) {
+    let mut candidates = match enumerate(&mf) {
         Ok(c) => c,
         Err(e) => {
             let _ = ready.send(Err(e));
@@ -111,18 +135,27 @@ fn run(rx: Receiver<Request>, ready: Sender<Result<HardwareEncoderInfo>>) {
     }
     let mut active: Option<(usize, Transform)> = None;
     for job in rx {
-        let mut result = Err(failure("No compatible H.264 transform"));
-        if active.as_ref().is_some_and(|(_, t)| t.format != job.format) {
+        let mut result = None;
+        if active
+            .as_ref()
+            .is_some_and(|(_, t)| t.format.size() != job.format.size())
+        {
             active = None;
         }
         let start = active.as_ref().map_or(0, |(i, _)| *i);
-        for (index, candidate) in candidates.iter().enumerate().skip(start) {
+        for (index, candidate) in candidates.iter_mut().enumerate().skip(start) {
+            if candidate.failed.contains(job.format) {
+                continue;
+            }
             if active.is_none() {
                 match Transform::new(&mf, &candidate.object, job.format) {
                     Ok(t) => active = Some((index, t)),
                     Err(e) => {
                         tracing::debug!(%e,"MFT activation failed");
-                        result = Err(e);
+                        if candidate.hardware {
+                            candidate.failed.remember(job.format);
+                        }
+                        result = Some(Err(e));
                         continue;
                     }
                 }
@@ -130,23 +163,28 @@ fn run(rx: Receiver<Request>, ready: Sender<Result<HardwareEncoderInfo>>) {
             let Some((_, encoder)) = &mut active else {
                 break;
             };
+            encoder.update_rates(job.format);
             match encoder.encode(&mf, &job.nv12, job.force) {
                 Ok((payload, idr)) => {
-                    result = Ok(Picture {
+                    result = Some(Ok(Picture {
                         payload,
                         idr,
                         hardware: candidate.hardware,
-                    });
+                    }));
                     break;
                 }
                 Err(e) => {
                     tracing::debug!(%e,"MFT encoding failed");
-                    result = Err(e);
+                    if candidate.hardware {
+                        candidate.failed.remember(job.format);
+                    }
+                    result = Some(Err(e));
                     active = None;
                 }
             }
         }
-        if job.response.send(result).is_err() {
+        let result = result.unwrap_or_else(|| Err(failure("No compatible H.264 transform")));
+        if job.response.send((job.nv12, result)).is_err() {
             break;
         }
     }
@@ -154,18 +192,33 @@ fn run(rx: Receiver<Request>, ready: Sender<Result<HardwareEncoderInfo>>) {
 
 // Dropped after the last request sender. Let the MTA finish releasing its
 // transform and MF runtime before reuse or process exit, but bound driver stalls.
-struct WorkerExit(Option<thread::JoinHandle<()>>);
+struct WorkerExit(Option<(thread::JoinHandle<()>, Receiver<()>)>);
+
+impl WorkerExit {
+    fn spawn(name: &str, run: impl FnOnce() + Send + 'static) -> Result<Self> {
+        let (tx, rx) = mpsc::channel();
+        let worker = thread::Builder::new()
+            .name(name.into())
+            .spawn(move || {
+                run();
+                let _ = tx.send(());
+            })
+            .map_err(|e| failure(&e.to_string()))?;
+        Ok(Self(Some((worker, rx))))
+    }
+}
 
 impl Drop for WorkerExit {
     fn drop(&mut self) {
-        let Some(worker) = self.0.take() else { return };
-        let deadline = Instant::now() + Duration::from_millis(250);
-        while !worker.is_finished() {
-            if Instant::now() >= deadline {
-                tracing::warn!("Media Foundation encoder shutdown timed out");
-                return;
-            }
-            thread::sleep(Duration::from_millis(1));
+        let Some((worker, finished)) = self.0.take() else {
+            return;
+        };
+        if matches!(
+            finished.recv_timeout(Duration::from_millis(250)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ) {
+            tracing::warn!("Media Foundation encoder shutdown timed out");
+            return;
         }
         let _ = worker.join();
     }
@@ -180,19 +233,16 @@ pub struct MfH264Encoder {
     profile: QualityProfile,
     previous: Option<(u64, u32, u32, u32)>,
     hardware: Option<bool>,
+    nv12: Vec<u8>,
 }
 
 impl MfH264Encoder {
     pub fn new() -> Result<Self> {
         let (tx, rx) = mpsc::sync_channel(1);
         let (ready, result) = mpsc::channel();
-        let worker = thread::Builder::new()
-            .name("tailnet-mf-h264".into())
-            .spawn(move || run(rx, ready))
-            .map_err(|e| failure(&e.to_string()))?;
         // Locals drop in reverse order on initialization failure or timeout.
         // Disconnect the request channel before waiting for the worker.
-        let worker = WorkerExit(Some(worker));
+        let worker = WorkerExit::spawn("tailnet-mf-h264", move || run(rx, ready))?;
         let requests = tx;
         let info = result
             .recv_timeout(Duration::from_secs(4))
@@ -205,6 +255,7 @@ impl MfH264Encoder {
             profile: QualityProfile::Auto,
             previous: None,
             hardware: None,
+            nv12: Vec::new(),
         })
     }
     /// Enumeration reports candidates. Actual negotiation depends on the frame size and driver load.
@@ -233,7 +284,7 @@ impl VideoEncoder for MfH264Encoder {
         self.fps = u32::from(target_fps.clamp(1, 120));
     }
     fn encode(&mut self, frame: &RawFrame, force_keyframe: bool) -> Result<EncodedFrame> {
-        let (width, height, nv12) = bitstream::nv12(frame)?;
+        let (width, height) = bitstream::nv12(frame, &mut self.nv12)?;
         let divisor = if self.profile == QualityProfile::LowBandwidth {
             24
         } else {
@@ -244,7 +295,6 @@ impl VideoEncoder for MfH264Encoder {
         let format = Format {
             width,
             height,
-            monitor: frame.monitor_id,
             fps: self.fps,
             bitrate,
         };
@@ -258,14 +308,16 @@ impl VideoEncoder for MfH264Encoder {
         self.requests
             .try_send(Request {
                 format,
-                nv12,
+                nv12: std::mem::take(&mut self.nv12),
                 force,
                 response,
             })
             .map_err(|_| failure("MFT worker stopped or busy"))?;
-        let picture = rx
+        let (storage, picture) = rx
             .recv_timeout(Duration::from_secs(5))
-            .map_err(|_| failure("MFT worker did not respond"))??;
+            .map_err(|_| failure("MFT worker did not respond"))?;
+        self.nv12 = storage;
+        let picture = picture?;
         self.hardware = Some(picture.hardware);
         self.previous = Some((frame.sequence, frame.monitor_id, frame.width, frame.height));
         Ok(EncodedFrame {
@@ -289,6 +341,7 @@ pub struct AdaptiveEncoder {
     profile: QualityProfile,
     reset: bool,
     fallback: Option<String>,
+    retry: Option<(u32, u32, Instant)>,
 }
 
 impl Default for AdaptiveEncoder {
@@ -311,6 +364,7 @@ impl AdaptiveEncoder {
             profile: QualityProfile::Auto,
             reset: true,
             fallback: None,
+            retry: None,
         }
     }
     fn from_encoder(video: Result<MfH264Encoder>, tile_size: u32, use_zlib: bool) -> Self {
@@ -332,10 +386,18 @@ impl AdaptiveEncoder {
         if self.profile == QualityProfile::SharpText {
             return None;
         }
+        if self.retry.is_some_and(|(w, h, until)| {
+            (w, h) == (frame.width, frame.height) && Instant::now() < until
+        }) {
+            return None;
+        }
         let video = self.video.as_mut()?;
-        match video.encode(frame, force || self.reset) {
+        match video.encode(frame, force || self.reset || self.retry.is_some()) {
             Ok(output) => {
                 self.reset = false;
+                if self.retry.take().is_some() {
+                    self.fallback = None;
+                }
                 if video.hardware_active() == Some(false) && self.fallback.is_none() {
                     self.fallback = Some("Software H.264 encoder in use".into());
                 }
@@ -343,8 +405,14 @@ impl AdaptiveEncoder {
             }
             Err(e) => {
                 self.fallback = Some(e.to_string());
-                self.video = None;
-                self.reset = true;
+                // Keep the worker and its failed hardware cache across a tile fallback.
+                // A size change may be supported immediately by a different MFT.
+                self.reset |= self.retry.is_none();
+                self.retry = Some((
+                    frame.width,
+                    frame.height,
+                    Instant::now() + Duration::from_secs(5),
+                ));
                 None
             }
         }
@@ -384,7 +452,8 @@ impl AdaptiveEncoder {
 }
 impl VideoEncoder for AdaptiveEncoder {
     fn codec(&self) -> VideoCodec {
-        if self.video.is_some() && self.profile != QualityProfile::SharpText {
+        if self.video.is_some() && self.retry.is_none() && self.profile != QualityProfile::SharpText
+        {
             VideoCodec::H264AnnexB
         } else {
             self.tiles.codec()
@@ -446,7 +515,75 @@ mod tests {
             profile: QualityProfile::Auto,
             previous: None,
             hardware: None,
+            nv12: Vec::new(),
         }
+    }
+
+    #[test]
+    fn failed_hardware_sizes_ignore_rate_changes_and_are_bounded() {
+        let mut failures = FailedSizes::default();
+        let format = Format {
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            bitrate: 8_000_000,
+        };
+        failures.remember(format);
+        assert!(failures.contains(Format {
+            fps: 30,
+            bitrate: 4_000_000,
+            ..format
+        }));
+        assert!(!failures.contains(Format {
+            height: 1200,
+            ..format
+        }));
+        for width in (2..=16).step_by(2) {
+            failures.remember(Format { width, ..format });
+        }
+        assert!(!failures.contains(format));
+        assert_eq!(failures.0.len(), 8);
+    }
+
+    #[test]
+    fn fallback_reuses_nv12_storage_and_restores_video_with_an_idr() {
+        let (requests, rx) = mpsc::sync_channel::<Request>(1);
+        let worker = thread::spawn(move || {
+            let first = rx.recv().unwrap();
+            let ptr = first.nv12.as_ptr();
+            first
+                .response
+                .send((first.nv12, Err(failure("missing IDR"))))
+                .unwrap();
+            let retry = rx.recv().unwrap();
+            assert_eq!(retry.nv12.as_ptr(), ptr);
+            assert!(retry.force);
+            retry
+                .response
+                .send((
+                    retry.nv12,
+                    Ok(Picture {
+                        payload: vec![1],
+                        idr: true,
+                        hardware: true,
+                    }),
+                ))
+                .unwrap();
+        });
+        let mut encoder = AdaptiveEncoder::from_encoder(Ok(mock_video(requests)), 64, false);
+        let mut raw = frame();
+        let baseline = encoder.encode(&raw, false).unwrap();
+        assert_eq!(baseline.codec, VideoCodec::DirtyRectBgraRaw);
+        assert!(baseline.is_keyframe);
+        raw.sequence += 1;
+        assert!(encoder.encode(&raw, false).unwrap().rects.is_empty());
+        encoder.retry.as_mut().unwrap().2 = Instant::now();
+        raw.sequence += 1;
+        let restored = encoder.encode(&raw, false).unwrap();
+        assert_eq!(restored.codec, VideoCodec::H264AnnexB);
+        assert!(restored.is_keyframe);
+        assert_eq!(encoder.fallback_reason(), None);
+        worker.join().unwrap();
     }
 
     #[test]
@@ -458,11 +595,14 @@ mod tests {
                 force.push(request.force);
                 request
                     .response
-                    .send(Ok(Picture {
-                        payload: vec![42; 128],
-                        idr: request.force,
-                        hardware: true,
-                    }))
+                    .send((
+                        request.nv12,
+                        Ok(Picture {
+                            payload: vec![42; 128],
+                            idr: request.force,
+                            hardware: true,
+                        }),
+                    ))
                     .unwrap();
             }
             force
@@ -525,6 +665,9 @@ mod tests {
         let mut raw = frame();
         for seq in 1..=4 {
             raw.sequence = seq;
+            if seq == 2 {
+                encoder.set_profile(QualityProfile::LowBandwidth, 24);
+            }
             raw.bgra[0] = seq as u8;
             let force = seq == 3;
             let packet = encoder.encode(&raw, force).unwrap();

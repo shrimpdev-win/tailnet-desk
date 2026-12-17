@@ -10,6 +10,86 @@ fn state(epoch: u64, desktop: DesktopKind, monitors: Vec<MonitorInfo>) -> Sessio
     }
 }
 
+#[tokio::test]
+async fn blocked_write_encodes_exactly_one_frame_ahead_in_order() {
+    let (mut writer, mut reader) = tokio::io::duplex(64);
+    let (output, input) = channel();
+    let (_responses, rx) = mpsc::channel(1);
+    let (_clipboard, frames) = crate::clipboard::channel();
+    let mut source = MockFrameSource::new(32, 32);
+    source.select_monitor(0).unwrap();
+    let (snapshot, _) = watch::channel(Arc::new(state(
+        0,
+        DesktopKind::Default,
+        source.list_monitors().unwrap(),
+    )));
+    let task = tokio::spawn(async move {
+        write_packets(&mut writer, input, rx, &snapshot, true, frames, |_, _| {
+            Ok(())
+        })
+        .await
+    });
+    let pong = crate::transport::packet(&mut reader, 1024).await.unwrap();
+    assert!(matches!(
+        decode_wire_message(&pong).unwrap().0,
+        WireMessage::Pong { .. }
+    ));
+
+    let mut queue = FrameQueue::default();
+    let mut slots = Vec::new();
+    for _ in 0..3 {
+        assert!(queue
+            .push(
+                &output.frames,
+                PendingFrame {
+                    image: source.capture_frame(0).unwrap().unwrap(),
+                    key: true,
+                    profile: QualityProfile::SharpText,
+                    fps: 30,
+                    capture_us: 12,
+                }
+            )
+            .unwrap());
+        slots.push(queue.pending.clone().unwrap());
+    }
+    // The first packet cannot fit in the duplex pipe. The second frame
+    // should leave its slot even before the first read frees any space.
+    timeout(Duration::from_secs(3), async {
+        while slots[1].lock().unwrap().is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(slots[0].lock().unwrap().is_none());
+    assert!(slots[2].lock().unwrap().is_some());
+    let mut assembler = MultiMonitorChunkAssembler::default();
+    for seq in 1..=3 {
+        let packet = crate::transport::packet(&mut reader, 16384).await.unwrap();
+        assert!(packet.len() > 64);
+        let frame = assembler.push_wire_frame(&packet).unwrap().unwrap();
+        assert_eq!(frame.sequence, seq);
+    }
+    task.abort();
+}
+
+#[test]
+fn writer_drop_closes_channel_before_waking_capture() {
+    let (output, input) = channel();
+    let (ready, registered) = std::sync::mpsc::channel();
+    let worker = thread::spawn(move || {
+        output.thread.set(thread::current()).unwrap();
+        ready.send(()).unwrap();
+        let start = Instant::now();
+        thread::park_timeout(Duration::from_secs(5));
+        assert!(output.frames.is_closed());
+        assert!(start.elapsed() < Duration::from_secs(3));
+    });
+    registered.recv().unwrap();
+    drop(input);
+    worker.join().unwrap();
+}
+
 #[test]
 fn changed_mode_retires_snapshot_and_requires_new_key_even_with_the_same_id() {
     let monitors = MockFrameSource::new(8, 8).list_monitors().unwrap();
@@ -29,6 +109,7 @@ fn changed_mode_retires_snapshot_and_requires_new_key_even_with_the_same_id() {
     };
     let retired = capture.queues[&0].retired.clone();
     let mut old = PacketBatch {
+        sample: FrameSample::default(),
         epoch: 0,
         retired: retired.clone(),
         packets: vec![vec![1], vec![2]].into_iter(),
@@ -121,6 +202,7 @@ async fn encoder_discards_old_queue_and_starts_each_epoch_with_a_fresh_key() {
             .push(
                 &tx,
                 PendingFrame {
+                    capture_us: 0,
                     image: source.capture_frame(0).unwrap().unwrap(),
                     key: true,
                     profile: QualityProfile::SharpText,

@@ -75,6 +75,151 @@ pub struct RawFrame {
     pub cursor: Option<CursorState>,
 }
 
+impl RawFrame {
+    /// Keep damage relative to the last encoded image when replacing a queued
+    /// delta. An empty list requests a full comparison, also bounding backlog.
+    pub fn include_skipped_damage(&mut self, skipped: &Self) {
+        if self.dirty_rects.is_empty()
+            || skipped.dirty_rects.is_empty()
+            || self.dirty_rects.len() + skipped.dirty_rects.len() > 256
+            || self.sequence != skipped.sequence.wrapping_add(1)
+        {
+            self.dirty_rects.clear();
+        } else {
+            self.dirty_rects.extend_from_slice(&skipped.dirty_rects);
+        }
+    }
+}
+
+/// Shared pacing and wire measurements for the interactive and service hosts.
+pub mod pipeline {
+    use super::QualityProfile;
+    use std::time::{Duration, Instant};
+
+    pub fn profile(h264: bool, requested: QualityProfile) -> QualityProfile {
+        if h264 {
+            requested
+        } else {
+            QualityProfile::SharpText
+        }
+    }
+
+    pub fn capture_delay(outputs: usize, produced: bool, fps: u8, elapsed: Duration) -> Duration {
+        let remaining = (Duration::from_secs(1) / u32::from(fps.max(1))).saturating_sub(elapsed);
+        if outputs > 1 && !produced {
+            remaining.min(Duration::from_millis(3))
+        } else {
+            remaining
+        }
+    }
+
+    #[derive(Clone, Copy, Default)]
+    pub struct FrameSample {
+        pub capture_us: u64,
+        pub encode_us: u64,
+        pub wire_bytes: u64,
+    }
+
+    const WINDOW: usize = 120;
+    pub struct PipelineStats {
+        samples: [FrameSample; WINDOW],
+        len: usize,
+        next: usize,
+        last_log: Instant,
+    }
+
+    impl Default for PipelineStats {
+        fn default() -> Self {
+            Self {
+                samples: [FrameSample::default(); WINDOW],
+                len: 0,
+                next: 0,
+                last_log: Instant::now(),
+            }
+        }
+    }
+
+    impl PipelineStats {
+        fn percentiles(&self, value: impl Fn(FrameSample) -> u64) -> [u64; 3] {
+            let mut values = [0; WINDOW];
+            for (dst, sample) in values.iter_mut().zip(&self.samples[..self.len]) {
+                *dst = value(*sample);
+            }
+            values[..self.len].sort_unstable();
+            [50, 95, 99].map(|p| values[(self.len * p).div_ceil(100) - 1])
+        }
+
+        /// Count only fully written batches. Superseded or retired frames
+        /// must not skew the distribution of delivered frames.
+        pub fn record(&mut self, sample: FrameSample) {
+            self.samples[self.next] = sample;
+            self.next = (self.next + 1) % WINDOW;
+            self.len = (self.len + 1).min(WINDOW);
+            if self.last_log.elapsed() >= Duration::from_secs(5) {
+                self.last_log = Instant::now();
+                tracing::debug!(
+                    frames = self.len,
+                    capture_us = ?self.percentiles(|s| s.capture_us),
+                    encode_us = ?self.percentiles(|s| s.encode_us),
+                    wire_bytes = ?self.percentiles(|s| s.wire_bytes),
+                    "host video p50/p95/p99"
+                );
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn only_idle_multi_monitor_polls_shorten_the_budget() {
+            let elapsed = Duration::from_millis(1);
+            assert_eq!(
+                capture_delay(2, false, 20, elapsed),
+                Duration::from_millis(3)
+            );
+            assert_eq!(
+                capture_delay(1, false, 20, elapsed),
+                Duration::from_millis(49)
+            );
+            assert_eq!(
+                capture_delay(4, true, 20, elapsed),
+                Duration::from_millis(49)
+            );
+            assert_eq!(
+                capture_delay(4, true, 20, Duration::from_secs(1)),
+                Duration::ZERO
+            );
+            assert_eq!(
+                profile(true, QualityProfile::Balanced),
+                QualityProfile::Balanced
+            );
+            assert_eq!(
+                profile(false, QualityProfile::Balanced),
+                QualityProfile::SharpText
+            );
+        }
+
+        #[test]
+        fn stats_ignore_unused_slots_and_expire_old_samples() {
+            let mut stats = PipelineStats::default();
+            for n in 1..=140 {
+                stats.record(FrameSample {
+                    capture_us: n,
+                    encode_us: 2 * n,
+                    wire_bytes: 3 * n,
+                });
+                if n == 1 {
+                    assert_eq!(stats.percentiles(|s| s.encode_us), [2; 3]);
+                }
+            }
+            assert_eq!(stats.percentiles(|s| s.capture_us), [80, 134, 139]);
+            assert_eq!(stats.percentiles(|s| s.wire_bytes), [240, 402, 417]);
+        }
+    }
+}
+
 pub trait FrameSource: Send {
     fn list_monitors(&self) -> Result<Vec<MonitorInfo>, CaptureError>;
     fn select_monitor(&mut self, monitor_id: u32) -> Result<(), CaptureError>;
