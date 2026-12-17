@@ -126,6 +126,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some("--helper") => {
             run_desktop_observer(&std::env::args().nth(2).ok_or("missing observer ID")?)?
         }
+        Some("--pick-file") => {
+            let mut args = std::env::args_os().skip(2);
+            let nonce = args.next().ok_or("missing picker ID")?;
+            if args.next().is_some() {
+                return Err("invalid picker arguments".into());
+            }
+            tailnet_desk_service::user_picker::run_picker(
+                nonce.to_str().ok_or("invalid picker ID")?,
+            )?;
+        }
         Some("--host-worker") => {
             run_host_worker(&std::env::args().nth(2).ok_or("missing worker nonce")?)?
         }

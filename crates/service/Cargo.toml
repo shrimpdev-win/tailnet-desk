@@ -24,6 +24,7 @@ rand.workspace = true
 tracing.workspace = true
 windows = { workspace = true, features = [
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Security_Cryptography",
