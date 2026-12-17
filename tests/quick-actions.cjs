@@ -8,12 +8,15 @@ const { launch } = require('./browser-support.cjs');
 
 const csp = require('../src-tauri/tauri.conf.json').app.security.csp;
 const ui = path.resolve('ui');
-const dock = fs.readFileSync(path.join(ui, 'viewer.html'), 'utf8').match(/<aside id="qa-dock"[\s\S]+?<\/aside>/)[0];
+const viewer = fs.readFileSync(path.join(ui, 'viewer.html'), 'utf8');
+const dock = viewer.match(/<aside id="qa-dock"[\s\S]+?<\/aside>/)[0];
+const launcher = viewer.match(/<button [^>]*id="b-actions"[\s\S]+?<\/button>/)?.[0]
+  || '<button id="b-actions" class="ib" type="button" aria-label="빠른 액션" aria-controls="rail"></button>';
 const fixture = '<!doctype html><meta charset="utf-8">' +
   ['tokens', 'base', 'icons', 'viewer', 'quick-actions'].map(file => '<link rel="stylesheet" href="styles/' + file + '.css">').join('') +
   ['i18n', 'i18n/ko', 'i18n/en', 'i18n/zh', 'i18n/ja', 'i18n/actions', 'dom', 'tooltip', 'mock',
     'ipc', 'scancodes', 'action-icons', 'quick-actions'].map(file => '<script defer src="scripts/' + file + '.js"></script>').join('') +
-  '<body class="viewer">' + dock;
+  '<body class="viewer">' + launcher + '<canvas class="rc" tabindex="0"></canvas>' + dock;
 const origin = 'https://actions.test';
 const errors = [];
 const shots = process.env.TND_ACTION_SHOTS;
@@ -34,10 +37,11 @@ async function open(context, peer, lang = 'ko', legacy = false) {
       localStorage.setItem('td.mock.actions.' + peer, JSON.stringify(config));
     }
     window.saved = () => JSON.parse(localStorage.getItem('td.mock.actions.' + peer));
-    window.state = { moves: 0, remote: [], remoteBlock: '', moveBlock: '' };
+    window.state = { moves: 0, remote: [], remoteBlock: '', moveBlock: '', clicks: 0, dragging: false };
+    TD.$('canvas.rc').addEventListener('pointerdown', () => state.clicks++);
     window.quick = TD.quick.create({
       peerName: () => peer, blocked: () => state.remoteBlock, moveBlock: () => state.moveBlock,
-      focusCanvas: () => {}, closeTop: () => {},
+      focusCanvas: () => TD.$('canvas.rc').focus(), closeTop: () => {}, canReveal: () => !state.dragging,
       onMoveShortcut: value => { state.display = value; },
       moveWindow: () => { state.moves++; },
       run: (id, current) => { if (!current()) throw Error('Stale command'); state.remote.push(id); return true; },
@@ -48,6 +52,7 @@ async function open(context, peer, lang = 'ko', legacy = false) {
       if (action) await action();
       return !!action;
     };
+    window.single = code => press(code, { ctrlKey: false, altKey: false });
     document.documentElement.dataset.theme = 'dark';
   }, { peer, legacy });
   return page;
@@ -137,15 +142,180 @@ async function images(page) {
   assert.equal(await page.evaluate(() => !!saved().moveWindow || !!TD.mock.picks), false);
 }
 
+async function drawer(context) {
+  const page = await open(context, 'Dock');
+  const tab = '#rail-tab', top = '#b-actions', pop = '#rail-pop';
+  const check = async (open, mode = 'drawer') => {
+    const state = await page.evaluate(() => {
+      const dock = TD.$('#qa-dock'), rail = TD.$('#rail');
+      return [dock.dataset.mode, dock.classList.contains('open'), !rail.inert,
+        TD.$('#rail-tab').getAttribute('aria-expanded'), TD.$('#b-actions').getAttribute('aria-expanded'),
+        TD.$('#b-actions').getAttribute('aria-controls'), !TD.$('#rail-tab').hidden];
+    });
+    assert.deepEqual(state, [mode, open, open, String(open), String(open), 'rail', mode === 'drawer']);
+    assert.equal(await page.getAttribute(top, 'aria-label'), open ? '빠른 액션 닫기' : '빠른 액션 열기');
+  };
+  const set = async value => {
+    if (!await page.isVisible(pop)) await page.click('#rail-settings');
+    await page.click('#rail-pop [data-v="' + value + '"]');
+  };
+  await check(false);
+  assert.equal(await page.isVisible('#rail'), false);
+  const bounds = await page.locator(tab).boundingBox();
+  assert.ok(bounds.width >= 24 && bounds.x + bounds.width === page.viewportSize().width);
+  assert.equal(await page.evaluate(() => getComputedStyle(TD.$('#rail')).transitionDuration), '0s');
+  await page.evaluate(() => { state.dragging = true; });
+  await page.hover(tab);
+  await page.waitForTimeout(250);
+  await check(false);
+  await page.mouse.move(600, 400);
+  await page.evaluate(() => { state.dragging = false; });
+  await page.hover(tab);
+  await page.waitForSelector('#qa-dock.open #rail');
+  await page.mouse.move(600, 400);
+  await page.waitForSelector('#rail', { state: 'hidden' });
+  await check(false);
+  await page.hover(tab);
+  await page.waitForSelector('#qa-dock.open #rail');
+  await page.click(tab);
+  await page.mouse.move(600, 400);
+  await page.waitForTimeout(300);
+  await check(true);
+  await page.click(tab);
+  await check(false);
+  assert.equal((await page.locator(tab).boundingBox()).x, bounds.x);
+  await page.focus(tab);
+  await page.keyboard.press('Enter');
+  await check(true);
+  assert.equal(await page.evaluate(() => document.activeElement.dataset.command), 'moveWindow');
+  await page.keyboard.press('End');
+  await page.keyboard.press('Enter');
+  await page.waitForSelector(pop);
+  await page.keyboard.press('Escape');
+  assert.equal(await page.isVisible(pop), false);
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'rail-settings');
+  await page.keyboard.press('Escape');
+  await check(false);
+
+  await page.click(top);
+  await check(true);
+  await page.click('#rail-settings');
+  await page.click('canvas.rc');
+  assert.equal(await page.evaluate(() => state.clicks), 0, 'settings dismissal leaked a remote click');
+  await check(false);
+  await page.click('canvas.rc');
+  assert.equal(await page.evaluate(() => state.clicks), 1);
+  await page.click(top);
+  await set('left');
+  await set('2');
+  await check(true);
+  assert.equal((await page.locator(tab).boundingBox()).x, 0);
+  await set('pinned');
+  await check(true, 'pinned');
+  await page.keyboard.press('Escape');
+  await page.keyboard.press('Escape');
+  await check(true, 'pinned');
+  await page.evaluate(() => quick.toggle());
+  await check(false, 'hidden');
+  await page.evaluate(() => quick.toggle());
+  await check(true, 'pinned');
+  await page.click(top);
+  await check(false);
+  await page.click(tab);
+  await set('hidden');
+  await check(false, 'hidden');
+  const other = await open(context, 'Dock');
+  assert.equal(await other.isVisible(tab), false);
+  await page.bringToFront();
+  await page.click(top);
+  await check(true);
+  await other.waitForSelector(tab);
+  assert.equal(await other.getAttribute('#qa-dock', 'data-side'), 'left');
+  assert.equal(await other.getAttribute('#qa-dock', 'data-columns'), '2');
+  await other.close();
+  await page.click(top);
+  await check(false);
+  await page.evaluate(async () => { await quick.toggle(); await quick.toggle(); });
+  await page.waitForTimeout(300);
+  await page.keyboard.press('Control+Shift+Escape');
+  await check(true);
+  await page.keyboard.press('Escape');
+  await check(false);
+  await page.emulateMedia({ reducedMotion: 'no-preference' });
+  await page.click(top);
+  await page.waitForFunction(() => getComputedStyle(TD.$('#rail')).opacity === '1');
+  assert.equal(await page.evaluate(() => {
+    const style = getComputedStyle(TD.$('#rail'));
+    return style.transitionDuration.split(',').some(time => parseFloat(time) > 0)
+      && style.backdropFilter !== 'none' && style.backgroundColor === getComputedStyle(TD.$('#rail-tab')).backgroundColor;
+  }), true);
+  await page.click(top);
+  await page.waitForSelector('#rail', { state: 'hidden' });
+  await check(false);
+  await page.close();
+}
+
+async function migration(context) {
+  const page = await open(context, 'Migration');
+  const checks = await page.evaluate(() => {
+    const { defaults, fromStored, normalize } = TD.quick;
+    const old = defaults();
+    old.mode = 'hidden';
+    old.columns = 2;
+    old.moveWindow.position = 2;
+    old.moveWindow.label = 'To monitor';
+    old.moveWindow.localShortcut = 'Ctrl+Alt+KeyG';
+    const migrated = fromStored(old);
+    const oldKey = old.moveWindow.localShortcut;
+    const explicit = fromStored({ version: 3, ...old });
+    old.moveWindow.localShortcut = 'Ctrl+Alt+G';
+    const alias = fromStored({ version: 2, ...old });
+    old.moveWindow.localShortcut = null;
+    old.actions[0].localShortcut = 'Ctrl+Alt+KeyG';
+    const cleared = fromStored(old);
+    old.moveWindow.localShortcut = 'Ctrl+Shift+F11';
+    const custom = fromStored(old);
+    const rejects = ['F0', 'F01', 'F13', '+F8', 'KeyG', 'G', 'Ctrl+Alt+KeyQ'].map(key => {
+      const input = defaults();
+      input.moveWindow.localShortcut = key;
+      try { normalize(input); return false; } catch { return true; }
+    });
+    return [migrated.moveWindow, migrated.mode, migrated.columns, oldKey, explicit.moveWindow.localShortcut,
+      alias.moveWindow.localShortcut, cleared.moveWindow.localShortcut, cleared.actions[0].localShortcut,
+      custom.moveWindow.localShortcut, rejects.every(Boolean)];
+  });
+  assert.deepEqual(checks, [
+    { position: 2, label: 'To monitor', icon: 'window', localShortcut: 'F8' }, 'hidden', 2,
+    'Ctrl+Alt+KeyG', 'Ctrl+Alt+KeyG', 'F8', null, 'Ctrl+Alt+KeyG', 'Ctrl+Shift+F11', true,
+  ]);
+  await edit(page);
+  assert.equal(await page.inputValue('#qa-function'), 'F8');
+  for (const key of ['F1', 'F5', 'F8', 'F11', 'F12']) {
+    await page.click('#qa-shortcut');
+    await page.keyboard.press(key);
+    assert.equal(await page.inputValue('#qa-function'), key);
+  }
+  await page.selectOption('#qa-function', 'F6');
+  await page.click('.qa-entry[data-aid="desktop"]');
+  await page.selectOption('#qa-function', 'F8');
+  await save(page);
+  assert.equal(await page.evaluate(() => quick.moveShortcut()), 'F6');
+  await page.evaluate(async () => { await single('F6'); await single('F8'); });
+  assert.deepEqual(await page.evaluate(() => [state.moves, state.remote]), [1, ['desktop']]);
+  await page.close();
+}
+
 async function config(context) {
   const a = await open(context, 'Studio-A', 'ko', true);
   const stale = await open(context, 'Studio-A');
   const b = await open(context, 'Studio-B');
-  assert.equal(await a.evaluate(() => quick.moveShortcut()), 'Ctrl+Alt+G');
-  await a.evaluate(() => press('KeyG'));
+  assert.equal(await a.evaluate(() => quick.moveShortcut()), 'F8');
+  assert.equal(await a.evaluate(() => press('KeyG')), false);
+  assert.equal(await a.evaluate(() => press('F8')), false);
+  await a.evaluate(() => single('F8'));
   assert.deepEqual(await a.evaluate(() => [state.moves, state.remote]), [1, []]);
   await a.evaluate(() => { state.moveBlock = 'blocked'; quick.sync(); });
-  await a.evaluate(() => press('KeyG'));
+  await a.evaluate(() => single('F8'));
   assert.equal(await a.evaluate(() => state.moves), 1);
   await a.evaluate(() => { state.moveBlock = ''; quick.sync(); });
   await edit(stale);
@@ -201,9 +371,10 @@ async function config(context) {
   await b.click('#qa-save');
   await b.waitForSelector('#qa-save:enabled');
   assert.equal(await b.evaluate(() => saved()), null);
-  assert.equal(await b.evaluate(() => quick.moveShortcut()), 'Ctrl+Alt+G');
+  assert.equal(await b.evaluate(() => quick.moveShortcut()), 'F8');
   assert.match(await b.textContent('.qa-error'), /저장/);
   await save(b);
+  assert.equal(await b.evaluate(() => single('F8')), false);
   assert.equal(await b.evaluate(() => press('KeyG')), false);
   assert.equal(await b.evaluate(() => state.display), '');
   const other = await b.evaluate(() => saved());
@@ -230,7 +401,7 @@ async function config(context) {
   await reload.click('#qa-reset');
   await reload.click('#qa-reset-confirm');
   await save(reload);
-  assert.deepEqual(await reload.evaluate(() => [state.display, saved().actions.length]), ['Ctrl+Alt+G', 6]);
+  assert.deepEqual(await reload.evaluate(() => [state.display, saved().actions.length]), ['F8', 6]);
   await reload.close();
   const checkB = await open(context, 'Studio-B');
   assert.deepEqual(await checkB.evaluate(() => saved()), other);
@@ -273,7 +444,12 @@ async function layout(context) {
     assert.equal(await page.textContent('#qa-key'), 'Ctrl+Shift+C');
     await page.click('#qa-confirm');
     await page.click('#qa-shortcut');
-    await page.keyboard.press('Control+Alt+g');
+    await page.keyboard.press('F8');
+    assert.equal(await page.isDisabled('#qa-save'), true);
+    await page.selectOption('#qa-function', 'F12');
+    assert.equal(await page.inputValue('#qa-function'), 'F12');
+    assert.equal(await page.isDisabled('#qa-save'), false);
+    await page.selectOption('#qa-function', 'F8');
     assert.equal(await page.isDisabled('#qa-save'), true);
     await page.click('#qa-clear');
     await page.click('#qa-up');
@@ -299,10 +475,12 @@ async function layout(context) {
       if (!file.startsWith(ui + path.sep) || !fs.existsSync(file)) { errors.push(url.pathname); return route.abort(); }
       return route.fulfill({ path: file });
     });
+    await drawer(context);
+    await migration(context);
     await config(context);
     await layout(context);
     assert.deepEqual(errors, []);
-    console.log('Quick actions passed: 2 PCs, stale window, v1 x16, key recording, 4 image types, 4 languages x 4 viewports.');
+    console.log('Quick actions passed: drawer, pinned, hidden, click guard, keyboard, motion, v1-v3, 2 PCs, stale window, 4 image types, 4 languages x 4 viewports.');
   } catch (e) {
     if (errors.length) console.error(errors);
     throw e;
