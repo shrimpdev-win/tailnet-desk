@@ -130,7 +130,33 @@ fn read_policy_dword(key: PCWSTR, name: PCWSTR) -> Result<Option<u32>, ()> {
     }
 }
 
+// A host worker is a dedicated process. Its capture, input and VDD threads
+// all consult this policy. Overlapping teardown must never lift another
+// console-only session's restriction.
+static CONSOLE_SESSIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub(crate) struct ConsoleSession;
+
+impl ConsoleSession {
+    pub(crate) fn restrict(scope: SettingsScope) -> Option<Self> {
+        if scope == SettingsScope::Admin {
+            return None;
+        }
+        CONSOLE_SESSIONS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Some(Self)
+    }
+}
+
+impl Drop for ConsoleSession {
+    fn drop(&mut self) {
+        CONSOLE_SESSIONS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
 pub fn check_uac_control_policy() -> bool {
+    if CONSOLE_SESSIONS.load(std::sync::atomic::Ordering::Acquire) != 0 {
+        return false;
+    }
     let Ok(explicit) = read_policy_dword(INSTALL_STATE_SUBKEY, ALLOW_UAC_VALUE) else {
         return false;
     };
@@ -467,11 +493,31 @@ fn replace(file: &File, path: &Path) -> Result<(), ServiceError> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-enum SettingsScope {
+pub(crate) enum SettingsScope {
     LocalUser,
     Admin,
+    Console([u8; 32]),
     // Pre-upgrade SYSTEM files have no proof of the requesting account.
     Unbound,
+}
+
+tokio::task_local! {
+    // sync_scope restores the previous identity on return or unwind.
+    static REQUEST_SCOPE: SettingsScope;
+}
+
+impl SettingsScope {
+    pub(crate) fn console(sid: &str) -> Option<Self> {
+        remember::console_hash(sid).map(Self::Console)
+    }
+
+    pub(crate) fn active_console() -> Option<Self> {
+        Self::console(&crate::caller::active_user_sid()?)
+    }
+
+    pub(crate) fn with_request<T>(self, dispatch: impl FnOnce() -> T) -> T {
+        REQUEST_SCOPE.sync_scope(self, dispatch)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -603,11 +649,15 @@ impl HostStore {
         dispose(&file)
     }
 
-    fn settings_scope(&self) -> SettingsScope {
-        if self.apply_system_dacl {
-            SettingsScope::Admin
-        } else {
-            SettingsScope::LocalUser
+    fn write_scope(&self) -> Result<SettingsScope, ServiceError> {
+        if !self.apply_system_dacl {
+            return Ok(SettingsScope::LocalUser);
+        }
+        match REQUEST_SCOPE.try_with(|scope| *scope) {
+            Ok(scope @ (SettingsScope::Admin | SettingsScope::Console(_))) => Ok(scope),
+            _ => Err(ServiceError::AccessDenied(
+                "missing settings principal".into(),
+            )),
         }
     }
 
@@ -639,38 +689,66 @@ impl HostStore {
     fn load_settings<T: serde::de::DeserializeOwned + Serialize>(
         &self,
         name: &str,
-    ) -> Result<Option<T>, ServiceError> {
+    ) -> Result<Option<(SettingsScope, T)>, ServiceError> {
         let Some(bytes) = self.read_file(name)? else {
             return Ok(None);
         };
         let mut bytes = Zeroizing::new(bytes);
         let invalid = || ServiceError::AccessDenied(format!("invalid {name}"));
-        let expected = self.settings_scope();
         if bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{') {
             // Legacy SYSTEM settings could have been written on behalf of
             // any console user. Encrypt them without granting admin authority.
             let value: T = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
             let scope = self.legacy_scope();
             self.save_settings(name, &value, scope)?;
-            return Ok((scope == expected).then_some(value));
+            return Ok((scope == SettingsScope::LocalUser).then_some((scope, value)));
         }
         let plain = dpapi_unprotect(&mut bytes)?;
         let settings: Settings<T> = serde_json::from_slice(&plain).map_err(|_| invalid())?;
         if settings.purpose != name {
             return Err(invalid());
         }
-        Ok((settings.scope == expected).then_some(settings.value))
+        let valid = match settings.scope {
+            SettingsScope::LocalUser => !self.apply_system_dacl,
+            SettingsScope::Admin | SettingsScope::Console(_) => self.apply_system_dacl,
+            SettingsScope::Unbound => false,
+        };
+        Ok(valid.then_some((settings.scope, settings.value)))
     }
 
     pub fn load_config(&self) -> Result<HostConfig, ServiceError> {
-        Ok(self.load_settings(CONFIG_FILE)?.unwrap_or_default())
+        // Session zero must keep supervising an enabled host across logins.
+        // The interactive worker checks its scope before serving any desktop.
+        Ok(self
+            .scoped_config()?
+            .map(|(_, cfg)| cfg)
+            .unwrap_or_default())
+    }
+
+    pub(crate) fn scoped_config(
+        &self,
+    ) -> Result<Option<(SettingsScope, HostConfig)>, ServiceError> {
+        self.load_settings(CONFIG_FILE)
     }
 
     pub fn save_config(&self, config: &HostConfig) -> Result<(), ServiceError> {
-        self.save_settings(CONFIG_FILE, config, self.settings_scope())
+        self.save_settings(CONFIG_FILE, config, self.write_scope()?)
     }
 
     pub fn load_pin(&self) -> Result<Option<PinCredential>, ServiceError> {
+        Ok(self.scoped_pin()?.and_then(|(scope, pin)| {
+            if matches!(scope, SettingsScope::Console(_))
+                && Some(scope) != SettingsScope::active_console()
+            {
+                return None;
+            }
+            Some(pin)
+        }))
+    }
+
+    pub(crate) fn scoped_pin(
+        &self,
+    ) -> Result<Option<(SettingsScope, PinCredential)>, ServiceError> {
         self.load_settings(PIN_FILE)
     }
 
@@ -679,7 +757,7 @@ impl HostStore {
     }
 
     pub fn save_pin(&self, credential: &PinCredential) -> Result<(), ServiceError> {
-        self.save_settings(PIN_FILE, credential, self.settings_scope())
+        self.save_settings(PIN_FILE, credential, self.write_scope()?)
     }
 
     pub fn clear_pin(&self) -> Result<(), ServiceError> {
@@ -852,10 +930,49 @@ mod tests {
     #[test]
     fn unverified_legacy_settings_never_receive_machine_authority() {
         let system = HostStore::for_dir(PathBuf::new(), true);
-        assert!(matches!(system.settings_scope(), SettingsScope::Admin));
+        assert!(system.write_scope().is_err());
+        assert!(SettingsScope::Admin
+            .with_request(|| matches!(system.write_scope(), Ok(SettingsScope::Admin))));
         assert!(matches!(system.legacy_scope(), SettingsScope::Unbound));
         let local = HostStore::for_dir(PathBuf::new(), false);
-        assert!(local.settings_scope() == local.legacy_scope());
+        assert!(local.write_scope().unwrap() == local.legacy_scope());
+    }
+
+    #[test]
+    fn overlapping_console_sessions_cannot_reenable_secure_desktop() {
+        let console = SettingsScope::Console([1; 32]);
+        assert!(ConsoleSession::restrict(SettingsScope::Admin).is_none());
+        let first = ConsoleSession::restrict(console).unwrap();
+        let second = ConsoleSession::restrict(console).unwrap();
+        assert!(!check_uac_control_policy());
+        drop(first);
+        assert_eq!(
+            CONSOLE_SESSIONS.load(std::sync::atomic::Ordering::Acquire),
+            1
+        );
+        assert!(!check_uac_control_policy());
+        drop(second);
+        assert_eq!(
+            CONSOLE_SESSIONS.load(std::sync::atomic::Ordering::Acquire),
+            0
+        );
+    }
+
+    #[test]
+    fn request_scope_is_isolated_and_restored_for_split_tokens() {
+        let system = HostStore::for_dir(PathBuf::new(), true);
+        let a = SettingsScope::console("S-1-5-21-11-22-33-44").unwrap();
+        let b = SettingsScope::console("S-1-5-21-11-22-33-45").unwrap();
+        assert!(a != b);
+        a.with_request(|| {
+            assert!(system.write_scope().unwrap() == a);
+            b.with_request(|| assert!(system.write_scope().unwrap() == b));
+            std::thread::scope(|s| {
+                s.spawn(|| assert!(system.write_scope().is_err()));
+            });
+            assert!(system.write_scope().unwrap() == a);
+        });
+        assert!(system.write_scope().is_err());
     }
 
     #[test]
@@ -881,7 +998,11 @@ mod tests {
         }
         assert!(store.load_pin().is_err());
         assert!(store.load_config().is_err());
-        for scope in [SettingsScope::Admin, SettingsScope::Unbound] {
+        for scope in [
+            SettingsScope::Admin,
+            SettingsScope::Unbound,
+            SettingsScope::Console([7; 32]),
+        ] {
             store.save_settings(PIN_FILE, &pin, scope).unwrap();
             store.save_settings(CONFIG_FILE, &cfg, scope).unwrap();
             assert!(!store.has_pin());

@@ -7,11 +7,21 @@ if ($errorsFound.Count) { throw $errorsFound }
 $functions = $ast.FindAll({
     param($node)
     $node -is [Management.Automation.Language.FunctionDefinitionAst] -and
-        $node.Name -in 'Assert-ServiceStage','Open-ServicePayload','Enable-ServicePolicy','Restore-ServicePolicy','Remove-DeskFirewall','Test-LegacyConsent'
+        $node.Name -in 'Assert-ServiceStage','Assert-ServiceStageAcl','Open-ServicePayload','Enable-ServicePolicy','Restore-ServicePolicy','Remove-DeskFirewall','Test-LegacyConsent'
 }, $false)
-if ($functions.Count -ne 6) { throw 'Unexpected policy helpers' }
+if ($functions.Count -ne 7) { throw 'Unexpected policy helpers' }
 foreach ($fn in $functions) { . ([scriptblock]::Create($fn.Extent.Text)) }
 
+foreach ($owner in 'BA','SY','BU') {
+    $acl = [Security.AccessControl.DirectorySecurity]::new()
+    $acl.SetSecurityDescriptorSddlForm("O:$($owner)D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")
+    $allowed = $true
+    try { Assert-ServiceStageAcl $acl } catch {
+        if ($_.Exception.Message -ne 'Unprotected service staging directory') { throw }
+        $allowed = $false
+    }
+    if ($allowed -ne ($owner -in 'BA','SY')) { throw "Wrong stage owner decision for $owner" }
+}
 # Exercise the actual digest and file sharing checks without service access.
 $fixture = Join-Path $PSScriptRoot 'service.ps1'
 $hash = (Get-FileHash -LiteralPath $fixture -Algorithm SHA256).Hash

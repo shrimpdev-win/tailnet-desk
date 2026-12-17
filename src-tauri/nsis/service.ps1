@@ -14,10 +14,13 @@ function Assert-ServiceStage([string]$Path) {
         $dir.Name -notmatch '\.tmp\.tnd\z' -or ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
         throw 'Unexpected service staging path'
     }
-    $acl = $dir.GetAccessControl()
+    Assert-ServiceStageAcl $dir.GetAccessControl()
+}
+
+function Assert-ServiceStageAcl([Security.AccessControl.DirectorySecurity]$acl) {
     $admin = 'S-1-5-32-544'
     $system = 'S-1-5-18'
-    if (!$acl.AreAccessRulesProtected -or $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $admin) {
+    if (!$acl.AreAccessRulesProtected -or $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $admin,$system) {
         throw 'Unprotected service staging directory'
     }
     $rules = $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])

@@ -197,7 +197,7 @@ fn identity_and_privilege_matrix() {
         ..Default::default()
     };
     for (sid, session, admin, read, sas, firewall) in [
-        (user, 1, false, true, false, true),
+        (user, 1, false, true, false, false),
         (user, 2, false, false, false, false),
         ("other", 1, false, false, false, false),
         ("admin", 1, true, true, true, true),
@@ -237,7 +237,40 @@ fn identity_and_privilege_matrix() {
 }
 
 #[test]
-fn console_firewall_is_scoped_and_requires_an_authenticated_pipe() {
+fn system_permission_is_independent_of_admin_membership() {
+    let system = caller::Caller {
+        sid: "S-1-5-18".into(),
+        session: 0,
+        admin: false,
+    };
+    let mut cfg = PipeSecurityConfig {
+        allow_administrators: false,
+        ..Default::default()
+    };
+    for req in [
+        Request::ConfigureFirewall {
+            port: 41730,
+            interface_ip: "100.64.0.1".into(),
+            enable: true,
+        },
+        Request::SendSas { session_id: None },
+        Request::SetUnattendedPin {
+            enabled: false,
+            pin: None,
+        },
+    ] {
+        assert!(matches!(
+            system.authorize(&cfg, 1, &req),
+            Ok(store::SettingsScope::Admin)
+        ));
+        cfg.allow_system = false;
+        assert!(system.authorize(&cfg, 1, &req).is_err());
+        cfg.allow_system = true;
+    }
+}
+
+#[test]
+fn firewall_requires_elevated_admin_or_system() {
     use tailnet_desk_protocol::ErrorCode;
     let mut who = caller::Caller {
         sid: "S-1-5-21-11-22-33-44".into(),
@@ -264,7 +297,13 @@ fn console_firewall_is_scoped_and_requires_an_authenticated_pipe() {
     };
     for enable in [true, false] {
         let req = request(41730, "100.64.0.1", enable);
-        assert!(who.authorize(&cfg, 1, &req).is_ok());
+        assert!(who.authorize(&cfg, 1, &req).is_err());
+        who.admin = true;
+        assert!(matches!(
+            who.authorize(&cfg, 1, &req),
+            Ok(store::SettingsScope::Admin)
+        ));
+        who.admin = false;
         assert!(who.authorize(&cfg, 2, &req).is_err());
         denied(ServiceIpcServer::handle_request(req));
         let wrong = request(41731, "100.64.0.1", enable);
@@ -395,7 +434,9 @@ fn active_console_user_may_control_host_rpcs_but_never_sas_or_unauthenticated() 
         },
     ] {
         // Active console user is authorized for host control RPCs.
-        assert!(user.authorize(&cfg, 1, &operation).is_ok());
+        let scope = user.authorize(&cfg, 1, &operation).unwrap();
+        assert!(matches!(scope, store::SettingsScope::Console(_)));
+        assert!(Some(scope) == store::SettingsScope::console(&user.sid));
         // Other session, inactive console, or other user is always denied.
         assert!(wrong_session.authorize(&cfg, 1, &operation).is_err());
         assert!(user.authorize(&cfg, 0, &operation).is_err());

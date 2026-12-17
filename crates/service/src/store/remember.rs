@@ -69,15 +69,19 @@ impl Account {
     }
 
     fn console(sid: &str) -> Option<Self> {
-        crate::validate_sid(sid).ok()?;
-        Some(Self::Console(
-            Sha256::new()
-                .chain_update(b"TailnetDesk remember console account v1\0")
-                .chain_update(sid.as_bytes())
-                .finalize()
-                .into(),
-        ))
+        console_hash(sid).map(Self::Console)
     }
+}
+
+pub(super) fn console_hash(sid: &str) -> Option<[u8; 32]> {
+    crate::validate_sid(sid).ok()?;
+    Some(
+        Sha256::new()
+            .chain_update(b"TailnetDesk remember console account v1\0")
+            .chain_update(sid.as_bytes())
+            .finalize()
+            .into(),
+    )
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]

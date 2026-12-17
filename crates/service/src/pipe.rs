@@ -350,14 +350,16 @@ fn exchange(
     epoch: u64,
 ) -> Result<(), ServiceError> {
     let req: requests::PipeRequest = receive(&pipe, stop, TIMEOUT)?;
-    let auth = caller::identify(handle(&pipe)).and_then(|client| {
-        client.authorize_dispatch(security, query_active_console_session_id(), &req.0)
-    });
+    let auth = caller::identify(handle(&pipe))
+        .and_then(|client| client.authorize(security, query_active_console_session_id(), &req.0));
     if stop.load(Ordering::Acquire) {
         return Ok(());
     }
-    let response = if auth.is_ok() && epoch == EPOCH.load(Ordering::Acquire) {
-        requests::authorized(&req.0)
+    let response = if let Some(scope) = auth.ok().filter(|_| epoch == EPOCH.load(Ordering::Acquire))
+    {
+        // Dispatch is synchronous on this connection's thread. Bind writes to
+        // the authenticated SID, never to the service token or a later login.
+        scope.with_request(|| requests::authorized(&req.0))
     } else {
         ServiceIpcResponse::Error {
             code: ErrorCode::Unauthorized,
