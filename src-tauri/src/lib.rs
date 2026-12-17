@@ -5,6 +5,7 @@ mod commands;
 mod device_access;
 mod display;
 mod files;
+mod native_theme;
 pub mod state;
 mod viewer;
 mod window_icon;
@@ -151,6 +152,7 @@ pub fn run() {
             viewer::magnet::MAGNETIC_SNAP
                 .store(prefs.magnetic_snap, std::sync::atomic::Ordering::Release);
             app.state::<AppState>().lock()?.prefs = prefs;
+            native_theme::refresh(app.handle())?;
             if let Some(main) = app.get_webview_window("main") {
                 apply_window_icon(&main);
             }

@@ -4,6 +4,7 @@ pub(crate) mod magnet;
 
 use crate::{
     commands::{finish, session_changed},
+    native_theme,
     state::*,
 };
 use std::time::Duration;
@@ -35,7 +36,14 @@ pub(crate) fn destroy(app: &AppHandle, label: &str) {
 }
 
 fn build(app: &AppHandle, id: &str, label: &str) -> R<()> {
-    let ids = app.state::<AppState>().lock()?.check_viewer(label, id)?;
+    let (ids, theme) = {
+        let state = app.state::<AppState>();
+        let inner = state.lock()?;
+        (
+            inner.check_viewer(label, id)?,
+            native_theme::preferred(&inner.prefs.theme),
+        )
+    };
     let mut url = format!("viewer.html?sessionId={id}");
     if let Some(mid) = ids.first() {
         url.push_str(&format!("&monitorId={mid}"));
@@ -47,6 +55,7 @@ fn build(app: &AppHandle, id: &str, label: &str) -> R<()> {
     }
     let window = builder
         .visible(false)
+        .theme(theme)
         .title("TailnetDesk")
         .inner_size(1280.0, 800.0)
         .resizable(true)
@@ -410,6 +419,11 @@ pub(crate) async fn change(app: &AppHandle, label: &str, id: &str, change: Chang
         let create = (|| -> R<()> {
             for &key in &added {
                 build(app, id, key)?;
+            }
+            // A preference change can race WebView2 creation. Recheck once
+            // for the entire batch while all of its windows are still hidden.
+            if !added.is_empty() {
+                native_theme::refresh(app).map_err(|e| e.to_string())?;
             }
             for &key in &added {
                 app.get_webview_window(key)

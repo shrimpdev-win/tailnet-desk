@@ -542,7 +542,16 @@ pub fn update_ui_preferences(
     prefs: UiPreferencesDto,
 ) -> R<UiPreferencesDto> {
     main_only(&window)?;
-    persist_preferences(&app, &state, |inner| Ok(launcher_preferences(inner, prefs)))
+    let mut theme_changed = false;
+    let saved = persist_preferences(&app, &state, |inner| {
+        theme_changed = inner.prefs.theme != prefs.theme;
+        Ok(launcher_preferences(inner, prefs))
+    })?;
+    // Queue native window work only after the preferences gate is released.
+    if theme_changed {
+        let _ = crate::native_theme::refresh(&app);
+    }
+    Ok(saved)
 }
 
 fn launcher_preferences(inner: &Inner, mut next: UiPreferencesDto) -> UiPreferencesDto {
