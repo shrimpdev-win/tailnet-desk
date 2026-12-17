@@ -113,7 +113,19 @@
     return out;
   }
 
-  /** H.264 Annex-B → WebCodecs VideoDecoder (하드웨어 우선) → ctx.drawImage(frame) 후 즉시 frame.close() */
+  const H264_ACCEL = Object.freeze(['prefer-hardware', 'prefer-software', 'no-preference']);
+  const MAX_DECODE_QUEUE = 4;
+  const HW_FALLBACK_ERRORS = 2;
+
+  function h264CodecFor(width, height) {
+    const mbs = Math.ceil((width || 0) / 16) * Math.ceil((height || 0) / 16);
+    if (mbs <= 3600) return 'avc1.42E01F'; // Level 3.1 (<= 720p)
+    if (mbs <= 8192) return 'avc1.42E028'; // Level 4.0 (<= 1080p)
+    if (mbs <= 36864) return 'avc1.42E033'; // Level 5.1 (<= 4K)
+    return 'avc1.42E03C'; // Level 6.0 (> 4K)
+  }
+
+  /** H.264 Annex-B → WebCodecs VideoDecoder (HW→SW→no-preference 폴백 · 큐 백프레셔) → ctx.drawImage(frame) 후 즉시 frame.close() */
   class H264Sink {
     constructor(draw, onError) {
       this.draw = draw;
@@ -121,32 +133,100 @@
       this.decoder = null;
       this.waitKey = true;
       this.dims = '';
+      this.accelIndex = 0;
+      this.activeAccel = null;
+      this.consecutiveErrors = 0;
     }
     static supported() { return typeof root.VideoDecoder === 'function'; }
+    static codecFor(width, height) { return h264CodecFor(width, height); }
     ensure(width, height) {
       const dims = width + 'x' + height;
-      if (this.decoder && this.decoder.state !== 'closed' && this.dims === dims) return;
+      if (this.decoder && this.decoder.state === 'configured' && this.dims === dims) return;
       this.close();
-      this.dims = dims;
-      this.waitKey = true;
-      this.decoder = new root.VideoDecoder({
-        output: (frame) => { try { this.draw(frame); } finally { frame.close(); } },
-        error: (e) => { this.waitKey = true; if (this.onError) this.onError(e); },
-      });
-      this.decoder.configure({ codec: 'avc1.42E01E', codedWidth: width, codedHeight: height, hardwareAcceleration: 'prefer-hardware', optimizeForLatency: true });
+      const codec = h264CodecFor(width, height);
+      let lastErr = null;
+      for (let i = this.accelIndex; i < H264_ACCEL.length; i++) {
+        const hardwareAcceleration = H264_ACCEL[i];
+        let dec = null;
+        try {
+          dec = new root.VideoDecoder({
+            output: (frame) => {
+              if (this.decoder !== dec) { frame.close(); return; }
+              this.consecutiveErrors = 0;
+              try { this.draw(frame); } finally { frame.close(); }
+            },
+            error: (e) => {
+              if (this.decoder !== dec) return;
+              this.waitKey = true;
+              this.consecutiveErrors += 1;
+              if (this.consecutiveErrors >= HW_FALLBACK_ERRORS && this.accelIndex < H264_ACCEL.length - 1) {
+                this.accelIndex += 1;
+                this.consecutiveErrors = 0;
+              }
+              this.close();
+              if (this.onError) this.onError(e);
+            },
+          });
+          dec.configure({ codec, codedWidth: width, codedHeight: height, hardwareAcceleration, optimizeForLatency: true });
+          if (dec.state !== 'configured') throw new Error('VideoDecoder not configured');
+          this.decoder = dec;
+          this.dims = dims;
+          this.waitKey = true;
+          this.accelIndex = i;
+          this.activeAccel = hardwareAcceleration;
+          return;
+        } catch (e) {
+          lastErr = e;
+          if (dec && dec.state !== 'closed') { try { dec.close(); } catch (_) { /* 무시 */ } }
+          this.close();
+        }
+      }
+      throw lastErr || new Error('VideoDecoder configure failed');
     }
     feed(f) {
       if (!H264Sink.supported()) throw new Error('WebCodecs VideoDecoder 미지원');
+      if (!f || !f.payload || !f.payload.byteLength) {
+        this.waitKey = true;
+        return false;
+      }
       this.ensure(f.width, f.height);
       if (this.waitKey && !f.isKeyframe) return false;
+      if (!f.isKeyframe && this.decoder.decodeQueueSize >= MAX_DECODE_QUEUE) {
+        this.waitKey = true;
+        return false;
+      }
       this.waitKey = false;
-      this.decoder.decode(new root.EncodedVideoChunk({ type: f.isKeyframe ? 'key' : 'delta', timestamp: f.timestampMs * 1000, data: f.payload }));
+      try {
+        this.decoder.decode(new root.EncodedVideoChunk({
+          type: f.isKeyframe ? 'key' : 'delta',
+          timestamp: (f.timestampMs || 0) * 1000,
+          data: f.payload,
+        }));
+      } catch (e) {
+        this.waitKey = true;
+        this.consecutiveErrors += 1;
+        if (this.consecutiveErrors >= HW_FALLBACK_ERRORS && this.accelIndex < H264_ACCEL.length - 1) {
+          this.accelIndex += 1;
+          this.consecutiveErrors = 0;
+        }
+        this.close();
+        throw e;
+      }
       return true;
     }
-    close() { if (this.decoder && this.decoder.state !== 'closed') { try { this.decoder.close(); } catch (e) { /* 무시 */ } } this.decoder = null; }
+    close() {
+      const dec = this.decoder;
+      this.decoder = null;
+      this.dims = '';
+      this.waitKey = true;
+      this.activeAccel = null;
+      if (dec && dec.state !== 'closed') {
+        try { dec.close(); } catch (e) { /* 무시 */ }
+      }
+    }
   }
 
-  const api = { HEADER, RECT, CODEC, parseFrame, decodeRects, bgraToRgba, inflate, H264Sink };
+  const api = { HEADER, RECT, CODEC, H264_ACCEL, MAX_DECODE_QUEUE, h264CodecFor, parseFrame, decodeRects, bgraToRgba, inflate, H264Sink };
   root.TD = root.TD || {};
   root.TD.frame = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;

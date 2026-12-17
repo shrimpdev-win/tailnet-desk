@@ -930,10 +930,282 @@ async function matrix(ctx) {
   console.log('Visuals: no-display state and ' + cases + ' language, theme and size combinations passed.');
 }
 
+async function h264AndSession(ctx) {
+  // 1) Unit checks for H264Sink & h264CodecFor + detectH264 in real browser environment
+  const page = await ctx.newPage();
+  await page.route('**/scripts/viewer.js*', route => {
+    const source = fs.readFileSync(path.resolve(__dirname, '../ui/scripts/viewer.js'), 'utf8');
+    const hook = `(() => {
+      window.__evHooks = {};
+      const origListen = TD.ipc.listen;
+      TD.ipc.listen = (ev, cb) => {
+        (window.__evHooks[ev] ||= []).push(cb);
+        return origListen(ev, cb);
+      };
+    })();\n`;
+    return route.fulfill({ body: hook + source, contentType: 'text/javascript' });
+  });
+  const sid = 'sess-h264-' + ++seq;
+  await page.goto(origin + '/viewer.html?mock=1&lang=ko&sessionId=' + sid + '&monitorId=1&monitors=2');
+  await ready(page);
+
+  const unit = await page.evaluate(async () => {
+    const { H264Sink, h264CodecFor, MAX_DECODE_QUEUE } = TD.frame;
+    const levels = {
+      p720: h264CodecFor(1280, 720),
+      p1080: h264CodecFor(1920, 1080),
+      p1440: h264CodecFor(2560, 1440),
+      p4k: h264CodecFor(3840, 2160),
+      p8k: h264CodecFor(7680, 4320),
+    };
+    const origVD = window.VideoDecoder, origChunk = window.EncodedVideoChunk;
+    const configs = [], instances = [];
+    let failMode = 'hw-throw', forcedQueue = 0, errorsSeen = 0, framesOut = 0;
+    class FakeChunk { constructor(init) { Object.assign(this, init); } }
+    class FakeVD {
+      constructor(init) {
+        this._init = init;
+        this.state = 'unconfigured';
+        this.decodeQueueSize = 0;
+        this.closed = false;
+        this.decoded = [];
+        instances.push(this);
+      }
+      configure(cfg) {
+        configs.push(cfg);
+        if (failMode === 'hw-throw' && cfg.hardwareAcceleration === 'prefer-hardware') {
+          throw new Error('HW configure rejected');
+        }
+        this.state = 'configured';
+      }
+      decode(chunk) {
+        if (this.state !== 'configured') throw new Error('not configured');
+        this.decoded.push(chunk);
+        this.decodeQueueSize = forcedQueue;
+      }
+      close() {
+        this.closed = true;
+        this.state = 'closed';
+      }
+    }
+    window.VideoDecoder = FakeVD;
+    window.EncodedVideoChunk = FakeChunk;
+    try {
+      const sink = new H264Sink(() => { framesOut++; }, () => { errorsSeen++; });
+      // Empty payload guard
+      const emptyRes = sink.feed({ width: 1920, height: 1080, timestampMs: 1, isKeyframe: true, payload: new Uint8Array(0) });
+      // HW configure() throws -> must close failed unconfigured decoder and fall back to prefer-software
+      const deltaBeforeKey = sink.feed({ width: 1920, height: 1080, timestampMs: 2, isKeyframe: false, payload: new Uint8Array([0, 0, 0, 1, 0x41]) });
+      const firstKey = sink.feed({ width: 1920, height: 1080, timestampMs: 3, isKeyframe: true, payload: new Uint8Array([0, 0, 0, 1, 0x65]) });
+      const firstAccel = sink.activeAccel;
+      const hwClosed = instances[0].closed;
+      // Backpressure: queue >= MAX_DECODE_QUEUE drops delta, sets waitKey = true, returns false
+      forcedQueue = MAX_DECODE_QUEUE;
+      sink.decoder.decodeQueueSize = MAX_DECODE_QUEUE;
+      const bpDelta = sink.feed({ width: 1920, height: 1080, timestampMs: 4, isKeyframe: false, payload: new Uint8Array([0, 0, 0, 1, 0x41]) });
+      const bpWaitKey = sink.waitKey;
+      forcedQueue = 0;
+      sink.decoder.decodeQueueSize = 0;
+      const recoverKey = sink.feed({ width: 1920, height: 1080, timestampMs: 5, isKeyframe: true, payload: new Uint8Array([0, 0, 0, 1, 0x65]) });
+      // Repeated async errors on prefer-software -> auto fallback to no-preference
+      failMode = 'none';
+      sink.decoder._init.error(new Error('err1'));
+      sink.feed({ width: 1920, height: 1080, timestampMs: 6, isKeyframe: true, payload: new Uint8Array([0, 0, 0, 1, 0x65]) });
+      sink.decoder._init.error(new Error('err2'));
+      sink.feed({ width: 1920, height: 1080, timestampMs: 7, isKeyframe: true, payload: new Uint8Array([0, 0, 0, 1, 0x65]) });
+      const fallbackAccel = sink.activeAccel;
+      // Output callback closes VideoFrame and resets error streak
+      let frameClosed = false;
+      sink.decoder._init.output({ displayWidth: 1920, displayHeight: 1080, close() { frameClosed = true; } });
+      sink.close();
+      return {
+        levels, emptyRes, deltaBeforeKey, firstKey, firstAccel, hwClosed,
+        bpDelta, bpWaitKey, recoverKey, errorsSeen, fallbackAccel, framesOut, frameClosed,
+        codecsUsed: configs.map(c => c.codec),
+      };
+    } finally {
+      window.VideoDecoder = origVD;
+      window.EncodedVideoChunk = origChunk;
+    }
+  });
+  assert.deepEqual(unit.levels, {
+    p720: 'avc1.42E01F', p1080: 'avc1.42E028', p1440: 'avc1.42E033', p4k: 'avc1.42E033', p8k: 'avc1.42E03C',
+  });
+  assert.equal(unit.emptyRes, false);
+  assert.equal(unit.deltaBeforeKey, false);
+  assert.equal(unit.firstKey, true);
+  assert.equal(unit.firstAccel, 'prefer-software');
+  assert.equal(unit.hwClosed, true);
+  assert.equal(unit.bpDelta, false);
+  assert.equal(unit.bpWaitKey, true);
+  assert.equal(unit.recoverKey, true);
+  assert.equal(unit.errorsSeen, 2);
+  assert.equal(unit.fallbackAccel, 'no-preference');
+  assert.equal(unit.framesOut, 1);
+  assert.equal(unit.frameClosed, true);
+  assert.ok(unit.codecsUsed.every(c => c === 'avc1.42E028'));
+
+  // 2) Integrated viewer.js test: split panes per-monitor keyAsked, feed()===false recovery, onError force requestKey,
+  //    codec switch H264->RAW VideoDecoder.close(), pagehide cleanup, and sessionState controllable forwarding.
+  await toolbar(page);
+  await page.click('#b-split');
+  await untilOrder(page, [1, 2]);
+  await page.click('#b-split');
+  await ready(page);
+
+  const integration = await page.evaluate(async (sessionId) => {
+    TD.mock.waitFrame = true;
+    const keyRequests = [];
+    const origCtl = TD.ipc.sendSessionControl;
+    TD.ipc.sendSessionControl = async (sid, cmd) => {
+      if (cmd?.kind === 'requestKeyframe') keyRequests.push(performance.now());
+      return origCtl(sid, cmd);
+    };
+    const origVD = window.VideoDecoder, origChunk = window.EncodedVideoChunk;
+    const decoders = [];
+    class FakeChunk { constructor(init) { Object.assign(this, init); } }
+    class FakeVD {
+      constructor(init) {
+        this._init = init;
+        this.state = 'unconfigured';
+        this.decodeQueueSize = 0;
+        this.closed = false;
+        decoders.push(this);
+      }
+      configure(cfg) { this.cfg = cfg; this.state = 'configured'; }
+      decode() {}
+      close() { this.closed = true; this.state = 'closed'; }
+    }
+    window.VideoDecoder = FakeVD;
+    window.EncodedVideoChunk = FakeChunk;
+
+    function makeH264Frame(mid, isKey, w = 1920, h = 1080) {
+      const payload = new Uint8Array([0, 0, 0, 1, isKey ? 0x65 : 0x41]);
+      const buf = new ArrayBuffer(34 + payload.length), dv = new DataView(buf);
+      dv.setBigUint64(0, 1n);
+      dv.setUint32(8, mid);
+      dv.setUint32(12, w);
+      dv.setUint32(16, h);
+      dv.setBigUint64(20, 100n);
+      dv.setUint8(28, 3); // H264
+      dv.setUint8(29, isKey ? 1 : 0);
+      dv.setUint32(30, 0);
+      new Uint8Array(buf, 34).set(payload);
+      return buf;
+    }
+    function makeRawFrame(mid) {
+      const buf = new ArrayBuffer(62), dv = new DataView(buf);
+      for (const k of [12, 16, 30, 42, 46]) dv.setUint32(k, 1);
+      dv.setUint32(8, mid);
+      dv.setUint8(28, 1); // RAW
+      dv.setUint8(29, 1);
+      dv.setUint32(54, 4);
+      return buf;
+    }
+    const queue = new Map([[1, []], [2, []]]);
+    const origPoll = TD.ipc.pollViewerFrame;
+    TD.ipc.pollViewerFrame = async (_sid, mid) => {
+      const list = queue.get(mid);
+      return list && list.length ? list.shift() : new ArrayBuffer(0);
+    };
+    const waitTick = () => new Promise(r => setTimeout(r, 20));
+    try {
+      // Drain any pending pulls
+      await waitTick();
+      keyRequests.length = 0;
+      // Pane 1 receives H264 delta before keyframe -> feed() returns false -> must request keyframe
+      queue.get(1).push(makeH264Frame(1, false));
+      TD.mock.simulateFrameReady(1);
+      await waitTick();
+      const afterPane1Delta = keyRequests.length;
+      // Immediately (within 1s throttle), Pane 2 also gets H264 delta -> per-monitor keyAsked must NOT suppress Pane 2!
+      queue.get(2).push(makeH264Frame(2, false));
+      TD.mock.simulateFrameReady(2);
+      await waitTick();
+      const afterPane2Delta = keyRequests.length;
+      // Pane 1 receives keyframe, then decoder async error fires within 1s -> forced requestKey(true, 1) must fire!
+      queue.get(1).push(makeH264Frame(1, true));
+      TD.mock.simulateFrameReady(1);
+      await waitTick();
+      const pane1Dec = decoders[0];
+      pane1Dec._init.error(new Error('decode error'));
+      await waitTick();
+      const afterPane1Error = keyRequests.length;
+      // Pane 1 recovers with H264 keyframe, then switches to RAW -> old H264 VideoDecoder must be closed!
+      queue.get(1).push(makeH264Frame(1, true));
+      TD.mock.simulateFrameReady(1);
+      await waitTick();
+      const activeBeforeRaw = decoders.at(-1);
+      queue.get(1).push(makeRawFrame(1));
+      TD.mock.simulateFrameReady(1);
+      await waitTick();
+      const closedOnRawSwitch = activeBeforeRaw.closed;
+
+      // sessionState controllable forwarding check (viewer.js:2343)
+      const emitSession = (ev) => (window.__evHooks['tailnet://session-state'] || []).forEach(fn => fn(ev));
+      const canBefore = TD.viewerState().canInput;
+      emitSession({ sessionId, state: 'connected', displayState: 'ready', controllable: false });
+      const canFalse = TD.viewerState().canInput;
+      emitSession({ sessionId, state: 'connected', displayState: 'ready', controllable: true });
+      const canRestored = TD.viewerState().canInput;
+
+      // pagehide must close all active H264 VideoDecoders
+      queue.get(2).push(makeH264Frame(2, true));
+      TD.mock.simulateFrameReady(2);
+      await waitTick();
+      const openBeforeHide = decoders.filter(d => !d.closed).length;
+      window.dispatchEvent(new Event('pagehide'));
+      const openAfterHide = decoders.filter(d => !d.closed).length;
+
+      return {
+        afterPane1Delta, afterPane2Delta, afterPane1Error, closedOnRawSwitch,
+        canBefore, canFalse, canRestored, openBeforeHide, openAfterHide,
+      };
+    } finally {
+      TD.ipc.sendSessionControl = origCtl;
+      TD.ipc.pollViewerFrame = origPoll;
+      window.VideoDecoder = origVD;
+      window.EncodedVideoChunk = origChunk;
+    }
+  }, sid);
+
+  assert.equal(integration.afterPane1Delta, 1, 'feed()===false must trigger requestKeyframe');
+  assert.equal(integration.afterPane2Delta, 2, 'split pane 2 must not be throttled by pane 1 keyAsked');
+  assert.equal(integration.afterPane1Error, 3, 'H264Sink onError must force requestKeyframe');
+  assert.equal(integration.closedOnRawSwitch, true, 'codec switch to RAW must close VideoDecoder');
+  assert.equal(integration.canBefore, true);
+  assert.equal(integration.canFalse, false, 'sessionState controllable:false must disable input');
+  assert.equal(integration.canRestored, true, 'sessionState controllable:true must restore input');
+  assert.ok(integration.openBeforeHide >= 1);
+  assert.equal(integration.openAfterHide, 0, 'pagehide must close all H264 VideoDecoders');
+  await page.close();
+
+  // 3) ipc.detectH264() probes 1080p Level 4.0 and falls back prefer-hardware -> prefer-software -> no-preference
+  const p2 = await ctx.newPage();
+  await p2.addInitScript(() => {
+    window.__h264Probes = [];
+    function FakeVD() {}
+    FakeVD.isConfigSupported = async (cfg) => {
+      window.__h264Probes.push([cfg.codec, cfg.codedWidth, cfg.codedHeight, cfg.hardwareAcceleration]);
+      return { supported: cfg.hardwareAcceleration === 'prefer-software' };
+    };
+    window.VideoDecoder = FakeVD;
+  });
+  await p2.goto(origin + '/index.html?mock=1&lang=ko');
+  const probed = await p2.evaluate(async () => ({ ok: await TD.ipc.detectH264(), calls: window.__h264Probes }));
+  assert.equal(probed.ok, true);
+  assert.deepEqual(probed.calls, [
+    ['avc1.42E028', 1920, 1080, 'prefer-hardware'],
+    ['avc1.42E028', 1920, 1080, 'prefer-software'],
+  ]);
+  await p2.close();
+  console.log('H264 & Session: codec levels, configure fallback, queue backpressure, per-pane keyAsked, codec switch/pagehide cleanup, detectH264 and controllable passed.');
+}
+
 async function run() {
   const browser = await launch();
   try {
-    const scenarios = [moving, foreground, guard, splitEditor, arrange, tools, limits, delivery, interruptions, reconciliation, delays, editor, launchLayouts, fallback, matrix];
+    const scenarios = [moving, foreground, guard, splitEditor, arrange, tools, limits, delivery, interruptions, reconciliation, delays, editor, launchLayouts, fallback, h264AndSession, matrix];
     assert(!process.env.TND_CASE || scenarios.some(s => s.name === process.env.TND_CASE), 'Unknown TND_CASE');
     for (const scenario of scenarios) {
       if (process.env.TND_CASE && scenario.name !== process.env.TND_CASE) continue;

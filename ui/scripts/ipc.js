@@ -71,25 +71,45 @@
   /* [td:<code>] <detail> 접두사 · 알려진 영문 Rust 문구 → 현재 언어 문장 (TD.i18n.err) */
   const errText = (e, fallback) => (TD.i18n ? TD.i18n.err(e, fallback) : fallback || rawErr(e) || '알 수 없는 오류');
 
+  function currentWindowLabel() {
+    if (!isTauri) return 'main';
+    const meta = T.metadata;
+    const lbl = (meta && meta.currentWindow && meta.currentWindow.label)
+      || (meta && meta.currentWebview && meta.currentWebview.label);
+    if (!lbl) console.warn('[ipc] currentWindow.label unavailable; falling back to "main"');
+    return lbl || 'main';
+  }
+  const label = currentWindowLabel();
+
   /* Tauri 2 네이티브 파일 드래그(tauri://drag-enter|over|drop|leave) — 실제 로컬 경로를 주는 유일한 경로.
    * 미리보기에서는 null 을 돌려주고 호출부가 DOM dragover/drop 으로 폴백합니다. */
   async function onDragDrop(cb) {
     if (!isTauri) return null;
+    const targetLabel = currentWindowLabel();
     const names = ['tauri://drag-enter', 'tauri://drag-over', 'tauri://drag-drop', 'tauri://drag-leave'];
     const offs = [];
+    const failed = [];
     for (const name of names) {
       const kind = name.slice('tauri://drag-'.length);
       const handler = T.transformCallback((e) => cb(Object.assign({ type: kind }, e.payload || {})));
       try {
-        const eventId = await T.invoke('plugin:event|listen', { event: name, target: { kind: 'WebviewWindow', label: T.metadata && T.metadata.currentWindow ? T.metadata.currentWindow.label : 'main' }, handler });
-        offs.push(() => T.invoke('plugin:event|unlisten', { event: name, eventId }));
-      } catch (e) { /* 권한 없음 */ }
+        const eventId = await T.invoke('plugin:event|listen', { event: name, target: { kind: 'WebviewWindow', label: targetLabel }, handler });
+        offs.push(() => T.invoke('plugin:event|unlisten', { event: name, eventId }).catch(() => {}));
+      } catch (e) {
+        console.warn('[ipc] native drag-drop listen failed:', name, targetLabel, e);
+        failed.push({ event: name, error: e });
+      }
     }
-    return offs.length ? () => offs.forEach((f) => f()) : null;
+    if (!offs.length || failed.some((f) => f.event === 'tauri://drag-drop')) {
+      offs.forEach((f) => f());
+      const err = new Error('Native drag-drop listen failed: ' + failed.map((f) => f.event).join(', '));
+      err.causes = failed;
+      throw err;
+    }
+    return () => offs.forEach((f) => f());
   }
 
   /* 현재 창 제어(Tauri window 플러그인, 미리보기에서는 DOM API 폴백) */
-  const label = isTauri && T.metadata && T.metadata.currentWindow ? T.metadata.currentWindow.label : 'main';
   const win = {
     label,
     async setTitle(title) {
@@ -189,18 +209,25 @@
     setAutoStart: (enabled) => invoke('set_auto_start', { enabled }),
   };
 
-  /* R-05: WebCodecs H.264 디코드 가능 여부를 1회만 확인(하드웨어 우선 → no-preference 폴백) */
+  /* R-05: WebCodecs H.264 디코드 가능 여부를 1회만 확인(1080p Level 4.0 기준 · HW → SW → no-preference 폴백) */
   let h264Probe = null;
   function detectH264() {
     if (!h264Probe) {
       h264Probe = (async () => {
         const VD = window.VideoDecoder;
         if (typeof VD !== 'function' || typeof VD.isConfigSupported !== 'function') return false;
-        for (const hardwareAcceleration of ['prefer-hardware', 'no-preference']) {
-          try {
-            const r = await VD.isConfigSupported({ codec: 'avc1.42E01E', hardwareAcceleration });
-            if (r && r.supported) return true;
-          } catch (e) { /* 다음 후보 */ }
+        const profiles = [
+          { codec: 'avc1.42E028', codedWidth: 1920, codedHeight: 1080 },
+          { codec: 'avc1.42E01F', codedWidth: 1280, codedHeight: 720 },
+        ];
+        const accels = ['prefer-hardware', 'prefer-software', 'no-preference'];
+        for (const profile of profiles) {
+          for (const hardwareAcceleration of accels) {
+            try {
+              const r = await VD.isConfigSupported(Object.assign({ hardwareAcceleration, optimizeForLatency: true }, profile));
+              if (r && r.supported) return true;
+            } catch (e) { /* 다음 후보 */ }
+          }
         }
         return false;
       })();

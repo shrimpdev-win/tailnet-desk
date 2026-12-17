@@ -342,6 +342,7 @@
     }
     // Compact notifications must not echo unrecognized backend details.
     if (fallback) return t(fallback);
+    if (raw && has(raw)) return t(raw);
     // 모르는 영문 백엔드 오류: 번역된 안내 + 원문은 지원용 세부 정보로만 (영문 원문이 단독으로 보이지 않게)
     if (/^[\x20-\x7e]+$/.test(raw) && /[a-z]/i.test(raw)) return t('작업을 완료하지 못했습니다 ({detail})', { detail: raw });
     return raw || t('알 수 없는 오류');

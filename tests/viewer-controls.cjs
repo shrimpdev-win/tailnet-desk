@@ -154,7 +154,15 @@ async function files(browser) {
   await p.waitForSelector('#received-panel[aria-busy=false]');
   assert.equal(await p.isVisible('#file-sent'), true);
   assert.equal(await p.isEnabled('#file-send'), true);
-  assert.match(await p.innerText('#received-empty'), /아직 받은/);
+  assert.equal(await p.innerText('#file-received'), '파일 보내기');
+  assert.equal(await p.innerText('#file-sent'), '파일 가져오기');
+  const [sendTabBox, receiveTabBox] = await Promise.all([
+    p.locator('#file-received').boundingBox(),
+    p.locator('#file-sent').boundingBox(),
+  ]);
+  assert.ok(sendTabBox.x < receiveTabBox.x, 'Send tab (local->remote) must appear first');
+  assert.match(await p.innerText('#received-empty'), /아직 보낸/);
+  assert.match(await p.innerText('#file-send-hint'), /내 PC 탐색기에서 이 창으로 파일을 끌어 놓거나/);
   assert.match(await p.innerText('#file-direction'), /^내 PC → .+/);
   assert.equal(await p.evaluate(() => calls.includes('viewer_inbox')), false);
   const reasons = await p.evaluate(() => ['Download unavailable', 'File receive user unavailable',
@@ -165,7 +173,9 @@ async function files(browser) {
   await shot(p, 'received-empty');
   await p.click('#file-sent');
   await p.waitForSelector('#sent-panel[aria-busy=false]');
-  assert.match(await p.innerText('#sent-empty'), /아직 보낸/);
+  assert.match(await p.innerText('#sent-empty'), /아직 받은/);
+  assert.match(await p.innerText('#file-receive-hint'), /원격 화면에서는 끌어올 수 없습니다/);
+  assert.equal(await p.innerText('#file-request'), '원격 파일 선택');
   assert.match(await p.innerText('#file-direction'), /.+ → 내 PC$/);
   assert.equal(await p.isEnabled('#file-request'), true);
   assert.equal(await p.isVisible('#file-inbox'), true);
@@ -196,9 +206,13 @@ async function files(browser) {
   await shot(p, 'received-error');
   await p.click('#file-refresh');
   await p.waitForSelector('#received-panel[aria-busy=false]');
-  assert.match(await p.innerText('#received-empty'), /아직 받은/);
+  assert.match(await p.innerText('#received-empty'), /아직 보낸/);
   await p.evaluate(() => TD.mock.simulateReceive('other-session.pdf'));
   await p.focus('#file-received');
+  await p.keyboard.press('End');
+  await p.waitForSelector('#sent-panel');
+  await p.keyboard.press('Home');
+  await p.waitForSelector('#received-panel');
   await p.keyboard.press('ArrowLeft');
   await p.waitForSelector('#sent-panel');
   await p.keyboard.press('ArrowRight');
@@ -214,6 +228,7 @@ async function files(browser) {
   await shot(p, 'received-busy');
   await p.waitForSelector('.frow.failed .file-retry');
   await p.waitForSelector('#received-list .frow.done');
+  assert.match(await p.locator('#received-list .frow.done .fr-meta').first().innerText(), /보냄/);
   await p.waitForSelector('#flist-n', { state: 'hidden' });
   assert.equal(await p.locator('#received-list li').count(), 3);
   await p.click('.frow.cancelled .fr-acts button');
@@ -237,6 +252,7 @@ async function files(browser) {
   assert.equal(await p.isDisabled('#file-request'), true);
   await p.waitForSelector('#sent-list .frow.done');
   assert.equal(await p.locator('#sent-list .fr-name').innerText(), '회의자료 12월.pdf');
+  assert.match(await p.locator('#sent-list .frow.done .fr-meta').innerText(), /받음/);
   assert.equal(await p.isEnabled('#file-request'), true);
   await geometry(p);
   await shot(p, 'host-sent');
@@ -626,6 +642,13 @@ async function matrix(browser) {
           await geometry(p);
           if (width === 960 || (language === 'ko' && width === 480)) await shot(p, 'files-' + tag);
           await p.click('#bd-hide');
+          const translated = await p.evaluate(() => TD.ipc.errText(new Error('WebCodecs VideoDecoder 미지원')));
+          assert.equal(translated, {
+            ko: 'WebCodecs VideoDecoder 미지원',
+            en: 'WebCodecs VideoDecoder not supported',
+            ja: 'WebCodecs VideoDecoder は未対応です',
+            zh: '不支持 WebCodecs VideoDecoder',
+          }[language]);
           assert.deepEqual(await p.evaluate(() => [TD.i18n.lang, document.documentElement.dataset.theme, TD.i18n.missing]),
             [language, theme, []]);
         } catch (e) { console.error(tag); throw e; }
@@ -636,10 +659,111 @@ async function matrix(browser) {
   console.log('Toolbar, commands and file tabs: 4 languages x 2 themes x 4 viewport sizes passed.');
 }
 
+async function fileManagerRegressions(browser) {
+  // 1) Stage transition (hashing -> transferring with bytesSent reset to 0) & relabel() retry-disabled preservation
+  const ctx = await context(browser, errors, { viewport: { width: 960, height: 640 }, colorScheme: 'dark' });
+  const p = await ctx.newPage();
+  await p.addInitScript(() => {
+    localStorage.setItem('td.mock.prefs', JSON.stringify({ toolbarClickOnly: true, toolbarDefaultsV2: true, theme: 'dark', language: 'ko' }));
+  });
+  await p.route('**/scripts/viewer.js*', route => {
+    const source = fs.readFileSync(path.resolve(__dirname, '../ui/scripts/viewer.js'), 'utf8');
+    const hook = `(() => {
+      window.__evHooks = {};
+      const origListen = TD.ipc.listen;
+      TD.ipc.listen = (ev, cb) => {
+        (window.__evHooks[ev] ||= []).push(cb);
+        return origListen(ev, cb);
+      };
+    })();\n`;
+    return route.fulfill({ body: hook + source, contentType: 'text/javascript' });
+  });
+  const sid = 'sess-fm-reg-' + ++session;
+  await p.goto(origin + '/viewer.html?mock=1&sessionId=' + sid + '&lang=ko&monitorId=1&monitors=1');
+  await ready(p);
+  await p.click('#b-file');
+  await p.waitForSelector('#received-panel[aria-busy=false]');
+  await p.evaluate((sessionId) => {
+    const emit = (payload) => (window.__evHooks['tailnet://file-progress'] || []).forEach(fn => fn(payload));
+    const base = { sessionId, transferId: 'tx-stage', direction: 'send', fileName: 'stage.bin', totalBytes: 1000, bytesPerSec: 0 };
+    emit({ ...base, state: 'hashing', bytesSent: 1000 });
+    emit({ ...base, state: 'transferring', bytesSent: 0, bytesPerSec: 250 });
+  }, sid);
+  await p.waitForSelector('#received-list [data-tid="tx-stage"] .fbar');
+  assert.equal(await p.locator('#received-list [data-tid="tx-stage"] .fbar').getAttribute('value'), '0');
+  await p.evaluate((sessionId) => {
+    const emit = (payload) => (window.__evHooks['tailnet://file-progress'] || []).forEach(fn => fn(payload));
+    const base = { sessionId, transferId: 'tx-stage', direction: 'send', fileName: 'stage.bin', totalBytes: 1000, bytesPerSec: 250 };
+    emit({ ...base, state: 'transferring', bytesSent: 500 });
+    emit({ ...base, state: 'transferring', bytesSent: 100 }); // stale in-stage update must be ignored
+  }, sid);
+  assert.equal(await p.locator('#received-list [data-tid="tx-stage"] .fbar').getAttribute('value'), '50');
+  // Failed row retry button must remain disabled after relabel() in view-only mode.
+  await p.evaluate((sessionId) => {
+    const emit = (payload) => (window.__evHooks['tailnet://file-progress'] || []).forEach(fn => fn(payload));
+    emit({ sessionId, transferId: 'tx-fail', direction: 'send', fileName: 'err.bin', totalBytes: 100, bytesSent: 0, state: 'failed', error: 'Download unavailable' });
+  }, sid);
+  await p.waitForSelector('#received-list [data-tid="tx-fail"] .file-retry');
+  await p.click('#b-custom');
+  await p.click(row('viewOnly'));
+  await p.waitForSelector('#stage.view-only');
+  assert.equal(await p.isDisabled('#received-list [data-tid="tx-fail"] .file-retry'), true);
+  await p.evaluate(() => TD.i18n.setPref('en', { user: true }));
+  assert.equal(await p.isDisabled('#received-list [data-tid="tx-fail"] .file-retry'), true);
+  assert.equal(await p.innerText('#file-received'), 'Send file');
+  assert.equal(await p.innerText('#file-sent'), 'Get files');
+  assert.deepEqual(await p.evaluate(() => TD.i18n.missing), []);
+  await ctx.close();
+
+  // 2) ipc.onDragDrop must log and reject instead of silently swallowing plugin:event|listen failure.
+  const ctx2 = await context(browser, errors, { viewport: { width: 640, height: 480 } });
+  const p2 = await ctx2.newPage();
+  const warnings = [];
+  p2.on('console', msg => { if (msg.type() === 'warning') warnings.push(msg.text()); });
+  await p2.addInitScript(() => {
+    window.__unlistenCalls = [];
+    window.__listenTargets = [];
+    let nextId = 1;
+    window.__TAURI_INTERNALS__ = {
+      metadata: { currentWebview: { label: 'viewer-s-w1' } },
+      transformCallback: () => 42,
+      invoke: async (cmd, args) => {
+        if (cmd === 'plugin:event|listen' && args.event?.startsWith('tauri://drag-')) {
+          window.__listenTargets.push([args.event, args.target?.label]);
+          if (args.event === 'tauri://drag-drop') throw new Error('event permission denied');
+          return nextId++;
+        }
+        if (cmd === 'plugin:event|listen') return nextId++;
+        if (cmd === 'plugin:event|unlisten') {
+          window.__unlistenCalls.push(args.event);
+          return null;
+        }
+        return null;
+      },
+    };
+  });
+  await p2.goto(origin + '/index.html');
+  const dragResult = await p2.evaluate(async () => {
+    try {
+      await TD.ipc.onDragDrop(() => {});
+      return { rejected: false };
+    } catch (e) {
+      return { rejected: true, message: e.message, targets: window.__listenTargets, unlistened: window.__unlistenCalls };
+    }
+  });
+  assert.equal(dragResult.rejected, true);
+  assert.match(dragResult.message, /tauri:\/\/drag-drop/);
+  assert.ok(dragResult.targets.every(([, lbl]) => lbl === 'viewer-s-w1'));
+  assert.ok(dragResult.unlistened.includes('tauri://drag-enter'));
+  assert.ok(warnings.some(w => w.includes('native drag-drop listen failed')));
+  await ctx2.close();
+  console.log('File manager regressions: stage transition, relabel order, and native onDragDrop error visibility passed.');
+}
+
 (async () => {
   const browser = await launch();
   try {
-    for (const run of [commands, files, fileDrop, deliberateReveal, surfaces, preferences, matrix]) {
+    for (const run of [commands, files, fileManagerRegressions, fileDrop, deliberateReveal, surfaces, preferences, matrix]) {
       if (!process.env.TND_CONTROLS || process.env.TND_CONTROLS === run.name) await run(browser);
       assert.deepEqual(errors, []);
     }

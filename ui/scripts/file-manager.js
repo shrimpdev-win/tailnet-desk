@@ -1,4 +1,4 @@
-/* Group current-session transfers as seen on the remote desktop. IPC uses client directions. */
+/* Group current-session transfers from the local user perspective. IPC uses client directions ('send': local->remote, 'receive': remote->local). */
 (() => {
   'use strict';
   const { $, h, t, ipc } = window.TD;
@@ -8,11 +8,11 @@
   function create({ sessionId, peerName, canRequest, canFile, sendBlock, acceptsDrops, fmtSize, focusCanvas, open, close }) {
     const fcard = $('#fcard'), drop = $('#drop'), badge = $('#flist-n'), manager = $('#b-file');
     const send = $('#file-send'), input = $('#file-pick'), request = $('#file-request');
-    const sentTab = $('#file-sent'), receivedTab = $('#file-received');
+    const sendTab = $('#file-received'), receiveTab = $('#file-sent');
     const records = new Map(), dismissed = new Set();
-    let snapshot = 0, picking = false, requesting = false, manual = false, reading = false, readError = false;
-    const hostSent = () => !$('#sent-panel').hidden;
-    const direction = () => hostSent() ? 'receive' : 'send';
+    let snapshot = 0, picking = false, requesting = false, manual = false, reading = false, readError = false, dragError = false;
+    const receiving = () => !$('#sent-panel').hidden;
+    const direction = () => receiving() ? 'receive' : 'send';
     const items = () => Array.from(records.values()).reverse();
     const activeCount = () => items().filter(r => activeState(r.state)).length;
 
@@ -25,22 +25,25 @@
       manager.dataset.tip = t(fcard.hidden ? '파일 관리' : '파일 관리 닫기') + suffix;
       if (fcard.hidden) return;
       const route = $('#file-direction');
-      route.textContent = t(hostSent() ? '{peer} → 내 PC' : '내 PC → {peer}', { peer: peerName() });
+      route.textContent = t(receiving() ? '{peer} → 내 PC' : '내 PC → {peer}', { peer: peerName() });
       route.dataset.tip = route.textContent;
       const allowed = canFile();
       send.disabled = !allowed || picking;
       send.setAttribute('aria-busy', String(picking));
       $('#file-send-hint').textContent = !allowed ? sendBlock()
-        : picking ? t('처리 중…') : t('이 창에 파일을 끌어 놓아도 됩니다');
-      const outbound = items().find(r => r.direction === 'receive' && activeState(r.state));
-      const selecting = requesting || outbound?.state === 'selecting';
-      request.disabled = !allowed || !canRequest() || selecting || !!outbound;
+        : picking ? t('처리 중…')
+        : dragError ? t('드래그 앤 드롭을 초기화하지 못했습니다 · 아래 버튼으로 파일을 보내세요')
+        : t('내 PC 탐색기에서 이 창으로 파일을 끌어 놓거나 아래 버튼을 누르세요');
+      const inbound = items().find(r => r.direction === 'receive' && activeState(r.state));
+      const selecting = requesting || inbound?.state === 'selecting';
+      request.disabled = !allowed || !canRequest() || selecting || !!inbound;
       request.setAttribute('aria-busy', String(selecting));
       $('#file-receive-hint').textContent = !allowed ? sendBlock() : !canRequest() ? t('상대 PC의 앱을 업데이트하세요')
-        : selecting ? t('원격 PC에서 선택 중…') : t('원격 PC에서 파일을 선택하세요');
+        : selecting ? t('원격 PC에서 선택 중…')
+        : t('원격 화면에서는 끌어올 수 없습니다 · 아래 버튼으로 원격 파일을 고르세요');
       $('#file-refresh').disabled = reading;
       for (const pane of [$('#sent-panel'), $('#received-panel')]) pane.setAttribute('aria-busy', String(reading));
-      for (const button of fcard.querySelectorAll('.file-retry')) button.disabled = hostSent() ? request.disabled : send.disabled;
+      for (const button of fcard.querySelectorAll('.file-retry')) button.disabled = receiving() ? request.disabled : send.disabled;
     }
 
     // A picker result or a second event channel may trail a more recent progress notification.
@@ -50,8 +53,9 @@
       const r = { id: x.transferId, direction: x.direction || 'send', name: x.savedName || x.fileName || t('파일 선택'), total: x.totalBytes || 0,
         sent: x.bytesSent || 0, bps: x.bytesPerSec || 0, state: x.state, error: x.error || null };
       if (old) {
+        const oldStage = stages.indexOf(old.state), nextStage = stages.indexOf(r.state);
         if (!activeState(old.state) || (activeState(r.state) &&
-            (old.sent > r.sent || stages.indexOf(old.state) > stages.indexOf(r.state)))) return;
+            (oldStage > nextStage || (old.state === r.state && old.sent > r.sent)))) return;
         if (old.state === r.state && old.sent === r.sent && old.bps === r.bps && old.total === r.total && old.name === r.name) return;
       }
       records.set(r.id, r);
@@ -88,7 +92,7 @@
     function metaOf(r) {
       if (r.state === 'selecting') return t('원격 PC에서 선택 중…');
       if (activeState(r.state)) return `${pctOf(r)}% · ${r.bps ? fmtSize(r.bps) + '/s' : r.state === 'hashing' ? t('확인 중') : r.state === 'queued' ? t('대기') : '…'}`;
-      if (r.state === 'done') return fmtSize(r.total) + ' · ' + t(r.direction === 'receive' ? '보냄' : '받음');
+      if (r.state === 'done') return fmtSize(r.total) + ' · ' + t(r.direction === 'send' ? '보냄' : '받음');
       if (r.state === 'failed') return t('실패') + (r.error ? ' · ' + ipc.errText(r.error) : '');
       return t('취소됨');
     }
@@ -99,17 +103,18 @@
     }
     function rowEl(r) {
       const btns = [];
-      if (activeState(r.state)) btns.push(TD.ib('close', t('{file} 전송 취소', { file: r.name }), () => ipc.cancelFileTransfer(r.id).catch((e) => TD.toast(ipc.errText(e), 'err')), { sm: true, tip: t('취소') }));
+      if (activeState(r.state)) btns.push(TD.ib('close', t(r.direction === 'receive' ? '{file} 받기 취소' : '{file} 전송 취소', { file: r.name }), () => ipc.cancelFileTransfer(r.id).catch((e) => TD.toast(ipc.errText(e), 'err')), { sm: true, tip: t('취소') }));
       else if (r.state === 'done') {
         btns.push(TD.ib('folder', t('파일 위치 열기'), () => ipc.openTransferFolder(r.id).catch((e) => TD.toast(t('폴더를 열 수 없습니다') + ' · ' + ipc.errText(e), 'err')), { sm: true }));
         btns.push(TD.ib('copy', t('경로 복사'), () => ipc.copyTransferPath(r.id).then(() => TD.toast(t('경로를 복사했습니다'), 'ok', { key: 'copy-path' })).catch((e) => TD.toast(ipc.errText(e), 'err')), { sm: true }));
       } else if (r.state === 'failed') {
         // Drop authorization is single-use. A retry starts a new selection and keeps the failed row.
-        btns.push(TD.ib('retry', t('{file} 다시 보내기', { file: r.name }), r.direction === 'receive' ? requestFiles : pickFiles, { sm: true, cls: 'file-retry', tip: t('다시 보내기') }));
+        const isReceive = r.direction === 'receive';
+        btns.push(TD.ib('retry', t(isReceive ? '{file} 다시 가져오기' : '{file} 다시 보내기', { file: r.name }), isReceive ? requestFiles : pickFiles, { sm: true, cls: 'file-retry', tip: t(isReceive ? '다시 가져오기' : '다시 보내기') }));
       }
       if (!activeState(r.state)) btns.push(TD.ib('close', t('목록에서 지우기'), () => forget(r.id), { sm: true }));
       return h('li', { class: 'frow ' + r.state, data: { tid: r.id } }, [
-        TD.icon(r.direction === 'receive' ? 'upload' : 'download', true),
+        TD.icon(r.direction === 'send' ? 'upload' : 'download', true),
         h('span', { class: 'fr-tx' }, [
           h('span', { class: 'fr-name ell', text: r.name, attrs: { 'data-tip': r.name + ' · ' + fmtSize(r.total), 'data-tip-one': '' } }),
           h('span', { class: 'fr-meta ell', text: metaOf(r), attrs: r.error ? { 'data-tip': metaOf(r) } : {} })]),
@@ -120,8 +125,8 @@
 
     function renderList() {
       if (fcard.hidden) return;
-      const list = $(hostSent() ? '#sent-list' : '#received-list');
-      const empty = $(hostSent() ? '#sent-empty' : '#received-empty');
+      const list = $(receiving() ? '#sent-list' : '#received-list');
+      const empty = $(receiving() ? '#sent-empty' : '#received-empty');
       const rows = items().filter(r => r.direction === direction());
       const focused = list.contains(document.activeElement) ? document.activeElement : null;
       const id = focused?.closest('[data-tid]')?.dataset.tid;
@@ -130,12 +135,12 @@
       list.hidden = !rows.length;
       empty.hidden = !!rows.length;
       empty.textContent = t(readError ? '전송 기록을 불러오지 못했습니다' : reading ? '확인 중'
-        : hostSent() ? '아직 보낸 파일이 없습니다' : '아직 받은 파일이 없습니다');
+        : receiving() ? '아직 받은 파일이 없습니다' : '아직 보낸 파일이 없습니다');
       list.replaceChildren(...rows.map(rowEl));
       list.scrollTop = offset;
       if (id) {
         const next = list.querySelector('[data-tid="' + CSS.escape(id) + '"] .fr-acts')?.children[index];
-        (next && !next.disabled ? next : hostSent() ? sentTab : receivedTab).focus({ preventScroll: true });
+        (next && !next.disabled ? next : receiving() ? receiveTab : sendTab).focus({ preventScroll: true });
       }
     }
     function forget(id) {
@@ -146,16 +151,16 @@
       refresh();
     }
 
-    function switchTab(remote, focus = true) {
-      const active = remote ? sentTab : receivedTab;
-      for (const tab of [sentTab, receivedTab]) {
+    function switchTab(receive, focus = true) {
+      const active = receive ? receiveTab : sendTab;
+      for (const tab of [sendTab, receiveTab]) {
         const on = tab === active;
         tab.setAttribute('aria-selected', String(on));
         tab.tabIndex = on ? 0 : -1;
         document.getElementById(tab.getAttribute('aria-controls')).hidden = !on;
       }
       if (focus) active.focus({ preventScroll: true });
-      $(remote ? '#received-list' : '#sent-list').replaceChildren();
+      $(receive ? '#received-list' : '#sent-list').replaceChildren();
       renderList();
       sync();
     }
@@ -170,13 +175,13 @@
       manual = false;
       refresh();
     }
-    function relabel() { refresh(); renderList(); }
-    sentTab.addEventListener('click', () => switchTab(true));
-    receivedTab.addEventListener('click', () => switchTab(false));
+    function relabel() { renderList(); refresh(); }
+    sendTab.addEventListener('click', () => switchTab(false));
+    receiveTab.addEventListener('click', () => switchTab(true));
     $('.fc-tabs').addEventListener('keydown', e => {
       if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
       e.preventDefault(); e.stopPropagation();
-      switchTab(e.key === 'Home' || (e.key !== 'End' && !hostSent()));
+      switchTab(e.key === 'End' || (e.key !== 'Home' && !receiving()));
     });
     fcard.addEventListener('pointerdown', () => { manual = true; });
     fcard.addEventListener('focusin', () => { manual = true; });
@@ -207,7 +212,7 @@
       if (!paths.length || denied()) return;
       if (paths.length > 8) { TD.toast(t('한 번에 최대 8개 파일까지 보낼 수 있습니다 · 다시 고르세요'), 'warn'); return; }
       if (fcard.hidden) open();
-      else if (hostSent()) switchTab(false, fcard.contains(document.activeElement));
+      else if (receiving()) switchTab(false, fcard.contains(document.activeElement));
       // Claim all paths promptly. The host limits concurrent file jobs.
       await Promise.all(paths.map(async file => {
         if (!canFile()) return;
@@ -265,7 +270,11 @@
       if (ev.type === 'enter' || ev.type === 'over') showDrop(true);
       else if (ev.type === 'leave') showDrop(false);
       else if (ev.type === 'drop') { showDrop(false); sendFiles(Array.isArray(ev.paths) ? ev.paths : []); }
-    }).catch(() => {});
+    }).catch((e) => {
+      dragError = true;
+      console.warn('file-manager: native drag-drop listener failed', e);
+      refresh();
+    });
 
     return { opened, closed, refresh, relabel, sync, progress: x => update(x),
       size: () => records.size, manual: () => manual };
