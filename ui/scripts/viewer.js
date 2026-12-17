@@ -202,6 +202,7 @@
       $(box).hidden = kind !== k;
     }
     if (previous === 'files' && kind !== 'files') fileManager.closed();
+    if (previous === 'help' && kind !== 'help') shortcutEditor.closed();
     if (!kind) { toolbarTools.refresh(); ovRecheck(); return; }
     if (kind === 'files') fileManager.opened(byUser);
     else if (kind === 'q') renderPop();
@@ -221,10 +222,7 @@
   $('#b-custom').addEventListener('click', togglePop('custom'));
   $('#b-file').addEventListener('click', togglePop('files'));
   function renderHelp() {
-    hpop.replaceChildren(h('div', { class: 'pp-h' }, [
-      h('strong', { text: t('단축키') }),
-      TD.ib('close', t('닫기'), () => { setPop(null); $('#b-custom').focus({ preventScroll: true }); }),
-    ]), TD.guide.viewerKeys(quick.moveShortcut()));
+    shortcutEditor.open();
   }
   function renderPop() {
     const i = S.info; if (!i || S.pop !== 'q') return;
@@ -684,6 +682,11 @@
   window.addEventListener('blur', cancelPaneDrag);
   // Handle Escape before a tooltip or a focused separator consumes it.
   window.addEventListener('keydown', e => {
+    if (S.pop === 'help' && shortcutEditor.record(e)) {
+      e.preventDefault(); e.stopImmediatePropagation();
+      K.swallow.add(resolveCode(e));
+      return;
+    }
     if (e.key !== 'Escape' || e.ctrlKey || e.shiftKey || e.altKey || e.metaKey ||
         TD.dialogOpen() || TD.monitorMenu.active() || picker.active() || toolbarTools.dragging()) return;
     if (paneDrag) cancelPaneDrag();
@@ -715,7 +718,7 @@
     seg.hidden = ms.length < 2;
     const split = isSplit();
     seg.setAttribute('role', split ? 'group' : 'radiogroup');
-    seg.setAttribute('aria-label', split ? t('스플릿에 넣을 모니터') : t('모니터 전환 (Ctrl+Alt+M)'));
+    updateMonitorLabel(seg, split);
     const focused = seg.contains(document.activeElement) ? document.activeElement.dataset.mid : null;
     seg.replaceChildren(...ms.map((m) => {
       const lbl = monLabel(m), away = elsewhere(m.id), mine = targetIds().includes(m.id);
@@ -896,7 +899,7 @@
     if (S.openIds.length >= 4) return replaceScreen(id);
     await setMonitors([id]);
   }
-  /* Ctrl+Alt+Shift+1~4: 스플릿이면 그 패널을 키보드 대상으로(없으면 추가), 아니면 전환 */
+  // Select an open split pane, add the destination, or switch the single view.
   function monitorKey(id) {
     if (isSplit() && inWin(id)) { setActive(id); focusCanvas(); return; }
     pickMonitor(id);
@@ -1040,7 +1043,7 @@
     });
     el.addEventListener('dblclick', e => { e.stopPropagation(); resetRatio(key[0]); });
     el.addEventListener('keydown', e => {
-      if (e.ctrlKey && e.altKey && e.code === 'Home') return;
+      if (quick.command(e) === 'toolbar') return;
       e.stopPropagation();
       if (e.key === 'Home' || e.key === 'End') { e.preventDefault(); resetRatio(key[0]); return; }
       if (e.key === 'Escape') { finishDrag(); focusCanvas(); return; }
@@ -1480,6 +1483,16 @@
     const tip = t('창 옮기기') + (shortcut ? ' · ' + shortcut : '');
     setDisabled($('#b-move'), !!reason, reason, tip);
     $('#b-move').setAttribute('aria-label', tip);
+    ariaShortcut($('#b-move'), shortcut);
+  }
+  function ariaShortcut(el, display) {
+    if (display) el.setAttribute('aria-keyshortcuts', display.replace(/^Ctrl\+/, 'Control+'));
+    else el.removeAttribute('aria-keyshortcuts');
+  }
+  function updateMonitorLabel(seg, split) {
+    const key = quick.viewerKey('cycle');
+    seg.setAttribute('aria-label', split ? t('스플릿에 넣을 모니터') : t('모니터 순환') + (key ? ' (' + key + ')' : ''));
+    ariaShortcut(seg, key);
   }
   $('#b-move').addEventListener('click', () => showWindowMove());
   const toolbarTools = TD.viewerTools.create({
@@ -1494,7 +1507,14 @@
   const quick = TD.quick.create({
     peerName: peerTitle, moveBlock: () => moveBlock(), moveWindow: () => showWindowMove(),
     canReveal: () => !S.buttons.size && !paneDrag && !drag && !picker.active() && !TD.monitorMenu.active() && !toolbarTools.dragging() && !TD.dialogOpen(),
-    onMoveShortcut: display => { renderMoveButton(display || ''); if (S.pop === 'help') renderHelp(); },
+    onMoveShortcut(display) {
+      renderMoveButton(display || '');
+      updateMonitorLabel($('#mseg'), isSplit());
+      syncSnapBtn();
+      toolbarTools.shortcut(quick.viewerKey('toolbar'));
+      ariaShortcut($('#b-actions'), quick.viewerKey('dock'));
+      if (S.pop === 'help') renderHelp();
+    },
     blocked: actionBlock, focusCanvas, closeTop: () => setPop(null),
     run(id, current) {
       // The host requires a clean key state. Preserve physically held Shift around the chord.
@@ -1505,6 +1525,10 @@
       for (const key of shifts) sendKey(key, true);
       return result;
     },
+  });
+  const shortcutEditor = TD.shortcuts.create({
+    host: hpop, quick, peer: peerTitle,
+    close() { setPop(null); $('#b-custom').focus({ preventScroll: true }); },
   });
   /* ---------- §11.3 원격 화면 상태: ready · waitingDisplay(모니터 0) · desktopHeld(UAC 보안 화면) ---------- */
   const DISPLAY = new Set(['ready', 'waitingDisplay', 'desktopHeld']);
@@ -1634,7 +1658,7 @@
     const b = $('#b-snap');
     b.setAttribute('aria-pressed', String(!!S.snap));
     b.setAttribute('aria-label', t('자석 모드'));
-    b.dataset.tip = t(S.snap ? '자석 모드 켜짐' : '자석 모드 꺼짐') + ' · ' + t('붙이면 함께 이동 · Alt로 분리');
+    b.dataset.tip = t(S.snap ? '자석 모드 켜짐' : '자석 모드 꺼짐') + ' · ' + t('붙이면 함께 이동 · {key}로 분리', { key: quick.viewerKey('detach') });
     if (S.snapBusy) b.setAttribute('aria-busy', 'true'); else b.removeAttribute('aria-busy');
   }
   $('#b-snap').addEventListener('click', async () => {
@@ -1866,17 +1890,15 @@
     for (const code of held) { S.pressed.add(code); sendKey(code, true); }
   }
   function dropHeld() { for (const code of K.held) K.swallow.add(code); K.held = []; }
-  function localAction(e, c) {
-    if (e.metaKey || e.isComposing || (e.getModifierState && e.getModifierState('AltGraph'))) return null;
-    if (e.ctrlKey && e.altKey && !e.shiftKey) {
-      if (c === 'Space') return quick.openPalette;
-      if (c === 'KeyQ') return quick.toggle;
-      if (c === 'Home') return () => toggleToolbar(true);
-      if (c === 'KeyM') return () => cycleMonitor();
-    }
-    if (e.ctrlKey && e.altKey && e.shiftKey) {
-      const d = /^Digit([1-4])$/.exec(c);
-      if (d) { const m = mons()[Number(d[1]) - 1]; return () => { if (m) monitorKey(m.id); }; }
+  function localAction(e) {
+    const cmd = quick.command(e);
+    if (cmd === 'search') return quick.openPalette;
+    if (cmd === 'dock') return quick.toggle;
+    if (cmd === 'toolbar') return () => toggleToolbar(true);
+    if (cmd === 'cycle') return () => cycleMonitor();
+    if (cmd?.startsWith('monitor')) {
+      const m = mons()[Number(cmd.slice(-1)) - 1];
+      return () => { if (m) monitorKey(m.id); };
     }
     return quick.shortcut(e);
   }
@@ -1885,11 +1907,11 @@
   window.addEventListener('keydown', (e) => {
     if (e.defaultPrevented) { K.swallow.add(resolveCode(e)); return; }
     if (paneDrag || drag || toolbarTools.dragging() || picker.active() || TD.monitorMenu.active()) return;
-    if (document.activeElement?.classList.contains('split-sash') && !(e.ctrlKey && e.altKey && e.code === 'Home')) return;
-    if (TD.dialogOpen() || typingTarget(document.activeElement)) return;
+    if (document.activeElement?.classList.contains('split-sash') && quick.command(e) !== 'toolbar') return;
+    if (TD.dialogOpen() || typingTarget(document.activeElement) || S.pop === 'help') return;
     const code = resolveCode(e);
     if (e.repeat && (K.swallow.has(code) || K.held.includes(code))) { e.preventDefault(); return; }
-    const act = localAction(e, code);
+    const act = localAction(e);
     if (act) {
       e.preventDefault();
       dropHeld();

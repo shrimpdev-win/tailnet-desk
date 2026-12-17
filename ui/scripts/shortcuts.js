@@ -1,0 +1,135 @@
+/* A local, per-peer draft. Recorder input is consumed before viewer shortcuts. */
+(() => {
+  'use strict';
+  const TD = window.TD;
+  const { h, ib, t, icon } = TD;
+  const { keys } = TD.quick;
+  const monitors = ['monitor1', 'monitor2', 'monitor3', 'monitor4'];
+  const conflict = name => t('‘{name}’에서 이미 사용하는 단축키입니다.', { name });
+  const defaults = keys.defaults();
+  const differs = (a, b) => Object.keys(defaults).some(id => a[id] !== b[id]);
+  const button = (text, id, cls, click) => h('button', { class: 'btn sm ' + cls, type: 'button', id, text: t(text), on: { click } });
+
+  function create({ host, quick, peer, close }) {
+    let current;
+    function open() {
+      if (current?.busy) return;
+      const dirty = current && differs(current.draft, current.original.bindings);
+      const original = dirty ? current.original : quick.shortcuts();
+      const expanded = host.querySelector('details')?.open && current;
+      const title = h('div', { class: 'pp-h' }, [
+        h('strong', { text: t('단축키 편집') }), h('span', { class: 'sk-peer ell', text: peer() }),
+        ib('close', t('닫기'), close),
+      ]);
+      if (!original) {
+        current = null;
+        host.replaceChildren(title, h('p', { class: 'sk-note', text: t('단축키를 불러오지 못했습니다') }),
+          button('단축키 다시 불러오기', 'sk-reload', '', () => quick.reload()));
+        return;
+      }
+      const draft = { ...(dirty ? current.draft : original.bindings) };
+      const edit = current = { draft, original, busy: false, recording: null };
+      const rows = new Map();
+      const note = h('div', { class: 'sk-note', id: 'sk-note', attrs: { role: 'status' } });
+      const summary = h('span', { class: 'sk-summary' });
+      const reset = button('기본값 복원', 'sk-reset', 'ghost', () => {
+        const taken = Object.values(defaults).find(k => original.reserved.has(k));
+        if (taken) { refresh(conflict(original.reserved.get(taken))); return; }
+        Object.assign(draft, defaults);
+        refresh();
+      });
+      const cancel = button('취소', 'sk-cancel', 'ghost', close);
+      const reload = button('단축키 다시 불러오기', 'sk-reload', '', () => { current = null; open(); });
+      const submit = button('저장', 'sk-save', 'primary', async () => {
+        if (edit.busy || current !== edit || !original.current()) return;
+        edit.busy = true;
+        refresh();
+        const saved = await original.save(draft);
+        if (current !== edit) return;
+        edit.busy = false;
+        if (saved) close();
+        else refresh(t('단축키를 저장하지 못했습니다'));
+      });
+      function row(id) {
+        const label = keys.name(id);
+        const value = h('kbd');
+        const control = h('button', { type: 'button', class: 'sk-row', data: { shortcut: id },
+          attrs: { 'aria-describedby': 'sk-note' }, on: {
+            click() {
+              control.focus({ preventScroll: true });
+              edit.recording = edit.recording === id ? null : id;
+              refresh();
+            },
+            blur() {
+              if (edit.recording !== id) return;
+              edit.recording = null;
+              refresh();
+            },
+          } }, [h('span', { text: label }), value]);
+        rows.set(id, { label, value, control });
+        return control;
+      }
+      const details = h('details', { class: 'sk-monitors' }, [
+        h('summary', { class: 'sk-row' }, [h('span', { text: t('모니터 선택') }), summary]),
+        ...monitors.map(row),
+      ]);
+      details.open = !!expanded;
+      const detach = h('select', { id: 'sk-detach', attrs: { 'aria-label': keys.name('detach') },
+        on: { change() { draft.detach = detach.value; refresh(); } } },
+      keys.detachKeys.map(key => h('option', { attrs: { value: key }, text: t('{key}+드래그', { key }) })));
+      const list = h('div', { class: 'sk-list pop-scroll' }, [
+        row('toolbar'), row('cycle'), row('move'), details, row('dock'), row('search'),
+        h('label', { class: 'sk-row' }, [h('span', { text: keys.name('detach') }), detach]),
+      ]);
+      function refresh(error) {
+        if (edit !== current) return;
+        const stale = !edit.busy && !original.current();
+        const active = edit.recording;
+        const message = stale ? t('다른 창에서 단축키를 변경했습니다. 다시 불러오세요.') : error;
+        note.textContent = TD.safeDisplay(message || t(active ? '새 단축키 입력 · Backspace로 지우기 · Esc로 취소'
+          : '항목을 눌러 변경하세요. 이 PC에 연결할 때 적용됩니다.'));
+        note.classList.toggle('error', !!message);
+        list.inert = stale || edit.busy;
+        cancel.disabled = edit.busy;
+        reload.hidden = !stale;
+        reset.hidden = submit.hidden = stale;
+        reset.disabled = edit.busy || !differs(draft, defaults);
+        submit.disabled = edit.busy || !!active || !differs(draft, original.bindings);
+        detach.value = draft.detach;
+        summary.textContent = monitors.every(id => draft[id] === defaults[id]) ? 'Ctrl+Alt+Shift+1–4' : t('개별 설정');
+        for (const [id, { control, label, value }] of rows) {
+          const recording = active === id;
+          const display = recording ? t('키를 누르세요') : keys.pretty(draft[id]) || t('지정 안 함');
+          value.textContent = display;
+          control.setAttribute('aria-pressed', String(recording));
+          control.setAttribute('aria-label', t('{name} 단축키 변경', { name: label }) + ' · ' + display);
+          control.classList.toggle('changed', draft[id] !== original.bindings[id]);
+          control.classList.toggle('empty', !draft[id]);
+        }
+      }
+      edit.record = e => {
+        const id = edit.recording;
+        if (!id || e.key === 'Tab') return false;
+        if (e.repeat || ['Control', 'Alt', 'Shift', 'Meta'].includes(e.key)) return true;
+        const plain = !e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey;
+        if (!(plain && e.key === 'Escape')) {
+          const clear = plain && ['Backspace', 'Delete'].includes(e.key);
+          const key = clear ? null : keys.shortcutOf(e);
+          if (!clear && !key) { refresh(t('F1~F12 또는 Ctrl+Alt와 문자·숫자 조합을 사용하세요.')); return true; }
+          const other = key && Object.keys(draft).find(k => k !== id && draft[k] === key);
+          const name = other ? keys.name(other) : original.reserved.get(key);
+          if (name) { refresh(conflict(name)); return true; }
+          draft[id] = key;
+        }
+        edit.recording = null;
+        refresh();
+        return true;
+      };
+      reset.prepend(icon('retry', true));
+      host.replaceChildren(title, list, note, h('div', { class: 'sk-footer' }, [reset, reload, cancel, submit]));
+      refresh();
+    }
+    return { open, closed: () => { current = null; }, record: e => current?.record(e) };
+  }
+  TD.shortcuts = { create };
+})();

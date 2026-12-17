@@ -20,12 +20,13 @@
     const glassStyle = rules.find(r => r.selectorText === 'body.viewer').style;
     let options, perfSwitch, reset, transparency, readout;
     let level = 32;
+    let toolbarKey = 'Ctrl+Alt+Home';
     const positions = { bar: null, perf: null };
     function store(patch) {
       if (peer) TD.savePeerSetting(key, peer, { ...TD.peerSetting(key, peer), ...patch });
     }
     const collapse = h('button', { type: 'button', id: 'b-collapse', class: 'ib', attrs: {
-      'aria-controls': 'tb', 'aria-keyshortcuts': 'Control+Alt+Home',
+      'aria-controls': 'tb',
     }, on: { click: e => toggle(!e.detail) } });
     const pin = ib('pin', t('툴바 고정'), () => {
       pinned = !pinned;
@@ -51,7 +52,6 @@
     document.body.append(panel);
     // The label now depends on whether the toolbar is open.
     handle.removeAttribute('data-i18n-attr');
-    handle.setAttribute('aria-keyshortcuts', 'Control+Alt+Home');
     ov.classList.add('tools');
     let cueX = 0, cueY = 0;
     const cue = TD.edgeCue(handle, e => Math.abs(e.clientX - cueX) <= 140 && Math.abs(e.clientY - cueY) <= 56 && canDrag());
@@ -203,12 +203,17 @@
     }
     function refresh() {
       const hint = t('드래그하거나 방향키로 이동');
-      const handleLabel = t('툴바 펼치기') + ' (Ctrl+Alt+Home)';
+      const suffix = toolbarKey ? ' (' + toolbarKey + ')' : '';
+      const handleLabel = t('툴바 펼치기') + suffix;
+      for (const el of [handle, collapse]) {
+        if (toolbarKey) el.setAttribute('aria-keyshortcuts', toolbarKey.replace(/^Ctrl\+/, 'Control+'));
+        else el.removeAttribute('aria-keyshortcuts');
+      }
       if (open()) cue.hide();
       else if (handle.inert) cue.reveal();
       handle.inert = open();
       handle.setAttribute('aria-expanded', String(open()));
-      label(collapse, t('툴바 접기') + ' (Ctrl+Alt+Home)');
+      label(collapse, t('툴바 접기') + suffix);
       chip.setAttribute('aria-description', hint);
       label(handle, handleLabel, handleLabel + ' · ' + hint);
       handle.setAttribute('aria-description', hint);
@@ -285,7 +290,8 @@
     for (const el of [tb, panel, ...$$('.pop', ov)]) observer.observe(el);
     window.addEventListener('resize', place);
     refresh();
-    return { connect, pinned: () => pinned, dragging: () => !!drag, nearTop: () => !positions.bar, settings, refresh };
+    return { connect, pinned: () => pinned, dragging: () => !!drag, nearTop: () => !positions.bar, settings, refresh,
+      shortcut(value) { toolbarKey = value; refresh(); } };
   }
   window.TD.viewerTools = { create };
 })();

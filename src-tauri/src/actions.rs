@@ -16,7 +16,7 @@ use std::{
 use tailnet_desk_protocol::{DesktopKind, InputEvent, KeyChordStep, EXT_QUICK_ACTION_CHORD};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 
-const STORE_VERSION: u8 = 3;
+const STORE_VERSION: u8 = 4;
 const DEFAULT_MOVE_KEY: &str = "F8";
 const MAX_ACTIONS: usize = 16;
 const MAX_ICON_BASE64: usize = 32 * 1024;
@@ -62,6 +62,38 @@ impl Default for MoveWindowDto {
     }
 }
 
+// Viewer shortcuts are local commands. Store them beside the peer's actions
+// so one validation and one atomic write cover every possible collision.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ViewerShortcutsDto {
+    toolbar: Option<String>,
+    cycle: Option<String>,
+    monitor1: Option<String>,
+    monitor2: Option<String>,
+    monitor3: Option<String>,
+    monitor4: Option<String>,
+    dock: Option<String>,
+    search: Option<String>,
+    detach: crate::viewer::magnet::DetachKey,
+}
+
+impl Default for ViewerShortcutsDto {
+    fn default() -> Self {
+        Self {
+            toolbar: Some("Ctrl+Alt+Home".into()),
+            cycle: Some("Ctrl+Alt+KeyM".into()),
+            monitor1: Some("Ctrl+Alt+Shift+Digit1".into()),
+            monitor2: Some("Ctrl+Alt+Shift+Digit2".into()),
+            monitor3: Some("Ctrl+Alt+Shift+Digit3".into()),
+            monitor4: Some("Ctrl+Alt+Shift+Digit4".into()),
+            dock: Some("Ctrl+Alt+KeyQ".into()),
+            search: Some("Ctrl+Alt+Space".into()),
+            detach: crate::viewer::magnet::DetachKey::Alt,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct QuickActionsConfigDto {
@@ -71,6 +103,8 @@ pub struct QuickActionsConfigDto {
     actions: Vec<QuickActionDto>,
     #[serde(default)]
     move_window: MoveWindowDto,
+    #[serde(default)]
+    viewer_shortcuts: ViewerShortcutsDto,
 }
 
 fn chord(keys: &[u16]) -> Vec<KeyChordStep> {
@@ -124,6 +158,7 @@ impl Default for QuickActionsConfigDto {
             columns: 1,
             actions,
             move_window: MoveWindowDto::default(),
+            viewer_shortcuts: ViewerShortcutsDto::default(),
         }
     }
 }
@@ -187,33 +222,30 @@ fn canonical_shortcut(raw: &str) -> R<String> {
         code.as_bytes(),
         [b'F', b'1'..=b'9'] | [b'F', b'1', b'0'..=b'2']
     );
+    // Keep the old aliases, but store every new combination by physical code.
+    if mods == "Ctrl+Alt" {
+        if code == "G" {
+            return Ok("Ctrl+Alt+KeyG".into());
+        }
+        if matches!(code.as_bytes(), [b'1'..=b'9']) {
+            return Ok(format!("{mods}+Digit{code}"));
+        }
+    }
     let valid = match mods {
         "" => function && code == raw,
-        "Ctrl+Alt" => {
-            if matches!(code, "G" | "KeyG") {
-                return Ok("Ctrl+Alt+KeyG".into());
-            }
-            if matches!(code.as_bytes(), [b'1'..=b'9']) {
-                return Ok(format!("{mods}+Digit{code}"));
-            }
+        "Ctrl" | "Alt" => function && code != "F4",
+        "Ctrl+Alt" | "Ctrl+Alt+Shift" | "Alt+Shift" | "Ctrl+Shift" => {
             function
-                || matches!(
-                    code.strip_prefix("Digit").map(str::as_bytes),
-                    Some([b'1'..=b'9'])
-                )
-        }
-        "Ctrl+Alt+Shift" => {
-            function
+                || matches!(code, "Home" | "Space")
                 || matches!(
                     code.strip_prefix("Key").map(str::as_bytes),
                     Some([b'A'..=b'Z'])
                 )
                 || matches!(
                     code.strip_prefix("Digit").map(str::as_bytes),
-                    Some([b'5'..=b'9'])
+                    Some([b'0'..=b'9'])
                 )
         }
-        "Alt+Shift" | "Ctrl+Shift" => function,
         _ => false,
     };
     valid
@@ -235,9 +267,25 @@ impl QuickActionsConfigDto {
         }
         let mut ids = HashSet::new();
         let mut shortcuts = HashSet::new();
-        if let Some(shortcut) = &mut self.move_window.local_shortcut {
+        let keys = &mut self.viewer_shortcuts;
+        for shortcut in [
+            &mut keys.toolbar,
+            &mut keys.cycle,
+            &mut keys.monitor1,
+            &mut keys.monitor2,
+            &mut keys.monitor3,
+            &mut keys.monitor4,
+            &mut keys.dock,
+            &mut keys.search,
+            &mut self.move_window.local_shortcut,
+        ]
+        .into_iter()
+        .flatten()
+        {
             *shortcut = canonical_shortcut(shortcut)?;
-            shortcuts.insert(shortcut.clone());
+            if !shortcuts.insert(shortcut.clone()) {
+                return Err("Duplicate local shortcut".into());
+            }
         }
         for action in &mut self.actions {
             if !valid_label(&action.id, 96)
@@ -270,6 +318,12 @@ impl Store {
     fn upgrade(&mut self) -> R<()> {
         match self.version {
             STORE_VERSION => return Ok(()),
+            // v3 already switched to F8. An explicit Ctrl+Alt+G on that
+            // version must survive adding the default viewer shortcuts.
+            3 => {
+                self.version = STORE_VERSION;
+                return Ok(());
+            }
             1 | 2 => {}
             _ => return Err("Unsupported quick actions version".into()),
         }
@@ -394,7 +448,9 @@ pub fn get_quick_actions(
     peer_id: String,
 ) -> R<QuickActionsConfigDto> {
     let key = peer_key(&state, window.label(), &peer_id)?;
-    config_at(&path(&app)?, &key, window.label(), Access::Read)
+    let config = config_at(&path(&app)?, &key, window.label(), Access::Read)?;
+    crate::viewer::magnet::set_detach_key(&window, config.viewer_shortcuts.detach);
+    Ok(config)
 }
 
 #[tauri::command(async)]
@@ -415,6 +471,7 @@ pub fn save_quick_actions(
         window.label(),
         Access::Save(Box::new(config), digest(&expected)?),
     )?;
+    crate::viewer::magnet::set_detach_key(&window, saved.viewer_shortcuts.detach);
     let mut targets = vec![String::from("main")];
     if let Ok(inner) = state.lock() {
         for session in inner.viewers.values() {
@@ -635,7 +692,7 @@ mod tests {
         assert!(matches!(access("a", "v2-stale", Access::Run), Err(e) if e == RELOAD));
         access("b", "v2-b", Access::Save(Box::new(b), revision)).unwrap();
         let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        assert_eq!(saved["version"], 3);
+        assert_eq!(saved["version"], STORE_VERSION);
         assert_eq!(saved["peers"]["b"], old);
         assert_eq!(saved["peers"]["c"], cleared);
         assert_eq!(saved["peers"]["d"], custom);
@@ -665,6 +722,51 @@ mod tests {
     }
 
     #[test]
+    fn viewer_shortcuts_are_unique_over_both_actions_and_commands() {
+        let mut config = QuickActionsConfigDto::default();
+        config.viewer_shortcuts.search = Some("Ctrl+Alt+KeyQ".into());
+        assert!(config.validate().is_err());
+        config.viewer_shortcuts.dock = None;
+        config.validate().unwrap();
+        config.viewer_shortcuts.monitor3 = Some("F8".into());
+        assert!(config.validate().is_err());
+        config.viewer_shortcuts.monitor3 = Some("Ctrl+Alt+1".into());
+        assert!(config.validate().is_err());
+        config.viewer_shortcuts.monitor3 = Some("Ctrl+Alt+Digit0".into());
+        config.validate().unwrap();
+        let mut saved = serde_json::to_value(config).unwrap();
+        saved["viewerShortcuts"]["detach"] = "Win".into();
+        assert!(serde_json::from_value::<QuickActionsConfigDto>(saved).is_err());
+    }
+
+    #[test]
+    fn v3_custom_move_survives_and_viewer_defaults_work_without_a_store_rewrite() {
+        let mut old = serde_json::to_value(QuickActionsConfigDto::default()).unwrap();
+        old.as_object_mut().unwrap().remove("viewerShortcuts");
+        old["moveWindow"]["localShortcut"] = "Ctrl+Alt+KeyG".into();
+        let mut store: Store = serde_json::from_value(serde_json::json!({
+            "version": 3, "peers": {"a": old}
+        }))
+        .unwrap();
+        store.upgrade().unwrap();
+        let cfg = store.peers.get_mut("a").unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(
+            cfg.move_window.local_shortcut.as_deref(),
+            Some("Ctrl+Alt+KeyG")
+        );
+        assert_eq!(
+            cfg.viewer_shortcuts.toolbar.as_deref(),
+            Some("Ctrl+Alt+Home")
+        );
+        assert_eq!(
+            cfg.viewer_shortcuts.monitor4.as_deref(),
+            Some("Ctrl+Alt+Shift+Digit4")
+        );
+        assert_eq!(store.version, STORE_VERSION);
+    }
+
+    #[test]
     fn shortcuts_are_canonical_and_reserved_keys_are_not_bindable() {
         for f in 1..=12 {
             let key = format!("F{f}");
@@ -672,6 +774,13 @@ mod tests {
         }
         for key in [
             "Ctrl+Alt+F12",
+            "Ctrl+Alt+KeyA",
+            "Ctrl+Alt+Home",
+            "Ctrl+Alt+Space",
+            "Ctrl+Alt+Shift+Digit4",
+            "Ctrl+Alt+Digit0",
+            "Ctrl+F2",
+            "Alt+F5",
             "Ctrl+Alt+Digit9",
             "Ctrl+Alt+Shift+KeyZ",
             "Ctrl+Alt+Shift+Digit5",
@@ -682,12 +791,10 @@ mod tests {
             assert_eq!(canonical_shortcut(key).unwrap(), key);
         }
         for key in [
-            "Ctrl+Alt+KeyA",
             "Ctrl+Alt+M",
             "Ctrl+Alt+Q",
-            "Ctrl+Alt+Home",
-            "Ctrl+Alt+Space",
-            "Ctrl+Alt+Shift+Digit4",
+            "Alt+F4",
+            "Ctrl+F4",
             "Ctrl+Alt+Shift+1",
             "Ctrl+Alt+Delete",
             "Ctrl+Alt+Tab",
@@ -701,7 +808,6 @@ mod tests {
             "G",
             "Ctrl+Alt+F13",
             "Ctrl+Shift+F01",
-            "Ctrl+Alt+Digit0",
             "Ctrl+Alt+Shift+Keya",
             "Alt+Shift+KeyF",
             "Ctrl+Shift+Alt+F1",
