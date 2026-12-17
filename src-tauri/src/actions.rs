@@ -3,16 +3,23 @@ use crate::{
     state::{AppState, R},
     storage,
 };
+use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
     fs,
+    io::Cursor,
     path::{Path, PathBuf},
     sync::Mutex,
 };
 use tailnet_desk_protocol::{DesktopKind, InputEvent, KeyChordStep, EXT_QUICK_ACTION_CHORD};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
+
+const STORE_VERSION: u8 = 2;
+const MAX_ACTIONS: usize = 16;
+const MAX_ICON_BASE64: usize = 32 * 1024;
+const ICON_SIZE: u32 = 64;
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -20,11 +27,38 @@ pub struct QuickActionDto {
     id: String,
     label: String,
     icon: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    icon_png: Option<String>,
     keys: Vec<KeyChordStep>,
     keys_display: String,
     local_shortcut: Option<String>,
     #[serde(default)]
     double_click_confirm: bool,
+}
+
+// This local command has neither an action ID nor a remote chord. Keeping it
+// separate also allows a full v1 list to retain every action and ID.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct MoveWindowDto {
+    position: u8,
+    label: String,
+    icon: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    icon_png: Option<String>,
+    local_shortcut: Option<String>,
+}
+
+impl Default for MoveWindowDto {
+    fn default() -> Self {
+        Self {
+            position: 0,
+            label: "창 옮기기".into(),
+            icon: "window".into(),
+            icon_png: None,
+            local_shortcut: Some("Ctrl+Alt+KeyG".into()),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -34,6 +68,8 @@ pub struct QuickActionsConfigDto {
     side: String,
     columns: u8,
     actions: Vec<QuickActionDto>,
+    #[serde(default)]
+    move_window: MoveWindowDto,
 }
 
 fn chord(keys: &[u16]) -> Vec<KeyChordStep> {
@@ -74,6 +110,7 @@ impl Default for QuickActionsConfigDto {
                 id: icon.into(),
                 label: label.into(),
                 icon: icon.into(),
+                icon_png: None,
                 keys: chord(keys),
                 keys_display: display.into(),
                 local_shortcut: Some(format!("Ctrl+Alt+{}", i + 1)),
@@ -85,12 +122,62 @@ impl Default for QuickActionsConfigDto {
             side: "right".into(),
             columns: 1,
             actions,
+            move_window: MoveWindowDto::default(),
         }
     }
 }
 
 fn valid_label(text: &str, max: usize) -> bool {
     !text.trim().is_empty() && text.chars().count() <= max && !text.chars().any(char::is_control)
+}
+
+// Only a bounded, decoded 64x64 canvas snapshot reaches the store. Never
+// interpret a caller-supplied icon value as a path, URL, or SVG.
+fn valid_icon(name: &str, encoded: Option<&str>) -> bool {
+    if !valid_label(name, 64)
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return false;
+    }
+    let Some(encoded) = encoded else { return true };
+    if encoded.len() > MAX_ICON_BASE64 {
+        return false;
+    }
+    let Ok(bytes) = STANDARD.decode(encoded) else {
+        return false;
+    };
+    let mut cursor = Cursor::new(&bytes);
+    let mut decoder = png::Decoder::new_with_limits(&mut cursor, png::Limits { bytes: 256 * 1024 });
+    decoder.ignore_checksums(false);
+    decoder.set_ignore_text_chunk(true);
+    decoder.set_ignore_iccp_chunk(true);
+    let Ok(header) = decoder.read_header_info() else {
+        return false;
+    };
+    if (header.width, header.height) != (ICON_SIZE, ICON_SIZE)
+        || header.bit_depth != png::BitDepth::Eight
+        || !matches!(
+            header.color_type,
+            png::ColorType::Rgba | png::ColorType::Rgb
+        )
+    {
+        return false;
+    }
+    let Ok(mut reader) = decoder.read_info() else {
+        return false;
+    };
+    let mut pixels = [0; (ICON_SIZE * ICON_SIZE * 4) as usize];
+    if reader.info().animation_control.is_some()
+        || reader.output_buffer_size().is_none_or(|n| n > pixels.len())
+        || reader.next_frame(&mut pixels).is_err()
+        || reader.finish().is_err()
+    {
+        return false;
+    }
+    drop(reader);
+    cursor.position() == bytes.len() as u64
 }
 
 fn canonical_shortcut(raw: &str) -> R<String> {
@@ -101,6 +188,9 @@ fn canonical_shortcut(raw: &str) -> R<String> {
     );
     let valid = match mods {
         "Ctrl+Alt" => {
+            if matches!(code, "G" | "KeyG") {
+                return Ok("Ctrl+Alt+KeyG".into());
+            }
             if matches!(code.as_bytes(), [b'1'..=b'9']) {
                 return Ok(format!("{mods}+Digit{code}"));
             }
@@ -134,22 +224,25 @@ impl QuickActionsConfigDto {
         if !matches!(self.mode.as_str(), "drawer" | "pinned" | "hidden")
             || !matches!(self.side.as_str(), "left" | "right")
             || !matches!(self.columns, 1 | 2)
-            || self.actions.len() > 16
+            || self.actions.len() > MAX_ACTIONS
+            || usize::from(self.move_window.position) > self.actions.len()
+            || !valid_label(&self.move_window.label, 64)
+            || !valid_icon(&self.move_window.icon, self.move_window.icon_png.as_deref())
         {
             return Err("Invalid quick actions configuration".into());
         }
         let mut ids = HashSet::new();
         let mut shortcuts = HashSet::new();
+        if let Some(shortcut) = &mut self.move_window.local_shortcut {
+            *shortcut = canonical_shortcut(shortcut)?;
+            shortcuts.insert(shortcut.clone());
+        }
         for action in &mut self.actions {
             if !valid_label(&action.id, 96)
                 || !ids.insert(&action.id)
                 || !valid_label(&action.label, 64)
                 || !valid_label(&action.keys_display, 128)
-                || !valid_label(&action.icon, 64)
-                || !action
-                    .icon
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                || !valid_icon(&action.icon, action.icon_png.as_deref())
                 || !crate::host::valid_action(&action.keys)
             {
                 return Err("Invalid or forbidden quick action".into());
@@ -208,13 +301,13 @@ fn config_at(path: &Path, peer: &str, label: &str, access: Access) -> R<QuickAct
     let mut snapshots = SNAPSHOTS.lock().map_err(|_| "Quick actions unavailable")?;
     let mut store: Store = match fs::read(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Store {
-            version: 1,
+            version: STORE_VERSION,
             peers: BTreeMap::new(),
         },
         Err(e) => return Err(e.to_string()),
         Ok(data) => serde_json::from_slice(&data).map_err(|_| "Unreadable quick actions file")?,
     };
-    if store.version != 1 {
+    if !matches!(store.version, 1 | STORE_VERSION) {
         return Err("Unsupported quick actions version".into());
     }
     let mut config = store.peers.remove(peer).unwrap_or_default();
@@ -230,6 +323,9 @@ fn config_at(path: &Path, peer: &str, label: &str, access: Access) -> R<QuickAct
         config = update;
         config.validate()?;
         hash = digest(&config)?;
+        // Upgrade only when the user saves. Opening or cancelling never
+        // changes an existing JSON file, including old per-peer settings.
+        store.version = STORE_VERSION;
         store.peers.insert(peer.to_owned(), config);
         storage::save(
             path,
@@ -345,6 +441,119 @@ pub fn run_quick_action(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn icon_png(width: u32, height: u32) -> String {
+        let mut bytes = Vec::new();
+        let mut encoder = png::Encoder::new(&mut bytes, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer
+            .write_image_data(&vec![42; (width * height * 4) as usize])
+            .unwrap();
+        writer.finish().unwrap();
+        STANDARD.encode(bytes)
+    }
+
+    #[test]
+    fn custom_icons_are_static_bounded_png_copies() {
+        let png = icon_png(64, 64);
+        assert!(valid_icon("desktop", Some(&png)));
+        assert!(!valid_icon("desktop", Some(&icon_png(63, 64))));
+        assert!(!valid_icon("desktop", Some(&icon_png(64, 65))));
+        assert!(!valid_icon("desktop", Some("file:///icon.png")));
+        assert!(!valid_icon(
+            "desktop",
+            Some(&"a".repeat(MAX_ICON_BASE64 + 1))
+        ));
+        assert!(!valid_icon("../desktop", None));
+        let mut corrupted = STANDARD.decode(&png).unwrap();
+        corrupted.push(0);
+        assert!(!valid_icon("desktop", Some(&STANDARD.encode(&corrupted))));
+        corrupted.truncate(corrupted.len() - 16);
+        assert!(!valid_icon("desktop", Some(&STANDARD.encode(&corrupted))));
+        let mut damaged = STANDARD.decode(&png).unwrap();
+        damaged[42] ^= 0x80;
+        assert!(!valid_icon("desktop", Some(&STANDARD.encode(damaged))));
+    }
+
+    #[test]
+    fn move_shortcut_is_local_unique_and_editable() {
+        let mut config = QuickActionsConfigDto::default();
+        assert_eq!(
+            config.move_window.local_shortcut.as_deref(),
+            Some("Ctrl+Alt+KeyG")
+        );
+        config.actions[0].local_shortcut = Some("Ctrl+Alt+G".into());
+        assert!(config.validate().is_err());
+        config.move_window.local_shortcut = None;
+        config.validate().unwrap();
+        assert_eq!(
+            config.actions[0].local_shortcut.as_deref(),
+            Some("Ctrl+Alt+KeyG")
+        );
+        config.move_window.local_shortcut = Some("Ctrl+Alt+Home".into());
+        assert!(config.validate().is_err());
+        config.move_window.local_shortcut = Some("Ctrl+Alt+F10".into());
+        config.validate().unwrap();
+        config.move_window.position = 7;
+        assert!(config.validate().is_err());
+        let mut forged = serde_json::to_value(&config.move_window).unwrap();
+        forged["keys"] = serde_json::json!([]);
+        assert!(serde_json::from_value::<MoveWindowDto>(forged).is_err());
+    }
+
+    #[test]
+    fn v1_full_list_is_upgraded_losslessly_and_only_on_save() {
+        let path =
+            std::env::temp_dir().join(format!("tnd-actions-{}.json", rand::random::<u128>()));
+        let mut old = serde_json::to_value(QuickActionsConfigDto::default()).unwrap();
+        old.as_object_mut().unwrap().remove("moveWindow");
+        let mut legacy_action = old["actions"][0].clone();
+        legacy_action["localShortcut"] = serde_json::Value::Null;
+        old["actions"] = serde_json::Value::Array(
+            (0..16)
+                .map(|i| {
+                    legacy_action["id"] = format!("legacy-{i}").into();
+                    legacy_action.clone()
+                })
+                .collect(),
+        );
+        let disk = serde_json::to_vec(&serde_json::json!({
+            "version": 1, "peers": { "a": old, "b": old }
+        }))
+        .unwrap();
+        fs::write(&path, &disk).unwrap();
+        let access = |peer, op| config_at(&path, peer, "viewer-legacy", op);
+        let mut a = access("a", Access::Read).unwrap();
+        assert_eq!(a.actions.len(), MAX_ACTIONS);
+        assert_eq!(serde_json::to_value(&a.actions).unwrap(), old["actions"]);
+        assert_eq!(fs::read(&path).unwrap(), disk);
+        a.move_window.position = 16;
+        a.move_window.local_shortcut = None;
+        a.move_window.icon_png = Some(icon_png(64, 64));
+        a.actions[15].icon_png = Some(icon_png(64, 64));
+        access("a", Access::Save(a)).unwrap();
+        let saved = fs::read(&path).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Store>(&saved).unwrap().version,
+            STORE_VERSION
+        );
+        let b = access("b", Access::Read).unwrap();
+        assert_eq!(serde_json::to_value(&b.actions).unwrap(), old["actions"]);
+        assert_eq!(b.move_window.position, 0);
+        assert!(b.move_window.icon_png.is_none());
+        let mut a = access("a", Access::Read).unwrap();
+        assert_eq!(a.move_window.position, 16);
+        assert!(a.move_window.local_shortcut.is_none());
+        assert!(a.move_window.icon_png.is_some());
+        assert!(a.actions[15].icon_png.take().is_some());
+        assert_eq!(serde_json::to_value(&a.actions).unwrap(), old["actions"]);
+        a.move_window.icon_png = Some("damaged".into());
+        assert!(access("a", Access::Save(a)).is_err());
+        assert_eq!(fs::read(&path).unwrap(), saved);
+        fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn default_presets_and_forbidden_chords() {
