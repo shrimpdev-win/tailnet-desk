@@ -445,22 +445,29 @@ fn revoke(path: &Path) -> R<bool> {
     }
 }
 
-#[tauri::command(async)]
-pub fn trust_peer_fingerprint(
+#[tauri::command]
+pub async fn trust_peer_fingerprint(
     app: AppHandle,
     window: WebviewWindow,
     peer_id: String,
     fingerprint_sha256: String,
 ) -> R<bool> {
-    trust(
-        &launcher_pin_path(&app, &window, &peer_id)?,
-        &fingerprint_sha256,
-    )
+    crate::transport::blocking(move || {
+        trust(
+            &launcher_pin_path(&app, &window, &peer_id)?,
+            &fingerprint_sha256,
+        )
+    })
+    .await
 }
 
-#[tauri::command(async)]
-pub fn revoke_peer_fingerprint(app: AppHandle, window: WebviewWindow, peer_id: String) -> R<bool> {
-    revoke(&launcher_pin_path(&app, &window, &peer_id)?)
+#[tauri::command]
+pub async fn revoke_peer_fingerprint(
+    app: AppHandle,
+    window: WebviewWindow,
+    peer_id: String,
+) -> R<bool> {
+    crate::transport::blocking(move || revoke(&launcher_pin_path(&app, &window, &peer_id)?)).await
 }
 
 #[cfg(test)]

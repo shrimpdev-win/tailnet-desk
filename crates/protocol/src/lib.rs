@@ -24,8 +24,9 @@ pub const DEFAULT_PORT: u16 = 41730;
 pub const FRAME_MAGIC: [u8; 4] = *b"TNDK";
 pub const FRAME_FLAG_CHUNKED: u8 = 1;
 pub const FRAME_FLAG_CHUNK_LAST: u8 = 2;
-pub const FRAME_FLAG_KNOWN_MASK: u8 = FRAME_FLAG_CHUNKED | FRAME_FLAG_CHUNK_LAST;
 pub const FRAME_FLAG_MONITOR_TAGGED: u8 = 0x04;
+pub const FRAME_FLAG_KNOWN_MASK: u8 =
+    FRAME_FLAG_CHUNKED | FRAME_FLAG_CHUNK_LAST | FRAME_FLAG_MONITOR_TAGGED;
 pub const EXT_MULTI_MONITOR_STREAM: &str = "multiMonitorStream";
 pub const EXT_QUICK_ACTION_CHORD: &str = "quickActionChord";
 pub const EXT_FILE_TRANSFER: &str = "fileTransfer";

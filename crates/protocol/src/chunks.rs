@@ -1,6 +1,6 @@
 use super::*;
 use bytes::{Buf, BufMut};
-use codec::{check_len, encode_video, header, split_with_flags, VIDEO_HEADER};
+use codec::{check_len, header, split_with_flags, VIDEO_HEADER};
 
 use std::{
     collections::HashMap,
@@ -45,25 +45,35 @@ fn split_video(
         .checked_sub(FRAME_HEADER_LEN + envelope)
         .filter(|n| *n > 0)
         .ok_or_else(invalid)?;
-    let mut full = encode_video(frame, MAX_ASSEMBLED_BYTES)?;
-    if full.len() <= max {
-        header(&mut full, FrameKind::Video);
-        return Ok(vec![full]);
+    let len = codec::video_len(frame, MAX_ASSEMBLED_BYTES)?;
+    if FRAME_HEADER_LEN + len <= max {
+        return Ok(vec![encode_encoded_frame(frame)?]);
     }
-    let body = &full[FRAME_HEADER_LEN..];
-    let count = body.len().div_ceil(chunk);
+    let count = len.div_ceil(chunk);
     check_len(count, 65536)?;
+    // Only the table needs staging. Copy payload bytes directly into their final chunks.
+    let mut metadata = Vec::with_capacity(len - frame.payload.len());
+    codec::put_video_metadata(&mut metadata, frame)?;
     let mut result = Vec::with_capacity(count);
-    for (index, part) in body.chunks(chunk).enumerate() {
-        let mut wire = Vec::with_capacity(FRAME_HEADER_LEN + envelope + part.len());
+    for index in 0..count {
+        let start = index * chunk;
+        let end = (start + chunk).min(len);
+        let mut wire = Vec::with_capacity(FRAME_HEADER_LEN + envelope + end - start);
         wire.resize(FRAME_HEADER_LEN, 0);
         wire.put_u64(frame.sequence);
-        wire.put_u32((index * chunk) as u32);
-        wire.put_u32(body.len() as u32);
+        wire.put_u32(start as u32);
+        wire.put_u32(len as u32);
         if tagged {
             wire.put_u32(frame.monitor_id);
         }
-        wire.extend_from_slice(part);
+        if start < metadata.len() {
+            wire.extend_from_slice(&metadata[start..end.min(metadata.len())]);
+        }
+        if end > metadata.len() {
+            wire.extend_from_slice(
+                &frame.payload[start.saturating_sub(metadata.len())..end - metadata.len()],
+            );
+        }
         header(&mut wire, FrameKind::Video);
         wire[7] = FRAME_FLAG_CHUNKED;
         if tagged {

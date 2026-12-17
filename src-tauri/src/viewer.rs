@@ -799,17 +799,21 @@ fn viewer_snapshot(
 }
 
 #[tauri::command(async)]
-pub fn poll_viewer_frame(
+pub async fn poll_viewer_frame(
     window: WebviewWindow,
     state: State<'_, AppState>,
     session_id: String,
     monitor_id: Option<u32>,
 ) -> R<tauri::ipc::Response> {
-    Ok(tauri::ipc::Response::new(state.poll(
-        window.label(),
-        &session_id,
-        monitor_id,
-    )?))
+    let data = if let Some(result) = state.try_poll(window.label(), &session_id, monitor_id) {
+        result?
+    } else {
+        // Do not stall a runtime worker or lose the last wakeup under contention.
+        let state = state.inner().clone();
+        crate::transport::blocking(move || state.poll(window.label(), &session_id, monitor_id))
+            .await?
+    };
+    Ok(tauri::ipc::Response::new(data))
 }
 
 #[cfg(test)]

@@ -9,7 +9,7 @@ use std::{
     collections::VecDeque,
     sync::{
         atomic::{AtomicU64, Ordering},
-        LazyLock, Mutex,
+        Arc, LazyLock, Mutex,
     },
     time::Duration,
 };
@@ -177,8 +177,6 @@ pub(crate) fn copy_internal(text: &str, publish: impl FnOnce() -> R<u32>) -> R<b
 }
 // Never mix chunks of two images on the same connection. The independent
 // writers can still schedule input, video and heartbeats between chunks.
-static HOST_TX: AsyncMutex<()> = AsyncMutex::const_new(());
-static VIEWER_TX: AsyncMutex<()> = AsyncMutex::const_new(());
 static NEXT_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 static NEXT_TRANSFER: AtomicU64 = AtomicU64::new(1);
 
@@ -280,6 +278,7 @@ struct Link {
     host: bool,
     op: Operation,
     tx: Outbound,
+    gate: Arc<AsyncMutex<()>>,
     epoch: u64,
     display_epoch: u64,
 }
@@ -301,6 +300,7 @@ impl Link {
             host,
             op,
             tx,
+            gate: session.clipboard_gate.clone(),
             epoch: session.clipboard_epoch,
             display_epoch: session.display_epoch,
         };
@@ -493,8 +493,7 @@ fn prepare(app: &AppHandle, link: &Link, seq: u32) -> R<Prepared> {
 }
 
 async fn send(app: &AppHandle, link: Link, seq: u32) -> R<bool> {
-    let gate = if link.host { &HOST_TX } else { &VIEWER_TX };
-    let _guard = timeout(Duration::from_secs(2), gate.lock())
+    let _guard = timeout(Duration::from_secs(2), link.gate.lock())
         .await
         .map_err(|_| BUSY)?;
     let handle = app.clone();
@@ -729,17 +728,21 @@ pub(crate) async fn clipboard_push(
     push(&app, &session_id, false).await
 }
 
-#[tauri::command(async)]
-pub(crate) fn clipboard_pull(
+#[tauri::command]
+pub(crate) async fn clipboard_pull(
     window: WebviewWindow,
     state: State<'_, AppState>,
     session_id: String,
 ) -> R<bool> {
-    desktop()?;
-    let mut inner = state.lock()?;
-    inner.check_viewer(window.label(), &session_id)?;
-    request_pull(&mut inner, &session_id)?;
-    Ok(true)
+    let state = state.inner().clone();
+    blocking(move || {
+        desktop()?;
+        let mut inner = state.lock()?;
+        inner.check_viewer(window.label(), &session_id)?;
+        request_pull(&mut inner, &session_id)?;
+        Ok(true)
+    })
+    .await
 }
 
 fn request_pull(inner: &mut Inner, id: &str) -> R<()> {
@@ -765,24 +768,28 @@ fn set_session_sync(
     Ok(serde_json::json!({ "sessionId": id, "enabled": enabled }))
 }
 
-#[tauri::command(async)]
-pub(crate) fn set_clipboard_sync(
+#[tauri::command]
+pub(crate) async fn set_clipboard_sync(
     app: AppHandle,
     window: WebviewWindow,
     state: State<'_, AppState>,
     session_id: String,
     enabled: bool,
 ) -> R<bool> {
-    let _gate = state
-        .preferences_gate
-        .lock()
-        .map_err(|_| "Preferences unavailable")?;
-    let event = {
-        let mut inner = state.lock()?;
-        set_session_sync(&mut inner, window.label(), &session_id, enabled)?
-    };
-    let _ = app.emit("tailnet://clipboard-sync-changed", event);
-    Ok(true)
+    let state = state.inner().clone();
+    blocking(move || {
+        let _gate = state
+            .preferences_gate
+            .lock()
+            .map_err(|_| "Preferences unavailable")?;
+        let event = {
+            let mut inner = state.lock()?;
+            set_session_sync(&mut inner, window.label(), &session_id, enabled)?
+        };
+        let _ = app.emit("tailnet://clipboard-sync-changed", event);
+        Ok(true)
+    })
+    .await
 }
 
 #[cfg(test)]

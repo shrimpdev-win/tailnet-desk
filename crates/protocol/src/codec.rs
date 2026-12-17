@@ -101,10 +101,14 @@ fn payload_limit(kind: FrameKind) -> usize {
 }
 
 pub fn decode_frame_header(bytes: &[u8]) -> Result<FrameHeader, ProtocolError> {
-    parse_header_flags(bytes, false)
+    decode_frame_header_with_flags(bytes, false)
 }
 
-fn parse_header_flags(mut bytes: &[u8], tagged: bool) -> Result<FrameHeader, ProtocolError> {
+/// A fragmented frame must use the selected envelope. Unfragmented frames use no flags.
+pub fn decode_frame_header_with_flags(
+    mut bytes: &[u8],
+    tagged: bool,
+) -> Result<FrameHeader, ProtocolError> {
     if bytes.len() < FRAME_HEADER_LEN {
         return Err(ProtocolError::TruncatedFrame);
     }
@@ -150,7 +154,7 @@ pub(super) fn split_with_flags(
     bytes: &[u8],
     tagged: bool,
 ) -> Result<(FrameHeader, &[u8]), ProtocolError> {
-    let h = parse_header_flags(bytes, tagged)?;
+    let h = decode_frame_header_with_flags(bytes, tagged)?;
     let bytes = &bytes[FRAME_HEADER_LEN..];
     let len = h.payload_len as usize;
     Ok((h, bytes.get(..len).ok_or(ProtocolError::TruncatedFrame)?))
@@ -453,24 +457,37 @@ pub(super) fn check_rect(
 }
 
 pub fn encode_encoded_frame(frame: &EncodedFrame) -> Result<Vec<u8>, ProtocolError> {
-    let mut out = encode_video(frame, MAX_FRAME_PAYLOAD_BYTES)?;
+    let mut out = encode_video(frame, MAX_FRAME_PAYLOAD_BYTES, FRAME_HEADER_LEN)?;
     header(&mut out, FrameKind::Video);
     Ok(out)
 }
 
 // Viewer IPC carries the reassembled 34-byte header, table and data without TNDK.
 pub fn encode_video_payload(frame: &EncodedFrame) -> Result<Vec<u8>, ProtocolError> {
-    let mut out = encode_video(frame, MAX_ASSEMBLED_BYTES)?;
-    out.drain(..FRAME_HEADER_LEN);
+    encode_video(frame, MAX_ASSEMBLED_BYTES, 0)
+}
+
+fn encode_video(frame: &EncodedFrame, max: usize, prefix: usize) -> Result<Vec<u8>, ProtocolError> {
+    let len = video_len(frame, max)?;
+    let mut out = Vec::with_capacity(prefix + len);
+    out.resize(prefix, 0);
+    put_video_metadata(&mut out, frame)?;
+    out.extend_from_slice(&frame.payload);
     Ok(out)
 }
-pub(super) fn encode_video(frame: &EncodedFrame, max: usize) -> Result<Vec<u8>, ProtocolError> {
+
+pub(super) fn video_len(frame: &EncodedFrame, max: usize) -> Result<usize, ProtocolError> {
     let len = VIDEO_HEADER
         .saturating_add(frame.rects.len().saturating_mul(RECT_SIZE))
         .saturating_add(frame.payload.len());
     check_len(len, max)?;
-    let mut out = Vec::with_capacity(FRAME_HEADER_LEN + len);
-    out.resize(FRAME_HEADER_LEN, 0);
+    Ok(len)
+}
+
+pub(super) fn put_video_metadata(
+    out: &mut Vec<u8>,
+    frame: &EncodedFrame,
+) -> Result<(), ProtocolError> {
     out.put_u64(frame.sequence);
     out.put_u32(frame.monitor_id);
     out.put_u32(frame.width);
@@ -489,8 +506,7 @@ pub(super) fn encode_video(frame: &EncodedFrame, max: usize) -> Result<Vec<u8>, 
             out.put_u32(value);
         }
     }
-    out.extend_from_slice(&frame.payload);
-    Ok(out)
+    Ok(())
 }
 
 pub fn decode_encoded_frame(bytes: &[u8]) -> Result<(EncodedFrame, usize), ProtocolError> {

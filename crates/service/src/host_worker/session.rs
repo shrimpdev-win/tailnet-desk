@@ -11,7 +11,10 @@ use super::{
 use crate::{query_active_input_desktop, send_sas, store};
 use std::{
     collections::VecDeque,
-    sync::{mpsc as std_mpsc, Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -23,14 +26,14 @@ use tailnet_desk_input::{
     Win32InputInjector,
 };
 use tailnet_desk_protocol::{
-    decode_frame_header, decode_pre_auth_wire_message, decode_wire_message, encode_wire_message,
-    is_clipboard_image_frame, is_forbidden_key_chord, Capability, ClipboardImageAssembler,
-    ControlCommand, DesktopKind, DisplayAvailability, ErrorCode, FrameHeader, FrameKind,
-    InputEvent, KeyChordStep, MonitorChangeCause, MonitorInfo, ProtocolError, ServiceHostOptions,
-    ServiceHostSession, WireMessage, EXT_CLIPBOARD_IMAGE, EXT_CLIPBOARD_SYNC, EXT_DESKTOP_STATE,
-    EXT_FILE_TRANSFER, EXT_MULTI_MONITOR_STREAM, EXT_QUICK_ACTION_CHORD, EXT_VIRTUAL_DISPLAY,
-    FRAME_FLAG_CHUNKED, FRAME_FLAG_MONITOR_TAGGED, FRAME_HEADER_LEN, MAX_CLIPBOARD_TEXT_WIRE_BYTES,
-    MAX_PRE_AUTH_PAYLOAD_BYTES,
+    decode_frame_header_with_flags, decode_pre_auth_wire_message, decode_wire_message,
+    encode_wire_message, is_clipboard_image_frame, is_forbidden_key_chord, Capability,
+    ClipboardImageAssembler, ControlCommand, DesktopKind, DisplayAvailability, ErrorCode,
+    FrameHeader, FrameKind, InputEvent, KeyChordStep, MonitorChangeCause, MonitorInfo,
+    ProtocolError, ServiceHostOptions, ServiceHostSession, WireMessage, EXT_CLIPBOARD_IMAGE,
+    EXT_CLIPBOARD_SYNC, EXT_DESKTOP_STATE, EXT_FILE_TRANSFER, EXT_MULTI_MONITOR_STREAM,
+    EXT_QUICK_ACTION_CHORD, EXT_VIRTUAL_DISPLAY, FRAME_FLAG_MONITOR_TAGGED, FRAME_HEADER_LEN,
+    MAX_CLIPBOARD_TEXT_WIRE_BYTES, MAX_PRE_AUTH_PAYLOAD_BYTES,
 };
 use tailnet_desk_tailnet::{
     CliTailscaleClient, TailnetError, TailnetTlsStream, TailscaleClient, VerifiedPeer,
@@ -103,11 +106,37 @@ async fn read_raw_header(
     Ok(raw)
 }
 
-fn parse_header(mut common: [u8; FRAME_HEADER_LEN]) -> Result<FrameHeader, ProtocolError> {
-    if common[6] == FrameKind::Video as u8 && common[7] & FRAME_FLAG_CHUNKED != 0 {
-        common[7] &= !FRAME_FLAG_MONITOR_TAGGED;
+fn parse_header(raw: [u8; FRAME_HEADER_LEN]) -> Result<FrameHeader, ProtocolError> {
+    decode_frame_header_with_flags(&raw, raw[7] & FRAME_FLAG_MONITOR_TAGGED != 0)
+}
+
+pub(super) enum Packet {
+    Plain(Vec<u8>),
+    Sensitive(Zeroizing<Vec<u8>>),
+}
+
+impl Packet {
+    fn new(bytes: Vec<u8>) -> Self {
+        match bytes[6] {
+            k if k == FrameKind::Video as u8
+                || k == FrameKind::FileData as u8
+                || k == FrameKind::Input as u8 =>
+            {
+                Self::Plain(bytes)
+            }
+            _ => Self::Sensitive(Zeroizing::new(bytes)),
+        }
     }
-    decode_frame_header(&common)
+}
+
+impl std::ops::Deref for Packet {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Plain(bytes) => bytes,
+            Self::Sensitive(bytes) => bytes,
+        }
+    }
 }
 
 async fn read_body(
@@ -115,23 +144,28 @@ async fn read_body(
     raw: [u8; FRAME_HEADER_LEN],
     size: usize,
     limit: usize,
-) -> Result<Zeroizing<Vec<u8>>, String> {
+) -> Result<Packet, String> {
     if size == 0 || size > limit {
         return Err("Invalid frame".into());
     }
-    let mut data = Zeroizing::new(vec![0u8; FRAME_HEADER_LEN + size]);
-    data[..FRAME_HEADER_LEN].copy_from_slice(&raw);
+    let mut bytes = vec![0; FRAME_HEADER_LEN + size];
+    bytes[..FRAME_HEADER_LEN].copy_from_slice(&raw);
+    let mut packet = Packet::new(bytes);
+    let data: &mut [u8] = match &mut packet {
+        Packet::Plain(bytes) => bytes,
+        Packet::Sensitive(bytes) => bytes,
+    };
     reader
         .read_exact(&mut data[FRAME_HEADER_LEN..])
         .await
         .map_err(|_| "Truncated frame".to_owned())?;
-    Ok(data)
+    Ok(packet)
 }
 
 pub(super) async fn read_packet(
     reader: &mut (impl AsyncRead + Unpin),
     limit: usize,
-) -> Result<Zeroizing<Vec<u8>>, String> {
+) -> Result<Packet, String> {
     let raw = read_raw_header(reader).await?;
     let header = parse_header(raw).map_err(|_| "Invalid frame".to_owned())?;
     read_body(reader, raw, header.payload_len as usize, limit).await
@@ -147,7 +181,7 @@ pub(super) async fn read_pre_auth(
 }
 
 enum SessionPacket {
-    Frame(Zeroizing<Vec<u8>>),
+    Frame(Packet),
     Skip,
     OversizedInput,
 }
@@ -230,7 +264,7 @@ pub(super) async fn write_wire_message(
     {
         secret_val.zeroize();
     }
-    let bytes = Zeroizing::new(encoded.map_err(|_| "Cannot encode message".to_owned())?);
+    let bytes = Packet::new(encoded.map_err(|_| "Cannot encode message".to_owned())?);
     write_raw_frame(writer, &bytes).await
 }
 
@@ -413,6 +447,20 @@ pub(crate) struct TransitionPlan {
     pub(crate) next: SessionSnapshot,
     pub(crate) held: bool,
     pub(crate) messages: Vec<WireMessage>,
+}
+
+impl TransitionPlan {
+    async fn prepare_input(
+        &self,
+        input: &InputActor,
+        snapshot: &watch::Sender<Arc<SessionSnapshot>>,
+    ) {
+        if self.held {
+            snapshot.send_replace(Arc::new(self.next.clone()));
+        }
+        // SetEpoch releases held keys and retires stale jobs in one actor turn.
+        input.set_epoch(self.next.epoch).await;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -773,30 +821,30 @@ impl SessionShared {
 enum InputJob {
     Inject {
         event: InputEvent,
-        monitors: Vec<MonitorInfo>,
+        snapshot: Arc<SessionSnapshot>,
         bounds: VirtualDesktopBounds,
-        reply: std_mpsc::SyncSender<Result<(), String>>,
+        reply: oneshot::Sender<Result<(), String>>,
     },
     ReleaseAll {
-        reply: std_mpsc::SyncSender<Result<usize, String>>,
+        reply: oneshot::Sender<Result<usize, String>>,
     },
     SetEpoch {
         epoch: u64,
-        reply: std_mpsc::SyncSender<bool>,
-    },
-    UpdatePolicy {
-        allow_uac: bool,
+        reply: oneshot::Sender<bool>,
     },
 }
 
 #[derive(Clone)]
 pub(super) struct InputActor {
-    tx: std_mpsc::SyncSender<InputJob>,
+    tx: mpsc::Sender<InputJob>,
+    allow_uac: Arc<AtomicBool>,
 }
 
 impl InputActor {
     fn spawn(allow_uac: bool) -> Self {
-        let (tx, rx) = std_mpsc::sync_channel::<InputJob>(64);
+        let (tx, mut rx) = mpsc::channel::<InputJob>(64);
+        let policy = Arc::new(AtomicBool::new(allow_uac));
+        let live_policy = policy.clone();
         let _ = thread::Builder::new()
             .name("svc-host-input".into())
             .spawn(move || {
@@ -808,15 +856,25 @@ impl InputActor {
                 let action_queue = PendingReleaseQueue::new();
                 let mut actions = Win32InputInjector::with_release_queue(action_queue.clone());
                 let mut current_allow = allow_uac;
-                while let Ok(job) = rx.recv() {
+                let mut current_epoch = 0;
+                while let Some(job) = rx.blocking_recv() {
+                    // A policy revocation cannot be queued behind pending input.
+                    let next = live_policy.load(Ordering::Acquire);
+                    if next != current_allow {
+                        let _ = injector.release_all_stuck_keys();
+                        current_allow = next;
+                        injector = Win32InputInjector::with_secure_desktop(queue.clone(), next);
+                    }
                     match job {
                         InputJob::Inject {
                             event,
-                            monitors,
+                            snapshot,
                             bounds,
                             reply,
                         } => {
-                            let res = if matches!(event, InputEvent::KeyChord { .. }) {
+                            let res = if snapshot.epoch != current_epoch {
+                                Err("Input layout changed".into())
+                            } else if matches!(event, InputEvent::KeyChord { .. }) {
                                 // Recheck on the OS thread after any wait in the input queue.
                                 if !queue.is_empty()
                                     || tailnet_desk_input::attach_thread_to_default_desktop()
@@ -825,14 +883,14 @@ impl InputActor {
                                     Err("Quick action unavailable".into())
                                 } else {
                                     actions
-                                        .inject(&event, &monitors, &bounds)
+                                        .inject(&event, &snapshot.monitors, &bounds)
                                         .map_err(|e| e.to_string())
                                 }
                             } else if !action_queue.is_empty() && actions.retry_pending().is_err() {
                                 Err("Quick action cleanup pending".into())
                             } else {
                                 injector
-                                    .inject(&event, &monitors, &bounds)
+                                    .inject(&event, &snapshot.monitors, &bounds)
                                     .map_err(|e| e.to_string())
                             };
                             let _ = reply.send(res);
@@ -850,17 +908,8 @@ impl InputActor {
                             action_queue.set_desktop_epoch(epoch);
                             let _ = injector.release_all_stuck_keys();
                             queue.set_desktop_epoch(epoch);
+                            current_epoch = epoch;
                             let _ = reply.send(queue.is_empty() && action_queue.is_empty());
-                        }
-                        InputJob::UpdatePolicy { allow_uac: next } => {
-                            if next != current_allow {
-                                let _ = injector.release_all_stuck_keys();
-                                current_allow = next;
-                                injector = Win32InputInjector::with_secure_desktop(
-                                    queue.clone(),
-                                    current_allow,
-                                );
-                            }
                         }
                     }
                 }
@@ -871,45 +920,55 @@ impl InputActor {
                 drop(injector);
                 let _ = tailnet_desk_input::release_thread_desktop();
             });
-        Self { tx }
+        Self {
+            tx,
+            allow_uac: policy,
+        }
     }
 
-    fn inject(
+    async fn inject(
         &self,
         event: InputEvent,
-        monitors: &[MonitorInfo],
+        snapshot: &Arc<SessionSnapshot>,
         bounds: VirtualDesktopBounds,
     ) -> Result<(), String> {
-        let (reply, rx) = std_mpsc::sync_channel(1);
+        let (reply, rx) = oneshot::channel();
         self.tx
-            .try_send(InputJob::Inject {
+            .send(InputJob::Inject {
                 event,
-                monitors: monitors.to_vec(),
+                snapshot: snapshot.clone(),
                 bounds,
                 reply,
             })
-            .map_err(|_| "Input queue full".to_owned())?;
-        rx.recv().unwrap_or_else(|_| Err("Input ended".into()))
+            .await
+            .map_err(|_| "Input ended".to_owned())?;
+        rx.await.unwrap_or_else(|_| Err("Input ended".into()))
     }
 
-    fn release_all(&self) -> Result<usize, String> {
-        let (reply, rx) = std_mpsc::sync_channel(1);
+    async fn release_all(&self) -> Result<usize, String> {
+        let (reply, rx) = oneshot::channel();
         self.tx
             .send(InputJob::ReleaseAll { reply })
+            .await
             .map_err(|_| "Input ended".to_owned())?;
-        rx.recv().unwrap_or_else(|_| Err("Input ended".into()))
+        rx.await.unwrap_or_else(|_| Err("Input ended".into()))
     }
 
-    fn set_epoch(&self, epoch: u64) -> bool {
-        let (reply, rx) = std_mpsc::sync_channel(1);
-        if self.tx.send(InputJob::SetEpoch { epoch, reply }).is_err() {
+    async fn set_epoch(&self, epoch: u64) -> bool {
+        let (reply, rx) = oneshot::channel();
+        if self
+            .tx
+            .send(InputJob::SetEpoch { epoch, reply })
+            .await
+            .is_err()
+        {
             return false;
         }
-        rx.recv().unwrap_or(false)
+        rx.await.unwrap_or(false)
     }
 
     fn update_policy(&self, allow_uac: bool) {
-        let _ = self.tx.try_send(InputJob::UpdatePolicy { allow_uac });
+        self.allow_uac.store(allow_uac, Ordering::Release);
     }
 }
 
@@ -1196,11 +1255,11 @@ async fn run_desktop_supervisor(
             last_wake = Some(Instant::now());
             tokio::spawn(wake_display(allow_uac));
         }
+        input.update_policy(allow_uac);
         if !shared.has_ext(EXT_DESKTOP_STATE) {
             announced_initial = true;
             continue;
         }
-        input.update_policy(allow_uac);
         let was_held = !is_desktop_controllable(old.desktop, old.allow_uac);
         let desktop = if !announced_initial {
             observed
@@ -1255,28 +1314,21 @@ async fn run_desktop_supervisor(
             layout_changed,
         )?;
 
-        if plan.held {
-            shared.apply_transition(
-                plan.next.epoch,
-                plan.next.desktop,
-                plan.next.allow_uac,
-                true,
-                true,
-                VddPermissions::default(),
-            );
-            snapshot.send_replace(Arc::new(plan.next.clone()));
-            let _ = input.release_all();
-        } else {
-            input.set_epoch(plan.next.epoch);
-            shared.apply_transition(
-                plan.next.epoch,
-                plan.next.desktop,
-                plan.next.allow_uac,
-                false,
-                true,
-                policy.clone(),
-            );
-        }
+        // Publish the barrier before yielding to the control reader. Until ACK,
+        // neither old coordinates nor new input can enter the next epoch.
+        shared.apply_transition(
+            plan.next.epoch,
+            plan.next.desktop,
+            plan.next.allow_uac,
+            plan.held,
+            true,
+            if plan.held {
+                VddPermissions::default()
+            } else {
+                policy.clone()
+            },
+        );
+        plan.prepare_input(&input, &snapshot).await;
 
         for msg in plan.messages {
             if matches!(msg, WireMessage::StateBarrier { .. }) {
@@ -1311,7 +1363,7 @@ async fn read_control_frame(
                 return result;
             }
         }
-        let _ = input.release_all();
+        let _ = input.release_all().await;
         *released = true;
     }
     let hard = last + HOST_IDLE;
@@ -1426,6 +1478,23 @@ fn held_monitor_response(
             code: Some(ErrorCode::Unauthorized),
         }
     })
+}
+
+async fn capture_control(
+    ctl: &mpsc::Sender<ControlCommand>,
+    refresh: &super::video::CaptureRefresh,
+    command: ControlCommand,
+) -> Result<(), String> {
+    // Preserve ordered monitor acknowledgements and the latest quality setting.
+    // Wake a parked consumer before awaiting capacity, and again after enqueue.
+    if ctl.capacity() == 0 {
+        refresh.request();
+    }
+    ctl.send(command)
+        .await
+        .map_err(|_| "Capture stopped".to_owned())?;
+    refresh.request();
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1547,21 +1616,23 @@ async fn read_session_controls(
         }
         match message {
             WireMessage::Input(InputEvent::KeyChord { steps }) => {
-                let result = actions
-                    .check(
-                        current.desktop,
-                        live_desktop,
-                        bounds.filter(|_| !held && !view_only),
-                        bytes.len(),
-                        &steps,
-                        last,
-                    )
-                    .and_then(|bounds| {
+                let result = match actions.check(
+                    current.desktop,
+                    live_desktop,
+                    bounds.filter(|_| !held && !view_only),
+                    bytes.len(),
+                    &steps,
+                    last,
+                ) {
+                    Ok(bounds) => {
                         let chord = InputEvent::KeyChord { steps };
                         input
-                            .inject(chord, &current.monitors, bounds)
+                            .inject(chord, &current, bounds)
+                            .await
                             .map_err(|_| (ErrorCode::Internal, "Quick action failed"))
-                    });
+                    }
+                    Err(err) => Err(err),
+                };
                 if let Err((code, message)) = result {
                     responses
                         .send(WireMessage::Error {
@@ -1671,13 +1742,17 @@ async fn read_session_controls(
                     if let Some(asm) = images.as_mut() {
                         asm.clear();
                     }
-                    let _ = input.release_all();
+                    let _ = input.release_all().await;
                 }
                 shared.set_view_only(next_view);
-                ctl.try_send(ControlCommand::SetViewOnly {
-                    view_only: next_view,
-                })
-                .map_err(|_| "Control busy".to_owned())?;
+                capture_control(
+                    &ctl,
+                    &refresh,
+                    ControlCommand::SetViewOnly {
+                        view_only: next_view,
+                    },
+                )
+                .await?;
             }
             WireMessage::AddVirtualMonitor {
                 request_id,
@@ -1833,13 +1908,11 @@ async fn read_session_controls(
                 shared.cancel_file_transfer(&transfer_id);
             }
             WireMessage::SessionControl(ControlCommand::RequestKeyframe) if desktop_ok => {
-                ctl.try_send(ControlCommand::RequestKeyframe)
-                    .map_err(|_| "Control busy".to_owned())?;
-                refresh.request();
+                capture_control(&ctl, &refresh, ControlCommand::RequestKeyframe).await?;
             }
             _ if held => continue,
             WireMessage::Input(InputEvent::ReleaseAllKeys) => {
-                let _ = input.release_all();
+                let _ = input.release_all().await;
             }
             WireMessage::Input(_) if view_only || bounds.is_none() => continue,
             WireMessage::Input(event) => {
@@ -1858,24 +1931,23 @@ async fn read_session_controls(
                     }
                 }
                 let Some(vbounds) = bounds else { continue };
-                let _ = input.inject(event, &current.monitors, vbounds);
+                let _ = input.inject(event, &current, vbounds).await;
             }
             WireMessage::SessionControl(cmd @ ControlCommand::SetActiveMonitors { .. })
                 if multi =>
             {
-                let _ = input.release_all();
-                ctl.try_send(cmd).map_err(|_| "Control busy".to_owned())?;
+                let _ = input.release_all().await;
+                capture_control(&ctl, &refresh, cmd).await?;
             }
             WireMessage::SessionControl(cmd @ ControlCommand::SelectMonitor { monitor_id }) => {
                 if !multi && !current.monitors.iter().any(|m| m.id == monitor_id) {
                     return Err("Unknown monitor".into());
                 }
-                let _ = input.release_all();
-                ctl.try_send(cmd).map_err(|_| "Control busy".to_owned())?;
+                let _ = input.release_all().await;
+                capture_control(&ctl, &refresh, cmd).await?;
             }
             WireMessage::SessionControl(cmd @ ControlCommand::SetQuality { .. }) => {
-                ctl.try_send(cmd).map_err(|_| "Control busy".to_owned())?;
-                refresh.request();
+                capture_control(&ctl, &refresh, cmd).await?;
             }
             WireMessage::ClipboardText { text, .. } => {
                 if !view_only
@@ -1998,7 +2070,7 @@ pub(super) async fn run_active_session(args: ActiveSessionArgs) -> Result<(), St
     let (layouts_tx, layouts_rx) = watch::channel(monitors.clone());
     let (inventory_tx, inventory_rx) = watch::channel(None);
     let (responses_tx, responses_rx) = mpsc::channel(32);
-    let (ctl_tx, ctl_rx) = mpsc::channel(16);
+    let (ctl_tx, ctl_rx) = mpsc::channel(64);
     let (vdd_tx, vdd_rx) = mpsc::channel(2);
     // Each queue entry now covers a whole clipboard payload, including all image chunks.
     let (clip_out_tx, clip_out_rx) = mpsc::channel::<OutboundClipBatch>(1);
@@ -2083,7 +2155,7 @@ pub(super) async fn run_active_session(args: ActiveSessionArgs) -> Result<(), St
     };
 
     drop(file_guard);
-    let _ = input.release_all();
+    let _ = input.release_all().await;
     result
 }
 
@@ -2440,6 +2512,111 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn held_transition_rejects_input_from_the_previous_epoch() {
+        for desktop in [
+            DesktopKind::ScreenSaver,
+            DesktopKind::Unknown,
+            DesktopKind::Winlogon,
+        ] {
+            let input = InputActor::spawn(false);
+            let old = Arc::new(SessionSnapshot::initial(sample_monitors(), false));
+            let bounds = VirtualDesktopBounds::from_monitors(&old.monitors).unwrap();
+            let (snapshot, current) = watch::channel(old.clone());
+            let plan = plan_desktop_transition(
+                &old,
+                desktop,
+                false,
+                sample_monitors(),
+                None,
+                false,
+                false,
+                true,
+                true,
+            )
+            .unwrap();
+            assert!(plan.held);
+            plan.prepare_input(&input, &snapshot).await;
+            assert_eq!(current.borrow().epoch, plan.next.epoch);
+
+            // Submit a delayed job without generating a native key or pointer event.
+            assert_eq!(
+                input.inject(InputEvent::ReleaseAllKeys, &old, bounds).await,
+                Err("Input layout changed".into()),
+                "{desktop:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn input_policy_bypasses_backpressure_and_replies_do_not_block() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let input = InputActor {
+            tx,
+            allow_uac: Arc::new(AtomicBool::new(true)),
+        };
+        let snapshot = Arc::new(SessionSnapshot::initial(sample_monitors(), true));
+        let bounds = VirtualDesktopBounds::from_monitors(&snapshot.monitors).unwrap();
+        let (_, ()) = tokio::join!(
+            async {
+                input
+                    .inject(InputEvent::ReleaseAllKeys, &snapshot, bounds)
+                    .await
+                    .unwrap();
+                assert_eq!(input.release_all().await.unwrap(), 2);
+                assert!(input.set_epoch(8).await);
+            },
+            async {
+                assert_eq!(input.tx.capacity(), 0);
+                input.update_policy(false);
+                assert!(!input.allow_uac.load(Ordering::Acquire));
+                let Some(InputJob::Inject {
+                    snapshot: shared,
+                    reply,
+                    ..
+                }) = rx.recv().await
+                else {
+                    panic!()
+                };
+                assert!(Arc::ptr_eq(&shared, &snapshot));
+                reply.send(Ok(())).unwrap();
+                let Some(InputJob::ReleaseAll { reply }) = rx.recv().await else {
+                    panic!()
+                };
+                reply.send(Ok(2)).unwrap();
+                let Some(InputJob::SetEpoch { epoch: 8, reply }) = rx.recv().await else {
+                    panic!()
+                };
+                reply.send(true).unwrap();
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn full_capture_queue_waits_without_losing_monitor_changes() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let refresh = super::super::video::CaptureRefresh::for_test();
+        tx.try_send(ControlCommand::RequestKeyframe).unwrap();
+        let (result, ()) = tokio::join!(
+            capture_control(
+                &tx,
+                &refresh,
+                ControlCommand::SelectMonitor { monitor_id: 4 }
+            ),
+            async {
+                assert!(matches!(
+                    rx.recv().await,
+                    Some(ControlCommand::RequestKeyframe)
+                ));
+                assert!(matches!(
+                    rx.recv().await,
+                    Some(ControlCommand::SelectMonitor { monitor_id: 4 })
+                ));
+            }
+        );
+        result.unwrap();
+    }
+
     fn sample_monitors() -> Vec<MonitorInfo> {
         vec![MonitorInfo {
             id: 1,
@@ -2655,7 +2832,8 @@ mod tests {
             shared.clone(),
             mpsc::channel(1).0,
             InputActor {
-                tx: std_mpsc::sync_channel(1).0,
+                tx: mpsc::channel(1).0,
+                allow_uac: Arc::default(),
             },
             tx,
             snapshot,

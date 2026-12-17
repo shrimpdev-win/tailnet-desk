@@ -242,6 +242,20 @@ fn binary_video_round_trip_and_bounds() {
         assert_eq!(buf[6], 2);
         assert_eq!(&buf[12..20], &42u64.to_be_bytes());
         assert_eq!(&buf[70..], &frame.payload);
+        let payload = encode_video_payload(&frame).unwrap();
+        assert_eq!(payload, buf[FRAME_HEADER_LEN..]);
+        for limit in [33, 47, 61, 73] {
+            let packets = split_encoded_frame_chunks_tagged(&frame, limit).unwrap();
+            let mut joined = Vec::new();
+            for packet in packets {
+                let h = decode_frame_header_with_flags(&packet, true).unwrap();
+                assert_eq!(h.flags & !FRAME_FLAG_KNOWN_MASK, 0);
+                assert!(decode_frame_header(&packet).is_err());
+                assert!(packet.len() <= limit);
+                joined.extend_from_slice(&packet[FRAME_HEADER_LEN + 20..]);
+            }
+            assert_eq!(joined, payload);
+        }
         assert_eq!(
             decode_encoded_frame(&buf).unwrap(),
             (frame.clone(), buf.len())

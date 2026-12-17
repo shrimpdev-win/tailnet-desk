@@ -223,20 +223,45 @@ pub fn save_options<T>(
     result
 }
 
+fn failed_snapshot(inner: &mut Inner) -> Option<Snapshot> {
+    inner.service_failures = inner.service_failures.saturating_add(1);
+    if inner.service_failures >= 3 {
+        return inner.service_host.take();
+    }
+    None
+}
+
 pub fn run(
     app: &AppHandle,
     command: impl FnOnce(&Inner) -> Option<Request>,
 ) -> R<Option<(Snapshot, bool)>> {
     let state = app.state::<AppState>();
     let _gate = state.service_gate.lock().map_err(|_| UNAVAILABLE)?;
-    if !service_running()? {
-        let stopped = state.lock()?.service_host.take();
+    let running = service_running();
+    if matches!(running, Ok(false)) {
+        let stopped = {
+            let mut inner = state.lock()?;
+            inner.service_failures = 0;
+            inner.service_host.take()
+        };
         if let Some(old) = stopped {
             publish(app, Some(&old), None);
         }
         return Ok(None);
     }
-    let (old, next, ok) = refresh(&state, command, &mut request)?;
+    let (old, next, ok) = match running.and_then(|_| refresh(&state, command, &mut request)) {
+        Ok(value) => value,
+        Err(error) => {
+            // Retire stale UI state without authorizing a fallback listener.
+            if error == UNAVAILABLE {
+                let stale = failed_snapshot(&mut *state.lock()?);
+                if let Some(old) = stale {
+                    publish(app, Some(&old), None);
+                }
+            }
+            return Err(error);
+        }
+    };
     if old.as_ref() != Some(&next) {
         publish(app, old.as_ref(), Some(&next));
     }
@@ -275,6 +300,7 @@ fn refresh(
     let (old, next) = {
         let mut inner = state.lock()?;
         let next = Snapshot::parse(response, inner.firewall.is_some(), true)?;
+        inner.service_failures = 0;
         (inner.service_host.replace(next.clone()), next)
     };
     Ok((old, next, ok))
@@ -418,6 +444,20 @@ mod tests {
     }
 
     #[test]
+    fn consecutive_failures_retire_the_snapshot_once() {
+        let state = AppState::default();
+        let mut inner = state.lock().unwrap();
+        inner.service_host =
+            Some(Snapshot::parse(response(true, &["pending"]), false, true).unwrap());
+        assert!(failed_snapshot(&mut inner).is_none());
+        assert!(failed_snapshot(&mut inner).is_none());
+        assert!(inner.service_host.is_some());
+        assert!(failed_snapshot(&mut inner).is_some());
+        assert!(inner.service_host.is_none());
+        assert!(failed_snapshot(&mut inner).is_none());
+    }
+
+    #[test]
     fn polling_is_read_only_and_mutations_refresh_after_ack() {
         let state = AppState::default();
         let mut sent = Vec::new();
@@ -440,7 +480,9 @@ mod tests {
                 },
             })
         };
+        state.lock().unwrap().service_failures = 2;
         refresh(&state, |_| None, &mut pipe).unwrap();
+        assert_eq!(state.lock().unwrap().service_failures, 0);
         refresh(
             &state,
             |_| Some(Request::SetHostEnabled { enabled: true }),
