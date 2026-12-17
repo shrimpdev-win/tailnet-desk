@@ -3,6 +3,7 @@ mod clipboard;
 mod scope;
 mod tracking;
 mod win32;
+mod window_move;
 
 pub use clipboard::{
     clipboard_digest, clipboard_sequence, ClipboardImageData, ClipboardPayload, FileDropRead,
@@ -17,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use tailnet_desk_protocol::{InputEvent, MonitorInfo, MouseButtonKind};
 pub use tracking::{ModifierTracker, PendingReleaseQueue};
 pub use win32::{keep_display_awake, wake_console_display};
+pub use window_move::{WindowMoveError, WindowTarget};
 
 #[derive(Debug, thiserror::Error)]
 pub enum InputError {

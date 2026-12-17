@@ -20,15 +20,15 @@ use windows::{
     },
 };
 
-struct OwnedHandle(HANDLE);
+pub(super) struct OwnedHandle(pub(super) HANDLE);
 impl Drop for OwnedHandle {
     fn drop(&mut self) {
-        // SAFETY: Only handles returned by OpenProcess or OpenProcessToken are owned.
+        // SAFETY: Process and token handles owned by this guard accept CloseHandle.
         let _ = unsafe { CloseHandle(self.0) };
     }
 }
 
-fn process_token(process: HANDLE) -> Result<OwnedHandle> {
+pub(super) fn process_token(process: HANDLE) -> Result<OwnedHandle> {
     let mut token = HANDLE::default();
     // SAFETY: The caller keeps the process open and the output slot is writable.
     unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token)? };
@@ -195,6 +195,7 @@ fn check_desktop_allowed(
 
 const DESKTOP_READOBJECTS: u32 = 0x0001;
 const DESKTOP_CREATEWINDOW: u32 = 0x0002;
+const DESKTOP_HOOKCONTROL: u32 = 0x0008;
 const DESKTOP_ENUMERATE: u32 = 0x0040;
 const DESKTOP_WRITEOBJECTS: u32 = 0x0080;
 const DEFAULT_WORKER_ACCESS: u32 =
@@ -394,6 +395,15 @@ fn sync_and_verify_secure_desktop(session: u32) -> bool {
 /// on this thread. Recheck before each operation and skip it on failure.
 /// The worker must own no windows or hooks when it needs to switch.
 pub fn attach_thread_to_default_desktop() -> std::result::Result<(), crate::InputError> {
+    attach_default(DEFAULT_WORKER_ACCESS)
+}
+
+// Only the single-window WinEvent listener needs hook access, on Default only.
+pub(super) fn attach_placement_thread() -> std::result::Result<(), crate::InputError> {
+    attach_default(DEFAULT_WORKER_ACCESS | DESKTOP_HOOKCONTROL)
+}
+
+fn attach_default(access: u32) -> std::result::Result<(), crate::InputError> {
     let denied = || crate::InputError::Win32("Active console Default desktop unavailable".into());
     let mut session = 0;
     // SAFETY: Only open the fixed local desktop, after checking the live
@@ -406,7 +416,7 @@ pub fn attach_thread_to_default_desktop() -> std::result::Result<(), crate::Inpu
             return Err(denied());
         }
         // Clipboard publication creates a message-only owner window on this desktop.
-        let desk = OpenDesktopW(windows::core::w!("Default").0, 0, 0, DEFAULT_WORKER_ACCESS);
+        let desk = OpenDesktopW(windows::core::w!("Default").0, 0, 0, access);
         if !bind_desktop(desk, session, false) {
             return Err(denied());
         }
@@ -528,22 +538,21 @@ fn read_desktop(name: &mut [u16; 256]) -> bool {
     }
 }
 
-fn token_elevated(token: HANDLE) -> Result<bool> {
+pub(super) fn token_elevated(token: HANDLE) -> Result<bool> {
     let mut elevation = TOKEN_ELEVATION::default();
     let mut len = 0;
     // SAFETY: Both buffers are aligned and contain only plain Win32 data.
     // The token remains open and the SID stays within the label query's lifetime.
     unsafe {
-        match GetTokenInformation(
+        GetTokenInformation(
             token,
             TokenElevation,
             Some((&raw mut elevation).cast()),
             size_of::<TOKEN_ELEVATION>() as u32,
             &mut len,
-        ) {
-            Ok(()) if elevation.TokenIsElevated != 0 => return Ok(true),
-            Err(e) if e.code() == ERROR_ACCESS_DENIED.to_hresult() => return Err(e),
-            _ => {}
+        )?;
+        if len as usize != size_of_val(&elevation) || elevation.TokenIsElevated != 0 {
+            return Ok(true);
         }
         #[repr(C)]
         struct LabelBuffer {
@@ -563,12 +572,12 @@ fn token_elevated(token: HANDLE) -> Result<bool> {
         )?;
         let sid = label.header.Label.Sid;
         if sid.0.is_null() || !IsValidSid(sid).as_bool() {
-            return Ok(false);
+            return Ok(true);
         }
         let count = *GetSidSubAuthorityCount(sid);
         const SECURITY_MANDATORY_MEDIUM_RID: u32 = 0x2000;
-        Ok(count > 0
-            && *GetSidSubAuthority(sid, u32::from(count - 1)) > SECURITY_MANDATORY_MEDIUM_RID)
+        Ok(count == 0
+            || *GetSidSubAuthority(sid, u32::from(count - 1)) > SECURITY_MANDATORY_MEDIUM_RID)
     }
 }
 
