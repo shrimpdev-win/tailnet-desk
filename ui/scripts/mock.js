@@ -32,6 +32,29 @@
     return TD.parseJSON(json);
   }
   const TKEY = 'td.mock.trust';
+  // Synthetic metadata only. The real credentials live in the native store.
+  const DEVICE_KEY = 'td.mock.devices';
+  const offers = new Map();
+  const nowSeconds = () => Math.floor(Date.now() / 1000);
+  const supportsRemember = P.get('rememberLegacy') !== '1';
+  const allowRemoteRemember = supportsRemember && P.get('remember') === '1';
+  function deviceData() {
+    let saved;
+    try { saved = TD.parseJSON(localStorage.getItem(DEVICE_KEY) || 'null'); } catch (_) { /* Empty state */ }
+    const data = saved || { host: { enabled: P.get('rememberPolicy') === '1', devices: [] }, remembered: [] };
+    data.host.devices = data.host.devices.filter(item => item.expiresAtUnix > nowSeconds());
+    data.remembered = data.remembered.filter(item => item.expiresAtUnix > nowSeconds());
+    return data;
+  }
+  function saveDevices(data) {
+    localStorage.setItem(DEVICE_KEY, JSON.stringify(data));
+  }
+  function resetIncomingDevices() {
+    const data = deviceData();
+    data.host.devices = [];
+    saveDevices(data);
+    emit('tailnet://host-state-changed', JSON.parse(JSON.stringify(hostDto())));
+  }
   const MAX_VIEWER_SESSIONS = 4;
 
   /* ---------- 데이터 ---------- */
@@ -197,6 +220,7 @@
     const capabilities = ['dirtyRectBgra', 'dirtyRectZlib', 'clipboardText', 'multiMonitor', 'multiMonitorStream', 'fileTransfer'].concat(P.get('sas') === '1' ? ['sendSas'] : []);
     if (P.get('desktopState') !== '0') capabilities.push('desktopState');
     if (P.get('actions') !== '0') capabilities.push('quickActionChord');
+    if (supportsRemember) capabilities.push('rememberDevice');
     const reason = P.get('remotevdd') || 'notInstalled';
     const remote = reason === '1' && !viewOnly;
     return {
@@ -310,8 +334,10 @@
 
   /* ---------- 승인 요청 시뮬레이션 ---------- */
   let reqSeq = 1;
-  function simulateApproval() {
+  function simulateApproval(viewOnly = false) {
     const req = { requestId: 'req-' + (reqSeq++), peerId: 'pL3x9ACNTRL', peerName: 'STUDY-LAPTOP', peerIp: '100.88.142.5', requestedAtUnix: Math.floor(Date.now() / 1000) };
+    req.canRemember = supportsRemember && deviceData().host.enabled;
+    req.viewOnly = !!viewOnly;
     state.approvals.push(req);
     emit('tailnet://approval-requested', req);
     return req;
@@ -528,7 +554,9 @@
       if (QA_DELAY && !state.qaDelayed) { state.qaDelayed = true; await sleep(QA_DELAY); }
       const s = readSessions(); const live = Object.values(s).filter((x) => x.state === 'connected').map((x) => project(x));
       // 실제 백엔드(state.rs)와 동일: activeSession 은 발신이 없으면 수신(호스트) 세션으로 폴백
-      return { appVersion: '1.0.0', tailnet: state.tailnet, host: hostDto(), service: state.service, virtualDisplay: state.virtualDisplay, hardwareEncoder: state.hardwareEncoder, activeSession: live[0] || hostSess, hostSession: hostSess, viewerSessions: live, pendingApprovals: state.approvals.slice(), uiPreferences: state.prefs };
+      const deviceAccess = deviceData();
+      if (!supportsRemember) deviceAccess.host = null;
+      return { appVersion: '1.0.0', deviceAccess, tailnet: state.tailnet, host: hostDto(), service: state.service, virtualDisplay: state.virtualDisplay, hardwareEncoder: state.hardwareEncoder, activeSession: live[0] || hostSess, hostSession: hostSess, viewerSessions: live, pendingApprovals: state.approvals.slice(), uiPreferences: state.prefs };
     },
     async refresh_peers() {
       await sleep(250);
@@ -542,7 +570,7 @@
       if (!p || !p.online) return { peerIp, connectionKind: 'offline', latencyMs: null };
       return { peerIp, connectionKind: p.connectionKind, latencyMs: Math.max(1, Math.round(p.latencyMs * (0.85 + Math.random() * 0.3))) };
     },
-    async set_host_enabled({ enabled }) { await sleep(Number(P.get('qabusy')) || 0); state.host.enabled = !!enabled; state.host.firewallRuleActive = !!enabled; return hostDto(); },
+    async set_host_enabled({ enabled }) { await sleep(Number(P.get('qabusy')) || 0); state.host.enabled = !!enabled; state.host.firewallRuleActive = !!enabled; if (!enabled) resetIncomingDevices(); return hostDto(); },
     async set_host_firewall({ enabled }) {
       await sleep(Number(P.get('qabusy')) || 300);
       if (enabled && P.get('fwfail') === 'unauth') throw '[td:firewall.unauthorized] Firewall update not authorized or failed';
@@ -553,11 +581,59 @@
     },
     async set_unattended_pin({ enabled, pin }) {
       if (enabled) { const e = pinError(pin); if (e) throw e; }
-      state.host.unattendedPinConfigured = !!enabled; return hostDto();
+      state.host.unattendedPinConfigured = !!enabled; resetIncomingDevices(); return hostDto();
     },
-    async respond_approval({ requestId }) {
+    async set_remember_policy({ enabled }) {
+      await sleep(Number(P.get('qabusy')) || 0);
+      if (P.get('rememberError') === '1') throw '[td:auth.rememberUnavailable]';
+      const data = deviceData();
+      data.host.enabled = !!enabled;
+      if (!enabled) data.host.devices = [];
+      saveDevices(data);
+      return data.host;
+    },
+    async revoke_remembered_device({ id }) {
+      const data = deviceData();
+      data.host.devices = data.host.devices.filter(item => item.id !== id);
+      saveDevices(data);
+      return data.host;
+    },
+    async get_device_access({ sessionId }) {
+      return offers.get(sessionId)?.expiresAtUnix || null;
+    },
+    async remember_device({ sessionId, remember }) {
+      const grant = offers.get(sessionId);
+      offers.delete(sessionId);
+      if (!remember) return null;
+      if (!grant || getSession(sessionId)?.state !== 'connected' || P.get('rememberError') === '1') throw '[td:auth.rememberUnavailable]';
+      const data = deviceData();
+      data.remembered = data.remembered.filter(item => item.peerId !== grant.peerId);
+      data.remembered.push(grant);
+      saveDevices(data);
+      if (grant.viewOnly) updateSession(sessionId, { rememberViewOnly: true });
+      return grant.expiresAtUnix;
+    },
+    async forget_device({ id }) {
+      const data = deviceData();
+      data.remembered = data.remembered.filter(item => item.id !== id);
+      saveDevices(data);
+      return true;
+    },
+    async respond_approval({ requestId, allow, remember }) {
       // 누락 · 중복 · 만료 · 취소 → Ok(false) (diag-timeout-astra-3 §승인)
-      const had = state.approvals.some((r) => r.requestId === requestId);
+      const req = state.approvals.find((r) => r.requestId === requestId);
+      const had = !!req;
+      const data = deviceData();
+      const permit = !!(allow && req?.canRemember && remember && data.host.enabled);
+      TD.mock.lastApproval = { requestId, allow: !!allow, remember: permit };
+      if (permit && P.get('rememberAccepted') === '1') {
+        data.host.devices = data.host.devices.filter(item => item.peerIp !== req.peerIp);
+        data.host.devices.push({
+          id: req.requestId, peerName: req.peerName, peerIp: req.peerIp,
+          viewOnly: req.viewOnly, expiresAtUnix: nowSeconds() + 86400,
+        });
+        saveDevices(data);
+      }
       state.approvals = state.approvals.filter((r) => r.requestId !== requestId);
       return had;
     },
@@ -591,7 +667,8 @@
         stage('fingerprint'); await wait(120);
         stage('handshaking'); await wait(120);
         if (P.get('pinRequired') === '1' && request.mode === 'hostApprovalPopup') throw '[td:auth.pinRequired] PIN required';
-        if (request.mode === 'hostApprovalPopup') stage('approvalSent', { timeoutSecs: 30 }); else stage('pinVerifying');
+        if (request.mode === 'hostApprovalPopup') stage('approvalSent', { timeoutSecs: 30 });
+        else stage(request.mode === 'rememberedDevice' ? 'rememberVerifying' : 'pinVerifying');
         await wait(QA_CONNECT || (request.mode === 'hostApprovalPopup' ? 1240 : 440));
       } finally { if (connecting.get(p.peerId) === c) connecting.delete(p.peerId); }
       if (!p.online) throw 'peer not verified in current tailnet: offline';
@@ -604,13 +681,27 @@
         emit('tailnet://tofu-mismatch', { peerId: p.peerId, peerName: p.hostName, peerIp: p.tailscaleIp, expectedFingerprint: '4C:9E:21:B7:0D:5A:E3:11:6F:A0:28:D4:91:0C:7B:E2:44:5A:D8:16:2B:90:4E:11:C7:AF:63:D0:C4:5D:E8:20', actualFingerprint: 'A1:07:5F:C2:9B:33:E8:40:12:DD:7A:6C:F0:58:21:9E:B4:0A:73:C9:5E:16:8F:E2:3D:A7:41:BC:09:6E:F2:D5' });
         throw '[td:tofu.mismatch] Host fingerprint changed';
       }
+      const saved = deviceData().remembered.find(item => item.peerId === p.peerId);
+      const reuse = request.mode === 'rememberedDevice';
+      if (reuse && (!allowRemoteRemember || !saved || p.screenLocked || (saved.viewOnly && !request.viewOnly) || P.get('rememberRevoked') === '1')) {
+        throw '[td:auth.rememberExpired]';
+      }
       stage('opening');
       const info = makeSession('sess-' + Math.random().toString(36).slice(2, 10), p, request.viewOnly);
+      if (reuse) info.rememberViewOnly = saved.viewOnly;
+      if (!reuse && allowRemoteRemember && !p.screenLocked) {
+        offers.set(info.sessionId, {
+          id: 'saved-' + p.peerId, peerId: p.peerId, peerName: p.hostName,
+          viewOnly: !!request.viewOnly, expiresAtUnix: nowSeconds() + 86400,
+        });
+        if (request.mode === 'hostApprovalPopup' && request.viewOnly) info.rememberViewOnly = true;
+      }
       saveSession(info);
       emit('tailnet://session-state', info);
       return project(info);
     },
     async disconnect_session({ sessionId }) {
+      offers.delete(sessionId);
       const info = updateSession(sessionId, { state: 'disconnected', reconnectAttempt: 0, reconnectMax: 0 });
       dropScreens(sessionId);
       saveReg(sessionId, { seq: regOf(readWins(), sessionId).seq, wins: {} });
@@ -626,7 +717,9 @@
           break;
         }
         case 'setQuality': updateSession(sessionId, { quality: command.profile, targetFps: command.targetFps }); break;
-        case 'setViewOnly': updateSession(sessionId, { viewOnly: command.viewOnly }); screensOf(sessionId).forEach((x) => { x.info.viewOnly = command.viewOnly; x.forceKey = true; }); break;
+        case 'setViewOnly':
+          if (!command.viewOnly && info.rememberViewOnly) throw '[td:auth.rememberViewOnly]';
+          updateSession(sessionId, { viewOnly: command.viewOnly }); screensOf(sessionId).forEach((x) => { x.info.viewOnly = command.viewOnly; x.forceKey = true; }); break;
         case 'requestKeyframe': TD.mock.keyRequests++; screensOf(sessionId).forEach((x) => { x.forceKey = true; notifyFrame(x); }); break;
         case 'sendSas': { TD.mock.sasRequests++; const x = screenFor(sessionId); if (x) x.sas(); screensOf(sessionId).forEach((y) => { if (x && y !== x) { y.desktop = x.desktop; y.forceKey = true; notifyFrame(y); } }); break; }
         case 'disconnect': await handlers.disconnect_session({ sessionId }); break;
