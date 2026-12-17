@@ -542,7 +542,7 @@ impl HostStore {
         // Migrate legacy PINs before accepting IPC, even if hosting is off.
         // A damaged credential stays disabled and can be replaced by an admin.
         if store.load_pin().is_err() {
-            tracing::warn!("host PIN unavailable");
+            tracing::warn!("unattended host access code unavailable");
         }
         Ok(store)
     }
