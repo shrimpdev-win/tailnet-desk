@@ -158,6 +158,17 @@ fn verify(mut input: impl io::Read, hash: &str) -> Result<(), Failure> {
     Ok(())
 }
 
+fn payload_command(dir: &TempDir, runtime: &TempDir, options: Options) -> Command {
+    let mut command = Command::new(dir.payload_path());
+    command
+        .current_dir(dir.path())
+        .env("TEMP", runtime.path())
+        .env("TMP", runtime.path())
+        .arg("/S")
+        .args(options.flags());
+    command
+}
+
 fn run(options: Options, progress: impl Fn(Progress)) -> Result<i32, Failure> {
     if !HAS_PAYLOAD {
         return Err(Failure::Missing);
@@ -174,11 +185,8 @@ fn run(options: Options, progress: impl Fn(Progress)) -> Result<i32, Failure> {
     verify(&mut image, PAYLOAD_SHA256)?;
     progress(Progress::Installing);
     let previous = service_stamp();
-    let mut command = Command::new(dir.payload_path());
-    command
-        .current_dir(dir.path())
-        .arg("/S")
-        .args(options.flags());
+    let runtime = TempDir::runtime().map_err(|_| Failure::Extract)?;
+    let mut command = payload_command(&dir, &runtime, options);
     // Check the full path after callbacks, immediately before CreateProcess.
     let launch_guard = dir.lock_payload().map_err(|_| Failure::Integrity)?;
     let child = command.spawn().map_err(|_| Failure::Start)?;
@@ -191,6 +199,28 @@ fn run(options: Options, progress: impl Fn(Progress)) -> Result<i32, Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn payload_overrides_both_temp_variables_in_a_separate_directory() {
+        let image = TempDir::webview().unwrap();
+        let runtime = if platform::elevated().unwrap() {
+            TempDir::runtime().unwrap()
+        } else {
+            assert!(TempDir::runtime().is_err());
+            TempDir::webview().unwrap()
+        };
+        let path = runtime.path().to_owned();
+        assert_ne!(image.path(), path);
+        let cmd = payload_command(&image, &runtime, Options::default());
+        for key in ["TEMP", "TMP"] {
+            assert!(cmd
+                .get_envs()
+                .any(|(k, v)| k == key && v == Some(path.as_os_str())));
+        }
+        fs::write(path.join("test.tmp"), b"test").unwrap();
+        drop(runtime);
+        assert!(!path.exists());
+    }
 
     #[test]
     fn exact_bytes_and_embedded_digest() {

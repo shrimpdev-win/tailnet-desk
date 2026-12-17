@@ -933,10 +933,15 @@ async fn authorize_peer(
     .await
     .map_err(|_| "Verification task stopped".to_owned())??;
 
+    // Recheck the protected credential after the slow KDF. A revoked or
+    // foreign-scope PIN must not survive a missed worker reload.
+    let still_current = matches!(outcome, Ok(true))
+        && state.store.load_pin().ok().flatten().as_ref() == Some(original.as_ref());
     let inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
     let status = match outcome {
         Ok(true)
-            if inner.pin_generation == version
+            if still_current
+                && inner.pin_generation == version
                 && inner
                     .credential
                     .as_ref()

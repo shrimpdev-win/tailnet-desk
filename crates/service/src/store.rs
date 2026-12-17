@@ -18,25 +18,29 @@ use windows::{
     core::{w, HSTRING, PCWSTR},
     Win32::{
         Foundation::{
-            LocalFree, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, HANDLE,
-            HLOCAL,
+            LocalFree, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND,
+            GENERIC_WRITE, HANDLE, HLOCAL,
         },
         Security::{
             Authorization::{
-                ConvertStringSecurityDescriptorToSecurityDescriptorW, SetNamedSecurityInfoW,
-                SDDL_REVISION_1, SE_FILE_OBJECT,
+                ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
+                SetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
             },
             Cryptography::{
                 CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
             },
-            GetSecurityDescriptorDacl, ACL, DACL_SECURITY_INFORMATION,
-            PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
+            GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, IsWellKnownSid,
+            WinBuiltinAdministratorsSid, WinLocalSystemSid, ACL, DACL_SECURITY_INFORMATION,
+            OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+            PSID, SECURITY_ATTRIBUTES,
         },
         Storage::FileSystem::{
-            CreateDirectoryW, GetFileAttributesW, GetFileInformationByHandle, MoveFileExW,
-            BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-            FILE_FLAG_OPEN_REPARSE_POINT, INVALID_FILE_ATTRIBUTES, MOVEFILE_REPLACE_EXISTING,
-            MOVEFILE_WRITE_THROUGH,
+            CreateDirectoryW, FileDispositionInfo, FileRenameInfo, GetFileAttributesW,
+            GetFileInformationByHandle, SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+            DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO,
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY,
+            FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            INVALID_FILE_ATTRIBUTES, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
         },
         System::{
             Com::CoTaskMemFree,
@@ -51,7 +55,7 @@ use windows::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
-pub const SYSTEM_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+pub const SYSTEM_DIR_SDDL: &str = "O:SYG:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
 const INSTALL_STATE_SUBKEY: PCWSTR = w!(r"SOFTWARE\TailnetDesk\InstallState");
 const ALLOW_UAC_VALUE: PCWSTR = w!("AllowUacControl");
 
@@ -209,13 +213,22 @@ pub(crate) fn reject_reparse_point(path: &Path) -> Result<(), ServiceError> {
 }
 
 fn verify_handle_not_reparse(file: &File) -> Result<(), ServiceError> {
+    verify_handle(file, false)
+}
+
+fn verify_handle(file: &File, directory: bool) -> Result<(), ServiceError> {
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: The handle is live for the duration of the query.
     unsafe {
         GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info)?;
     }
-    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
-        return Err(ServiceError::AccessDenied("reparse point rejected".into()));
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+        || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0) != directory
+        || (!directory && info.nNumberOfLinks != 1)
+    {
+        return Err(ServiceError::AccessDenied(
+            "invalid or linked storage object".into(),
+        ));
     }
     Ok(())
 }
@@ -239,7 +252,35 @@ fn with_sddl_descriptor<T>(
     }
 }
 
-fn apply_protected_dir_dacl(path: &Path, sddl: &str) -> Result<(), ServiceError> {
+fn verify_owner(file: &File) -> Result<(), ServiceError> {
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    let mut owner = PSID::default();
+    // SAFETY: The SID belongs to the returned descriptor until LocalFree.
+    let trusted = unsafe {
+        GetSecurityInfo(
+            HANDLE(file.as_raw_handle()),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            Some(&mut owner),
+            None,
+            None,
+            None,
+            Some(&mut sd),
+        )
+        .ok()?;
+        let trusted = !owner.0.is_null()
+            && (IsWellKnownSid(owner, WinLocalSystemSid).as_bool()
+                || IsWellKnownSid(owner, WinBuiltinAdministratorsSid).as_bool());
+        let _ = LocalFree(HLOCAL(sd.0));
+        trusted
+    };
+    if !trusted {
+        return Err(ServiceError::AccessDenied("untrusted storage owner".into()));
+    }
+    Ok(())
+}
+
+fn apply_protected_dir_dacl(file: &File, sddl: &str) -> Result<(), ServiceError> {
     with_sddl_descriptor(sddl, |sd| {
         let mut present = windows::Win32::Foundation::BOOL::default();
         let mut defaulted = windows::Win32::Foundation::BOOL::default();
@@ -251,11 +292,18 @@ fn apply_protected_dir_dacl(path: &Path, sddl: &str) -> Result<(), ServiceError>
             if !present.as_bool() || dacl.is_null() {
                 return Err(ServiceError::AccessDenied("missing protected DACL".into()));
             }
-            SetNamedSecurityInfoW(
-                &HSTRING::from(path.as_os_str()),
+            let mut owner = PSID::default();
+            GetSecurityDescriptorOwner(sd, &mut owner, &mut defaulted)?;
+            if owner.0.is_null() {
+                return Err(ServiceError::AccessDenied("missing storage owner".into()));
+            }
+            SetSecurityInfo(
+                HANDLE(file.as_raw_handle()),
                 SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                None,
+                OWNER_SECURITY_INFORMATION
+                    | DACL_SECURITY_INFORMATION
+                    | PROTECTED_DACL_SECURITY_INFORMATION,
+                owner,
                 None,
                 Some(dacl),
                 None,
@@ -266,7 +314,7 @@ fn apply_protected_dir_dacl(path: &Path, sddl: &str) -> Result<(), ServiceError>
     })
 }
 
-fn ensure_secure_dir(path: &Path, apply_system_dacl: bool) -> Result<(), ServiceError> {
+fn ensure_secure_dir(path: &Path, apply_system_dacl: bool) -> Result<File, ServiceError> {
     if let Some(parent) = path.parent() {
         reject_reparse_point(parent)?;
     }
@@ -297,11 +345,24 @@ fn ensure_secure_dir(path: &Path, apply_system_dacl: bool) -> Result<(), Service
             "storage directory is invalid or redirected".into(),
         ));
     }
-    reject_reparse_point(path)?;
+    // FILE_LIST_DIRECTORY participates in share checks. Deny rename/delete
+    // until all child operations using this path have completed.
+    let mut access = FILE_LIST_DIRECTORY.0 | READ_CONTROL.0 | FILE_READ_ATTRIBUTES.0;
     if apply_system_dacl {
-        apply_protected_dir_dacl(path, SYSTEM_DIR_SDDL)?;
+        access |= WRITE_DAC.0 | WRITE_OWNER.0;
     }
-    Ok(())
+    let dir = OpenOptions::new()
+        .access_mode(access)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)
+        .map_err(io_error)?;
+    verify_handle(&dir, true)?;
+    if apply_system_dacl {
+        verify_owner(&dir)?;
+        apply_protected_dir_dacl(&dir, SYSTEM_DIR_SDDL)?;
+    }
+    Ok(dir)
 }
 
 /// DPAPI encrypt/decrypt under the calling account scope (LocalSystem when running as service).
@@ -358,22 +419,93 @@ fn dpapi_transform(input: &mut [u8], encrypt: bool) -> Result<Zeroizing<Vec<u8>>
     }
 }
 
+fn io_error(error: std::io::Error) -> ServiceError {
+    ServiceError::Win32(error.to_string())
+}
+
+fn dispose(file: &File) -> Result<(), ServiceError> {
+    let info = FILE_DISPOSITION_INFO {
+        DeleteFile: true.into(),
+    };
+    // SAFETY: The verified file is open with DELETE access.
+    unsafe {
+        SetFileInformationByHandle(
+            HANDLE(file.as_raw_handle()),
+            FileDispositionInfo,
+            (&raw const info).cast(),
+            size_of_val(&info) as u32,
+        )?;
+    }
+    Ok(())
+}
+
+fn replace(file: &File, path: &Path) -> Result<(), ServiceError> {
+    use std::os::windows::ffi::OsStrExt;
+    let name: Vec<_> = path.as_os_str().encode_wide().collect();
+    let bytes = size_of_val(name.as_slice());
+    let size = size_of::<FILE_RENAME_INFO>() + bytes;
+    let mut buf = vec![0usize; size.div_ceil(size_of::<usize>())];
+    // SAFETY: The zeroed allocation is pointer-aligned and includes a trailing
+    // UTF-16 array. FileNameLength excludes its terminator. The parent is pinned.
+    unsafe {
+        let info = buf.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+        (*info).Anonymous.ReplaceIfExists = true.into();
+        (*info).FileNameLength = bytes as u32;
+        std::ptr::copy_nonoverlapping(
+            name.as_ptr(),
+            (&raw mut (*info).FileName).cast(),
+            name.len(),
+        );
+        SetFileInformationByHandle(
+            HANDLE(file.as_raw_handle()),
+            FileRenameInfo,
+            info.cast(),
+            size as u32,
+        )?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum SettingsScope {
+    LocalUser,
+    Admin,
+    // Pre-upgrade SYSTEM files have no proof of the requesting account.
+    Unbound,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Settings<T> {
+    scope: SettingsScope,
+    purpose: String,
+    value: T,
+}
+
 #[derive(Clone, Debug)]
 pub struct HostStore {
     dir: PathBuf,
     apply_system_dacl: bool,
+    system_dir: Arc<std::sync::OnceLock<Arc<File>>>,
     device_list: Arc<Mutex<Option<remember::DeviceList>>>,
 }
 
 impl HostStore {
     pub fn system_default() -> Result<Self, ServiceError> {
-        Ok(Self::for_dir(program_data_storage_dir()?, true))
+        let store = Self::for_dir(program_data_storage_dir()?, true);
+        store.ensure_dir()?;
+        // Migrate legacy PINs before accepting IPC, even if hosting is off.
+        // A damaged credential stays disabled and can be replaced by an admin.
+        if store.load_pin().is_err() {
+            tracing::warn!("host PIN unavailable");
+        }
+        Ok(store)
     }
 
     pub fn for_dir(dir: PathBuf, apply_system_dacl: bool) -> Self {
         Self {
             dir,
             apply_system_dacl,
+            system_dir: Arc::default(),
             device_list: Arc::default(),
         }
     }
@@ -383,11 +515,24 @@ impl HostStore {
     }
 
     pub fn ensure_dir(&self) -> Result<(), ServiceError> {
-        ensure_secure_dir(&self.dir, self.apply_system_dacl)
+        self.pin_dir().map(drop)
+    }
+
+    fn pin_dir(&self) -> Result<Arc<File>, ServiceError> {
+        if !self.apply_system_dacl {
+            return ensure_secure_dir(&self.dir, false).map(Arc::new);
+        }
+        // Keep the verified ProgramData directory pinned for the lifetime
+        // of the store. Do not propagate its ACL on every device lookup.
+        if let Some(dir) = self.system_dir.get() {
+            return Ok(dir.clone());
+        }
+        let dir = Arc::new(ensure_secure_dir(&self.dir, true)?);
+        Ok(self.system_dir.get_or_init(|| dir).clone())
     }
 
     fn read_file(&self, name: &str) -> Result<Option<Vec<u8>>, ServiceError> {
-        reject_reparse_point(&self.dir)?;
+        let _dir = self.pin_dir()?;
         let path = self.dir.join(name);
         reject_reparse_point(&path)?;
         let mut options = OpenOptions::new();
@@ -400,6 +545,9 @@ impl HostStore {
             Err(e) => return Err(ServiceError::Win32(e.to_string())),
         };
         verify_handle_not_reparse(&file)?;
+        if self.apply_system_dacl {
+            verify_owner(&file)?;
+        }
         let mut buf = Vec::new();
         file.read_to_end(&mut buf)
             .map_err(|e| ServiceError::Win32(e.to_string()))?;
@@ -407,72 +555,123 @@ impl HostStore {
     }
 
     fn write_atomic(&self, name: &str, bytes: &[u8]) -> Result<(), ServiceError> {
-        self.ensure_dir()?;
+        let _dir = self.pin_dir()?;
         let path = self.dir.join(name);
         reject_reparse_point(&path)?;
         let tmp = self
             .dir
             .join(format!("{name}.{:032x}.tmp", rand::random::<u128>()));
-        let mut options = OpenOptions::new();
-        options
+        let mut file = OpenOptions::new()
             .write(true)
+            .access_mode(GENERIC_WRITE.0 | DELETE.0)
+            .share_mode(0)
             .create_new(true)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
-        let mut file = options
-            .open(&tmp)
-            .map_err(|e| ServiceError::Win32(e.to_string()))?;
-        let write_result = verify_handle_not_reparse(&file)
-            .and_then(|()| {
-                file.write_all(bytes)
-                    .map_err(|e| ServiceError::Win32(e.to_string()))
-            })
-            .and_then(|()| {
-                file.sync_all()
-                    .map_err(|e| ServiceError::Win32(e.to_string()))
-            });
-        drop(file);
-        if let Err(err) = write_result {
-            let _ = fs::remove_file(&tmp);
-            return Err(err);
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(tmp)
+            .map_err(io_error)?;
+        verify_handle_not_reparse(&file)?;
+        let result = (|| {
+            file.write_all(bytes).map_err(io_error)?;
+            file.sync_all().map_err(io_error)?;
+            reject_reparse_point(&path)?;
+            replace(&file, &path)
+        })();
+        if result.is_err() {
+            let _ = dispose(&file);
         }
+        result
+    }
+
+    fn remove_verified(&self, name: &str) -> Result<(), ServiceError> {
+        let _dir = self.pin_dir()?;
+        let path = self.dir.join(name);
         reject_reparse_point(&path)?;
-        // SAFETY: Both paths reside in the same verified directory.
-        let moved = unsafe {
-            MoveFileExW(
-                &HSTRING::from(tmp.as_os_str()),
-                &HSTRING::from(path.as_os_str()),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
+        let file = match OpenOptions::new()
+            .access_mode(DELETE.0 | READ_CONTROL.0 | FILE_READ_ATTRIBUTES.0)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(io_error(e)),
         };
-        if let Err(err) = moved {
-            let _ = fs::remove_file(&tmp);
-            return Err(err.into());
+        verify_handle_not_reparse(&file)?;
+        if self.apply_system_dacl {
+            verify_owner(&file)?;
         }
-        Ok(())
+        dispose(&file)
+    }
+
+    fn settings_scope(&self) -> SettingsScope {
+        if self.apply_system_dacl {
+            SettingsScope::Admin
+        } else {
+            SettingsScope::LocalUser
+        }
+    }
+
+    fn legacy_scope(&self) -> SettingsScope {
+        if self.apply_system_dacl {
+            SettingsScope::Unbound
+        } else {
+            SettingsScope::LocalUser
+        }
+    }
+
+    fn save_settings<T: Serialize>(
+        &self,
+        name: &str,
+        value: &T,
+        scope: SettingsScope,
+    ) -> Result<(), ServiceError> {
+        let mut plain = Zeroizing::new(
+            serde_json::to_vec(&Settings {
+                scope,
+                purpose: name.to_owned(),
+                value,
+            })
+            .map_err(|_| ServiceError::Win32("settings serialization failed".into()))?,
+        );
+        self.write_atomic(name, &dpapi_protect(&mut plain)?)
+    }
+
+    fn load_settings<T: serde::de::DeserializeOwned + Serialize>(
+        &self,
+        name: &str,
+    ) -> Result<Option<T>, ServiceError> {
+        let Some(bytes) = self.read_file(name)? else {
+            return Ok(None);
+        };
+        let mut bytes = Zeroizing::new(bytes);
+        let invalid = || ServiceError::AccessDenied(format!("invalid {name}"));
+        let expected = self.settings_scope();
+        if bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{') {
+            // Legacy SYSTEM settings could have been written on behalf of
+            // any console user. Encrypt them without granting admin authority.
+            let value: T = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+            let scope = self.legacy_scope();
+            self.save_settings(name, &value, scope)?;
+            return Ok((scope == expected).then_some(value));
+        }
+        let plain = dpapi_unprotect(&mut bytes)?;
+        let settings: Settings<T> = serde_json::from_slice(&plain).map_err(|_| invalid())?;
+        if settings.purpose != name {
+            return Err(invalid());
+        }
+        Ok((settings.scope == expected).then_some(settings.value))
     }
 
     pub fn load_config(&self) -> Result<HostConfig, ServiceError> {
-        let Some(bytes) = self.read_file(CONFIG_FILE)? else {
-            return Ok(HostConfig::default());
-        };
-        serde_json::from_slice(&bytes)
-            .map_err(|_| ServiceError::Win32("invalid host_config.json".into()))
+        Ok(self.load_settings(CONFIG_FILE)?.unwrap_or_default())
     }
 
     pub fn save_config(&self, config: &HostConfig) -> Result<(), ServiceError> {
-        let bytes = serde_json::to_vec_pretty(config)
-            .map_err(|_| ServiceError::Win32("config serialization failed".into()))?;
-        self.write_atomic(CONFIG_FILE, &bytes)
+        self.save_settings(CONFIG_FILE, config, self.settings_scope())
     }
 
     pub fn load_pin(&self) -> Result<Option<PinCredential>, ServiceError> {
-        let Some(bytes) = self.read_file(PIN_FILE)? else {
-            return Ok(None);
-        };
-        let bytes = Zeroizing::new(bytes);
-        let cred: PinCredential = serde_json::from_slice(&bytes)
-            .map_err(|_| ServiceError::Win32("invalid pin.json".into()))?;
-        Ok(Some(cred))
+        self.load_settings(PIN_FILE)
     }
 
     pub fn has_pin(&self) -> bool {
@@ -480,22 +679,11 @@ impl HostStore {
     }
 
     pub fn save_pin(&self, credential: &PinCredential) -> Result<(), ServiceError> {
-        let bytes = Zeroizing::new(
-            serde_json::to_vec(credential)
-                .map_err(|_| ServiceError::Win32("PIN serialization failed".into()))?,
-        );
-        self.write_atomic(PIN_FILE, &bytes)
+        self.save_settings(PIN_FILE, credential, self.settings_scope())
     }
 
     pub fn clear_pin(&self) -> Result<(), ServiceError> {
-        reject_reparse_point(&self.dir)?;
-        let path = self.dir.join(PIN_FILE);
-        reject_reparse_point(&path)?;
-        match fs::remove_file(&path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(ServiceError::Win32(e.to_string())),
-        }
+        self.remove_verified(PIN_FILE)
     }
 
     pub fn load_identity(&self) -> Result<Option<TlsIdentity>, ServiceError> {
@@ -586,7 +774,7 @@ mod tests {
 
     #[test]
     fn system_dir_sddl_is_protected_and_valid_for_windows() {
-        assert!(SYSTEM_DIR_SDDL.starts_with("D:P"));
+        assert!(SYSTEM_DIR_SDDL.starts_with("O:SYG:SYD:P"));
         assert!(SYSTEM_DIR_SDDL.contains("(A;OICI;FA;;;SY)"));
         assert!(SYSTEM_DIR_SDDL.contains("(A;OICI;FA;;;BA)"));
         for forbidden in ["WD", "AU", "IU", "BU"] {
@@ -659,6 +847,79 @@ mod tests {
         store.clear_pin().unwrap();
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unverified_legacy_settings_never_receive_machine_authority() {
+        let system = HostStore::for_dir(PathBuf::new(), true);
+        assert!(matches!(system.settings_scope(), SettingsScope::Admin));
+        assert!(matches!(system.legacy_scope(), SettingsScope::Unbound));
+        let local = HostStore::for_dir(PathBuf::new(), false);
+        assert!(local.settings_scope() == local.legacy_scope());
+    }
+
+    #[test]
+    fn settings_migrate_once_and_reject_tampering_or_another_scope() {
+        let (dir, store) = temp_store("legacy");
+        store.ensure_dir().unwrap();
+        let pin = PinCredential::from_pin("849271").unwrap();
+        let cfg = HostConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        fs::write(dir.join(PIN_FILE), serde_json::to_vec(&pin).unwrap()).unwrap();
+        fs::write(dir.join(CONFIG_FILE), serde_json::to_vec(&cfg).unwrap()).unwrap();
+        assert_eq!(store.load_pin().unwrap().as_ref(), Some(&pin));
+        assert_eq!(store.load_config().unwrap(), cfg);
+        for name in [PIN_FILE, CONFIG_FILE] {
+            let mut data = fs::read(dir.join(name)).unwrap();
+            assert!(serde_json::from_slice::<serde_json::Value>(&data).is_err());
+            assert!(dpapi_unprotect(&mut data).is_ok());
+            let mid = data.len() / 2;
+            data[mid] ^= 1;
+            fs::write(dir.join(name), data).unwrap();
+        }
+        assert!(store.load_pin().is_err());
+        assert!(store.load_config().is_err());
+        for scope in [SettingsScope::Admin, SettingsScope::Unbound] {
+            store.save_settings(PIN_FILE, &pin, scope).unwrap();
+            store.save_settings(CONFIG_FILE, &cfg, scope).unwrap();
+            assert!(!store.has_pin());
+            assert!(!store.load_config().unwrap().enabled);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn user_owned_directory_cannot_be_adopted_as_a_service_store() {
+        let (dir, local) = temp_store("owner");
+        let handle = local.pin_dir().unwrap();
+        if !is_elevated_admin_or_system() {
+            assert!(matches!(
+                verify_owner(&handle),
+                Err(ServiceError::AccessDenied(_))
+            ));
+            let system = HostStore::for_dir(dir.clone(), true);
+            fs::write(dir.join(CONFIG_FILE), br#"{"enabled":true}"#).unwrap();
+            assert!(system.load_config().is_err());
+            assert!(system.clear_pin().is_err());
+        }
+        assert!(fs::rename(&dir, dir.with_extension("moved")).is_err());
+        drop(handle);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn linked_file_cannot_be_loaded_or_removed() {
+        let (dir, store) = temp_store("linked");
+        store.ensure_dir().unwrap();
+        let original = dir.join("original");
+        fs::write(&original, b"keep").unwrap();
+        fs::hard_link(&original, dir.join(PIN_FILE)).unwrap();
+        assert!(store.read_file(PIN_FILE).is_err());
+        assert!(store.clear_pin().is_err());
+        assert_eq!(fs::read(&original).unwrap(), b"keep");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

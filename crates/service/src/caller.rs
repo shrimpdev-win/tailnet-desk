@@ -30,6 +30,32 @@ fn denied() -> ServiceError {
 }
 
 impl Caller {
+    // Session admission and machine policy are separate. Every pipe dispatch
+    // must pass both, even when the SID is explicitly listed in the pipe DACL.
+    pub(crate) fn authorize_dispatch(
+        &self,
+        security: &PipeSecurityConfig,
+        active: u32,
+        req: &ServiceIpcRequest,
+    ) -> Result<(), ServiceError> {
+        self.authorize(security, active, req)?;
+        if matches!(
+            req,
+            ServiceIpcRequest::ConfigureFirewall { .. }
+                | ServiceIpcRequest::SetHostEnabled { .. }
+                | ServiceIpcRequest::SetUnattendedPin { .. }
+                | ServiceIpcRequest::SetHostOptions { .. }
+                | ServiceIpcRequest::SetRememberPolicy { .. }
+                | ServiceIpcRequest::RevokeRememberedDevice { .. }
+                | ServiceIpcRequest::SendSas { .. }
+        ) && !(self.admin
+            && (security.allow_administrators || (security.allow_system && self.sid == "S-1-5-18")))
+        {
+            return Err(denied());
+        }
+        Ok(())
+    }
+
     pub(crate) fn authorize(
         &self,
         security: &PipeSecurityConfig,
@@ -153,4 +179,46 @@ pub(crate) fn identify(pipe: HANDLE) -> Result<Caller, ServiceError> {
         session,
         admin: admin.as_bool(),
     })
+}
+
+#[test]
+fn machine_changes_require_enabled_admin_membership_at_dispatch() {
+    use ServiceIpcRequest::*;
+    let mut user = Caller {
+        sid: "S-1-5-21-11-22-33-44".into(),
+        session: 1,
+        admin: false,
+    };
+    let mut cfg = PipeSecurityConfig {
+        allowed_user_sid: Some(user.sid.clone()),
+        ..Default::default()
+    };
+    for request in [
+        ConfigureFirewall {
+            port: DEFAULT_PORT,
+            interface_ip: "100.64.0.1".into(),
+            enable: true,
+        },
+        SetHostEnabled { enabled: true },
+        SetUnattendedPin {
+            enabled: false,
+            pin: None,
+        },
+        SetHostOptions {
+            options: super::store::default_host_options(),
+        },
+        SetRememberPolicy { enabled: true },
+        RevokeRememberedDevice { id: "id".into() },
+        SendSas { session_id: None },
+    ] {
+        user.admin = false;
+        assert!(user.authorize_dispatch(&cfg, 1, &GetHostSnapshot).is_ok());
+        assert!(user.authorize_dispatch(&cfg, 1, &request).is_err());
+        user.admin = true;
+        assert!(user.authorize_dispatch(&cfg, 1, &request).is_ok());
+        assert!(user.authorize_dispatch(&cfg, 2, &request).is_err());
+        cfg.allow_administrators = false;
+        assert!(user.authorize_dispatch(&cfg, 1, &request).is_err());
+        cfg.allow_administrators = true;
+    }
 }

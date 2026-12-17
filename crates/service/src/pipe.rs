@@ -36,8 +36,8 @@ use windows::{
         },
         System::{
             Pipes::{
-                ConnectNamedPipe, CreateNamedPipeW, SetNamedPipeHandleState, PIPE_READMODE_MESSAGE,
-                PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE, PIPE_WAIT,
+                ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, SetNamedPipeHandleState,
+                PIPE_READMODE_MESSAGE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE, PIPE_WAIT,
             },
             Threading::{CreateEventW, WaitForSingleObject},
             IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
@@ -325,7 +325,7 @@ fn create(name: &str, sddl: &str, first: bool) -> Result<File, ServiceError> {
             &HSTRING::from(name),
             mode,
             PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-            10,
+            24,
             BUFFER,
             BUFFER,
             0,
@@ -350,8 +350,9 @@ fn exchange(
     epoch: u64,
 ) -> Result<(), ServiceError> {
     let req: requests::PipeRequest = receive(&pipe, stop, TIMEOUT)?;
-    let auth = caller::identify(handle(&pipe))
-        .and_then(|client| client.authorize(security, query_active_console_session_id(), &req.0));
+    let auth = caller::identify(handle(&pipe)).and_then(|client| {
+        client.authorize_dispatch(security, query_active_console_session_id(), &req.0)
+    });
     if stop.load(Ordering::Acquire) {
         return Ok(());
     }
@@ -448,6 +449,32 @@ impl ServiceIpcServer {
         Ok(())
     }
 
+    fn recover_listener(&mut self, stop: &AtomicBool, mut error: ServiceError) {
+        // Disconnect the failed client immediately. Retain the server handle
+        // until replacement so an unprivileged process cannot claim our name.
+        // SAFETY: No overlapped operation remains pending on this instance.
+        unsafe {
+            let _ = DisconnectNamedPipe(handle(&self.pipe));
+        }
+        while !stop.load(Ordering::Acquire) {
+            tracing::warn!(%error, "retrying service pipe listener");
+            sleep(Duration::from_millis(100));
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
+            match self
+                .refresh_session()
+                .and_then(|()| create(&self.name, &self.sddl, false))
+            {
+                Ok(next) => {
+                    self.pipe = next;
+                    break;
+                }
+                Err(e) => error = e,
+            }
+        }
+    }
+
     pub fn serve_until(&mut self, stop: &AtomicBool) -> Result<(), ServiceError> {
         thread::scope(|scope| {
             let mut workers: Vec<thread::ScopedJoinHandle<'_, ()>> = Vec::new();
@@ -457,7 +484,11 @@ impl ServiceIpcServer {
                     sleep(POLL);
                     continue;
                 }
-                self.refresh_session()?;
+                if let Err(error) = self.refresh_session() {
+                    self.recover_listener(stop, error);
+                    continue;
+                }
+                let accepted_epoch = self.epoch;
                 let result = operation(&self.pipe, stop, Limit::Session(self.epoch), |h, ov| {
                     // SAFETY: operation keeps the overlapped record alive.
                     unsafe { ConnectNamedPipe(h, Some(ov)) }
@@ -465,11 +496,22 @@ impl ServiceIpcServer {
                 if stop.load(Ordering::Acquire) {
                     break;
                 }
-                self.refresh_session()?;
-                let next = create(&self.name, &self.sddl, false)?;
+                let next = match self
+                    .refresh_session()
+                    .and_then(|()| create(&self.name, &self.sddl, false))
+                {
+                    Ok(next) => next,
+                    Err(error) => {
+                        self.recover_listener(stop, error);
+                        continue;
+                    }
+                };
                 let connected = std::mem::replace(&mut self.pipe, next);
                 if let Err(e) = result {
                     tracing::debug!(error=%e,"pipe connection closed");
+                    continue;
+                }
+                if self.epoch != accepted_epoch {
                     continue;
                 }
                 let security = self.security.clone();
@@ -549,4 +591,43 @@ fn idle_connection_does_not_block_second_client() {
         ));
         assert!(before.elapsed() < TIMEOUT);
     });
+}
+
+#[cfg(test)]
+#[test]
+fn pipe_exhaustion_recovers_without_releasing_the_name() {
+    let name = format!(
+        r"\\.\pipe\TailnetDesk-Retry-{:032x}",
+        rand::random::<u128>()
+    );
+    let sddl = "D:P(A;;GA;;;OW)".to_owned();
+    let mut server = ServiceIpcServer {
+        pipe: create(&name, &sddl, true).unwrap(),
+        name: name.clone(),
+        sddl: sddl.clone(),
+        security: PipeSecurityConfig::default(),
+        console: false,
+        epoch: EPOCH.load(Ordering::Acquire),
+    };
+    let mut instances: Vec<_> = (1..24)
+        .map(|_| create(&name, &sddl, false).unwrap())
+        .collect();
+    let failed = create(&name, &sddl, false).unwrap_err();
+    let stop = AtomicBool::new(false);
+    let old = server.pipe.as_raw_handle() as usize;
+    thread::scope(|scope| {
+        let recovery = scope.spawn(|| server.recover_listener(&stop, failed));
+        sleep(Duration::from_millis(150));
+        assert!(create(&name, &sddl, true).is_err());
+        instances.pop();
+        for _ in 0..200 {
+            if recovery.is_finished() {
+                break;
+            }
+            sleep(POLL);
+        }
+        stop.store(true, Ordering::Release);
+        recovery.join().unwrap();
+    });
+    assert_ne!(server.pipe.as_raw_handle() as usize, old);
 }

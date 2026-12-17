@@ -125,7 +125,7 @@ function geometry(scale) {
         await page.click('#languages [lang="' + lang + '"]');
         assert.equal(await page.getAttribute('html','lang'), lang === 'zh' ? 'zh-CN' : lang);
         assert.equal(await page.getAttribute('#languages [aria-pressed=true]', 'lang'), lang);
-        assert.equal(await page.isChecked('#consent'), true);
+        assert.equal(await page.isChecked('#consent'), false);
         assert.equal(await page.isChecked('#shortcut'), false);
         await audit('choices','ready');
         if (output && scale === 1 && lang === 'ko')
@@ -150,7 +150,7 @@ function geometry(scale) {
           await page.keyboard.press('Space');
         }
         if (lang === 'en' || lang === 'zh') await page.click('label:has(#shortcut) .caption');
-        const install = {action: 'install', optIn: !['en','ja'].includes(lang), desktopShortcut: ['en','zh'].includes(lang)};
+        const install = {action: 'install', optIn: ['en','ja'].includes(lang), desktopShortcut: ['en','zh'].includes(lang)};
         await page.click('#licenseLink');
         await audit('license','ready');
         await page.click('#back');

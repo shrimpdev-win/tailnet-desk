@@ -199,6 +199,7 @@ fn download(out: &mut File) -> Result<(), CaptureError> {
 
 const FILE_SHARE_READ: u32 = 1;
 const FILE_SHARE_WRITE: u32 = 2;
+const FILE_LIST_DIRECTORY: u32 = 1;
 const FILE_READ_ATTRIBUTES: u32 = 0x80;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x00200000;
@@ -206,7 +207,7 @@ const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x02000000;
 
 struct Temporary {
     path: PathBuf,
-    _directories: Vec<File>,
+    directories: Vec<File>,
 }
 
 // Pin every directory on the path, not just the final file. A shell launch
@@ -227,49 +228,76 @@ fn pin_directories(dir: &std::path::Path) -> Result<Vec<File>, CaptureError> {
             return Err(error("unsafe temporary directory"));
         };
         path.push(name);
-        let directory = OpenOptions::new()
-            .access_mode(FILE_READ_ATTRIBUTES)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(&path)
-            .map_err(|_| error("temporary directory unavailable"))?;
-        let meta = directory
-            .metadata()
-            .map_err(|_| error("temporary directory unavailable"))?;
-        if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(error("unsafe temporary directory"));
-        }
-        handles.push(directory);
+        handles.push(pin_directory(&path)?);
     }
     Ok(handles)
+}
+
+fn pin_directory(path: &std::path::Path) -> Result<File, CaptureError> {
+    let directory = OpenOptions::new()
+        .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(|_| error("temporary directory unavailable"))?;
+    let meta = directory
+        .metadata()
+        .map_err(|_| error("temporary directory unavailable"))?;
+    if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(error("unsafe temporary directory"));
+    }
+    Ok(directory)
 }
 
 impl Temporary {
     fn create() -> Result<(Self, File), CaptureError> {
         let dir = std::env::temp_dir();
-        let directories = pin_directories(&dir)?;
+        let mut directories = pin_directories(&dir)?;
         let mut random = [0; 16];
         // SAFETY: System RNG with no caller-provided provider, fixed output slice.
         unsafe {
             BCryptGenRandom(None, &mut random, BCRYPT_USE_SYSTEM_PREFERRED_RNG).ok()?;
         }
-        let path = dir.join(format!(
-            "TailnetDesk-VDD-{:032x}.exe",
+        let stage = dir.join(format!(
+            "TailnetDesk-VDD-{:032x}",
             u128::from_le_bytes(random)
         ));
-        let writer = OpenOptions::new()
+        fs::create_dir(&stage).map_err(|_| error("temporary directory creation failed"))?;
+        let stage_handle = pin_directory(&stage).inspect_err(|_| {
+            let _ = fs::remove_dir(&stage);
+        })?;
+        let path = stage.join("setup.exe");
+        let writer = match OpenOptions::new()
             .write(true)
             .create_new(true)
             .share_mode(0)
             .open(&path)
-            .map_err(|_| error("temporary file creation failed"))?;
-        Ok((
-            Self {
-                path,
-                _directories: directories,
-            },
-            writer,
-        ))
+        {
+            Ok(file) => file,
+            Err(_) => {
+                drop(stage_handle);
+                let _ = fs::remove_dir(&stage);
+                return Err(error("temporary file creation failed"));
+            }
+        };
+        directories.push(stage_handle);
+        Ok((Self { path, directories }, writer))
+    }
+
+    fn check_contents(&self) -> Result<(), CaptureError> {
+        let mut entries = fs::read_dir(self.path.parent().unwrap())
+            .map_err(|_| error("cannot inspect staging directory"))?;
+        if entries
+            .next()
+            .and_then(Result::ok)
+            .map(|e| e.path())
+            .as_ref()
+            != Some(&self.path)
+            || entries.next().is_some()
+        {
+            return Err(error("unexpected staging directory contents"));
+        }
+        Ok(())
     }
 
     fn lock(&self) -> Result<File, CaptureError> {
@@ -296,6 +324,10 @@ impl Drop for Temporary {
     fn drop(&mut self) {
         if fs::remove_file(&self.path).is_err() {
             tracing::warn!("VDD setup temporary file cleanup failed");
+        }
+        self.directories.pop();
+        if fs::remove_dir(self.path.parent().unwrap()).is_err() {
+            tracing::warn!("VDD setup temporary directory cleanup failed");
         }
     }
 }
@@ -368,6 +400,7 @@ extern "system" {
 }
 #[link(name = "kernel32")]
 extern "system" {
+    fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
     fn WaitForSingleObject(handle: HANDLE, timeout_ms: u32) -> u32;
     fn GetExitCodeProcess(handle: HANDLE, exit_code: *mut u32) -> i32;
 }
@@ -392,12 +425,24 @@ fn wait_for_installer(
     }
 }
 
+fn system_directory() -> Result<HSTRING, CaptureError> {
+    let mut buf = [0u16; 32768];
+    // SAFETY: The length is in UTF-16 units. Reject failures and truncation.
+    let n = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if n == 0 || n >= buf.len() {
+        return Err(error("system directory unavailable"));
+    }
+    Ok(HSTRING::from_wide(&buf[..n])?)
+}
+
 fn run(path: PCWSTR) -> Result<(), CaptureError> {
+    let directory = system_directory()?;
     let mut info = ShellExecuteInfo {
         size: size_of::<ShellExecuteInfo>() as u32,
         mask: SEE_MASK_NOASYNC | SEE_MASK_NOCLOSEPROCESS,
         verb: w!("runas").0,
         file: path.0,
+        directory: directory.as_ptr(),
         show: SW_SHOWNORMAL.0,
         ..Default::default()
     };
@@ -447,6 +492,7 @@ pub fn install_mtt_vdd() -> Result<VirtualDisplayStatus, CaptureError> {
     let wide = HSTRING::from(temp.path.as_os_str());
     let path = PCWSTR(wide.as_ptr());
     verify_signature(&file, path)?;
+    temp.check_contents()?;
     run(path)?;
     drop(file);
     drop(temp);
@@ -537,6 +583,27 @@ mod tests {
         for path in [r"\\server\temp", r"\\?\C:\temp", r"C:temp", r".\temp"] {
             assert!(pin_directories(path.as_ref()).is_err());
         }
+    }
+
+    #[test]
+    fn isolated_stage_rejects_siblings_and_uses_system_working_directory() {
+        let (a, writer) = Temporary::create().unwrap();
+        let (b, other) = Temporary::create().unwrap();
+        let stage = a.path.parent().unwrap().to_owned();
+        assert_eq!(stage.parent().unwrap(), std::env::temp_dir());
+        assert_ne!(stage, b.path.parent().unwrap());
+        assert!(system_directory()
+            .unwrap()
+            .to_string_lossy()
+            .to_lowercase()
+            .ends_with(r"\system32"));
+        a.check_contents().unwrap();
+        let sibling = stage.join("unexpected.dll");
+        fs::write(&sibling, []).unwrap();
+        assert!(a.check_contents().is_err());
+        fs::remove_file(sibling).unwrap();
+        drop((writer, other, a, b));
+        assert!(!stage.exists());
     }
 
     #[test]

@@ -15,6 +15,23 @@ $initializer = $tree.Find({param($node)
 },$false)
 . ([scriptblock]::Create($initializer.Extent.Text))
 Initialize-ServiceSettings
+# Exercise the native ownership check on a private, non-admin fixture only.
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+if (![Security.Principal.WindowsPrincipal]::new($identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    $fixture = Join-Path $PSScriptRoot ([guid]::NewGuid().ToString('N'))
+    $private = [Security.AccessControl.DirectorySecurity]::new()
+    $private.SetSecurityDescriptorSddlForm("D:P(A;OICI;FA;;;$($identity.User.Value))")
+    [IO.Directory]::CreateDirectory($fixture,$private) | Out-Null
+    try {
+        try {
+            [TailnetDesk.HostDirectory]::Secure($fixture)
+            throw 'Untrusted directory accepted'
+        } catch {
+            if ($_.Exception.GetBaseException().Message -ne 'Untrusted host storage owner') { throw }
+        }
+        Write-Output 'Untrusted host storage owner rejected'
+    } finally { [IO.Directory]::Delete($fixture) }
+}
 function Save-ServiceSettings {
     $script:calls += 'snapshot'
     if ($script:scenario -eq 'snapshot') { throw 'Simulated snapshot failure' }
@@ -65,7 +82,7 @@ foreach ($script:scenario in @('snapshot','copy','privs','failure','start','empt
     $script:actions = $script:originalActions
     $previous.State = if ($scenario -eq 'stopped') { 'Stopped' } else { 'Running' }
     $OptIn = $scenario -in 'empty','stopped' -or $scenario -in $rollbackCases
-    $directory = [IO.Path]::GetFullPath((Join-Path "$PSScriptRoot\..\target" ([guid]::NewGuid().ToString('N'))))
+    $directory = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot ([guid]::NewGuid().ToString('N'))))
     [IO.Directory]::CreateDirectory($directory) | Out-Null
     $exe = Join-Path $directory 'current.txt'
     $payload = Join-Path $directory 'incoming.txt'

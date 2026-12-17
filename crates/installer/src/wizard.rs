@@ -286,7 +286,7 @@ mod tests {
                 Math.abs(bounds.width - innerWidth) <= 1 &&
                 Math.abs(bounds.height - innerHeight) <= 1 &&
                 !document.getElementById('choices').hidden &&
-                document.getElementById('consent').checked &&
+                !document.getElementById('consent').checked &&
                 !document.getElementById('shortcut').checked &&
                 document.getElementById('primary').textContent === '설치'
                 ? 'ready' : 'invalid');
@@ -358,6 +358,19 @@ mod tests {
         assert!(page.contains(&value));
         assert!(!page.contains("__PATH__"));
     }
+    #[test]
+    fn remote_uac_requires_opt_in() {
+        let page = html("en", "TailnetDesk").unwrap();
+        let input = page
+            .split_once(r#"<input id="consent""#)
+            .unwrap()
+            .1
+            .split('>')
+            .next()
+            .unwrap();
+        assert!(!input.contains("checked"));
+    }
+
     #[test]
     fn only_typed_choices_cross_ipc() {
         assert!(matches!(

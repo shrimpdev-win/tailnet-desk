@@ -184,7 +184,7 @@ impl HostStore {
     }
 
     fn lock_devices(&self) -> Result<DeviceChangeGuard, ServiceError> {
-        self.ensure_dir()?;
+        let _dir = self.pin_dir()?;
         let path = self.dir.join(LOCK);
         reject_reparse_point(&path)?;
         let file = OpenOptions::new()
@@ -196,6 +196,9 @@ impl HostStore {
             .open(path)
             .map_err(|_| unavailable())?;
         verify_handle_not_reparse(&file)?;
+        if self.apply_system_dacl {
+            super::verify_owner(&file)?;
+        }
         // Never block an authentication or the service control thread on a
         // lock held by another process. A busy store cannot bypass approval.
         file.try_lock().map_err(|_| unavailable())?;
@@ -203,7 +206,7 @@ impl HostStore {
     }
 
     pub fn device_reset_pending(&self) -> Result<bool, ServiceError> {
-        reject_reparse_point(&self.dir)?;
+        let _dir = self.pin_dir()?;
         let flag = self.dir.join(RETIRED);
         reject_reparse_point(&flag)?;
         flag.try_exists().map_err(|_| unavailable())
@@ -330,7 +333,7 @@ impl HostStore {
             })?;
         }
         if self.device_reset_pending()? {
-            std::fs::remove_file(self.dir.join(RETIRED)).map_err(|_| unavailable())?;
+            self.remove_verified(RETIRED).map_err(|_| unavailable())?;
         }
         Ok(guard)
     }

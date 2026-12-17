@@ -7,10 +7,29 @@ if ($errorsFound.Count) { throw $errorsFound }
 $functions = $ast.FindAll({
     param($node)
     $node -is [Management.Automation.Language.FunctionDefinitionAst] -and
-        $node.Name -in 'Enable-ServicePolicy','Restore-ServicePolicy','Remove-DeskFirewall','Test-LegacyConsent'
+        $node.Name -in 'Assert-ServiceStage','Open-ServicePayload','Enable-ServicePolicy','Restore-ServicePolicy','Remove-DeskFirewall','Test-LegacyConsent'
 }, $false)
-if ($functions.Count -ne 4) { throw 'Unexpected policy helpers' }
+if ($functions.Count -ne 6) { throw 'Unexpected policy helpers' }
 foreach ($fn in $functions) { . ([scriptblock]::Create($fn.Extent.Text)) }
+
+# Exercise the actual digest and file sharing checks without service access.
+$fixture = Join-Path $PSScriptRoot 'service.ps1'
+$hash = (Get-FileHash -LiteralPath $fixture -Algorithm SHA256).Hash
+$locked = Open-ServicePayload $fixture $hash
+try {
+    $writable = $false
+    try { [IO.File]::Open($fixture, 'Open', 'Write', 'ReadWrite').Dispose(); $writable = $true }
+    catch [IO.IOException] {}
+    if ($writable) { throw 'Verified payload remained writable' }
+} finally { $locked.Dispose() }
+$accepted = $false
+try { (Open-ServicePayload $fixture ('0' * 64)).Dispose(); $accepted = $true }
+catch { if ($_.Exception.Message -ne 'Service payload digest mismatch') { throw } }
+if ($accepted) { throw 'Invalid digest accepted' }
+try { Assert-ServiceStage ([IO.Path]::GetTempPath()); $accepted = $true }
+catch { if ($_.Exception.Message -ne 'Unexpected service staging path') { throw } }
+if ($accepted) { throw 'User temporary directory accepted' }
+Write-Output 'Staging and payload checks passed'
 
 $policy = 'mock-policy'
 $marker = 'mock-state'

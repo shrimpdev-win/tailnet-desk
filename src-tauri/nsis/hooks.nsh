@@ -72,24 +72,62 @@ Function TndConsentLeave
 FunctionEnd
 !macroend
 
+!tempfile TND_DIGEST_FILE
+!system `powershell.exe -NoProfile -NonInteractive -Command "Set-Content -LiteralPath '${TND_DIGEST_FILE}' -Encoding ASCII -NoNewline -Value (Get-FileHash -Algorithm SHA256 -LiteralPath '${TND_SERVICE_SOURCE}').Hash"` = 0
+!define /file TND_SERVICE_SHA256 "${TND_DIGEST_FILE}"
+!delfile "${TND_DIGEST_FILE}"
+
+Var TndStage
+Var TndShell
+
 !macro TND_MANAGE ACTION OPTIONS
   SetRegView 64
-  InitPluginsDir
   Push $0
   Push $OUTDIR
-  SetOutPath "$PLUGINSDIR"
-  File /oname=tnd-service.ps1 "${TAURIDIR}\nsis\service.ps1"
-  !if "${ACTION}" == "Install"
-    File /oname=tailnet-desk-svc.exe "${TND_SERVICE_SOURCE}"
-  !endif
-  Pop $0
-  SetOutPath "$0"
-  StrCpy $0 "$SYSDIR"
-  ${If} ${IsWow64}
-    StrCpy $0 "$WINDIR\Sysnative"
+  ; Use built-in instructions only. No plugin extracted in the caller's TEMP
+  ; participates in staging or launching the privileged service transaction.
+  StrCpy $TndShell "$SYSDIR\WindowsPowerShell\v1.0\powershell.exe"
+  ${If} ${FileExists} "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
+    StrCpy $TndShell "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
   ${EndIf}
-  nsExec::ExecToLog '"$0\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File "$PLUGINSDIR\tnd-service.ps1" -Action ${ACTION} ${OPTIONS}'
-  Pop $0
+  ClearErrors
+  SetOutPath "$PROGRAMFILES64"
+  GetTempFileName $TndStage "$PROGRAMFILES64"
+  ${If} ${Errors}
+    SetErrorLevel 1
+    Abort "Cannot reserve service staging path"
+  ${EndIf}
+  ; Reserve the name until the transaction finishes. Program Files is the
+  ; trusted parent even when the application directory is being removed.
+  StrCpy $0 1
+  ExecWait `"$TndShell" -NoLogo -NoProfile -NonInteractive -Command "$$ErrorActionPreference='Stop'; $$p='$TndStage.tnd'; if ([IO.Path]::GetDirectoryName($$p) -ne [Environment]::GetFolderPath('ProgramFiles') -or [IO.Directory]::Exists($$p)) { exit 1 }; $$d=[Security.AccessControl.DirectorySecurity]::new(); $$d.SetSecurityDescriptorSddlForm('O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)'); [IO.Directory]::CreateDirectory($$p,$$d) | Out-Null"` $0
+  ${If} ${Errors}
+  ${OrIf} $0 != 0
+    Delete "$TndStage"
+    SetErrorLevel 1
+    Abort "Cannot secure service staging directory"
+  ${EndIf}
+  ClearErrors
+  SetOutPath "$TndStage.tnd"
+  ${IfNot} ${Errors}
+    File /oname=tnd-service.ps1 "${TAURIDIR}\nsis\service.ps1"
+    !if "${ACTION}" == "Install"
+      File /oname=tailnet-desk-svc.exe "${TND_SERVICE_SOURCE}"
+    !endif
+  ${EndIf}
+  StrCpy $0 1
+  ${IfNot} ${Errors}
+    ExecWait '"$TndShell" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File "$TndStage.tnd\tnd-service.ps1" -Action ${ACTION} -ExpectedHash ${TND_SERVICE_SHA256} ${OPTIONS}' $0
+    ${If} ${Errors}
+      StrCpy $0 1
+    ${EndIf}
+  ${EndIf}
+  Pop $OUTDIR
+  SetOutPath "$OUTDIR"
+  Delete "$TndStage.tnd\tnd-service.ps1"
+  Delete "$TndStage.tnd\tailnet-desk-svc.exe"
+  RMDir "$TndStage.tnd"
+  Delete "$TndStage"
   ${If} $0 == 3010
     SetRebootFlag true
     SetErrorLevel 3010
