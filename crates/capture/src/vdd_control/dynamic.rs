@@ -408,6 +408,18 @@ fn finish_grow(
     Ok((id, screen.monitor.clone()))
 }
 
+fn ensure_safe_growth_inventory(inv: &Inventory) -> Result<()> {
+    // If no managed adapter was identified while another adapter failed PnP
+    // resolution, refuse dynamic count growth so we never miscount active VDD
+    // monitors as zero and inadvertently shrink the display count.
+    if inv.nodes.is_empty() && inv.unresolved_adapters {
+        return Err(error(
+            "unresolved display adapter prevents safe MttVDD count growth",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn grow(
     before: &Inventory,
     width: u32,
@@ -415,11 +427,13 @@ pub(super) fn grow(
     hz: u32,
     allow: bool,
 ) -> Result<MonitorInfo> {
+    ensure_safe_growth_inventory(before)?;
     if !pipe::available() {
         return Err(error("no available inactive MttVDD path or driver pipe"));
     }
     let old = Snapshot::read(before, &monitors()?)?;
     let fresh = current(allow)?;
+    ensure_safe_growth_inventory(&fresh)?;
     if fresh.nodes != before.nodes
         || !all_slots_active(before)
         || !all_slots_active(&fresh)
@@ -565,6 +579,7 @@ mod tests {
             config: Config::default(),
             nodes: HashMap::from([((0, adapter), 501)]),
             source_names: HashMap::new(),
+            unresolved_adapters: false,
         };
         let mut list = Vec::new();
         for (i, &(number, _)) in slots.iter().enumerate() {
@@ -602,6 +617,7 @@ mod tests {
             ),
             nodes: HashMap::from([((0, 2), 501)]),
             source_names: HashMap::new(),
+            unresolved_adapters: false,
         };
         assert!(all_slots_active(&inv));
         inv.config.paths.extend([path(2, 1), path(2, 1)]);
@@ -753,5 +769,34 @@ mod tests {
         );
         assert!(matches!(err, Err(CaptureError::DisplayModeChanged)));
         assert_eq!(rollback_calls, 1);
+    }
+
+    #[test]
+    fn unresolved_adapter_with_empty_managed_nodes_blocks_dynamic_growth() {
+        let empty_unresolved = Inventory {
+            config: Config::default(),
+            nodes: HashMap::new(),
+            source_names: HashMap::new(),
+            unresolved_adapters: true,
+        };
+        assert!(ensure_safe_growth_inventory(&empty_unresolved).is_err());
+
+        // When our managed VDD adapter IS identified, an unrelated failing adapter is safe.
+        let known_with_unrelated_failure = Inventory {
+            config: Config::default(),
+            nodes: HashMap::from([((0, 2), 501)]),
+            source_names: HashMap::new(),
+            unresolved_adapters: true,
+        };
+        assert!(ensure_safe_growth_inventory(&known_with_unrelated_failure).is_ok());
+
+        // True headless desktop (no unresolved adapters, no active VDD paths yet) stays allowed.
+        let clean_headless = Inventory {
+            config: Config::default(),
+            nodes: HashMap::new(),
+            source_names: HashMap::new(),
+            unresolved_adapters: false,
+        };
+        assert!(ensure_safe_growth_inventory(&clean_headless).is_ok());
     }
 }

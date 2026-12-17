@@ -101,6 +101,7 @@ fn ownership_requires_ready_adapter_and_both_endpoints_free() {
         config,
         nodes: HashMap::from([((0, 2), 501)]),
         source_names: HashMap::new(),
+        unresolved_adapters: false,
     };
     assert!(!i.managed(&path(1, 0)));
     assert_eq!(i.count(), 1);
@@ -115,6 +116,7 @@ fn duplicate_inactive_paths_cannot_enable_the_same_slot_twice() {
         config: Config::default(),
         nodes: HashMap::from([((0, 2), 501)]),
         source_names: HashMap::new(),
+        unresolved_adapters: false,
     };
     let slot = path(2, 1);
     i.config.paths.extend([slot, slot]);
@@ -156,6 +158,7 @@ fn sole_managed_primary_requires_a_pipe_or_vacant_connector() {
             ),
             nodes: HashMap::from([((0, 2), 501)]),
             source_names: HashMap::from([((0, 2, 1), primary.name.clone())]),
+            unresolved_adapters: false,
         };
         if vacant {
             i.config.paths.push(path(2, 2));
@@ -348,6 +351,7 @@ fn physical_pair() -> Inventory {
         config: resolved(one.extend(path(1, 3), 1920, 1080, 60).unwrap()),
         nodes: HashMap::from([((0, 2), 501)]),
         source_names: HashMap::new(),
+        unresolved_adapters: false,
     }
 }
 
@@ -439,9 +443,25 @@ fn inventory_skips_failing_unrelated_adapters_and_discovers_vdd() {
     assert_eq!(inv.nodes.get(&(0, 2)), Some(&501));
     assert!(!inv.nodes.contains_key(&(0, 99)));
     assert!(!inv.nodes.contains_key(&(0, 1)));
+    assert!(inv.unresolved_adapters);
     assert_eq!(inv.count(), 1);
     assert!(inv.managed(&path(2, 0)));
     assert!(!inv.managed(&path(99, 0)));
+
+    // If all adapters fail and managed nodes are empty, inventory_status refuses dynamic can_manage.
+    let mut unresolved_only = Inventory {
+        config: Config::default(),
+        nodes: HashMap::new(),
+        source_names: HashMap::new(),
+        unresolved_adapters: true,
+    };
+    unresolved_only.config.paths.push(path(99, 0));
+    let ready = Driver {
+        ready_nodes: [501].into(),
+        restart: false,
+    };
+    let status = inventory_status(Ok(ready), Ok(vec![]), |_| Ok(unresolved_only), || true);
+    assert!(!status.can_manage);
 }
 
 #[test]

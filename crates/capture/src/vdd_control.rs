@@ -52,6 +52,8 @@ struct Inventory {
     nodes: HashMap<(i32, u32), u32>,
     // Resolve each active source once. A failed lookup must not hide a clone.
     source_names: HashMap<Endpoint, String>,
+    // True when at least one adapter in `config.paths` failed PnP resolution.
+    unresolved_adapters: bool,
 }
 impl Inventory {
     fn read(driver: &Driver) -> Result<Self> {
@@ -74,6 +76,7 @@ impl Inventory {
         }
         let mut nodes = HashMap::new();
         let mut checked = std::collections::HashSet::new();
+        let mut unresolved_adapters = false;
         for path in &config.paths {
             let adapter = path.targetInfo.adapterId;
             let key = (adapter.HighPart, adapter.LowPart);
@@ -87,6 +90,7 @@ impl Inventory {
                     }
                 }
                 Err(err) => {
+                    unresolved_adapters = true;
                     tracing::debug!(
                         adapter_high = key.0,
                         adapter_low = key.1,
@@ -100,6 +104,7 @@ impl Inventory {
             config,
             nodes,
             source_names,
+            unresolved_adapters,
         })
     }
     fn managed(&self, p: &Path) -> bool {
@@ -188,6 +193,7 @@ fn inventory_status(
             && (i.unused().is_some()
                 || (single_driver
                     && i.nodes.len() <= 1
+                    && !(i.nodes.is_empty() && i.unresolved_adapters)
                     && i.count() == status.managed_monitor_ids.len()
                     && dynamic::all_slots_active(&i)
                     && pipe_available()));

@@ -482,7 +482,7 @@ impl VerifiedDownloads {
                 let built = format!("{base}{suffix}");
                 sanitize_transfer_filename(&built).map_err(|_| "Invalid collision name")?
             };
-            match fs::symlink_metadata(self.dir_path.join(&candidate)) {
+            match fs::symlink_metadata(self.final_dir_path.join(&candidate)) {
                 Ok(_) => continue,
                 Err(e) if e.kind() == ErrorKind::NotFound => return Ok(candidate),
                 Err(_) => return Err("Cannot inspect destination file".into()),
@@ -502,6 +502,17 @@ pub(crate) struct PartialFile {
     published: bool,
 }
 
+fn verify_partial_in_dir(file: &File, expected_dir: &Path) -> Result<(), String> {
+    check_handle_not_reparse(file)?;
+    if final_path(file)?
+        .parent()
+        .is_none_or(|p| folded(p) != folded(expected_dir))
+    {
+        return Err("Partial file location changed".into());
+    }
+    Ok(())
+}
+
 impl PartialFile {
     pub(crate) fn create(
         actor: FileActor,
@@ -516,7 +527,7 @@ impl PartialFile {
         let (file, part_path, saved) = downloads.actor.with_context(|| {
             let saved = downloads.available_name(file_name)?;
             let part_path = downloads
-                .dir_path
+                .final_dir_path
                 .join(format!("{}.part", random_hex_128()));
             let file = OpenOptions::new()
                 .write(true)
@@ -526,7 +537,10 @@ impl PartialFile {
                 .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
                 .open(&part_path)
                 .map_err(|_| "Cannot create partial file".to_owned())?;
-            check_handle_not_reparse(&file)?;
+            if let Err(err) = verify_partial_in_dir(&file, &downloads.final_dir_path) {
+                let _ = mark_for_deletion(&file);
+                return Err(err);
+            }
             Ok((file, part_path, saved))
         })?;
         Ok((
@@ -591,15 +605,9 @@ impl PartialFile {
             if folded(&final_path(&dir_recheck)?) != folded(&self.downloads.final_dir_path) {
                 return Err("Destination directory changed".into());
             }
-            check_handle_not_reparse(file)?;
-            if final_path(file)?
-                .parent()
-                .is_none_or(|p| folded(p) != folded(&self.downloads.final_dir_path))
-            {
-                return Err("Partial file location changed".into());
-            }
+            verify_partial_in_dir(file, &self.downloads.final_dir_path)?;
             let saved = self.downloads.available_name(file_name)?;
-            let dest = self.downloads.dir_path.join(&saved);
+            let dest = self.downloads.final_dir_path.join(&saved);
             let wide: Vec<u16> = dest.as_os_str().encode_wide().collect();
             let name_len = wide.len() * size_of::<u16>();
             let size = size_of::<FILE_RENAME_INFO>() + name_len;
@@ -715,7 +723,7 @@ struct PendingTransfer {
     peer_id: String,
     tailnet_name: String,
     peer_ip: Ipv4Addr,
-    token: Option<Zeroizing<String>>,
+    token_digest: Option<Zeroizing<[u8; 32]>>,
     expires_at: Instant,
     attach_tx: Option<oneshot::Sender<TailnetTlsStream>>,
     cancel_tx: watch::Sender<bool>,
@@ -724,7 +732,7 @@ struct PendingTransfer {
 
 impl PendingTransfer {
     fn request_cancel(&mut self) {
-        self.token.take();
+        self.token_digest.take();
         if !self.sealed {
             let _ = self.cancel_tx.send_replace(true);
         }
@@ -798,6 +806,7 @@ impl FileTransferRegistry {
         state.last_instance = instance_id;
         let (attach_tx, attach_rx) = oneshot::channel();
         let (cancel_tx, cancel_rx) = watch::channel(false);
+        let token_digest = Zeroizing::new(<[u8; 32]>::from(Sha256::digest(token.as_bytes())));
         state.active.insert(
             transfer_id.clone(),
             PendingTransfer {
@@ -806,7 +815,7 @@ impl FileTransferRegistry {
                 peer_id: peer.peer_id.clone(),
                 tailnet_name: peer.tailnet_name.clone(),
                 peer_ip: peer.tailscale_ip,
-                token: Some(token),
+                token_digest: Some(token_digest),
                 expires_at: now + ATTACH_EXPIRY,
                 attach_tx: Some(attach_tx),
                 cancel_tx,
@@ -849,15 +858,16 @@ impl FileTransferRegistry {
         {
             return Err("Unauthorized or expired file stream".into());
         }
+        let supplied_digest = Zeroizing::new(<[u8; 32]>::from(Sha256::digest(token.as_bytes())));
         let valid_token = entry
-            .token
+            .token_digest
             .as_ref()
-            .is_some_and(|expected| constant_time_eq(expected.as_bytes(), token.as_bytes()));
+            .is_some_and(|expected| constant_time_eq(&expected[..], &supplied_digest[..]));
         if !valid_token {
             return Err("Invalid file transfer token".into());
         }
-        // Single-use: consume token immediately upon first valid attach.
-        entry.token.take();
+        // Single-use: consume token digest immediately upon first valid attach.
+        entry.token_digest.take();
         entry
             .attach_tx
             .take()
@@ -1889,5 +1899,52 @@ mod tests {
         }
         // Component-based comparison must not reject sibling names like WindowsOld.
         assert!(!folded(Path::new(r"C:\WindowsOld")).starts_with(folded(Path::new(r"c:\WINDOWS"))));
+    }
+
+    #[test]
+    fn partial_parent_verification_rejects_mismatched_dir_and_token_hash_rejects_variable_lengths()
+    {
+        let (dir_a, _) = temp_actor("parent-a");
+        let (dir_b, _) = temp_actor("parent-b");
+        let file_path = dir_a.join("probe.part");
+        let file = OpenOptions::new()
+            .write(true)
+            .access_mode(FILE_GENERIC_WRITE.0 | FILE_READ_ATTRIBUTES.0 | DELETE.0)
+            .create_new(true)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(&file_path)
+            .unwrap();
+        let actual_a = final_path(&lock_directory(&dir_a).unwrap()).unwrap();
+        let actual_b = final_path(&lock_directory(&dir_b).unwrap()).unwrap();
+        assert!(verify_partial_in_dir(&file, &actual_a).is_ok());
+        assert!(verify_partial_in_dir(&file, &actual_b).is_err());
+        mark_for_deletion(&file).unwrap();
+        drop(file);
+        assert!(!file_path.exists());
+        let _ = fs::remove_dir_all(&dir_a);
+        let _ = fs::remove_dir_all(&dir_b);
+
+        // Variable-length wrong tokens are hashed to fixed 32 bytes before constant-time comparison.
+        let reg = FileTransferRegistry::new();
+        let peer = sample_peer();
+        let secret = Zeroizing::new("k".repeat(48));
+        let _slot = reg
+            .register("sess-len", &peer, "tx-len".into(), secret.clone())
+            .unwrap();
+        for bad in [
+            "",
+            "short",
+            &"k".repeat(47),
+            &"k".repeat(49),
+            &"x".repeat(96),
+        ] {
+            assert!(reg
+                .claim_attach("sess-len", "tx-len", bad, &peer, true)
+                .is_err());
+        }
+        assert!(reg
+            .claim_attach("sess-len", "tx-len", &secret, &peer, true)
+            .is_ok());
     }
 }
