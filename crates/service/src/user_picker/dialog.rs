@@ -4,7 +4,7 @@ use std::{
     path::PathBuf,
 };
 use windows::{
-    core::{HRESULT, HSTRING},
+    core::{Interface, HRESULT, HSTRING},
     Win32::{
         Foundation::{BOOL, ERROR_CANCELLED, ERROR_NO_TOKEN, HANDLE, HWND},
         Globalization::GetUserDefaultUILanguage,
@@ -17,12 +17,19 @@ use windows::{
                 CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
                 CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
             },
-            Threading::{GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken},
+            Ole::IOleWindow,
+            Threading::{
+                GetCurrentProcess, GetCurrentProcessId, GetCurrentThread, GetCurrentThreadId,
+                OpenProcessToken, OpenThreadToken,
+            },
         },
-        UI::Shell::{
-            FileOpenDialog, IFileOpenDialog, FOS_ALLOWMULTISELECT, FOS_DONTADDTORECENT,
-            FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_NODEREFERENCELINKS,
-            FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+        UI::{
+            Shell::{
+                FileOpenDialog, IFileOpenDialog, FOS_ALLOWMULTISELECT, FOS_DONTADDTORECENT,
+                FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_NODEREFERENCELINKS,
+                FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+            },
+            WindowsAndMessaging::{GetWindowThreadProcessId, PostMessageW, WM_CLOSE},
         },
     },
 };
@@ -72,6 +79,26 @@ impl Drop for Apartment {
     }
 }
 
+fn close_modal(dialog: &IFileOpenDialog) {
+    // SAFETY: Only the dialog's STA calls this. Resolve the current window
+    // from this exact COM instance on every attempt, never via global lookup.
+    unsafe {
+        if let Ok(window) = dialog.cast::<IOleWindow>().and_then(|ole| ole.GetWindow()) {
+            let mut pid = 0;
+            let tid = GetWindowThreadProcessId(window, Some(&mut pid));
+            if tid == GetCurrentThreadId()
+                && pid == GetCurrentProcessId()
+                && PostMessageW(window, WM_CLOSE, None, None).is_ok()
+            {
+                return;
+            }
+        }
+        // Some shell versions report success here without ending Show.
+        // The listener retries until the modal loop actually unwinds.
+        let _ = dialog.Close(HRESULT::from_win32(ERROR_CANCELLED.0));
+    }
+}
+
 pub(super) fn pick(session: u32, request: Option<cancel::Request>) -> Checked<Option<PathBuf>> {
     require_user(session)?;
     // SAFETY: The STA owns all COM objects until they drop before Apartment.
@@ -103,9 +130,7 @@ pub(super) fn pick(session: u32, request: Option<cancel::Request>) -> Checked<Op
             .as_ref()
             .map(|request| {
                 let modal = dialog.clone();
-                // The listener and its COM reference stay on this STA. A failed
-                // Close during startup is retried once the modal loop is ready.
-                request.listen(move || modal.Close(HRESULT::from_win32(ERROR_CANCELLED.0)).is_ok())
+                request.listen(move || close_modal(&modal))
             })
             .transpose()?;
         if request.as_ref().is_some_and(cancel::Request::cancelled) {

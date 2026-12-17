@@ -52,7 +52,7 @@ struct Handler {
     window: HWND,
     request: Request,
     closing: Cell<bool>,
-    close: Box<dyn Fn() -> bool>,
+    close: Box<dyn Fn()>,
 }
 
 thread_local! {
@@ -79,7 +79,10 @@ unsafe extern "system" fn receive(
             let Some(h) = current.as_ref().filter(|h| h.window == hwnd) else {
                 return;
             };
-            if h.request.cancelled() && !h.closing.replace(true) && !(h.close)() {
+            // Guard nested callbacks, but never assume that a successful close
+            // request means Show has returned. Only listener teardown proves it.
+            if h.request.cancelled() && !h.closing.replace(true) {
+                (h.close)();
                 h.closing.set(false);
             }
         });
@@ -116,7 +119,7 @@ impl Request {
         self.lock().cancelled
     }
 
-    pub(super) fn listen(&self, close: impl Fn() -> bool + 'static) -> Checked<Listener> {
+    pub(super) fn listen(&self, close: impl Fn() + 'static) -> Checked<Listener> {
         if self.cancelled() || ACTIVE.with(|slot| slot.borrow().is_some()) {
             return Err(UNAVAILABLE);
         }
@@ -200,7 +203,6 @@ mod tests {
             let observed = attempts.clone();
             let listener = request.listen(move || {
                 observed.set(observed.get() + 1);
-                !retry || observed.get() > 1
             })?;
             let _ = started.send(());
             let start = Instant::now();
@@ -246,6 +248,6 @@ mod tests {
     fn cancellation_before_registration_prevents_opening() {
         let request = Request::default();
         drop(CancelOnDrop(request.clone()));
-        assert!(request.listen(|| true).is_err());
+        assert!(request.listen(|| {}).is_err());
     }
 }
