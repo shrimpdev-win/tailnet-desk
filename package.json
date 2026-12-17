@@ -13,7 +13,7 @@
   "scripts": {
     "dev": "tauri dev",
     "build": "tauri build",
-    "test:workspace": "node --test --test-concurrency=1 tests/workspace-layout.cjs tests/workspace-browser.cjs tests/quick-actions.cjs tests/viewer-tools.cjs tests/viewer-controls.cjs tests/device-access.cjs",
+    "test:workspace": "node --test --test-concurrency=1 tests/workspace-layout.cjs tests/workspace-browser.cjs tests/pane-drag.cjs tests/shortcuts.cjs tests/quick-actions.cjs tests/viewer-tools.cjs tests/viewer-controls.cjs tests/device-access.cjs",
     "tauri": "tauri"
   },
   "devDependencies": {

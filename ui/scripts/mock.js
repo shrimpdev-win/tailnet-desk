@@ -551,12 +551,13 @@
         const active = P.has('foreground') ? Number(P.get('foreground')) : sourceId;
         if (!valid(active)) return { code: 'noWindow' };
         if (!foreground && active !== sourceId) return { code: 'wrongMonitor' };
-        selections.set(key, { sessionId, sourceId: active, owner, epoch: info.epoch, at: Date.now() });
+        selections.set(key, { sessionId, sourceId: active, anchorId: sourceId, owner, epoch: info.epoch, at: Date.now() });
         return { code: 'ready', token: key, title: 'TailnetDesk · Notes', ...(foreground && { sourceId: active }) };
       }
       const selection = selections.get(token);
       if (!selection || selection.sessionId !== sessionId || selection.owner !== owner || selection.sourceId !== sourceId ||
           selection.epoch !== info.epoch || Date.now() - selection.at >= 30000) return { code: 'changed' };
+      if (kind === 'move' && !winsOf(sessionId)[owner]?.includes(selection.anchorId)) return { code: 'changed' };
       selections.delete(token);
       if (kind === 'move' && !selection.moved && valid(destinationId) && destinationId !== sourceId) {
         selections.set(key, { ...selection, moved: true, at: Date.now() });

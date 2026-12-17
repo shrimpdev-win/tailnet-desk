@@ -221,13 +221,15 @@ fn plan(s: &mut Session, caller: &str, change: Change) -> R<Plan> {
     let mut focus = None;
     match change {
         Change::Open(requested) => {
-            // An empty launch request may race the automatic first display.
+            // An explicit empty list may race the automatic first display.
+            // Keep that display when it arrives before this request.
+            let default_layout = requested.is_none();
             let requested = requested.filter(|ids| !ids.is_empty());
             let explicit = requested.is_some();
             let ids = requested.unwrap_or_else(|| {
                 // On the first open a rejected saved layout may have left a
                 // stale subscription. Resolve the primary under the same lock.
-                let id = if caller == "main" && windows.is_empty() {
+                let id = if default_layout && caller == "main" && windows.is_empty() {
                     s.info
                         .monitors
                         .iter()
