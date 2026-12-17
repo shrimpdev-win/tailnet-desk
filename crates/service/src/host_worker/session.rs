@@ -1531,6 +1531,7 @@ async fn read_session_controls(
             WireMessage::WindowMove { request } if can_move => {
                 let scope = crate::window_move::MoveScope {
                     epoch: current.epoch,
+                    foreground: shared.has_ext(tailnet_desk_protocol::EXT_MOVE_FOREGROUND_WINDOW),
                     allowed: !held
                         && !view_only
                         && bounds.is_some()

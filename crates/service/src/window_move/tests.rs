@@ -3,12 +3,17 @@ use std::cell::Cell;
 
 thread_local! {
     static EFFECTS: Cell<(usize,usize)> = const { Cell::new((0,0)) };
+    static FOREGROUND: Cell<u32> = const { Cell::new(0) };
 }
 
 struct Mock;
 impl Target for Mock {
-    fn capture(_m: &MonitorInfo) -> Result<Self, Code> {
-        Ok(Self)
+    fn capture(monitors: &[MonitorInfo]) -> Result<(Self, u32), Code> {
+        let source = FOREGROUND.get();
+        if !monitors.iter().any(|m| m.id == source) {
+            return Err(Code::WrongMonitor);
+        }
+        Ok((Self, source))
     }
     fn title(&self) -> &str {
         "Visible\n\u{202e} title"
@@ -18,7 +23,7 @@ impl Target for Mock {
         dest: &MonitorInfo,
         allowed: impl Fn() -> bool + Send + 'static,
     ) -> Result<(), Code> {
-        assert_eq!(dest.id, 7);
+        assert_ne!(dest.id, FOREGROUND.get());
         if !allowed() {
             return Err(Code::Forbidden);
         }
@@ -36,8 +41,10 @@ impl Target for Mock {
 
 fn scope() -> MoveScope {
     EFFECTS.set((0, 0));
+    FOREGROUND.set(0);
     MoveScope {
         epoch: 1,
+        foreground: false,
         allowed: true,
         active_ids: vec![0],
         monitors: [0, 7]
@@ -85,8 +92,77 @@ fn status() -> Op {
 fn start(host: &mut Ledger<Mock>, s: &MoveScope, now: Instant) -> String {
     let reply = host.handle(req(1, inspect()), s, now, || true);
     assert!(reply.valid());
+    assert_eq!(reply.source_id, s.foreground.then_some(FOREGROUND.get()));
     assert_eq!(reply.title.as_deref(), Some("Visible title"));
     reply.token.unwrap()
+}
+
+#[test]
+fn foreground_on_an_unsubscribed_monitor_can_be_brought_here_and_undone() {
+    let mut s = scope();
+    let now = Instant::now();
+    FOREGROUND.set(7);
+    let mut legacy = Ledger::<Mock>::default();
+    assert_eq!(
+        legacy.handle(req(1, inspect()), &s, now, || true).code,
+        Code::WrongMonitor
+    );
+    s.foreground = true;
+    let mut host = Ledger::default();
+    let token = start(&mut host, &s, now);
+    let ready = host.handle(req(1, status()), &s, now, || true);
+    assert_eq!(ready.source_id, Some(7));
+    assert_eq!(ready.token.as_ref(), Some(&token));
+    // The anchor stream is not the source. A forged source cannot redeem the selection.
+    assert_eq!(
+        host.handle(req(2, send(&token)), &s, now, || true).code,
+        Code::Changed
+    );
+    let operation = Op::Move {
+        source_id: 7,
+        destination_id: 0,
+        token,
+    };
+    let moved = host.handle(req(3, operation), &s, now, || true);
+    assert!(moved.valid());
+    assert_eq!(moved.code, Code::Moved);
+    assert_eq!(moved.source_id, None);
+    let operation = Op::Undo {
+        source_id: 7,
+        token: moved.token.unwrap(),
+    };
+    assert_eq!(
+        host.handle(req(4, operation), &s, now, || true).code,
+        Code::Undone
+    );
+    assert_eq!(s.active_ids, [0]);
+    assert_eq!(EFFECTS.get(), (1, 1));
+}
+
+#[test]
+fn selecting_a_remote_foreground_window_never_removes_the_control_stream_check() {
+    let mut s = scope();
+    s.foreground = true;
+    FOREGROUND.set(7);
+    let now = Instant::now();
+    let mut host = Ledger::default();
+    let token = start(&mut host, &s, now);
+    assert_eq!(
+        host.handle(req(2, Op::Inspect { source_id: 7 }), &s, now, || true)
+            .code,
+        Code::WrongMonitor
+    );
+    s.active_ids = vec![7];
+    let operation = Op::Move {
+        source_id: 7,
+        destination_id: 0,
+        token,
+    };
+    assert_eq!(
+        host.handle(req(3, operation), &s, now, || true).code,
+        Code::WrongMonitor
+    );
+    assert_eq!(EFFECTS.get(), (0, 0));
 }
 
 #[test]

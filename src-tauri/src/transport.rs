@@ -323,7 +323,11 @@ pub(crate) fn negotiated_extensions(offered: &[String]) -> Vec<String> {
 }
 
 pub(crate) fn extra_extensions() -> Vec<String> {
-    vec![EXT_REMEMBER_DEVICE.into(), EXT_MOVE_WINDOW.into()]
+    vec![
+        EXT_REMEMBER_DEVICE.into(),
+        EXT_MOVE_WINDOW.into(),
+        EXT_MOVE_FOREGROUND_WINDOW.into(),
+    ]
 }
 
 pub(crate) fn split_extensions(selected: &[String]) -> (Vec<String>, Vec<String>) {
@@ -337,12 +341,10 @@ pub(crate) fn split_extensions(selected: &[String]) -> (Vec<String>, Vec<String>
 
 pub(crate) fn negotiate(offered: &[String], extra: &[String]) -> Vec<String> {
     let mut selected = negotiated_extensions(offered);
-    selected.extend(extra_extensions().into_iter().filter(|e| extra.contains(e)));
-    if !selected.iter().any(|e| e == EXT_DESKTOP_STATE)
-        || !selected.iter().any(|e| e == EXT_MULTI_MONITOR_STREAM)
-    {
-        selected.retain(|e| e != EXT_MOVE_WINDOW);
-    }
+    let mut extras = extra_extensions();
+    extras.retain(|e| extra.contains(e));
+    restrict_window_move_extensions(&selected, &mut extras);
+    selected.extend(extras);
     selected
 }
 
@@ -1083,7 +1085,7 @@ fn test_peer() -> VerifiedPeer {
 }
 
 #[cfg(test)]
-fn test_session() -> Session {
+pub(crate) fn test_session() -> Session {
     use tailnet_desk_capture::{FrameSource, MockFrameSource};
     let monitors = MockFrameSource::new(16, 16).list_monitors().unwrap();
     let mut data = info(
@@ -1111,10 +1113,16 @@ mod handshake_tests {
         assert!(!legacy.iter().any(|e| e == EXT_MOVE_WINDOW));
         assert_eq!(negotiate(&legacy, &[]), legacy);
         let full = negotiate(&legacy, &extra);
-        assert_eq!(split_extensions(&full), (legacy.clone(), extra));
+        assert!(full.iter().any(|e| e == EXT_MOVE_FOREGROUND_WINDOW));
+        assert_eq!(split_extensions(&full), (legacy.clone(), extra.clone()));
+        assert_eq!(
+            negotiate(&legacy, &[EXT_MOVE_FOREGROUND_WINDOW.into()]),
+            legacy
+        );
         let only_move = [EXT_MOVE_WINDOW.to_owned()];
         let selected = negotiate(&legacy, &only_move);
         assert!(selected.iter().any(|e| e == EXT_MOVE_WINDOW));
+        assert!(!selected.iter().any(|e| e == EXT_MOVE_FOREGROUND_WINDOW));
         assert!(!selected.iter().any(|e| e == EXT_REMEMBER_DEVICE));
         for omitted in [EXT_DESKTOP_STATE, EXT_MULTI_MONITOR_STREAM] {
             let base = legacy
@@ -1122,9 +1130,9 @@ mod handshake_tests {
                 .filter(|s| *s != omitted)
                 .cloned()
                 .collect::<Vec<_>>();
-            assert!(!negotiate(&base, &only_move)
+            assert!(!negotiate(&base, &extra)
                 .iter()
-                .any(|s| s == EXT_MOVE_WINDOW));
+                .any(|s| s == EXT_MOVE_WINDOW || s == EXT_MOVE_FOREGROUND_WINDOW));
         }
     }
 

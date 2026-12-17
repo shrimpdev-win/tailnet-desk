@@ -24,6 +24,8 @@ pub struct WindowMoves(Ledger<WindowTarget>);
 
 pub struct MoveScope {
     pub epoch: u64,
+    /// Both peers support explicit foreground-window source IDs.
+    pub foreground: bool,
     pub allowed: bool,
     pub monitors: Vec<MonitorInfo>,
     pub active_ids: Vec<u32>,
@@ -74,7 +76,7 @@ impl WindowMoves {
 }
 
 trait Target: Sized {
-    fn capture(monitor: &MonitorInfo) -> Result<Self, Code>;
+    fn capture(monitors: &[MonitorInfo]) -> Result<(Self, u32), Code>;
     fn title(&self) -> &str;
     fn move_to(
         &mut self,
@@ -98,8 +100,8 @@ fn convert(error: WindowMoveError) -> Code {
 }
 
 impl Target for WindowTarget {
-    fn capture(monitor: &MonitorInfo) -> Result<Self, Code> {
-        Self::capture(monitor).map_err(convert)
+    fn capture(monitors: &[MonitorInfo]) -> Result<(Self, u32), Code> {
+        Self::capture(monitors).map_err(convert)
     }
     fn title(&self) -> &str {
         self.title()
@@ -119,6 +121,9 @@ impl Target for WindowTarget {
 struct Selection<T> {
     target: T,
     token: String,
+    // The viewer must still control the stream where it opened the picker.
+    // The selected application can be on an entirely different monitor.
+    anchor_id: u32,
     source: MonitorInfo,
     moved_to: Option<MonitorInfo>,
     issued: Instant,
@@ -239,26 +244,36 @@ impl<T: Target> Ledger<T> {
             .iter()
             .find(|m| m.id == src)
             .ok_or(Code::Unavailable)?;
-        if !matches!(request.operation, Op::Undo { .. }) && !scope.active_ids.contains(&src) {
-            return Err(Code::WrongMonitor);
-        }
         match &request.operation {
             Op::Inspect { .. } => {
+                if !scope.active_ids.contains(&src) {
+                    return Err(Code::WrongMonitor);
+                }
                 if scope.monitors.len() < 2 {
                     return Err(Code::Unavailable);
                 }
                 // A newer inspection on a screen supersedes its outstanding picker.
                 self.targets
-                    .retain(|s| s.source.id != src || s.moved_to.is_some());
+                    .retain(|s| s.anchor_id != src || s.moved_to.is_some());
                 if self.targets.len() >= MAX_ACTIVE_MONITORS * 2 {
                     return Err(Code::Busy);
                 }
-                let target = T::capture(source)?;
+                let candidates = if scope.foreground {
+                    scope.monitors.as_slice()
+                } else {
+                    std::slice::from_ref(source)
+                };
+                let (target, source_id) = T::capture(candidates)?;
+                let actual = candidates
+                    .iter()
+                    .find(|m| m.id == source_id)
+                    .ok_or(Code::Unavailable)?;
                 if !still_allowed() {
                     self.revoke();
                     return Err(Code::Forbidden);
                 }
                 let mut reply = Reply::new(id, Code::Ready);
+                reply.source_id = scope.foreground.then_some(actual.id);
                 reply.title = Some(
                     target
                         .title()
@@ -272,7 +287,8 @@ impl<T: Target> Ledger<T> {
                 self.targets.push(Selection {
                     target,
                     token,
-                    source: source.clone(),
+                    anchor_id: src,
+                    source: actual.clone(),
                     moved_to: None,
                     issued: now,
                 });
@@ -294,6 +310,11 @@ impl<T: Target> Ledger<T> {
                     if selection.moved_to.is_some() {
                         return Err(Code::Changed);
                     }
+                    if !scope.active_ids.contains(&selection.anchor_id)
+                        || (!scope.foreground && selection.anchor_id != src)
+                    {
+                        return Err(Code::WrongMonitor);
+                    }
                     let dest = scope
                         .monitors
                         .iter()
@@ -309,9 +330,9 @@ impl<T: Target> Ledger<T> {
                     selection.token = token();
                     let mut reply = Reply::new(id, Code::Moved);
                     reply.token = Some(selection.token.clone());
-                    // Each viewer only offers its latest undo for a given source.
+                    // Each viewer only offers its latest undo for a given picker.
                     self.targets
-                        .retain(|s| s.source.id != src || s.moved_to.is_none());
+                        .retain(|s| s.anchor_id != selection.anchor_id || s.moved_to.is_none());
                     self.targets.push(selection);
                     Ok(reply)
                 } else {

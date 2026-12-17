@@ -974,6 +974,7 @@ async fn read_session_controls(
                 let cx = context.as_ref().ok_or("Missing session")?;
                 let scope = tailnet_desk_service::window_move::MoveScope {
                     epoch: current.epoch,
+                    foreground: negotiated(info, EXT_MOVE_FOREGROUND_WINDOW),
                     allowed: !held
                         && !elevated
                         && !view

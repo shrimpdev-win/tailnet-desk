@@ -4,7 +4,7 @@ use crate::scope::{active_default, process_token, token_elevated, OwnedHandle};
 use windows::{
     core::PWSTR,
     Win32::{
-        Foundation::{HANDLE, WAIT_TIMEOUT},
+        Foundation::{E_ACCESSDENIED, HANDLE, WAIT_TIMEOUT},
         Security::{
             EqualSid, GetTokenInformation, IsValidSid, IsWellKnownSid, TokenUIAccess, TokenUser,
             WinLocalSystemSid, SECURITY_MAX_SID_SIZE, TOKEN_USER,
@@ -14,14 +14,24 @@ use windows::{
                 ProcessIdToSessionId, WTSGetActiveConsoleSessionId, WTSQueryUserToken,
             },
             Threading::{
-                GetCurrentProcess, GetCurrentProcessId, GetProcessInformation, OpenProcess,
-                ProcessProtectionLevelInfo, QueryFullProcessImageNameW, WaitForSingleObject,
-                PROCESS_NAME_WIN32, PROCESS_PROTECTION_LEVEL_INFORMATION,
-                PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROTECTION_LEVEL_NONE,
+                GetCurrentProcess, GetProcessInformation, OpenProcess, ProcessProtectionLevelInfo,
+                QueryFullProcessImageNameW, WaitForSingleObject, PROCESS_NAME_WIN32,
+                PROCESS_PROTECTION_LEVEL_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+                PROCESS_SYNCHRONIZE, PROTECTION_LEVEL_NONE,
             },
         },
     },
 };
+
+// A failed query cannot authorize an operation. Reserve Protected for a
+// positive match, so a disappearing app is not described as a protected one.
+fn query_error(error: windows::core::Error) -> super::WindowMoveError {
+    if error.code() == E_ACCESSDENIED {
+        Forbidden
+    } else {
+        Failed
+    }
+}
 
 #[derive(Default)]
 #[repr(C)]
@@ -43,12 +53,12 @@ impl User {
                 size_of::<Self>() as u32,
                 &mut len,
             )
-            .map_err(|_| Protected)?;
+            .map_err(query_error)?;
             if (len as usize) < size_of::<TOKEN_USER>()
                 || self.header.User.Sid.0.is_null()
                 || !IsValidSid(self.header.User.Sid).as_bool()
             {
-                return Err(Protected);
+                return Err(Failed);
             }
         }
         Ok(())
@@ -60,7 +70,7 @@ fn same_user(session: u32, token: HANDLE) -> Result<()> {
     let mut owner = User::default();
     user.read(token)?;
     // SAFETY: The pseudo handle is borrowed. All token handles are query-only in use.
-    let ours = process_token(unsafe { GetCurrentProcess() }).map_err(|_| Protected)?;
+    let ours = process_token(unsafe { GetCurrentProcess() }).map_err(query_error)?;
     owner.read(ours.0)?;
     // SAFETY: Both queried SIDs are kept in their original buffers throughout.
     unsafe {
@@ -71,7 +81,7 @@ fn same_user(session: u32, token: HANDLE) -> Result<()> {
             // A LocalSystem worker has a different user SID. Query the active console;
             // never borrow the target's token or impersonate the process being moved.
             let mut token = HANDLE::default();
-            WTSQueryUserToken(session, &mut token).map_err(|_| Protected)?;
+            WTSQueryUserToken(session, &mut token).map_err(query_error)?;
             let console = OwnedHandle(token);
             owner.read(console.0)?;
         }
@@ -83,8 +93,6 @@ fn excluded_image(path: &str) -> bool {
     let filename = path.rsplit('\\').next().unwrap_or_default();
     filename.is_empty()
         || [
-            "tailnet-desk.exe",
-            "tailnetdesk.exe",
             "tailnet-desk-svc.exe",
             "CredentialUIBroker.exe",
             "Consent.exe",
@@ -111,7 +119,9 @@ impl Owner {
         // SAFETY: No process mutation rights are requested. Query the image identity and
         // protection level before any possible read of a window title.
         unsafe {
-            if pid == 0 || pid == GetCurrentProcessId() {
+            // A GUI host can itself own the selected app. Run the same identity,
+            // elevation and desktop checks for an in-process window as for any app.
+            if pid == 0 {
                 return Err(Protected);
             }
             let process = OwnedHandle(
@@ -120,7 +130,7 @@ impl Owner {
                     false,
                     pid,
                 )
-                .map_err(|_| Protected)?,
+                .map_err(query_error)?,
             );
             let mut info = PROCESS_PROTECTION_LEVEL_INFORMATION::default();
             GetProcessInformation(
@@ -129,7 +139,7 @@ impl Owner {
                 (&raw mut info).cast(),
                 size_of_val(&info) as u32,
             )
-            .map_err(|_| Protected)?;
+            .map_err(query_error)?;
             if info.ProtectionLevel != PROTECTION_LEVEL_NONE {
                 return Err(Protected);
             }
@@ -141,7 +151,7 @@ impl Owner {
                 PWSTR(image.as_mut_ptr()),
                 &mut len,
             )
-            .map_err(|_| Protected)?;
+            .map_err(query_error)?;
             if excluded_image(&String::from_utf16_lossy(&image[..len as usize])) {
                 return Err(Protected);
             }
@@ -161,11 +171,11 @@ impl Owner {
             if WaitForSingleObject(self.process.0, 0) != WAIT_TIMEOUT {
                 return Err(Changed);
             }
-            ProcessIdToSessionId(self.pid, &mut session).map_err(|_| Protected)?;
+            ProcessIdToSessionId(self.pid, &mut session).map_err(query_error)?;
             if session == 0 || session == u32::MAX || session != WTSGetActiveConsoleSessionId() {
                 return Err(Unavailable);
             }
-            let token = process_token(self.process.0).map_err(|_| Protected)?;
+            let token = process_token(self.process.0).map_err(query_error)?;
             GetTokenInformation(
                 token.0,
                 TokenUIAccess,
@@ -173,11 +183,11 @@ impl Owner {
                 size_of_val(&ui_access) as u32,
                 &mut len,
             )
-            .map_err(|_| Protected)?;
-            if len as usize != size_of_val(&ui_access)
-                || ui_access != 0
-                || token_elevated(token.0).map_err(|_| Protected)?
-            {
+            .map_err(query_error)?;
+            if len as usize != size_of_val(&ui_access) {
+                return Err(Failed);
+            }
+            if ui_access != 0 || token_elevated(token.0).map_err(query_error)? {
                 return Err(Protected);
             }
             same_user(session, token.0)
@@ -204,15 +214,19 @@ mod tests {
     }
 
     #[test]
-    fn host_and_secure_processes_cannot_be_selected() {
-        assert!(matches!(Owner::open(std::process::id()), Err(Protected)));
+    fn query_failures_never_classify_a_window_as_protected() {
+        use windows::Win32::Foundation::E_FAIL;
+        assert_eq!(query_error(E_ACCESSDENIED.into()), Forbidden);
+        assert_eq!(query_error(E_FAIL.into()), Failed);
+    }
+
+    #[test]
+    fn ordinary_gui_host_is_eligible_but_service_and_secure_processes_are_not() {
+        assert!(Owner::open(std::process::id()).is_ok());
         assert!(matches!(Owner::open(0), Err(Protected)));
-        for path in [
-            r"Z:\bin\Tailnet-Desk.exe",
-            "TAILNET-DESK-SVC.EXE",
-            "LockApp.exe",
-            "consent.exe",
-        ] {
+        assert!(!excluded_image(r"Z:\bin\Tailnet-Desk.exe"));
+        assert!(!excluded_image("TAILNETDESK.EXE"));
+        for path in ["TAILNET-DESK-SVC.EXE", "LockApp.exe", "consent.exe"] {
             assert!(excluded_image(path));
         }
         assert!(!excluded_image(r"Z:\bin\editor.exe"));

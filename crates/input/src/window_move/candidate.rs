@@ -9,8 +9,7 @@ use windows::Win32::{
         GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindowVisible, SendMessageTimeoutW,
         GA_ROOTOWNER, GUITHREADINFO, GUI_INMENUMODE, GUI_INMOVESIZE, GUI_POPUPMENUMODE,
         GUI_SYSTEMMENUMODE, GWL_EXSTYLE, GWL_STYLE, SMTO_ABORTIFHUNG, SMTO_BLOCK, SMTO_ERRORONEXIT,
-        WDA_NONE, WM_NULL, WS_CAPTION, WS_CHILD, WS_DISABLED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-        WS_SYSMENU, WS_THICKFRAME,
+        WDA_NONE, WM_NULL, WS_CHILD, WS_DISABLED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_VISIBLE,
     },
 };
 
@@ -33,9 +32,11 @@ impl Identity {
 }
 
 fn allowed_styles(style: u32, extended: u32) -> bool {
-    style & (WS_CHILD | WS_DISABLED).0 == 0
+    // Frameless top-level applications need not have a standard Windows caption,
+    // resize frame or system menu. Parent, ownership and foreground checks remain.
+    style & WS_VISIBLE.0 != 0
+        && style & (WS_CHILD | WS_DISABLED).0 == 0
         && extended & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE).0 == 0
-        && (style & WS_CAPTION.0 == WS_CAPTION.0 || style & (WS_THICKFRAME | WS_SYSMENU).0 != 0)
 }
 
 fn shell_class(class: &str) -> bool {
@@ -55,17 +56,19 @@ fn unprotected(hwnd: HWND) -> Result<()> {
     let mut cloaked = 1u32;
     // SAFETY: Both queries write a single DWORD. Fail closed if either is unavailable.
     unsafe {
-        GetWindowDisplayAffinity(hwnd, &mut affinity).map_err(|_| Protected)?;
+        GetWindowDisplayAffinity(hwnd, &mut affinity).map_err(|_| Failed)?;
         DwmGetWindowAttribute(
             hwnd,
             DWMWA_CLOAKED,
             (&raw mut cloaked).cast(),
             size_of_val(&cloaked) as u32,
         )
-        .map_err(|_| Protected)?;
+        .map_err(|_| Failed)?;
     }
-    if affinity != WDA_NONE.0 || cloaked != 0 {
+    if affinity != WDA_NONE.0 {
         Err(Protected)
+    } else if cloaked != 0 {
+        Err(NoWindow)
     } else {
         Ok(())
     }
@@ -108,6 +111,11 @@ impl Candidate {
     }
 
     pub(super) fn title(&self) -> String {
+        // GetWindowTextW sends synchronous WM_GETTEXT within our process. Avoid
+        // blocking the placement worker or re-entering the GUI host's event loop.
+        if self.identity.pid == std::process::id() {
+            return "TailnetDesk".to_owned();
+        }
         let mut title = [0u16; 513];
         // SAFETY: Only a different, authorized process's top-level caption is queried.
         let n = unsafe { GetWindowTextW(self.hwnd, &mut title) }.max(0) as usize;
@@ -154,7 +162,7 @@ impl Candidate {
                 return Err(NoWindow);
             }
             unprotected(hwnd)?;
-            GetGUIThreadInfo(self.identity.tid, &mut gui).map_err(|_| Protected)?;
+            GetGUIThreadInfo(self.identity.tid, &mut gui).map_err(|_| Failed)?;
             if (gui.flags
                 & (GUI_INMOVESIZE | GUI_INMENUMODE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE))
                 .0
@@ -203,8 +211,8 @@ mod tests {
 
     fn verify_hidden_frame(maximized: bool) {
         use super::super::{
-            geometry::{connected_screens, Placement},
-            position, Desktop,
+            geometry::{connected_screens, Placement, Screen},
+            position, Desktop, Location,
         };
         use windows::{
             core::w,
@@ -251,19 +259,33 @@ mod tests {
         let hwnd = frame.0;
         let identity = Identity::read(hwnd).unwrap();
         assert_eq!(identity.pid, std::process::id());
-        assert!(matches!(Owner::open(identity.pid), Err(Protected)));
+        let owner = Owner::open(identity.pid).unwrap();
+        // SAFETY: Read only our own token. An elevated test runner still has
+        // to fail the same integrity check imposed on other applications.
+        let token = crate::scope::process_token(unsafe {
+            windows::Win32::System::Threading::GetCurrentProcess()
+        })
+        .unwrap();
+        let elevated = crate::scope::token_elevated(token.0).unwrap();
+        assert_eq!(
+            owner.check(),
+            if elevated { Err(Protected) } else { Ok(()) }
+        );
         let watch = Watch::new(hwnd, identity.pid, identity.tid).unwrap();
         let before = Placement::read(hwnd).unwrap();
         assert_eq!(before.maximized, maximized);
         let screens = connected_screens();
-        let source = screens.iter().copied().find(|s| s.contains(hwnd)).unwrap();
+        let location = Location::capture(&screens, hwnd).unwrap();
+        let source = location.screen;
+        assert!(source.contains(hwnd));
         let mut count = 0;
-        for dest in &screens {
-            if *dest == source && screens.len() > 1 {
+        for monitor in &screens {
+            let dest = Screen::resolve(monitor).unwrap();
+            if dest == source && screens.len() > 1 {
                 continue;
             }
-            let mut target = before.mapped(source, *dest).unwrap();
-            if *dest == source && !maximized {
+            let mut target = before.mapped(source, dest).unwrap();
+            if dest == source && !maximized {
                 target.left += 35;
                 target.right += 35;
             }
@@ -273,10 +295,24 @@ mod tests {
             assert_eq!(actual.maximized, maximized);
             assert!(dest.contains(hwnd));
             assert!(dest.fits(actual));
+            assert_eq!(
+                Location::capture(&screens, hwnd).unwrap().display.id,
+                monitor.id
+            );
+            if dest != source {
+                assert!(matches!(
+                    Location::capture(std::slice::from_ref(&location.display), hwnd),
+                    Err(WrongMonitor)
+                ));
+            }
             position(hwnd, before.rect).unwrap();
             assert_eq!(Placement::read(hwnd).unwrap().rect, before.rect);
             assert_eq!(Placement::read(hwnd).unwrap().maximized, maximized);
             assert!(source.contains(hwnd));
+            assert_eq!(
+                Location::capture(&screens, hwnd).unwrap().display.id,
+                location.display.id
+            );
             watch.poll(true).unwrap();
             count += 1;
         }
@@ -306,14 +342,17 @@ mod tests {
 
     #[test]
     fn plain_application_frames_only() {
-        assert!(allowed_styles(WS_CAPTION.0, 0));
-        assert!(allowed_styles(WS_THICKFRAME.0, 0));
+        use windows::Win32::UI::WindowsAndMessaging::{WS_CAPTION, WS_POPUP, WS_THICKFRAME};
+        assert!(allowed_styles((WS_VISIBLE | WS_CAPTION).0, 0));
+        assert!(allowed_styles((WS_VISIBLE | WS_THICKFRAME).0, 0));
+        assert!(allowed_styles((WS_VISIBLE | WS_POPUP).0, 0));
         for flag in [WS_CHILD, WS_DISABLED] {
-            assert!(!allowed_styles((WS_CAPTION | flag).0, 0));
+            assert!(!allowed_styles((WS_VISIBLE | WS_CAPTION | flag).0, 0));
         }
         for flag in [WS_EX_TOOLWINDOW, WS_EX_NOACTIVATE] {
-            assert!(!allowed_styles(WS_CAPTION.0, flag.0));
+            assert!(!allowed_styles((WS_VISIBLE | WS_CAPTION).0, flag.0));
         }
+        assert!(allowed_styles(WS_VISIBLE.0, 0));
         assert!(!allowed_styles(0, 0));
         assert!(shell_class("Shell_SecondaryTrayWnd"));
         assert!(shell_class("WorkerW"));

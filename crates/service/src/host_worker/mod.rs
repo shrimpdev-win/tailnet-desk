@@ -52,8 +52,11 @@ use zeroize::Zeroizing;
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(30);
 const RESUME_GRACE: Duration = Duration::from_secs(30);
 
-const SUPPORTED_EXTRA_EXTENSIONS: &[&str] =
-    &[EXT_REMEMBER_DEVICE, tailnet_desk_protocol::EXT_MOVE_WINDOW];
+const SUPPORTED_EXTRA_EXTENSIONS: &[&str] = &[
+    EXT_REMEMBER_DEVICE,
+    tailnet_desk_protocol::EXT_MOVE_WINDOW,
+    tailnet_desk_protocol::EXT_MOVE_FOREGROUND_WINDOW,
+];
 
 const SUPPORTED_EXTENSIONS: &[&str] = &[
     EXT_MULTI_MONITOR_STREAM,
@@ -1006,11 +1009,7 @@ async fn handle_incoming(
         .filter(|&&ext| extra_extensions.iter().any(|e| e == ext))
         .map(|&ext| ext.to_owned())
         .collect();
-    if !selected.iter().any(|e| e == EXT_DESKTOP_STATE)
-        || !selected.iter().any(|e| e == EXT_MULTI_MONITOR_STREAM)
-    {
-        extra.retain(|e| e != tailnet_desk_protocol::EXT_MOVE_WINDOW);
-    }
+    tailnet_desk_protocol::restrict_window_move_extensions(&selected, &mut extra);
     let can_resume = selected.iter().any(|e| e == EXT_SESSION_RESUME);
     let resume_offer = state.offer_resume(&peer)?;
     let allow_uac = store::check_uac_control_policy();
@@ -1604,6 +1603,9 @@ mod tests {
     fn extension_negotiation_requires_desktop_state_and_multi_monitor_for_vdd() {
         assert_eq!(SUPPORTED_EXTENSIONS.len(), 8);
         assert!(SUPPORTED_EXTRA_EXTENSIONS.contains(&EXT_REMEMBER_DEVICE));
+        assert!(
+            SUPPORTED_EXTRA_EXTENSIONS.contains(&tailnet_desk_protocol::EXT_MOVE_FOREGROUND_WINDOW)
+        );
         assert!(negotiate_extensions(&["filePull".into()]).is_empty());
         assert!(SUPPORTED_EXTENSIONS.contains(&EXT_FILE_TRANSFER));
         let all: Vec<String> = SUPPORTED_EXTENSIONS
