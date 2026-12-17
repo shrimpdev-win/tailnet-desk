@@ -101,6 +101,7 @@ fn ownership_requires_ready_adapter_and_both_endpoints_free() {
         config,
         nodes: HashMap::from([((0, 2), 501)]),
         source_names: HashMap::new(),
+        unresolved_adapters: false,
     };
     assert!(!i.managed(&path(1, 0)));
     assert_eq!(i.count(), 1);
@@ -115,6 +116,7 @@ fn duplicate_inactive_paths_cannot_enable_the_same_slot_twice() {
         config: Config::default(),
         nodes: HashMap::from([((0, 2), 501)]),
         source_names: HashMap::new(),
+        unresolved_adapters: false,
     };
     let slot = path(2, 1);
     i.config.paths.extend([slot, slot]);
@@ -156,6 +158,7 @@ fn sole_managed_primary_requires_a_pipe_or_vacant_connector() {
             ),
             nodes: HashMap::from([((0, 2), 501)]),
             source_names: HashMap::from([((0, 2, 1), primary.name.clone())]),
+            unresolved_adapters: false,
         };
         if vacant {
             i.config.paths.push(path(2, 2));
@@ -348,6 +351,7 @@ fn physical_pair() -> Inventory {
         config: resolved(one.extend(path(1, 3), 1920, 1080, 60).unwrap()),
         nodes: HashMap::from([((0, 2), 501)]),
         source_names: HashMap::new(),
+        unresolved_adapters: false,
     }
 }
 
@@ -408,6 +412,79 @@ fn legacy_dto_and_presets() {
             .unwrap(),
         status
     );
+}
+
+#[test]
+fn inventory_skips_failing_unrelated_adapters_and_discovers_vdd() {
+    let mut config = resolved(
+        Config::default()
+            .extend(path(2, 0), 1920, 1080, 60)
+            .unwrap(),
+    );
+    // Add an inactive/unrelated adapter (adapter 99) and a healthy physical adapter (adapter 1).
+    config.paths.push(path(99, 0));
+    config.paths.push(path(1, 0));
+    let driver = Driver {
+        ready_nodes: [501].into(),
+        restart: false,
+    };
+    let inv = Inventory::from_config(
+        &driver,
+        config,
+        |_| Ok(r"\\.\DISPLAY2".into()),
+        |luid| match luid.LowPart {
+            99 => Err(CaptureError::DisplayModeChanged),
+            1 => Ok(100),
+            2 => Ok(501),
+            other => Err(error(&format!("unexpected adapter {other}"))),
+        },
+    )
+    .unwrap();
+    assert_eq!(inv.nodes.get(&(0, 2)), Some(&501));
+    assert!(!inv.nodes.contains_key(&(0, 99)));
+    assert!(!inv.nodes.contains_key(&(0, 1)));
+    assert!(inv.unresolved_adapters);
+    assert_eq!(inv.count(), 1);
+    assert!(inv.managed(&path(2, 0)));
+    assert!(!inv.managed(&path(99, 0)));
+
+    // If all adapters fail and managed nodes are empty, inventory_status refuses dynamic can_manage.
+    let mut unresolved_only = Inventory {
+        config: Config::default(),
+        nodes: HashMap::new(),
+        source_names: HashMap::new(),
+        unresolved_adapters: true,
+    };
+    unresolved_only.config.paths.push(path(99, 0));
+    let ready = Driver {
+        ready_nodes: [501].into(),
+        restart: false,
+    };
+    let status = inventory_status(Ok(ready), Ok(vec![]), |_| Ok(unresolved_only), || true);
+    assert!(!status.can_manage);
+}
+
+#[test]
+fn change_mutex_recovers_after_poison_and_reports_busy_while_held() {
+    let lock = Mutex::new(());
+    {
+        let _guard = try_lock_change(&lock).unwrap();
+        let busy = try_lock_change(&lock).unwrap_err();
+        assert!(matches!(busy, CaptureError::Backend(ref text) if text.contains("in progress")));
+    }
+    let poisoned = std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let _guard = lock.lock().unwrap();
+                panic!("simulated panic while holding VDD change lock");
+            })
+            .join()
+            .is_err()
+    });
+    assert!(poisoned);
+    assert!(lock.is_poisoned());
+    // Must recover cleanly instead of permanently returning "in progress".
+    let _recovered = try_lock_change(&lock).unwrap();
 }
 
 #[test]

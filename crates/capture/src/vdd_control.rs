@@ -10,11 +10,14 @@ use crate::{
 };
 use std::{
     collections::HashMap,
-    sync::Mutex,
+    sync::{Mutex, MutexGuard, TryLockError},
     thread,
     time::{Duration, Instant},
 };
-use windows::Win32::Devices::Display::{QDC_ALL_PATHS, QDC_ONLY_ACTIVE_PATHS};
+use windows::Win32::{
+    Devices::Display::{QDC_ALL_PATHS, QDC_ONLY_ACTIVE_PATHS},
+    Foundation::LUID,
+};
 
 pub use crate::vdd_install::install_mtt_vdd;
 static CHANGE: Mutex<()> = Mutex::new(());
@@ -22,6 +25,17 @@ const MAX_MANAGED: usize = 4;
 type Result<T> = std::result::Result<T, CaptureError>;
 fn error(msg: &str) -> CaptureError {
     CaptureError::Backend(msg.into())
+}
+
+fn try_lock_change(lock: &Mutex<()>) -> Result<MutexGuard<'_, ()>> {
+    match lock.try_lock() {
+        Ok(guard) => Ok(guard),
+        Err(TryLockError::Poisoned(poisoned)) => {
+            tracing::warn!("recovering poisoned virtual display change lock");
+            Ok(poisoned.into_inner())
+        }
+        Err(TryLockError::WouldBlock) => Err(error("virtual display change in progress")),
+    }
 }
 
 fn monitors() -> Result<Vec<MonitorInfo>> {
@@ -38,34 +52,59 @@ struct Inventory {
     nodes: HashMap<(i32, u32), u32>,
     // Resolve each active source once. A failed lookup must not hide a clone.
     source_names: HashMap<Endpoint, String>,
+    // True when at least one adapter in `config.paths` failed PnP resolution.
+    unresolved_adapters: bool,
 }
 impl Inventory {
     fn read(driver: &Driver) -> Result<Self> {
         let config = Config::query(QDC_ALL_PATHS)?;
+        Self::from_config(driver, config, source_name, topology::adapter_node)
+    }
+
+    fn from_config(
+        driver: &Driver,
+        config: Config,
+        mut resolve_source: impl FnMut(&Path) -> Result<String>,
+        mut resolve_adapter: impl FnMut(LUID) -> Result<u32>,
+    ) -> Result<Self> {
         let mut source_names = HashMap::new();
         for p in config.active() {
             if let std::collections::hash_map::Entry::Vacant(entry) = source_names.entry(source(p))
             {
-                entry.insert(source_name(p)?);
+                entry.insert(resolve_source(p)?);
             }
         }
         let mut nodes = HashMap::new();
         let mut checked = std::collections::HashSet::new();
+        let mut unresolved_adapters = false;
         for path in &config.paths {
             let adapter = path.targetInfo.adapterId;
             let key = (adapter.HighPart, adapter.LowPart);
             if !checked.insert(key) {
                 continue;
             }
-            let node = topology::adapter_node(adapter)?;
-            if driver.ready_nodes.contains(&node) {
-                nodes.insert(key, node);
+            match resolve_adapter(adapter) {
+                Ok(node) => {
+                    if driver.ready_nodes.contains(&node) {
+                        nodes.insert(key, node);
+                    }
+                }
+                Err(err) => {
+                    unresolved_adapters = true;
+                    tracing::debug!(
+                        adapter_high = key.0,
+                        adapter_low = key.1,
+                        reason = %err,
+                        "skipping unresolved display adapter during VDD inventory read"
+                    );
+                }
             }
         }
         Ok(Self {
             config,
             nodes,
             source_names,
+            unresolved_adapters,
         })
     }
     fn managed(&self, p: &Path) -> bool {
@@ -154,6 +193,7 @@ fn inventory_status(
             && (i.unused().is_some()
                 || (single_driver
                     && i.nodes.len() <= 1
+                    && !(i.nodes.is_empty() && i.unresolved_adapters)
                     && i.count() == status.managed_monitor_ids.len()
                     && dynamic::all_slots_active(&i)
                     && pipe_available()));
@@ -279,9 +319,7 @@ pub fn add_virtual_monitor_with_policy(
     allow_winlogon: bool,
 ) -> Result<MonitorInfo> {
     check_preset(width, height, refresh_hz)?;
-    let _change = CHANGE
-        .try_lock()
-        .map_err(|_| error("virtual display change in progress"))?;
+    let _change = try_lock_change(&CHANGE)?;
     let before = current(allow_winlogon)?;
     if before.count() >= MAX_MANAGED {
         return Err(error("MttVDD four-display limit reached"));
@@ -306,10 +344,17 @@ fn activate(
 }
 
 pub fn remove_virtual_monitor(monitor_id: u32) -> Result<()> {
-    let _change = CHANGE
-        .try_lock()
-        .map_err(|_| error("virtual display change in progress"))?;
-    let before = current(false)?;
+    remove_virtual_monitor_with_policy(monitor_id, false)
+}
+
+/// For service workers explicitly authorized to manage the active Winlogon desktop.
+pub fn remove_virtual_monitor_secure(monitor_id: u32) -> Result<()> {
+    remove_virtual_monitor_with_policy(monitor_id, true)
+}
+
+pub fn remove_virtual_monitor_with_policy(monitor_id: u32, allow_winlogon: bool) -> Result<()> {
+    let _change = try_lock_change(&CHANGE)?;
+    let before = current(allow_winlogon)?;
     let outputs = monitors()?;
     let monitor = outputs
         .iter()
@@ -328,11 +373,11 @@ pub fn remove_virtual_monitor(monitor_id: u32) -> Result<()> {
     }
     let proof = dynamic::removal_proof(&before, &outputs, &path);
     let ccd = before.config.without(target(&path)).and_then(|next| {
-        commit(&before, &next, &path, false, false)?;
-        finalize(&before, &next, target(&path), None, false).map(|_| ())
+        commit(&before, &next, &path, false, allow_winlogon)?;
+        finalize(&before, &next, target(&path), None, allow_winlogon).map(|_| ())
     });
     if let Some(proof) = proof {
-        return dynamic::shrink(&before, &path, proof, ccd);
+        return dynamic::shrink(&before, &path, proof, ccd, allow_winlogon);
     }
     ccd
 }

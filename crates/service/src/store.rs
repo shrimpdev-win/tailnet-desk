@@ -649,7 +649,7 @@ impl HostStore {
         dispose(&file)
     }
 
-    fn write_scope(&self) -> Result<SettingsScope, ServiceError> {
+    pub(crate) fn write_scope(&self) -> Result<SettingsScope, ServiceError> {
         if !self.apply_system_dacl {
             return Ok(SettingsScope::LocalUser);
         }

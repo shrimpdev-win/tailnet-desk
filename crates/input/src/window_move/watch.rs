@@ -65,6 +65,21 @@ unsafe extern "system" fn record(
     });
 }
 
+pub(super) const MAX_POLL_BURST: usize = 512;
+
+fn drain_burst(
+    max_events: usize,
+    mut next_message: impl FnMut() -> bool,
+    finish: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    for _ in 0..max_events {
+        if !next_message() {
+            return finish();
+        }
+    }
+    Err(Unavailable)
+}
+
 pub(super) struct Watch(Vec<HWINEVENTHOOK>);
 
 impl Watch {
@@ -110,16 +125,19 @@ impl Watch {
         // This worker owns no windows or timers. PeekMessage delivers WinEvents.
         // Never execute arbitrary posted messages, nor wait on an unbounded queue.
         let mut msg = MSG::default();
-        for _ in 0..32 {
-            // SAFETY: The output buffer is valid for the duration of the call.
-            if !unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+        drain_burst(
+            MAX_POLL_BURST,
+            || {
+                // SAFETY: The output buffer is valid for the duration of the call.
+                unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool()
+            },
+            || {
                 let mut state = EVENTS.get().ok_or(Unavailable)?;
                 let result = state.check(moving);
                 EVENTS.set(Some(state));
-                return result;
-            }
-        }
-        Err(Unavailable)
+                result
+            },
+        )
     }
 }
 
@@ -168,5 +186,39 @@ mod tests {
         s.observe(EVENT_OBJECT_LOCATIONCHANGE, s.hwnd, 0, 0);
         assert_eq!(s.check(false), Err(Changed));
         assert_eq!(s.check(true), Err(Changed));
+    }
+
+    #[test]
+    fn poll_drains_large_event_bursts_within_cap_and_rejects_floods() {
+        const { assert!(MAX_POLL_BURST >= 256) };
+        let mut remaining = 128usize;
+        let mut drained = 0usize;
+        let ok = drain_burst(
+            MAX_POLL_BURST,
+            || {
+                if remaining > 0 {
+                    remaining -= 1;
+                    drained += 1;
+                    true
+                } else {
+                    false
+                }
+            },
+            || Ok(()),
+        );
+        assert_eq!(ok, Ok(()));
+        assert_eq!(drained, 128);
+
+        let mut flooded = 0usize;
+        let err = drain_burst(
+            MAX_POLL_BURST,
+            || {
+                flooded += 1;
+                true
+            },
+            || panic!("unbounded queue must fail closed"),
+        );
+        assert_eq!(err, Err(Unavailable));
+        assert_eq!(flooded, MAX_POLL_BURST);
     }
 }

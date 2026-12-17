@@ -204,27 +204,135 @@ pub(super) fn all_slots_active(inv: &Inventory) -> bool {
     inactive_targets(inv).next().is_none()
 }
 
-pub(super) fn grow(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GrowthRollback {
+    NotNeeded,
+    ShrinkCount(usize),
+    DeactivateCcd,
+    Unsafe,
+}
+
+fn classify_growth_rollback(
+    old: &Snapshot,
+    live: &Snapshot,
+    slots_active: bool,
+    physical_unchanged: bool,
+    has_prior_active: bool,
+) -> GrowthRollback {
+    if !physical_unchanged || live.adapter != old.adapter {
+        return GrowthRollback::Unsafe;
+    }
+    if live.same(old) && slots_active {
+        return GrowthRollback::NotNeeded;
+    }
+    if old.screens.is_empty() {
+        return if live.added(old).is_some() && has_prior_active {
+            GrowthRollback::DeactivateCcd
+        } else {
+            GrowthRollback::Unsafe
+        };
+    }
+    if live.added(old).is_some() || (live.same(old) && !slots_active) {
+        GrowthRollback::ShrinkCount(old.screens.len())
+    } else {
+        GrowthRollback::Unsafe
+    }
+}
+
+fn rollback_count_with(
+    previous_count: usize,
+    set_count: impl FnOnce(usize) -> Result<()>,
+    wait_restored: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    set_count(previous_count)?;
+    wait_restored()
+}
+
+fn run_with_rollback<T>(
+    operation: impl FnOnce() -> Result<T>,
+    rollback: impl FnOnce(),
+) -> Result<T> {
+    let result = operation();
+    if result.is_err() {
+        rollback();
+    }
+    result
+}
+
+fn rollback_growth(before: &Inventory, old: &Snapshot, allow: bool) {
+    let Ok(now) = current(allow) else {
+        return;
+    };
+    let physical_unchanged = unchanged_physical(before, &now).unwrap_or(false);
+    let Ok(list) = monitors() else {
+        return;
+    };
+    let Ok(live) = Snapshot::read(&now, &list) else {
+        return;
+    };
+    match classify_growth_rollback(
+        old,
+        &live,
+        all_slots_active(&now),
+        physical_unchanged,
+        before.config.active().next().is_some(),
+    ) {
+        GrowthRollback::NotNeeded => {}
+        GrowthRollback::ShrinkCount(previous_count) => {
+            if let Err(err) = rollback_count_with(previous_count, pipe::set_count, || {
+                wait(
+                    5,
+                    || current(allow),
+                    |after| {
+                        if !all_slots_active(&after)
+                            || !unchanged_physical(before, &after).unwrap_or(false)
+                        {
+                            return Ok(None);
+                        }
+                        let Ok(live) = monitors().and_then(|list| Snapshot::read(&after, &list))
+                        else {
+                            return Ok(None);
+                        };
+                        Ok(live.same(old).then_some(()))
+                    },
+                )
+            }) {
+                tracing::warn!(
+                    previous_count,
+                    reason = %err,
+                    "failed to roll back partial MttVDD growth"
+                );
+            }
+        }
+        GrowthRollback::DeactivateCcd => {
+            if let Some((_, screen)) = live.added(old) {
+                let path = screen.path;
+                let outcome = now.config.without(target(&path)).and_then(|next| {
+                    commit(&now, &next, &path, false, allow)?;
+                    finalize(&now, &next, target(&path), None, allow).map(|_| ())
+                });
+                if let Err(err) = outcome {
+                    tracing::warn!(
+                        reason = %err,
+                        "failed to deactivate partial MttVDD output"
+                    );
+                }
+            }
+        }
+        GrowthRollback::Unsafe => {
+            tracing::warn!("skipping MttVDD growth rollback because display state drifted");
+        }
+    }
+}
+
+fn finish_grow(
     before: &Inventory,
+    old: &Snapshot,
     width: u32,
     height: u32,
     hz: u32,
     allow: bool,
-) -> Result<MonitorInfo> {
-    if !pipe::available() {
-        return Err(error("no available inactive MttVDD path or driver pipe"));
-    }
-    let old = Snapshot::read(before, &monitors()?)?;
-    let fresh = current(allow)?;
-    if fresh.nodes != before.nodes
-        || !all_slots_active(before)
-        || !all_slots_active(&fresh)
-        || !Snapshot::read(&fresh, &monitors()?)?.same(&old)
-    {
-        return Err(CaptureError::DisplayModeChanged);
-    }
-    recheck(&before.config.placements()?, allow)?;
-    pipe::set_count(old.screens.len() + 1)?;
+) -> Result<(Connector, MonitorInfo)> {
     let mut vacant_since = None;
     let (now, path, id, active) = wait(
         10,
@@ -236,13 +344,13 @@ pub(super) fn grow(
             let Ok(live) = monitors().and_then(|list| Snapshot::read(&now, &list)) else {
                 return Ok(None);
             };
-            if let Some((id, screen)) = live.added(&old) {
+            if let Some((id, screen)) = live.added(old) {
                 if !all_slots_active(&now) {
                     return Ok(None);
                 }
                 return Ok(Some((now, screen.path, id.clone(), true)));
             }
-            if live.same(&old) {
+            if live.same(old) {
                 if let Some(path) = unique_vacancy(&now) {
                     if let Ok(id) = connector(&path) {
                         if !old.screens.contains_key(&id) {
@@ -271,7 +379,7 @@ pub(super) fn grow(
         activate(&now, &plan, &path, hz, allow)?;
     } else {
         let screen = &Snapshot::read(&now, &monitors()?)?;
-        let (found, output) = screen.added(&old).ok_or(CaptureError::DisplayModeChanged)?;
+        let (found, output) = screen.added(old).ok_or(CaptureError::DisplayModeChanged)?;
         if *found != id || target(&output.path) != target(&path) {
             return Err(CaptureError::DisplayModeChanged);
         }
@@ -293,10 +401,52 @@ pub(super) fn grow(
         return Err(CaptureError::DisplayModeChanged);
     }
     let actual = Snapshot::read(&final_inv, &monitors()?)?;
-    let (added, screen) = actual.added(&old).ok_or(CaptureError::DisplayModeChanged)?;
+    let (added, screen) = actual.added(old).ok_or(CaptureError::DisplayModeChanged)?;
     if *added != id {
         return Err(CaptureError::DisplayModeChanged);
     }
+    Ok((id, screen.monitor.clone()))
+}
+
+fn ensure_safe_growth_inventory(inv: &Inventory) -> Result<()> {
+    // If no managed adapter was identified while another adapter failed PnP
+    // resolution, refuse dynamic count growth so we never miscount active VDD
+    // monitors as zero and inadvertently shrink the display count.
+    if inv.nodes.is_empty() && inv.unresolved_adapters {
+        return Err(error(
+            "unresolved display adapter prevents safe MttVDD count growth",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn grow(
+    before: &Inventory,
+    width: u32,
+    height: u32,
+    hz: u32,
+    allow: bool,
+) -> Result<MonitorInfo> {
+    ensure_safe_growth_inventory(before)?;
+    if !pipe::available() {
+        return Err(error("no available inactive MttVDD path or driver pipe"));
+    }
+    let old = Snapshot::read(before, &monitors()?)?;
+    let fresh = current(allow)?;
+    ensure_safe_growth_inventory(&fresh)?;
+    if fresh.nodes != before.nodes
+        || !all_slots_active(before)
+        || !all_slots_active(&fresh)
+        || !Snapshot::read(&fresh, &monitors()?)?.same(&old)
+    {
+        return Err(CaptureError::DisplayModeChanged);
+    }
+    recheck(&before.config.placements()?, allow)?;
+    pipe::set_count(old.screens.len() + 1)?;
+    let (id, monitor) = run_with_rollback(
+        || finish_grow(before, &old, width, height, hz, allow),
+        || rollback_growth(before, &old, allow),
+    )?;
     let mut history = GROWTH.lock().unwrap_or_else(|e| e.into_inner());
     if history
         .last()
@@ -309,7 +459,7 @@ pub(super) fn grow(
         previous: old.screens.into_keys().collect(),
         added: id,
     });
-    Ok(screen.monitor.clone())
+    Ok(monitor)
 }
 
 pub(super) struct Removal {
@@ -323,15 +473,21 @@ pub(super) fn removal_proof(inv: &Inventory, list: &[MonitorInfo], path: &Path) 
     }
     let old = Snapshot::read(inv, list).ok()?;
     let selected = connector(path).ok()?;
-    let history = GROWTH.lock().ok()?;
+    let history = GROWTH.lock().unwrap_or_else(|e| e.into_inner());
     history
         .last()?
         .matches(&old, &selected)
         .then_some(Removal { old, selected })
 }
 
-fn prepare_shrink(before: &Inventory, path: &Path, proof: &Removal, ccd_saved: bool) -> Result<()> {
-    let now = current(false)?;
+fn prepare_shrink(
+    before: &Inventory,
+    path: &Path,
+    proof: &Removal,
+    ccd_saved: bool,
+    allow_winlogon: bool,
+) -> Result<()> {
+    let now = current(allow_winlogon)?;
     let layout = now.config.placements()?;
     check_others(before, &layout, target(path))?;
     if before.nodes != now.nodes {
@@ -347,7 +503,7 @@ fn prepare_shrink(before: &Inventory, path: &Path, proof: &Removal, ccd_saved: b
     if !valid || connector(path)? != proof.selected {
         return Err(CaptureError::DisplayModeChanged);
     }
-    recheck(&layout, false)
+    recheck(&layout, allow_winlogon)
 }
 
 fn removal_result(ccd: Result<()>, shrink: Result<()>) -> Result<()> {
@@ -360,13 +516,14 @@ pub(super) fn shrink(
     path: &Path,
     proof: Removal,
     ccd: Result<()>,
+    allow_winlogon: bool,
 ) -> Result<()> {
     let saved = ccd.is_ok();
-    let result = prepare_shrink(before, path, &proof, saved).and_then(|()| {
+    let result = prepare_shrink(before, path, &proof, saved, allow_winlogon).and_then(|()| {
         pipe::set_count(proof.old.screens.len() - 1)?;
         wait(
             8,
-            || current(false),
+            || current(allow_winlogon),
             |after| {
                 if !all_slots_active(&after) || !unchanged_physical(before, &after).unwrap_or(false)
                 {
@@ -390,7 +547,7 @@ pub(super) fn shrink(
     // A positively observed different survivor set is a separate topology
     // failure, not an optional cleanup failure.
     if saved && result.is_err() {
-        if let Ok(after) = current(false) {
+        if let Ok(after) = current(allow_winlogon) {
             if let Ok(live) = monitors().and_then(|list| Snapshot::read(&after, &list)) {
                 if !live.removed(&proof.old, &proof.selected)
                     || !unchanged_physical(before, &after)?
@@ -422,6 +579,7 @@ mod tests {
             config: Config::default(),
             nodes: HashMap::from([((0, adapter), 501)]),
             source_names: HashMap::new(),
+            unresolved_adapters: false,
         };
         let mut list = Vec::new();
         for (i, &(number, _)) in slots.iter().enumerate() {
@@ -459,6 +617,7 @@ mod tests {
             ),
             nodes: HashMap::from([((0, 2), 501)]),
             source_names: HashMap::new(),
+            unresolved_adapters: false,
         };
         assert!(all_slots_active(&inv));
         inv.config.paths.extend([path(2, 1), path(2, 1)]);
@@ -538,5 +697,106 @@ mod tests {
         assert!(removal_result(Ok(()), failed()).is_ok());
         assert!(removal_result(failed(), Ok(())).is_ok());
         assert!(removal_result(failed(), failed()).is_err());
+    }
+
+    #[test]
+    fn partial_growth_rollback_classifies_orphan_slots_and_protects_drift() {
+        let old = mock(2, &[(0, 0)]).unwrap();
+        let active_orphan = mock(3, &[(8, 0), (9, 1)]).unwrap();
+        let same_as_old = mock(3, &[(8, 0)]).unwrap();
+        let two_extra = mock(3, &[(8, 0), (9, 1), (10, 2)]).unwrap();
+        let empty = mock(2, &[]).unwrap();
+        let first_added = mock(3, &[(7, 0)]).unwrap();
+
+        // Active orphan or vacant orphan after partial grow -> shrink back to old count.
+        assert_eq!(
+            classify_growth_rollback(&old, &active_orphan, true, true, true),
+            GrowthRollback::ShrinkCount(1)
+        );
+        assert_eq!(
+            classify_growth_rollback(&old, &same_as_old, false, true, true),
+            GrowthRollback::ShrinkCount(1)
+        );
+        // No change took effect -> nothing to roll back.
+        assert_eq!(
+            classify_growth_rollback(&old, &same_as_old, true, true, true),
+            GrowthRollback::NotNeeded
+        );
+        // Physical display drift or unexpected extra monitors -> refuse unsafe rollback.
+        assert_eq!(
+            classify_growth_rollback(&old, &active_orphan, true, false, true),
+            GrowthRollback::Unsafe
+        );
+        assert_eq!(
+            classify_growth_rollback(&old, &two_extra, true, true, true),
+            GrowthRollback::Unsafe
+        );
+        // Transitioning from 0 -> 1 never tries SETDISPLAYCOUNT 0; deactivates via CCD only if physical output exists.
+        assert_eq!(
+            classify_growth_rollback(&empty, &first_added, true, true, true),
+            GrowthRollback::DeactivateCcd
+        );
+        assert_eq!(
+            classify_growth_rollback(&empty, &first_added, true, true, false),
+            GrowthRollback::Unsafe
+        );
+
+        let mut rolled_back_to = None;
+        let mut waited = false;
+        rollback_count_with(
+            1,
+            |count| {
+                rolled_back_to = Some(count);
+                Ok(())
+            },
+            || {
+                waited = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(rolled_back_to, Some(1));
+        assert!(waited);
+
+        let mut rollback_calls = 0;
+        let ok: Result<u32> = run_with_rollback(|| Ok(42), || rollback_calls += 1);
+        assert_eq!(ok.unwrap(), 42);
+        assert_eq!(rollback_calls, 0);
+
+        let err: Result<u32> = run_with_rollback(
+            || Err(CaptureError::DisplayModeChanged),
+            || rollback_calls += 1,
+        );
+        assert!(matches!(err, Err(CaptureError::DisplayModeChanged)));
+        assert_eq!(rollback_calls, 1);
+    }
+
+    #[test]
+    fn unresolved_adapter_with_empty_managed_nodes_blocks_dynamic_growth() {
+        let empty_unresolved = Inventory {
+            config: Config::default(),
+            nodes: HashMap::new(),
+            source_names: HashMap::new(),
+            unresolved_adapters: true,
+        };
+        assert!(ensure_safe_growth_inventory(&empty_unresolved).is_err());
+
+        // When our managed VDD adapter IS identified, an unrelated failing adapter is safe.
+        let known_with_unrelated_failure = Inventory {
+            config: Config::default(),
+            nodes: HashMap::from([((0, 2), 501)]),
+            source_names: HashMap::new(),
+            unresolved_adapters: true,
+        };
+        assert!(ensure_safe_growth_inventory(&known_with_unrelated_failure).is_ok());
+
+        // True headless desktop (no unresolved adapters, no active VDD paths yet) stays allowed.
+        let clean_headless = Inventory {
+            config: Config::default(),
+            nodes: HashMap::new(),
+            source_names: HashMap::new(),
+            unresolved_adapters: false,
+        };
+        assert!(ensure_safe_growth_inventory(&clean_headless).is_ok());
     }
 }

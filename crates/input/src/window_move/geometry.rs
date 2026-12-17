@@ -4,9 +4,12 @@ use super::{Result, WindowMoveError::*};
 use tailnet_desk_protocol::MonitorInfo;
 use windows::Win32::{
     Foundation::{HWND, POINT, RECT},
-    Graphics::Gdi::{
-        GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, HMONITOR, MONITORINFOEXW,
-        MONITOR_DEFAULTTONULL,
+    Graphics::{
+        Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS},
+        Gdi::{
+            GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, HMONITOR, MONITORINFOEXW,
+            MONITOR_DEFAULTTONULL,
+        },
     },
     UI::{
         HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
@@ -16,6 +19,41 @@ use windows::Win32::{
         },
     },
 };
+
+pub(super) const MIXED_DPI_TOLERANCE: i32 = 2;
+
+pub(super) fn rect_within(a: RECT, b: RECT, tolerance: i32) -> bool {
+    let tol = i64::from(tolerance.max(0));
+    (i64::from(a.left) - i64::from(b.left)).abs() <= tol
+        && (i64::from(a.top) - i64::from(b.top)).abs() <= tol
+        && (i64::from(a.right) - i64::from(b.right)).abs() <= tol
+        && (i64::from(a.bottom) - i64::from(b.bottom)).abs() <= tol
+}
+
+/// Allow small physical-pixel rounding/cell-snap drift on Undo across mixed-DPI monitors.
+pub(super) fn undo_tolerance(from_dpi: u32, to_dpi: u32) -> i32 {
+    if from_dpi == to_dpi {
+        MIXED_DPI_TOLERANCE
+    } else {
+        ((2 * i64::from(from_dpi.max(to_dpi)) + 48) / 96).max(i64::from(MIXED_DPI_TOLERANCE)) as i32
+    }
+}
+
+pub(super) fn extended_frame_bounds(hwnd: HWND) -> Option<RECT> {
+    let mut rect = RECT::default();
+    // SAFETY: DWMWA_EXTENDED_FRAME_BOUNDS writes a single RECT in physical coordinates.
+    unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&raw mut rect).cast(),
+            size_of::<RECT>() as u32,
+        )
+        .ok()?;
+    }
+    size(rect).ok()?;
+    Some(rect)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Screen {
@@ -140,19 +178,55 @@ impl Screen {
         })
     }
 
+    pub(super) fn dpi(self) -> u32 {
+        self.dpi
+    }
+
     pub(super) fn contains(self, hwnd: HWND) -> bool {
         // SAFETY: Both handles are borrowed. Removed monitors never fall back to the primary.
         unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) == self.monitor }
     }
 
+    fn dwm_border_tolerance(self) -> i32 {
+        // Windows 10/11 DWM invisible resize border is ~7-8px at 96 DPI and scales with DPI.
+        ((8 * i64::from(self.dpi) + 48) / 96).clamp(8, 32) as i32
+    }
+
+    #[cfg(test)]
     pub(super) fn fits(self, placement: Placement) -> bool {
-        let r = placement.rect;
+        self.fits_with_bounds(placement, None)
+    }
+
+    pub(super) fn fits_window(self, hwnd: HWND, placement: Placement) -> bool {
+        self.fits_with_bounds(placement, extended_frame_bounds(hwnd))
+    }
+
+    pub(super) fn fits_with_bounds(
+        self,
+        placement: Placement,
+        visible_bounds: Option<RECT>,
+    ) -> bool {
         let w = self.work;
         if placement.restore.is_some() {
-            // A maximized frame can extend beyond the visible area by its resize border.
-            r.left <= w.left && r.top <= w.top && r.right >= w.right && r.bottom >= w.bottom
+            let r = visible_bounds.unwrap_or(placement.rect);
+            // Maximized frames can extend past the work area by their resize border,
+            // while DWM visible bounds or mixed-DPI transitions can sit within ±2px.
+            r.left <= w.left + MIXED_DPI_TOLERANCE
+                && r.top <= w.top + MIXED_DPI_TOLERANCE
+                && r.right >= w.right - MIXED_DPI_TOLERANCE
+                && r.bottom >= w.bottom - MIXED_DPI_TOLERANCE
         } else {
-            r.left >= w.left && r.top >= w.top && r.right <= w.right && r.bottom <= w.bottom
+            let (r, tol) = match visible_bounds {
+                Some(frame) => (frame, MIXED_DPI_TOLERANCE),
+                None => (placement.rect, self.dwm_border_tolerance()),
+            };
+            let overlaps =
+                r.right > w.left && r.left < w.right && r.bottom > w.top && r.top < w.bottom;
+            overlaps
+                && r.left >= w.left - tol
+                && r.top >= w.top - tol
+                && r.right <= w.right + tol
+                && r.bottom <= w.bottom + tol
         }
     }
 }
@@ -166,6 +240,14 @@ pub(super) struct Placement {
 }
 
 impl Placement {
+    pub(super) fn matches(self, other: Self, tolerance: i32) -> bool {
+        rect_within(self.rect, other.rect, tolerance)
+            && match (self.restore, other.restore) {
+                (Some(a), Some(b)) => rect_within(a, b, tolerance),
+                (None, None) => true,
+                _ => false,
+            }
+    }
     pub(super) fn read(hwnd: HWND) -> Result<Self> {
         let mut rect = RECT::default();
         let mut saved = WINDOWPLACEMENT {
@@ -508,5 +590,78 @@ mod tests {
             restore: Some(rect(0, 0, 300, 200)),
         };
         assert_eq!(p.mapped(source, dest), Err(Unavailable));
+    }
+
+    #[test]
+    fn dwm_invisible_resize_borders_and_extended_bounds_fit_target_screen() {
+        let fhd_100 = screen(rect(0, 0, 1920, 1040), 96);
+        // Snapped left on Windows 11 with 7px invisible DWM shadow on left/right/bottom.
+        let snapped_100 = Placement {
+            rect: rect(-7, 0, 967, 1047),
+            restore: None,
+        };
+        assert!(fhd_100.fits(snapped_100));
+        assert!(fhd_100.fits_with_bounds(snapped_100, Some(rect(0, 0, 960, 1040))));
+
+        // Scaled 150% DPI monitor (11px invisible DWM shadow).
+        let qhd_150 = screen(rect(1920, 0, 4480, 1380), 144);
+        let snapped_150 = Placement {
+            rect: rect(1909, 0, 3211, 1391),
+            restore: None,
+        };
+        assert!(qhd_150.fits(snapped_150));
+        assert!(qhd_150.fits_with_bounds(snapped_150, Some(rect(1920, 0, 3200, 1380))));
+
+        // Maximized window with DWM extended frame equal to work area (or ±1px DPI rounding).
+        let maximized = Placement {
+            rect: rect(-8, -8, 1928, 1048),
+            restore: Some(rect(100, 100, 900, 700)),
+        };
+        assert!(fhd_100.fits(maximized));
+        assert!(fhd_100.fits_with_bounds(maximized, Some(rect(1, 0, 1919, 1040))));
+
+        // Truly overflowing or completely outside windows are still rejected.
+        let overflowing = Placement {
+            rect: rect(-40, 0, 960, 1040),
+            restore: None,
+        };
+        assert!(!fhd_100.fits(overflowing));
+        assert!(!fhd_100.fits_with_bounds(overflowing, Some(rect(-33, 0, 953, 1033))));
+        let outside_margin = Placement {
+            rect: rect(-8, 0, -2, 100),
+            restore: None,
+        };
+        assert!(!fhd_100.fits(outside_margin));
+    }
+
+    #[test]
+    fn mixed_dpi_undo_tolerance_accepts_small_rounding_and_rejects_manual_move() {
+        assert_eq!(undo_tolerance(96, 96), 2);
+        assert_eq!(undo_tolerance(96, 144), 3);
+        assert_eq!(undo_tolerance(96, 192), 4);
+
+        let moved = Placement {
+            rect: rect(1920, 40, 3120, 840),
+            restore: Some(rect(2000, 100, 2800, 600)),
+        };
+        let dpi_rounded = Placement {
+            rect: rect(1921, 39, 3118, 842),
+            restore: Some(rect(2001, 100, 2799, 601)),
+        };
+        assert!(!moved.matches(dpi_rounded, 0));
+        assert!(moved.matches(dpi_rounded, undo_tolerance(96, 144)));
+
+        let manually_dragged = Placement {
+            rect: rect(1960, 40, 3160, 840),
+            restore: moved.restore,
+        };
+        assert!(!moved.matches(manually_dragged, undo_tolerance(96, 144)));
+        assert!(!moved.matches(
+            Placement {
+                rect: moved.rect,
+                restore: None,
+            },
+            undo_tolerance(96, 144)
+        ));
     }
 }

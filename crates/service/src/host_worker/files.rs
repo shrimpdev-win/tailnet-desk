@@ -41,18 +41,27 @@ use tokio::{
     sync::{mpsc, oneshot, watch},
     time::{timeout, Instant},
 };
-use windows::Win32::{
-    Foundation::{BOOLEAN, HANDLE},
-    Security::{ImpersonateLoggedOnUser, RevertToSelf},
-    Storage::FileSystem::{
-        FileDispositionInfo, FileRenameInfo, GetFileInformationByHandle,
-        SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE,
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
+use windows::{
+    core::{GUID, PCWSTR},
+    Win32::{
+        Foundation::{BOOLEAN, HANDLE},
+        Security::{ImpersonateLoggedOnUser, RevertToSelf},
+        Storage::FileSystem::{
+            FileDispositionInfo, FileIdInfo, FileRenameInfo, GetDriveTypeW,
+            GetFileInformationByHandle, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
+            SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE,
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE, FILE_ID_INFO, FILE_NAME_NORMALIZED,
+            FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            FILE_TRAVERSE,
+        },
+        System::Com::CoTaskMemFree,
+        UI::Shell::{
+            FOLDERID_CommonStartup, FOLDERID_Downloads, FOLDERID_ProgramData,
+            FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86, FOLDERID_Startup, FOLDERID_Windows,
+            SHGetKnownFolderPath, KF_FLAG_DONT_VERIFY,
+        },
     },
-    System::Com::CoTaskMemFree,
-    UI::Shell::{FOLDERID_Downloads, SHGetKnownFolderPath, KF_FLAG_DONT_VERIFY},
 };
 use zeroize::Zeroizing;
 
@@ -60,6 +69,7 @@ const MAX_CONCURRENT_RECEIVES: usize = 2;
 const ATTACH_EXPIRY: Duration = Duration::from_secs(30);
 const STREAM_IDLE: Duration = Duration::from_secs(30);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(3);
+const DRIVE_FIXED: u32 = 3;
 
 static PUBLISH_LOCK: Mutex<()> = Mutex::new(());
 
@@ -94,6 +104,14 @@ pub(crate) enum FileActor {
 impl FileActor {
     fn query_active_console_user() -> Result<Self, String> {
         console::query().map(|token| Self::ConsoleUser(Arc::new(token)))
+    }
+
+    fn token_handle(&self) -> Option<HANDLE> {
+        match self {
+            Self::ConsoleUser(token) => Some(HANDLE(token.as_raw_handle())),
+            #[cfg(test)]
+            Self::CurrentProcessForTest(_) => None,
+        }
     }
 
     fn with_context<T>(&self, action: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
@@ -168,6 +186,173 @@ fn validate_local_path(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn fixed_drive_root(path: &Path) -> Result<String, String> {
+    validate_local_path(path)?;
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return Err("Local directory path required".into());
+    };
+    let letter = match prefix.kind() {
+        std::path::Prefix::Disk(b) | std::path::Prefix::VerbatimDisk(b)
+            if b.is_ascii_alphabetic() =>
+        {
+            b.to_ascii_uppercase()
+        }
+        _ => return Err("Local directory path required".into()),
+    };
+    let drive = [u16::from(letter), u16::from(b':'), u16::from(b'\\'), 0];
+    // SAFETY: GetDriveTypeW expects a NUL-terminated drive root with trailing backslash.
+    if unsafe { GetDriveTypeW(PCWSTR(drive.as_ptr())) } != DRIVE_FIXED {
+        return Err("Fixed local drive required".into());
+    }
+    Ok(format!("{}:\\", char::from(letter)))
+}
+
+fn final_path(file: &File) -> Result<PathBuf, String> {
+    let mut buf = vec![0u16; 32768];
+    // SAFETY: The handle and UTF-16 output slice remain valid for the duration of this call.
+    let n = unsafe {
+        GetFinalPathNameByHandleW(HANDLE(file.as_raw_handle()), &mut buf, FILE_NAME_NORMALIZED)
+    } as usize;
+    if n == 0 || n >= buf.len() {
+        return Err("Cannot resolve destination final path".into());
+    }
+    let raw = String::from_utf16(&buf[..n])
+        .map_err(|_| "Cannot decode destination final path".to_owned())?;
+    let stripped = raw
+        .strip_prefix(r"\\?\")
+        .ok_or_else(|| "Local directory path required".to_owned())?;
+    let resolved = PathBuf::from(stripped);
+    fixed_drive_root(&resolved)?;
+    Ok(resolved)
+}
+
+fn file_id(file: &File) -> Result<FILE_ID_INFO, String> {
+    let mut value = FILE_ID_INFO::default();
+    // SAFETY: FileIdInfo writes exactly one FILE_ID_INFO structure.
+    unsafe {
+        GetFileInformationByHandleEx(
+            HANDLE(file.as_raw_handle()),
+            FileIdInfo,
+            std::ptr::from_mut(&mut value).cast(),
+            size_of::<FILE_ID_INFO>() as u32,
+        )
+    }
+    .map_err(|_| "Cannot inspect destination identity".to_owned())?;
+    if value.FileId.Identifier == [0; 16] {
+        return Err("Cannot inspect destination identity".into());
+    }
+    Ok(value)
+}
+
+fn folded(path: &Path) -> PathBuf {
+    let raw = path.as_os_str().to_string_lossy();
+    PathBuf::from(raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_uppercase())
+}
+
+fn known_folder(id: &GUID, token: Option<HANDLE>) -> Result<PathBuf, String> {
+    // SAFETY: SHGetKnownFolderPath returns a CoTaskMem-allocated path freed immediately.
+    unsafe {
+        let raw = SHGetKnownFolderPath(id, KF_FLAG_DONT_VERIFY, token.unwrap_or_default())
+            .map_err(|_| "Protected folder lookup unavailable".to_owned())?;
+        let path = raw.to_string();
+        CoTaskMemFree(Some(raw.0.cast()));
+        path.map(PathBuf::from)
+            .map_err(|_| "Protected folder lookup unavailable".to_owned())
+    }
+}
+
+fn protected_paths(user_token: Option<HANDLE>) -> Result<Vec<PathBuf>, String> {
+    let mut paths = [
+        (FOLDERID_Windows, None),
+        (FOLDERID_ProgramFiles, None),
+        (FOLDERID_ProgramFilesX86, None),
+        (FOLDERID_ProgramData, None),
+        (FOLDERID_CommonStartup, None),
+        (FOLDERID_Startup, user_token),
+    ]
+    .iter()
+    .map(|(id, token)| known_folder(id, *token))
+    .collect::<Result<Vec<_>, _>>()?;
+    for key in [
+        "SystemRoot",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramW6432",
+        "ProgramData",
+    ] {
+        if let Some(path) = std::env::var_os(key) {
+            paths.push(path.into());
+        }
+    }
+    let exe = std::env::current_exe().map_err(|_| "Install directory unavailable".to_owned())?;
+    paths.push(
+        exe.parent()
+            .ok_or_else(|| "Install directory unavailable".to_owned())?
+            .to_owned(),
+    );
+    Ok(paths)
+}
+
+fn check_protected(
+    supplied: &Path,
+    actual: &Path,
+    locks: &[File],
+    user_token: Option<HANDLE>,
+) -> Result<(), String> {
+    let supplied_folded = folded(supplied);
+    let actual_folded = folded(actual);
+    let ids = locks.iter().map(file_id).collect::<Result<Vec<_>, _>>()?;
+    for denied in protected_paths(user_token)? {
+        let prefix = folded(&denied);
+        if supplied_folded.starts_with(&prefix) || actual_folded.starts_with(&prefix) {
+            return Err("Protected system folder rejected".into());
+        }
+        if ids.is_empty() {
+            continue;
+        }
+        // Catch 8.3 short names or drive aliases without following reparse points.
+        let Some(name) = prefix.to_str() else {
+            continue;
+        };
+        if name.as_bytes().get(1..3) == Some(b":\\") {
+            let root = [
+                u16::from(name.as_bytes()[0]),
+                u16::from(b':'),
+                u16::from(b'\\'),
+                0,
+            ];
+            // SAFETY: Local drive root is a NUL-terminated UTF-16 string.
+            if unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) } == DRIVE_FIXED {
+                if let Ok(file) = lock_directory(&denied) {
+                    if let Ok(denied_id) = file_id(&file) {
+                        if ids.contains(&denied_id) {
+                            return Err("Protected system folder rejected".into());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn open_or_create_dir(dir: &Path) -> Result<File, String> {
+    match fs::symlink_metadata(dir) {
+        Ok(_) => lock_directory(dir),
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            if dir.parent().is_some() {
+                match fs::create_dir(dir) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+                    Err(_) => return Err("Cannot create downloads folder".into()),
+                }
+            }
+            lock_directory(dir)
+        }
+        Err(_) => Err("Cannot inspect destination directory".into()),
+    }
+}
+
 fn lock_directory(path: &Path) -> Result<File, String> {
     let dir = OpenOptions::new()
         // An attributes-only handle does not deny directory renames on Windows.
@@ -189,14 +374,20 @@ fn lock_directory(path: &Path) -> Result<File, String> {
 struct VerifiedDownloads {
     actor: FileActor,
     dir_path: PathBuf,
+    final_dir_path: PathBuf,
     _locks: Vec<File>,
 }
 
 impl VerifiedDownloads {
     fn open(actor: FileActor) -> Result<Self, String> {
         let base = actor.with_context(|| actor.resolve_downloads_base())?;
-        validate_local_path(&base)?;
-        let (dir_path, locks) = actor.with_context(|| {
+        let drive = fixed_drive_root(&base)?;
+        let target = base.join("TailnetDesk");
+        let user_token = actor.token_handle();
+        // Reject protected system and install directories before opening or creating leaves.
+        check_protected(&base, &base, &[], user_token)?;
+        check_protected(&target, &target, &[], user_token)?;
+        let (dir_path, final_dir_path, locks) = actor.with_context(|| {
             // Pin parents before creating either leaf, then open the result without
             // following reparse points. Do not synthesize missing profile ancestors.
             let mut locks = Vec::new();
@@ -204,22 +395,63 @@ impl VerifiedDownloads {
             for ancestor in ancestors.into_iter().rev() {
                 locks.push(lock_directory(ancestor)?);
             }
-            let target = base.join("TailnetDesk");
-            for dir in [&base, &target] {
-                if dir.parent().is_some() {
-                    match fs::create_dir(dir) {
-                        Ok(()) => {}
-                        Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
-                        Err(_) => return Err("Cannot create downloads folder".into()),
-                    }
+            if let (Some(volume), Some(parent_lock)) = (locks.first(), locks.last()) {
+                if folded(&final_path(volume)?) != folded(Path::new(&drive)) {
+                    return Err("Fixed local drive required".into());
                 }
-                locks.push(lock_directory(dir)?);
+                let actual_parent = final_path(parent_lock)?;
+                if fixed_drive_root(&actual_parent)? != drive {
+                    return Err("Fixed local drive required".into());
+                }
+                let candidate_base =
+                    actual_parent.join(base.file_name().ok_or("Local directory path required")?);
+                check_protected(&base, &candidate_base, &locks, user_token)?;
+                check_protected(
+                    &target,
+                    &candidate_base.join("TailnetDesk"),
+                    &locks,
+                    user_token,
+                )?;
             }
-            Ok((target, locks))
+
+            locks.push(open_or_create_dir(&base)?);
+            let volume_id = file_id(locks.first().ok_or("Cannot open destination directory")?)?;
+            if folded(&final_path(locks.first().unwrap())?) != folded(Path::new(&drive)) {
+                return Err("Fixed local drive required".into());
+            }
+            let actual_base = final_path(locks.last().unwrap())?;
+            if fixed_drive_root(&actual_base)? != drive
+                || file_id(locks.last().unwrap())?.VolumeSerialNumber
+                    != volume_id.VolumeSerialNumber
+            {
+                return Err("Fixed local drive required".into());
+            }
+            check_protected(&base, &actual_base, &locks, user_token)?;
+            check_protected(
+                &target,
+                &actual_base.join("TailnetDesk"),
+                &locks,
+                user_token,
+            )?;
+
+            locks.push(open_or_create_dir(&target)?);
+            let actual_target = final_path(locks.last().unwrap())?;
+            if fixed_drive_root(&actual_target)? != drive
+                || file_id(locks.last().unwrap())?.VolumeSerialNumber
+                    != volume_id.VolumeSerialNumber
+                || actual_target
+                    .parent()
+                    .is_none_or(|p| folded(p) != folded(&actual_base))
+            {
+                return Err("Fixed local drive required".into());
+            }
+            check_protected(&target, &actual_target, &locks, user_token)?;
+            Ok((target, actual_target, locks))
         })?;
         Ok(Self {
             actor,
             dir_path,
+            final_dir_path,
             _locks: locks,
         })
     }
@@ -250,7 +482,7 @@ impl VerifiedDownloads {
                 let built = format!("{base}{suffix}");
                 sanitize_transfer_filename(&built).map_err(|_| "Invalid collision name")?
             };
-            match fs::symlink_metadata(self.dir_path.join(&candidate)) {
+            match fs::symlink_metadata(self.final_dir_path.join(&candidate)) {
                 Ok(_) => continue,
                 Err(e) if e.kind() == ErrorKind::NotFound => return Ok(candidate),
                 Err(_) => return Err("Cannot inspect destination file".into()),
@@ -270,6 +502,17 @@ pub(crate) struct PartialFile {
     published: bool,
 }
 
+fn verify_partial_in_dir(file: &File, expected_dir: &Path) -> Result<(), String> {
+    check_handle_not_reparse(file)?;
+    if final_path(file)?
+        .parent()
+        .is_none_or(|p| folded(p) != folded(expected_dir))
+    {
+        return Err("Partial file location changed".into());
+    }
+    Ok(())
+}
+
 impl PartialFile {
     pub(crate) fn create(
         actor: FileActor,
@@ -284,7 +527,7 @@ impl PartialFile {
         let (file, part_path, saved) = downloads.actor.with_context(|| {
             let saved = downloads.available_name(file_name)?;
             let part_path = downloads
-                .dir_path
+                .final_dir_path
                 .join(format!("{}.part", random_hex_128()));
             let file = OpenOptions::new()
                 .write(true)
@@ -294,7 +537,10 @@ impl PartialFile {
                 .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
                 .open(&part_path)
                 .map_err(|_| "Cannot create partial file".to_owned())?;
-            check_handle_not_reparse(&file)?;
+            if let Err(err) = verify_partial_in_dir(&file, &downloads.final_dir_path) {
+                let _ = mark_for_deletion(&file);
+                return Err(err);
+            }
             Ok((file, part_path, saved))
         })?;
         Ok((
@@ -353,11 +599,15 @@ impl PartialFile {
             .map_err(|_| "Downloads unavailable".to_owned())?;
         let file = self.file.as_ref().ok_or("Partial file closed")?;
         let saved = self.downloads.actor.with_context(|| {
-            // Re-verify destination directory and partial handle are not reparse points.
-            let _dir_recheck = lock_directory(&self.downloads.dir_path)?;
-            check_handle_not_reparse(file)?;
+            // Re-verify destination directory and partial handle are not reparse points
+            // and still resolve to the exact verified final directory.
+            let dir_recheck = lock_directory(&self.downloads.dir_path)?;
+            if folded(&final_path(&dir_recheck)?) != folded(&self.downloads.final_dir_path) {
+                return Err("Destination directory changed".into());
+            }
+            verify_partial_in_dir(file, &self.downloads.final_dir_path)?;
             let saved = self.downloads.available_name(file_name)?;
-            let dest = self.downloads.dir_path.join(&saved);
+            let dest = self.downloads.final_dir_path.join(&saved);
             let wide: Vec<u16> = dest.as_os_str().encode_wide().collect();
             let name_len = wide.len() * size_of::<u16>();
             let size = size_of::<FILE_RENAME_INFO>() + name_len;
@@ -473,7 +723,7 @@ struct PendingTransfer {
     peer_id: String,
     tailnet_name: String,
     peer_ip: Ipv4Addr,
-    token: Option<Zeroizing<String>>,
+    token_digest: Option<Zeroizing<[u8; 32]>>,
     expires_at: Instant,
     attach_tx: Option<oneshot::Sender<TailnetTlsStream>>,
     cancel_tx: watch::Sender<bool>,
@@ -482,7 +732,7 @@ struct PendingTransfer {
 
 impl PendingTransfer {
     fn request_cancel(&mut self) {
-        self.token.take();
+        self.token_digest.take();
         if !self.sealed {
             let _ = self.cancel_tx.send_replace(true);
         }
@@ -556,6 +806,7 @@ impl FileTransferRegistry {
         state.last_instance = instance_id;
         let (attach_tx, attach_rx) = oneshot::channel();
         let (cancel_tx, cancel_rx) = watch::channel(false);
+        let token_digest = Zeroizing::new(<[u8; 32]>::from(Sha256::digest(token.as_bytes())));
         state.active.insert(
             transfer_id.clone(),
             PendingTransfer {
@@ -564,7 +815,7 @@ impl FileTransferRegistry {
                 peer_id: peer.peer_id.clone(),
                 tailnet_name: peer.tailnet_name.clone(),
                 peer_ip: peer.tailscale_ip,
-                token: Some(token),
+                token_digest: Some(token_digest),
                 expires_at: now + ATTACH_EXPIRY,
                 attach_tx: Some(attach_tx),
                 cancel_tx,
@@ -607,15 +858,16 @@ impl FileTransferRegistry {
         {
             return Err("Unauthorized or expired file stream".into());
         }
+        let supplied_digest = Zeroizing::new(<[u8; 32]>::from(Sha256::digest(token.as_bytes())));
         let valid_token = entry
-            .token
+            .token_digest
             .as_ref()
-            .is_some_and(|expected| constant_time_eq(expected.as_bytes(), token.as_bytes()));
+            .is_some_and(|expected| constant_time_eq(&expected[..], &supplied_digest[..]));
         if !valid_token {
             return Err("Invalid file transfer token".into());
         }
-        // Single-use: consume token immediately upon first valid attach.
-        entry.token.take();
+        // Single-use: consume token digest immediately upon first valid attach.
+        entry.token_digest.take();
         entry
             .attach_tx
             .take()
@@ -1614,5 +1866,85 @@ mod tests {
             .claim_attach("sess-3", "tx-expired", &token1, &peer, true)
             .is_err());
         drop(r4);
+    }
+
+    #[test]
+    fn verified_downloads_rejects_protected_install_and_non_fixed_paths() {
+        let exe_dir = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_owned();
+        let install_inbox = exe_dir.join("TailnetDesk");
+        let existed_before = install_inbox.exists();
+        assert!(
+            VerifiedDownloads::open(FileActor::CurrentProcessForTest(exe_dir.clone())).is_err()
+        );
+        assert_eq!(install_inbox.exists(), existed_before);
+
+        for protected in protected_paths(None).unwrap() {
+            assert!(
+                VerifiedDownloads::open(FileActor::CurrentProcessForTest(protected.clone()))
+                    .is_err(),
+                "expected protected path rejection for {protected:?}"
+            );
+        }
+        // Network/UNC, relative, and non-drive paths are rejected by fixed_drive_root.
+        for bad in [
+            Path::new(r"\\server\share\downloads"),
+            Path::new(r"relative\downloads"),
+            Path::new(r"C:\a:stream\downloads"),
+        ] {
+            assert!(fixed_drive_root(bad).is_err());
+        }
+        // Component-based comparison must not reject sibling names like WindowsOld.
+        assert!(!folded(Path::new(r"C:\WindowsOld")).starts_with(folded(Path::new(r"c:\WINDOWS"))));
+    }
+
+    #[test]
+    fn partial_parent_verification_rejects_mismatched_dir_and_token_hash_rejects_variable_lengths()
+    {
+        let (dir_a, _) = temp_actor("parent-a");
+        let (dir_b, _) = temp_actor("parent-b");
+        let file_path = dir_a.join("probe.part");
+        let file = OpenOptions::new()
+            .write(true)
+            .access_mode(FILE_GENERIC_WRITE.0 | FILE_READ_ATTRIBUTES.0 | DELETE.0)
+            .create_new(true)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(&file_path)
+            .unwrap();
+        let actual_a = final_path(&lock_directory(&dir_a).unwrap()).unwrap();
+        let actual_b = final_path(&lock_directory(&dir_b).unwrap()).unwrap();
+        assert!(verify_partial_in_dir(&file, &actual_a).is_ok());
+        assert!(verify_partial_in_dir(&file, &actual_b).is_err());
+        mark_for_deletion(&file).unwrap();
+        drop(file);
+        assert!(!file_path.exists());
+        let _ = fs::remove_dir_all(&dir_a);
+        let _ = fs::remove_dir_all(&dir_b);
+
+        // Variable-length wrong tokens are hashed to fixed 32 bytes before constant-time comparison.
+        let reg = FileTransferRegistry::new();
+        let peer = sample_peer();
+        let secret = Zeroizing::new("k".repeat(48));
+        let _slot = reg
+            .register("sess-len", &peer, "tx-len".into(), secret.clone())
+            .unwrap();
+        for bad in [
+            "",
+            "short",
+            &"k".repeat(47),
+            &"k".repeat(49),
+            &"x".repeat(96),
+        ] {
+            assert!(reg
+                .claim_attach("sess-len", "tx-len", bad, &peer, true)
+                .is_err());
+        }
+        assert!(reg
+            .claim_attach("sess-len", "tx-len", &secret, &peer, true)
+            .is_ok());
     }
 }
