@@ -2,7 +2,7 @@
 (function () {
   'use strict';
   const TD = (window.TD = window.TD || {});
-  TD.safeDisplay = value => String(value ?? '').replace(/[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gi, '');
+  TD.safeDisplay = value => String(value ?? '').replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '');
   const reserved = new Set(['__proto__', 'constructor', 'prototype']);
   TD.parseJSON = raw => JSON.parse(raw, (key, value) => reserved.has(key) ? undefined : value);
   function peerMap(key) {
@@ -36,12 +36,13 @@
     if (p.type) el.type = p.type;
     if (p.attrs) {
       for (const [k, v] of Object.entries(p.attrs)) {
-        if (BLOCKED_ATTRS.has(k) || k.startsWith('on')) throw new Error('blocked attribute: ' + k);
+        const kl = k.toLowerCase();
+        if (BLOCKED_ATTRS.has(kl) || kl.startsWith('on')) throw new Error('blocked attribute: ' + k);
         if (v === false || v == null) continue;
-        el.setAttribute(k, v === true ? '' : ['aria-label', 'data-tip', 'title', 'placeholder'].includes(k) ? TD.safeDisplay(v) : String(v));
+        el.setAttribute(k, v === true ? '' : ['aria-label', 'data-tip', 'title', 'placeholder'].includes(kl) ? TD.safeDisplay(v) : String(v));
       }
     }
-    if (p.data) for (const [k, v] of Object.entries(p.data)) el.dataset[k] = String(v);
+    if (p.data) for (const [k, v] of Object.entries(p.data)) el.dataset[k] = k === 'tip' ? TD.safeDisplay(v) : String(v);
     if (p.on) for (const [k, fn] of Object.entries(p.on)) el.addEventListener(k, fn);
     if (p.hidden) el.hidden = true;
     if (p.disabled) el.disabled = true;
@@ -60,10 +61,15 @@
   /* 상태 = 점 + 글자 (색 배지 없음). tone: ok · warn · err · vio · info · busy */
   function badge(text, tone, tip) {
     const b = h('span', { class: 'bdg' + (tone ? ' t-' + tone : '') }, [h('span', { class: 'bdg-t', text })]);
-    if (tip) { b.dataset.tip = tip; b.tabIndex = 0; }
+    if (tip) { b.dataset.tip = TD.safeDisplay(tip); b.tabIndex = 0; }
     return b;
   }
-  function setBadgeText(b, text) { const t = b.querySelector('.bdg-t'); if (t) t.textContent = text; else b.textContent = text; }
+  function setBadgeText(b, text) {
+    const safe = TD.safeDisplay(text);
+    const t = b.querySelector('.bdg-t');
+    if (t) t.textContent = safe;
+    else b.textContent = safe;
+  }
 
   /* 시안 4 아이콘 (assets/icons/<name>.svg 선 + <name>-fill.svg 채움 마스크) */
   function icon(name, sm) { return h('span', { class: 'ico i-' + name + (sm === true ? ' sm' : sm ? ' ' + sm : ''), attrs: { 'aria-hidden': 'true' } }); }
@@ -117,7 +123,7 @@
       same.count += 1;
       same.pill.textContent = '×' + same.count;
       same.pill.hidden = false;
-      same.msgEl.textContent = msg;
+      same.msgEl.textContent = TD.safeDisplay(msg);
       same.el.classList.remove('bump'); void same.el.offsetWidth; same.el.classList.add('bump');
       same.restart(full);
       return same.api;
@@ -160,9 +166,24 @@
 
   /* ---------- 대화상자 = 글래스 시트. 머리글 × 하나 · 포커스 가두기 · Escape = 최상단 한 장 ---------- */
   const stack = [];
+  const savedInert = new Map();
+  const FOCUSABLE = 'a[href], button:not(:disabled), input:not(:disabled):not([type="hidden"]), select:not(:disabled), textarea:not(:disabled), summary, [tabindex]:not([tabindex="-1"])';
+  function modalBackgroundNodes() {
+    if (document.body.classList.contains('launcher')) return $$('#main, .td-title > :not(.td-win):not(.td-drag)');
+    if (document.body.classList.contains('viewer')) return $$('#stage, #ov, #fcard, #qa-dock, #perf-panel, #card');
+    return [];
+  }
   function syncModalBackground() {
-    if (document.body.classList.contains('launcher')) {
-      for (const node of $$('#main, .td-title > :not(.td-win):not(.td-drag)')) node.inert = stack.length > 0;
+    if (stack.length > 0) {
+      for (const node of modalBackgroundNodes()) {
+        if (!savedInert.has(node)) savedInert.set(node, node.inert);
+        node.inert = true;
+      }
+    } else if (savedInert.size > 0) {
+      for (const [node, wasInert] of savedInert) {
+        if (node.isConnected) node.inert = wasInert;
+      }
+      savedInert.clear();
     }
     stack.forEach(({ back }, i) => { back.inert = i !== stack.length - 1; });
     if (TD.tooltip) TD.tooltip.hide();
@@ -193,11 +214,11 @@
     if (!o.noBackdropClose) back.addEventListener('mousedown', (e) => { if (e.target === back) close('backdrop'); });
     back.addEventListener('keydown', (e) => {
       if (e.key !== 'Tab') return;
-      const f = $$('button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea, [tabindex="0"]', box).filter((x) => x.getClientRects().length && x.tabIndex >= 0 && !x.closest('[inert]'));
-      if (!f.length) return;
-      const first = f[0], last = f[f.length - 1];
-      if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
-      else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+      const f = $$(FOCUSABLE, box).filter((x) => x.getClientRects().length && getComputedStyle(x).visibility !== 'hidden' && x.tabIndex >= 0 && !x.closest('[inert], [hidden]'));
+      if (!f.length) { e.preventDefault(); return; }
+      const first = f[0], last = f[f.length - 1], cur = document.activeElement;
+      if (e.shiftKey && (cur === first || cur === box || !box.contains(cur))) { e.preventDefault(); last.focus(); }
+      else if (!e.shiftKey && (cur === last || cur === box || !box.contains(cur))) { e.preventDefault(); first.focus(); }
     });
     stack.push(entry);
     document.body.append(back);

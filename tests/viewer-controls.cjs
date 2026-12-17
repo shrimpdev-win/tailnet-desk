@@ -458,13 +458,21 @@ async function surfaces(browser) {
   await p.keyboard.press('Home');
   await p.keyboard.press('End');
   assert.equal(await p.inputValue('#custom-transparency'), '40');
-  const glass = () => p.evaluate(() => ['#tb', '#handle', '#cpop', '#fcard', '#rail', '#rail-pop', '#rail-tab', '.perf-values', '#perf-close']
+  const glass = () => p.evaluate(() => ['#tb', '#cpop', '#rail-pop', '.perf-values', '#perf-close']
     .map(s => getComputedStyle(TD.$(s)).backgroundColor));
+  const alphaOf = bg => {
+    const m = /rgba?\([^,]+,[^,]+,[^,]+(?:,\s*([0-9.]+))?\)/.exec(bg);
+    return m ? (m[1] == null ? 1 : Number(m[1])) : NaN;
+  };
   const colors = await glass();
   assert.deepEqual(await p.evaluate(() =>
     ['#tb', '#handle', '#fcard', '#rail', '#rail-tab', '.perf-values', '#perf-close']
       .filter(s => getComputedStyle(TD.$(s)).backdropFilter !== 'none')), []);
   assert.ok(colors.every(color => color === colors[0] && /, 0\.6\)$/.test(color)), colors.join('/'));
+  const fcardAlpha40 = alphaOf(await p.evaluate(() => getComputedStyle(TD.$('#fcard')).backgroundColor));
+  const railAlpha40 = alphaOf(await p.evaluate(() => getComputedStyle(TD.$('#rail')).backgroundColor));
+  assert.ok(fcardAlpha40 >= 0.92, 'fcard must remain high-opacity: ' + fcardAlpha40);
+  assert.ok(Math.abs(railAlpha40 - 0.84) < 0.015, 'rail must track opacity with elevated contrast: ' + railAlpha40);
   await p.click('#b-custom');
   await p.mouse.move(1240, 400);
   await p.waitForFunction(() => getComputedStyle(TD.$('#rail-tab')).opacity === '1');
@@ -482,6 +490,10 @@ async function surfaces(browser) {
   await p.keyboard.press('ArrowLeft');
   assert.equal(await p.inputValue('#custom-transparency'), '39');
   assert.ok((await glass()).every(color => /, 0\.61\)$/.test(color)));
+  const fcardAlpha39 = alphaOf(await p.evaluate(() => getComputedStyle(TD.$('#fcard')).backgroundColor));
+  const railAlpha39 = alphaOf(await p.evaluate(() => getComputedStyle(TD.$('#rail')).backgroundColor));
+  assert.equal(fcardAlpha39, fcardAlpha40, 'fcard opacity must stay decoupled from toolbar slider');
+  assert.ok(Math.abs(railAlpha39 - 0.85) < 0.015, 'rail opacity must step with slider: ' + railAlpha39);
   await shot(p, 'rail-settings');
   await p.keyboard.press('End');
   await p.click('#rail-click-only');
@@ -760,10 +772,288 @@ async function fileManagerRegressions(browser) {
   console.log('File manager regressions: stage transition, relabel order, and native onDragDrop error visibility passed.');
 }
 
+async function sprint3Regressions(browser) {
+  // 1) Solid .btn.primary contrast + disabled distinction, opaque #fcard decoupled from 16% toolbar opacity,
+  //    z-index popovers above #fcard, #cpop 2-column desktop + narrow fallback, and Option A docking notches.
+  for (const theme of ['dark', 'light']) {
+    const p = await open(browser, { width: 1280, height: 960, theme });
+    await p.click('#b-file');
+    await p.waitForSelector('#received-panel[aria-busy=false]');
+    const cta = await p.evaluate(() => {
+      const enabled = getComputedStyle(TD.$('#file-send'));
+      // Temporarily inspect disabled styling on #file-request (or switch tab)
+      const disabledBtn = TD.h('button', { class: 'btn primary', type: 'button', disabled: true, text: 'Disabled' });
+      document.body.append(disabledBtn);
+      const disabled = getComputedStyle(disabledBtn);
+      const result = {
+        bg: enabled.backgroundColor, fg: enabled.color,
+        disBg: disabled.backgroundColor, disFg: disabled.color, disOpacity: disabled.opacity, disCursor: disabled.cursor,
+      };
+      disabledBtn.remove();
+      return result;
+    });
+    assert.equal(cta.bg, 'rgb(37, 99, 235)', theme + ' primary CTA must be solid #2563eb');
+    assert.equal(cta.fg, 'rgb(255, 255, 255)', theme + ' primary CTA text must be crisp white');
+    assert.notEqual(cta.disBg, cta.bg, theme + ' disabled primary CTA must be visually distinct');
+    assert.equal(cta.disOpacity, '1');
+    assert.equal(cta.disCursor, 'not-allowed');
+
+    // Decouple #fcard from extreme 16% toolbar opacity (--vt-alpha: 0.16)
+    const surfaces = await p.evaluate(() => {
+      const link = TD.$('link[href$="styles/viewer-tools.css"]');
+      const rule = Array.from(link.sheet.cssRules).find(r => r.selectorText === 'body.viewer');
+      const prev = rule.style.getPropertyValue('--vt-alpha');
+      rule.style.setProperty('--vt-alpha', '0.16');
+      const alphaOf = bg => {
+        const m = /rgba?\([^,]+,[^,]+,[^,]+(?:,\s*([0-9.]+))?\)/.exec(bg);
+        return m ? (m[1] == null ? 1 : Number(m[1])) : NaN;
+      };
+      const out = {
+        tbAlpha: alphaOf(getComputedStyle(TD.$('#tb')).backgroundColor),
+        fcardAlpha: alphaOf(getComputedStyle(TD.$('#fcard')).backgroundColor),
+      };
+      rule.style.setProperty('--vt-alpha', prev || '.68');
+      return out;
+    });
+    assert.ok(Math.abs(surfaces.tbAlpha - 0.16) < 0.02, theme + ' toolbar follows 16% opacity');
+    assert.ok(surfaces.fcardAlpha >= 0.92, theme + ' #fcard stays high-opacity >= 0.92: ' + surfaces.fcardAlpha);
+
+    // Z-index hierarchy: open toolbar popover & #qa-dock/#rail-pop must layer strictly above #fcard
+    await p.click('#b-custom');
+    await p.waitForSelector('#cpop');
+    const layers = await p.evaluate(() => ({
+      fcard: Number(getComputedStyle(TD.$('#fcard')).zIndex),
+      ovPop: Number(getComputedStyle(TD.$('#ov')).zIndex),
+      qaDock: Number(getComputedStyle(TD.$('#qa-dock')).zIndex),
+    }));
+    assert.ok(layers.ovPop > layers.fcard, 'Open popover must layer above #fcard: ' + JSON.stringify(layers));
+    assert.ok(layers.qaDock > layers.fcard, '#qa-dock must layer above #fcard: ' + JSON.stringify(layers));
+
+    // #cpop 2-column horizontal layout at desktop height >= 900px
+    const cpopDesktop = await p.evaluate(() => {
+      const pop = TD.$('#cpop').getBoundingClientRect();
+      const left = TD.$('#cpop .cp-settings').getBoundingClientRect();
+      const right = TD.$('#cpop .cp-items').getBoundingClientRect();
+      const rows = TD.$$('#cpop .cp-row').slice(0, 2).map(el => el.getBoundingClientRect());
+      return {
+        w: pop.width, h: pop.height,
+        sideBySide: left.right <= right.left + 1 && Math.abs(left.top - right.top) < 4,
+        twoCols: rows[0].right <= rows[1].left + 1 && Math.abs(rows[0].top - rows[1].top) < 4,
+        overflow: document.documentElement.scrollWidth > innerWidth,
+      };
+    });
+    assert.ok(cpopDesktop.w >= 500 && cpopDesktop.w <= 580, 'Desktop #cpop width: ' + cpopDesktop.w);
+    assert.ok(cpopDesktop.h <= 430, 'Desktop #cpop height must be compact (not tall strip): ' + cpopDesktop.h);
+    assert.equal(cpopDesktop.sideBySide, true, 'Desktop #cpop settings and items must sit side by side');
+    assert.equal(cpopDesktop.twoCols, true, 'Desktop #cpop items must use 2-column grid');
+    assert.equal(cpopDesktop.overflow, false);
+
+    // Responsive narrow fallback (<= 580px): stacks cleanly with zero overflow
+    await p.setViewportSize({ width: 540, height: 640 });
+    await p.waitForTimeout(40);
+    await geometry(p);
+    const cpopNarrow = await p.evaluate(() => {
+      const left = TD.$('#cpop .cp-settings').getBoundingClientRect();
+      const right = TD.$('#cpop .cp-items').getBoundingClientRect();
+      const rows = TD.$$('#cpop .cp-row').slice(0, 2).map(el => el.getBoundingClientRect());
+      return {
+        stacked: left.bottom <= right.top + 12,
+        twoCols: rows[0].right <= rows[1].left + 1 && Math.abs(rows[0].top - rows[1].top) < 4,
+        overflow: document.documentElement.scrollWidth > innerWidth,
+      };
+    });
+    assert.equal(cpopNarrow.stacked, true, 'Narrow #cpop must stack columns vertically');
+    assert.equal(cpopNarrow.twoCols, true, 'Narrow #cpop must keep 2-column item grid');
+    assert.equal(cpopNarrow.overflow, false);
+
+    // Option A docking notch geometry & no-dash styling for #handle and #rail-tab
+    await p.setViewportSize({ width: 1280, height: 800 });
+    await p.click('#b-custom');
+    await p.click('#b-collapse');
+    await p.waitForFunction(() => TD.$('#tb').inert && !TD.$('#handle').inert);
+    const notch = await p.evaluate(() => {
+      const hEl = TD.$('#handle'), rEl = TD.$('#rail-tab');
+      const hb = hEl.getBoundingClientRect(), rb = rEl.getBoundingClientRect();
+      const hs = getComputedStyle(hEl), rs = getComputedStyle(rEl);
+      const ha = getComputedStyle(hEl, '::after'), ra = getComputedStyle(rEl, '::after');
+      return {
+        hTop: hb.top, hW: Math.round(hb.width), hH: Math.round(hb.height),
+        hBorderTop: hs.borderTopWidth, hRadius: hs.borderRadius, hAfterBg: ha.backgroundImage,
+        rRightGap: Math.round(innerWidth - rb.right), rW: Math.round(rb.width), rH: Math.round(rb.height),
+        rBorderRight: rs.borderRightWidth, rRadius: rs.borderRadius, rAfterBg: ra.backgroundImage,
+      };
+    });
+    assert.equal(notch.hTop, 0, '#handle must dock flush to top edge');
+    assert.equal(notch.hW, 44);
+    assert.equal(notch.hH, 14);
+    assert.equal(notch.hBorderTop, '0px');
+    assert.equal(notch.hRadius, '0px 0px 10px 10px');
+    assert.equal(notch.hAfterBg, 'none', '#handle must not use linear-gradient dashes');
+    assert.equal(notch.rRightGap, 0, '#rail-tab must dock flush to right edge');
+    assert.equal(notch.rW, 14);
+    assert.equal(notch.rH, 42);
+    assert.equal(notch.rBorderRight, '0px');
+    assert.equal(notch.rRadius, '10px 0px 0px 10px');
+    assert.equal(notch.rAfterBg, 'none', '#rail-tab must not use linear-gradient dashes');
+
+    await p.context().close();
+  }
+
+  // 2) Modal inert + focus trap + BLOCKED_ATTRS + TD.safeDisplay + syncFullscreen aria-label + HiDPI actual 1:1
+  const ctx = await context(browser, errors, { viewport: { width: 1280, height: 800 }, deviceScaleFactor: 1.5, colorScheme: 'dark' });
+  const p = await ctx.newPage();
+  await p.addInitScript(() => {
+    localStorage.setItem('td.mock.prefs', JSON.stringify({ toolbarClickOnly: true, toolbarDefaultsV2: true, theme: 'dark', language: 'ko' }));
+  });
+  await p.goto(origin + '/viewer.html?mock=1&sessionId=sess-s3-a11y&lang=ko&monitorId=1&monitors=1');
+  await ready(p);
+
+  const a11y = await p.evaluate(() => {
+    const blockedUpper = (() => { try { TD.h('div', { attrs: { STYLE: 'color:red' } }); return false; } catch { return true; } })();
+    const blockedOn = (() => { try { TD.h('div', { attrs: { ONCLICK: 'alert(1)' } }); return false; } catch { return true; } })();
+    // Pre-inert one container to verify original inert state restoration
+    const preTarget = TD.$('#card');
+    preTarget.inert = true;
+    const btnA = TD.h('button', { type: 'button', id: 'dlg-a', text: 'A' });
+    const btnB = TD.h('button', { type: 'button', id: 'dlg-b', text: 'B' });
+    const dlg = TD.dialog({ title: 'Modal\u202eCheck', body: TD.h('div', { class: 'dlg-b' }, [btnA, btnB]) });
+    const ids = ['#stage', '#ov', '#fcard', '#qa-dock', '#perf-panel', '#card'];
+    const duringInert = ids.map(s => TD.$(s).inert);
+    const sanitizedTitle = dlg.titleEl.textContent;
+    window.__testDlg = dlg;
+    // safeDisplay in badge & setBadgeText
+    const b = TD.badge('Safe\u202eText', 'ok', 'Tip\u202eText');
+    TD.setBadgeText(b, 'Next\u202eVal');
+    return {
+      blockedUpper, blockedOn, duringInert, sanitizedTitle,
+      badgeTip: b.dataset.tip, badgeText: b.textContent,
+    };
+  });
+  assert.equal(a11y.blockedUpper, true);
+  assert.equal(a11y.blockedOn, true);
+  assert.deepEqual(a11y.duringInert, [true, true, true, true, true, true]);
+  assert.equal(a11y.sanitizedTitle, 'ModalCheck');
+  assert.equal(a11y.badgeTip, 'TipText');
+  assert.equal(a11y.badgeText, 'NextVal');
+  // Verify Tab / Shift+Tab stays trapped inside modal dialog
+  await p.focus('#dlg-b');
+  await p.keyboard.press('Tab');
+  assert.equal(await p.evaluate(() => TD.$('.dlg').contains(document.activeElement)), true);
+  await p.keyboard.press('Shift+Tab');
+  assert.equal(await p.evaluate(() => document.activeElement.id), 'dlg-b');
+  const afterInert = await p.evaluate(() => {
+    window.__testDlg.close();
+    delete window.__testDlg;
+    const ids = ['#stage', '#ov', '#fcard', '#qa-dock', '#perf-panel', '#card'];
+    const res = ids.map(s => TD.$(s).inert);
+    TD.$('#card').inert = false;
+    return res;
+  });
+  assert.deepEqual(afterInert, [false, false, false, false, false, true]);
+  // Verify tooltip.js sanitizes raw BiDi overrides even if set directly on dataset.tip
+  await p.evaluate(() => {
+    const b = TD.$('#b-custom');
+    b.dataset.tip = 'Safe\u202eTooltip';
+  });
+  await p.hover('#b-custom');
+  await p.waitForFunction(() => TD.tooltip.open);
+  assert.equal(await p.evaluate(() => TD.tooltip.node.textContent), 'SafeTooltip');
+  await p.mouse.move(400, 400);
+
+  // syncFullscreen aria-label synced on start and relabel()
+  assert.equal(await p.getAttribute('#b-full', 'aria-label'), '전체화면');
+  assert.equal(await p.getAttribute('#b-full', 'data-tip'), '전체화면');
+  await p.evaluate(() => TD.i18n.setPref('en', { user: true }));
+  assert.equal(await p.getAttribute('#b-full', 'aria-label'), 'Full screen');
+  assert.equal(await p.getAttribute('#b-full', 'data-tip'), 'Full screen');
+
+  // HiDPI actual 1:1 mode at deviceScaleFactor = 1.5
+  await p.click('#b-custom');
+  await p.click(row('scale'));
+  await p.waitForSelector('#stage.actual');
+  const hidpi = await p.evaluate(() => {
+    const cv = TD.$('canvas.rc');
+    const r = cv.getBoundingClientRect();
+    return { w: cv.width, h: cv.height, cssW: r.width, cssH: r.height, dpr: window.devicePixelRatio };
+  });
+  assert.equal(hidpi.dpr, 1.5);
+  assert.ok(Math.abs(hidpi.cssW - hidpi.w / 1.5) < 1, 'HiDPI 1:1 width mismatch: ' + JSON.stringify(hidpi));
+  assert.ok(Math.abs(hidpi.cssH - hidpi.h / 1.5) < 1, 'HiDPI 1:1 height mismatch: ' + JSON.stringify(hidpi));
+  await ctx.close();
+
+  // 3) S.keyAsked < 1000ms guard: non-forced keyframe request fires immediately when performance.now() < 1000
+  const ctxKey = await context(browser, errors, { viewport: { width: 960, height: 640 } });
+  const pk = await ctxKey.newPage();
+  await pk.addInitScript(() => {
+    localStorage.setItem('td.mock.prefs', JSON.stringify({ toolbarClickOnly: true, toolbarDefaultsV2: true, theme: 'dark', language: 'ko' }));
+    performance.now = () => 120;
+  });
+  await pk.route('**/scripts/viewer.js*', route => {
+    const source = fs.readFileSync(path.resolve(__dirname, '../ui/scripts/viewer.js'), 'utf8');
+    const hook = `(() => {
+      window.__keyReqs = 0;
+      window.__deltaPolled = false;
+      const orig = TD.ipc.sendSessionControl;
+      TD.ipc.sendSessionControl = (sid, cmd) => {
+        if (cmd?.kind === 'requestKeyframe') window.__keyReqs++;
+        return orig(sid, cmd);
+      };
+      const origPoll = TD.ipc.pollViewerFrame;
+      TD.ipc.pollViewerFrame = async (sid, mid) => {
+        if (!window.__deltaPolled) {
+          window.__deltaPolled = true;
+          const buf = new ArrayBuffer(62), dv = new DataView(buf);
+          dv.setUint32(8, mid); dv.setUint32(12, 1280); dv.setUint32(16, 720);
+          dv.setUint8(28, 0); // isKeyframe = false
+          dv.setUint8(29, 0); // RAW
+          return buf;
+        }
+        return origPoll(sid, mid);
+      };
+    })();\n`;
+    return route.fulfill({ body: hook + source, contentType: 'text/javascript' });
+  });
+  await pk.goto(origin + '/viewer.html?mock=1&sessionId=sess-keyguard&lang=ko&monitorId=1&monitors=1');
+  await pk.waitForFunction(() => window.__deltaPolled && window.__keyReqs >= 2);
+  assert.ok((await pk.evaluate(() => window.__keyReqs)) >= 2, 'Non-forced requestKey must fire immediately when performance.now() < 1000');
+  await ctxKey.close();
+
+  // 4) Launcher <720px narrow viewport & 8 file-error translations in en/zh/ja
+  for (const lang of ['en', 'zh', 'ja']) {
+    const ctxL = await context(browser, errors, { viewport: { width: 540, height: 480 }, colorScheme: 'dark' });
+    const pl = await ctxL.newPage();
+    await pl.addInitScript(language => {
+      localStorage.setItem('td.mock.prefs', JSON.stringify({ theme: 'dark', language }));
+    }, lang);
+    await pl.goto(origin + '/index.html?mock=1&lang=' + lang);
+    await pl.waitForSelector('#list .prow[data-peer]');
+    const checkL = await pl.evaluate(() => {
+      const errs = [
+        'File offer refused', 'File receive requires control', 'File receive user unavailable',
+        'Download unavailable', 'Download failed', 'Invalid file offer metadata',
+        'Host file picker unavailable', 'Host file unavailable',
+      ].map(e => TD.ipc.errText(e));
+      const setBtn = TD.$('#settings-btn').getBoundingClientRect();
+      return {
+        overflow: document.documentElement.scrollWidth > innerWidth,
+        settingsVisible: setBtn.right <= innerWidth + 0.5 && setBtn.width > 0,
+        errs,
+        missing: TD.i18n.missing,
+      };
+    });
+    assert.equal(checkL.overflow, false, 'Launcher narrow viewport overflow in ' + lang);
+    assert.equal(checkL.settingsVisible, true, 'Launcher settings button clipped in ' + lang);
+    assert.deepEqual(checkL.missing, [], 'Launcher missing file-error i18n keys in ' + lang);
+    assert.ok(checkL.errs.every(msg => !/[가-힣]/.test(msg)), 'Launcher file errors must be translated in ' + lang + ': ' + JSON.stringify(checkL.errs));
+    await ctxL.close();
+  }
+  console.log('Sprint 3 regressions: solid CTA, opaque fcard, z-index, 2-col cpop, docking notches, modal inert, safeDisplay, fullscreen aria-label, HiDPI 1:1, keyAsked <1000ms, launcher narrow & i18n passed.');
+}
+
 (async () => {
   const browser = await launch();
   try {
-    for (const run of [commands, files, fileManagerRegressions, fileDrop, deliberateReveal, surfaces, preferences, matrix]) {
+    for (const run of [commands, files, fileManagerRegressions, fileDrop, deliberateReveal, surfaces, preferences, sprint3Regressions, matrix]) {
       if (!process.env.TND_CONTROLS || process.env.TND_CONTROLS === run.name) await run(browser);
       assert.deepEqual(errors, []);
     }

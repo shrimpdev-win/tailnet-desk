@@ -25,7 +25,7 @@
       manager.dataset.tip = t(fcard.hidden ? '파일 관리' : '파일 관리 닫기') + suffix;
       if (fcard.hidden) return;
       const route = $('#file-direction');
-      route.textContent = t(receiving() ? '{peer} → 내 PC' : '내 PC → {peer}', { peer: peerName() });
+      route.textContent = TD.safeDisplay(t(receiving() ? '{peer} → 내 PC' : '내 PC → {peer}', { peer: peerName() }));
       route.dataset.tip = route.textContent;
       const allowed = canFile();
       send.disabled = !allowed || picking;
@@ -98,7 +98,7 @@
     }
     function tickRow(r) {
       const row = fcard.querySelector(`[data-tid="${CSS.escape(r.id)}"]`); if (!row) return;
-      row.querySelector('.fr-meta').textContent = metaOf(r);
+      row.querySelector('.fr-meta').textContent = TD.safeDisplay(metaOf(r));
       const pb = row.querySelector('.fbar'); if (pb) { pb.value = pctOf(r); pb.setAttribute('aria-label', `${TD.safeDisplay(r.name)} ${pctOf(r)}%`); }
     }
     function rowEl(r) {

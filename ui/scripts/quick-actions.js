@@ -302,7 +302,7 @@
       dock.dataset.side = side;
       dock.dataset.columns = columns;
       dock.hidden = false;
-      dock.inert = hidden;
+      dock.inert = hidden || TD.dialogOpen();
       tab.hidden = mode !== 'drawer';
       if (tab.hidden) cue.hide();
       tab.dataset.tipPos = side === 'right' ? 'left' : 'right';
@@ -526,7 +526,7 @@
       });
       const edit = button('편집', () => { palette.close(); openEditor(); }, 'qpal-edit', 'sm ghost');
       const dialog = TD.dialog({ title: t('빠른 액션'), headExtra: [edit], initialFocus: input,
-        body: h('div', { class: 'dlg-b' }, [input, list]), onClose: () => { palette = null; disarm(); } });
+        body: h('div', { class: 'dlg-b' }, [input, list]), onClose: () => { palette = null; disarm(); if (config) dock.inert = config.mode === 'hidden'; } });
       dialog.el.id = 'qpal';
       palette = { render, close: dialog.close };
       render();
@@ -841,7 +841,7 @@
       const device = h('span', { class: 'qa-device', attrs: { 'data-tip': computer } }, [icon('monitor', true), h('span', { class: 'ell', text: computer })]);
       const dialog = TD.dialog({ title: t('빠른 액션 편집'), size: 'lg', headExtra: [device], body, initialFocus: add,
         foot: h('div', { class: 'dlg-f' }, [feedback, cancel, submit]),
-        beforeClose: () => !busy, onClose: () => { imageJob++; editor = null; leave(); } });
+        beforeClose: () => !busy, onClose: () => { imageJob++; editor = null; if (config) dock.inert = config.mode === 'hidden'; leave(); } });
       dialog.el.id = 'qa-ed';
       editor = { changed() {
         if (busy) return;

@@ -137,6 +137,14 @@
     ['TailnetDesk 관리', 'Managed by TailnetDesk', '由 TailnetDesk 管理', 'TailnetDesk が管理'],
     ['관리 대상 아님', 'Unmanaged', '非托管', '管理対象外'],
     ['붙이면 함께 이동 · Alt로 분리', 'Docked windows move together · Alt-drag to detach', '吸附后一起移动 · 按住 Alt 拖动可分离', 'ドッキング後は一緒に移動 · Alt を押しながらドラッグで分離'],
+    ['상대 PC에서 전송을 시작하지 못했습니다', 'The remote PC couldn’t start the transfer', '远程电脑无法开始传输', '相手のPCで転送を開始できませんでした'],
+    ['상대 PC의 잠금을 풀고 제어 권한을 확인하세요', 'Unlock the remote PC and check control permission', '请解锁远程电脑并检查控制权限', '相手のPCのロックを解除し、操作権限を確認してください'],
+    ['상대 PC에 로그인한 사용자를 확인할 수 없습니다', 'Couldn’t verify the signed-in user on the remote PC', '无法验证远程电脑上当前登录的用户', '相手のPCのログインユーザーを確認できません'],
+    ['상대 PC의 수신 폴더와 쓰기 권한을 확인하세요', 'Check the remote PC’s inbox and write permissions', '请检查远程电脑的接收文件夹和写入权限', '相手のPCの受信フォルダーと書き込み権限を確認してください'],
+    ['상대 PC에 저장하지 못했습니다 · 여유 공간을 확인하세요', 'Couldn’t save on the remote PC. Check available space', '无法保存到远程电脑，请检查可用空间', '相手のPCに保存できません。空き容量を確認してください'],
+    ['파일 이름과 크기를 확인하세요', 'Check the file name and size', '请检查文件名和大小', 'ファイル名とサイズを確認してください'],
+    ['원격 PC에서 파일을 선택할 수 없습니다', 'Can’t open the file picker on the remote PC', '无法在远程电脑上选择文件', 'リモートPCでファイルを選択できません'],
+    ['원격 PC에서 선택한 파일을 읽을 수 없습니다', 'Can’t read the file selected on the remote PC', '无法读取远程电脑上选择的文件', 'リモートPCで選択したファイルを読み取れません'],
   ].forEach(function (row) {
     LANGS.forEach(function (l, i) { DICTS[l][row[0]] = row[i]; });
   });

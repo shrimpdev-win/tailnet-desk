@@ -25,10 +25,16 @@ const ready = async page => {
 };
 const untilOrder = (page, expected) => page.waitForFunction(order => TD.viewerState().winIds.join(',') === order, expected.join(','));
 const toolbar = async page => {
+  const key = await page.getAttribute('#handle', 'aria-keyshortcuts');
   if (await page.locator('#tb').evaluate(e => e.inert)) {
-    await page.keyboard.press(await page.getAttribute('#handle', 'aria-keyshortcuts'));
+    await page.keyboard.press(key);
   }
-  await page.locator('#tb:not([inert]) #b-collapse').hover();
+  try {
+    await page.locator('#tb:not([inert]) #b-collapse').hover({ timeout: 2500 });
+  } catch {
+    if (await page.locator('#tb').evaluate(e => e.inert)) await page.keyboard.press(key);
+    await page.locator('#tb:not([inert]) #b-collapse').hover();
+  }
 };
 
 let seq = 0;

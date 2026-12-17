@@ -164,7 +164,9 @@ async function drawer(context) {
   await check(false);
   assert.equal(await page.isVisible('#rail'), false);
   const bounds = await page.locator(tab).boundingBox();
-  assert.ok(bounds.width >= 24 && bounds.x + bounds.width === page.viewportSize().width);
+  assert.ok(bounds.width === 14 && bounds.height === 42 && bounds.x + bounds.width === page.viewportSize().width,
+    JSON.stringify(bounds));
+  assert.equal(await page.evaluate(() => getComputedStyle(TD.$('#rail-tab'), '::after').backgroundImage), 'none');
   assert.equal(await page.evaluate(() => getComputedStyle(TD.$('#rail')).transitionDuration), '0s');
   await page.evaluate(() => { state.dragging = true; });
   const approach = async () => {
@@ -275,8 +277,15 @@ async function drawer(context) {
   await page.waitForFunction(() => getComputedStyle(TD.$('#rail')).opacity === '1');
   assert.equal(await page.evaluate(() => {
     const style = getComputedStyle(TD.$('#rail'));
+    const tabStyle = getComputedStyle(TD.$('#rail-tab'));
+    const btn = TD.$('#rail .qa-action');
+    const btnBox = btn ? btn.getBoundingClientRect() : { width: 34, height: 34 };
     return style.transitionDuration.split(',').some(time => parseFloat(time) > 0)
-      && style.backdropFilter === 'none' && style.backgroundColor === getComputedStyle(TD.$('#rail-tab')).backgroundColor;
+      && style.backdropFilter === 'none'
+      && tabStyle.backdropFilter === 'none'
+      && tabStyle.backgroundColor === 'rgba(17, 19, 24, 0.88)'
+      && style.backgroundColor === 'rgba(17, 19, 24, 0.92)'
+      && Math.round(btnBox.width) === 34 && Math.round(btnBox.height) === 34;
   }), true);
   await page.click(top);
   await page.waitForSelector('#rail', { state: 'hidden' });

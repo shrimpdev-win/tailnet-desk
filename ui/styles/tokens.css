@@ -27,6 +27,10 @@
   --accent-border: rgb(96 165 250 / 45%);
   --accent-ring: 0 0 0 3px rgb(59 130 246 / 20%);
   --accent-text: #a7ceff;
+  --primary-ring: rgba(255, 255, 255, 0.14);
+  --primary-disabled-bg: #272c36;
+  --primary-disabled-fg: #8590a3;
+  --primary-disabled-ring: rgba(255, 255, 255, 0.08);
   --status-online: #10b981;
   --track: #303643;
   --thumb-off: #b0b7c6;
@@ -93,6 +97,10 @@
   --accent-border: rgb(37 99 235 / 30%);
   --accent-ring: 0 0 0 3px rgb(37 99 235 / 10%);
   --accent-text: #1d4ed8;
+  --primary-ring: rgba(29, 78, 216, 0.2);
+  --primary-disabled-bg: #e2e8f0;
+  --primary-disabled-fg: #64748b;
+  --primary-disabled-ring: rgba(15, 23, 42, 0.1);
   --status-online: #059669;
   --track: #cbd2dd;
   --thumb-off: #fff;
@@ -158,10 +166,10 @@
   --blur: blur(28px) saturate(1.6);
   --blur-sheet: blur(32px) saturate(1.8);
   --edge: 0.5px solid var(--edge-c);
-  --primary-bg: rgba(var(--accent-rgb), var(--ready-a));
-  --primary-hover: rgba(var(--accent-rgb), 0.24);
-  --primary-ring: rgba(var(--accent-rgb), 0.45);
-  --primary-fg: var(--accent-text);
+  --primary-bg: #2563eb;
+  --primary-hover: #3b82f6;
+  --primary-active: #1d4ed8;
+  --primary-fg: #ffffff;
   --close-hover: #c42b1c;
   --r-sm: 6px;
   --r-md: 10px;
