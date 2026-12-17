@@ -121,6 +121,7 @@ pub(super) fn dispatch_with_manager(
                 allow_uac_control: store::check_uac_control_policy(),
                 active_session: None,
                 pending_approvals: Vec::new(),
+                device_access: None,
             })
         }
         Request::SetHostEnabled { enabled } => {
@@ -141,14 +142,36 @@ pub(super) fn dispatch_with_manager(
             };
             Ok(mgr.set_unattended_pin(*enabled, pin.as_deref()))
         }
-        Request::RespondApproval { request_id, allow } => {
+        Request::SetRememberPolicy { enabled } => {
             let Some(mgr) = manager else {
                 return Ok(Response::Error {
                     code: ErrorCode::Unauthorized,
                     message: "service hosting is unavailable".into(),
                 });
             };
-            Ok(mgr.respond_approval(request_id, *allow))
+            Ok(mgr.set_remember_policy(*enabled))
+        }
+        Request::RevokeRememberedDevice { id } => {
+            let Some(mgr) = manager else {
+                return Ok(Response::Error {
+                    code: ErrorCode::Unauthorized,
+                    message: "service hosting is unavailable".into(),
+                });
+            };
+            Ok(mgr.revoke_remembered_device(id))
+        }
+        Request::RespondApproval {
+            request_id,
+            allow,
+            remember,
+        } => {
+            let Some(mgr) = manager else {
+                return Ok(Response::Error {
+                    code: ErrorCode::Unauthorized,
+                    message: "service hosting is unavailable".into(),
+                });
+            };
+            Ok(mgr.respond_approval(request_id, *allow, *remember))
         }
         Request::DisconnectHostSession => {
             let Some(mgr) = manager else {

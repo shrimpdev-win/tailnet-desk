@@ -153,32 +153,42 @@ async fn approval_expires_at_earlier_of_thirty_seconds_and_ttl() {
                     ..peer()
                 },
                 1,
+                false,
+                false,
             )
             .unwrap();
         tokio::time::advance(Duration::from_secs(ttl.min(30))).await;
-        assert!(!reply.await.unwrap());
+        assert_eq!(reply.await.unwrap(), ApprovalDecision::Denied);
         assert!(state.lock().unwrap().pending.is_empty());
-        assert!(!state.respond_approval(&dto.request_id, true).unwrap());
+        assert!(!state
+            .respond_approval(&dto.request_id, true, false)
+            .unwrap());
     }
-    let (dto, reply) = state.approval(peer(), 1).unwrap();
+    let (dto, reply) = state.approval(peer(), 1, false, false).unwrap();
     tokio::time::advance(Duration::from_secs(30)).await;
-    assert!(!state.respond_approval(&dto.request_id, true).unwrap());
-    assert!(!reply.await.unwrap_or(false));
+    assert!(!state
+        .respond_approval(&dto.request_id, true, false)
+        .unwrap());
+    assert_eq!(reply.await.unwrap_or_default(), ApprovalDecision::Denied);
 }
 
 #[tokio::test(start_paused = true)]
 async fn approval_is_one_shot_and_run_scoped() {
     let state = enabled();
-    let (dto, reply) = state.approval(peer(), 1).unwrap();
+    let (dto, reply) = state.approval(peer(), 1, false, false).unwrap();
     let next = enabled();
-    assert!(!next.respond_approval(&dto.request_id, true).unwrap());
+    assert!(!next.respond_approval(&dto.request_id, true, false).unwrap());
     assert_eq!(dto.request_id.len(), 65);
-    assert!(state.respond_approval(&dto.request_id, true).unwrap());
-    assert!(reply.await.unwrap());
-    assert!(!state.respond_approval(&dto.request_id, false).unwrap());
-    let (_, reply) = state.approval(peer(), 1).unwrap();
+    assert!(state
+        .respond_approval(&dto.request_id, true, false)
+        .unwrap());
+    assert_eq!(reply.await.unwrap(), ApprovalDecision::Once);
+    assert!(!state
+        .respond_approval(&dto.request_id, false, false)
+        .unwrap());
+    let (_, reply) = state.approval(peer(), 1, false, false).unwrap();
     state.begin_host(false).unwrap();
-    assert!(!reply.await.unwrap_or(false));
+    assert_eq!(reply.await.unwrap_or_default(), ApprovalDecision::Denied);
 }
 
 #[test]
@@ -1263,7 +1273,7 @@ async fn held_control_reader_discards_actions_but_keeps_the_socket() {
 #[tokio::test]
 async fn local_pending_snapshot_prunes_abandoned_requests_without_host_changes() {
     let state = enabled();
-    let (request, reply) = state.approval(peer(), 1).unwrap();
+    let (request, reply) = state.approval(peer(), 1, false, false).unwrap();
     assert_eq!(
         state.pending_approvals().unwrap()[0].request_id,
         request.request_id
@@ -1271,7 +1281,9 @@ async fn local_pending_snapshot_prunes_abandoned_requests_without_host_changes()
     drop(reply);
     assert!(state.pending_approvals().unwrap().is_empty());
     assert!(state.lock().unwrap().config().enabled);
-    assert!(!state.respond_approval(&request.request_id, true).unwrap());
+    assert!(!state
+        .respond_approval(&request.request_id, true, false)
+        .unwrap());
 }
 
 #[test]

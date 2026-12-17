@@ -7,7 +7,7 @@ mod video;
 use crate::{
     current_session, is_running_as_system, live_console, query_active_console_session_id,
     query_active_input_desktop,
-    store::{self, HostStore},
+    store::{self, DeviceAttempt, DeviceAuth, DeviceSession, HostStore},
     worker_ipc::{
         connect_worker_pipe, recv_worker_message, send_worker_message, validate_worker_nonce,
         worker_pipe_name, Envelope, WorkerCommand, WorkerReply,
@@ -31,10 +31,11 @@ use std::{
 };
 use tailnet_desk_capture::{CaptureError, MultiMonitorCaptureManager};
 use tailnet_desk_protocol::{
-    AuthMode, AuthStatus, Capability, DesktopKind, ErrorCode, MonitorInfo, ServiceApprovalItem,
-    ServiceHostOptions, ServiceHostSession, WireMessage, DEFAULT_PORT, EXT_CLIPBOARD_IMAGE,
-    EXT_CLIPBOARD_SYNC, EXT_DESKTOP_STATE, EXT_FILE_TRANSFER, EXT_MULTI_MONITOR_STREAM,
-    EXT_QUICK_ACTION_CHORD, EXT_SESSION_RESUME, EXT_VIRTUAL_DISPLAY, PROTOCOL_VERSION,
+    ApprovalDecision, AuthMode, AuthStatus, Capability, DesktopKind, ErrorCode, MonitorInfo,
+    ServiceApprovalItem, ServiceHostOptions, ServiceHostSession, WireMessage, DEFAULT_PORT,
+    EXT_CLIPBOARD_IMAGE, EXT_CLIPBOARD_SYNC, EXT_DESKTOP_STATE, EXT_FILE_TRANSFER,
+    EXT_MULTI_MONITOR_STREAM, EXT_QUICK_ACTION_CHORD, EXT_REMEMBER_DEVICE, EXT_SESSION_RESUME,
+    EXT_VIRTUAL_DISPLAY, PROTOCOL_VERSION,
 };
 use tailnet_desk_tailnet::{
     validate_tailscale_ip, AuthRateLimiter, CliTailscaleClient, PinCredential, TailnetStatus,
@@ -51,7 +52,7 @@ use zeroize::Zeroizing;
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(30);
 const RESUME_GRACE: Duration = Duration::from_secs(30);
 
-const SUPPORTED_EXTRA_EXTENSIONS: &[&str] = &[];
+const SUPPORTED_EXTRA_EXTENSIONS: &[&str] = &[EXT_REMEMBER_DEVICE];
 
 const SUPPORTED_EXTENSIONS: &[&str] = &[
     EXT_MULTI_MONITOR_STREAM,
@@ -163,7 +164,7 @@ struct PendingApproval {
     item: ServiceApprovalItem,
     peer_expires: VerifiedPeer,
     deadline: Instant,
-    reply: oneshot::Sender<bool>,
+    reply: oneshot::Sender<ApprovalDecision>,
 }
 
 #[derive(Default)]
@@ -198,6 +199,7 @@ fn close_displays(list: &TempVddList) -> Vec<u32> {
 
 struct ResumeTicket {
     digest: Zeroizing<[u8; 32]>,
+    devices: DeviceSession,
     marker: Arc<()>,
     peer_id: String,
     tailnet_name: String,
@@ -376,7 +378,9 @@ impl WorkerState {
     pub(crate) fn create_approval(
         &self,
         peer: &VerifiedPeer,
-    ) -> Result<(ServiceApprovalItem, oneshot::Receiver<bool>), String> {
+        can_remember: bool,
+        view_only: bool,
+    ) -> Result<(ServiceApprovalItem, oneshot::Receiver<ApprovalDecision>), String> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         Self::prune_pending_locked(&mut inner);
         if inner.pending.len() >= 4 {
@@ -388,6 +392,8 @@ impl WorkerState {
             peer_name: peer.host_name.clone(),
             peer_ip: peer.tailscale_ip.to_string(),
             requested_at_unix: now_unix(),
+            can_remember,
+            view_only,
         };
         let (tx, rx) = oneshot::channel();
         inner.pending.push(PendingApproval {
@@ -399,7 +405,7 @@ impl WorkerState {
         Ok((item, rx))
     }
 
-    pub(crate) fn respond_approval(&self, request_id: &str, allow: bool) -> bool {
+    pub(crate) fn respond_approval(&self, request_id: &str, allow: bool, remember: bool) -> bool {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         Self::prune_pending_locked(&mut inner);
         let Some(pos) = inner
@@ -410,7 +416,13 @@ impl WorkerState {
             return false;
         };
         let entry = inner.pending.remove(pos);
-        entry.reply.send(allow).is_ok()
+        entry
+            .reply
+            .send(ApprovalDecision::new(
+                allow,
+                remember && entry.item.can_remember,
+            ))
+            .is_ok()
     }
 
     pub(crate) fn disconnect_active(&self) -> bool {
@@ -554,7 +566,7 @@ impl WorkerState {
         capabilities: &[Capability],
         desktop: DesktopKind,
         token: Option<&str>,
-    ) -> Result<(bool, TempVddList), String> {
+    ) -> Result<(bool, TempVddList, DeviceSession), String> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let Some(ticket) = inner
             .resume
@@ -573,13 +585,15 @@ impl WorkerState {
             && ticket.peer_ip == peer.tailscale_ip
             && ticket.session_id == slot.session_id
             && ticket.view_only == view_only
+            && (!ticket.devices.view_only() || view_only)
+            && ticket.devices.permits_resume(now_unix())
             && ticket.extensions == extensions
             && ticket.capabilities == non_view_capabilities(capabilities)
             && is_desktop_controllable(desktop, store::check_uac_control_policy())
             && inner.active.as_ref().is_some_and(|a| {
                 a.summary.state == "reconnecting" && a.summary.session_id == slot.session_id
             });
-        Ok((ok, ticket.temporary_vdd))
+        Ok((ok, ticket.temporary_vdd, ticket.devices))
     }
 
     fn activate_resumed_session(
@@ -616,6 +630,7 @@ impl WorkerState {
         extensions: Vec<String>,
         capabilities: &[Capability],
         temporary_vdd: TempVddList,
+        devices: DeviceSession,
     ) -> Result<Zeroizing<String>, String> {
         let mut random = Zeroizing::new([0u8; 32]);
         OsRng
@@ -633,6 +648,7 @@ impl WorkerState {
         }
         inner.resume = Some(ResumeTicket {
             digest,
+            devices,
             marker: Arc::new(()),
             peer_id: peer.peer_id.clone(),
             tailnet_name: peer.tailnet_name.clone(),
@@ -735,8 +751,12 @@ impl WorkerState {
     pub(crate) fn handle_command(&self, cmd: WorkerCommand) -> (WorkerReply, bool) {
         match cmd {
             WorkerCommand::GetSnapshot => (self.snapshot(), false),
-            WorkerCommand::RespondApproval { request_id, allow } => {
-                let ok = self.respond_approval(&request_id, allow);
+            WorkerCommand::RespondApproval {
+                request_id,
+                allow,
+                remember,
+            } => {
+                let ok = self.respond_approval(&request_id, allow, remember);
                 (
                     WorkerReply::Ack {
                         ok,
@@ -825,29 +845,29 @@ impl Drop for SessionCleanupGuard<'_> {
 
 async fn approval_reply(
     reader: &mut (impl AsyncRead + Unpin),
-    reply: oneshot::Receiver<bool>,
-) -> Result<bool, String> {
+    reply: oneshot::Receiver<ApprovalDecision>,
+) -> Result<ApprovalDecision, String> {
     approval_reply_with_timeout(reader, reply, APPROVAL_TIMEOUT).await
 }
 
 async fn approval_reply_with_timeout(
     reader: &mut (impl AsyncRead + Unpin),
-    reply: oneshot::Receiver<bool>,
+    reply: oneshot::Receiver<ApprovalDecision>,
     limit: Duration,
-) -> Result<bool, String> {
+) -> Result<ApprovalDecision, String> {
     let mut byte = [0u8; 1];
     tokio::select! {
         biased;
-        _ = tokio::time::sleep(limit) => Ok(false),
+        _ = tokio::time::sleep(limit) => Ok(ApprovalDecision::Denied),
         _ = reader.read(&mut byte) => Err("Connection closed".into()),
-        res = reply => Ok(res.unwrap_or(false)),
+        res = reply => Ok(res.unwrap_or_default()),
     }
 }
 
 async fn authorize_peer(
     state: &Arc<WorkerState>,
     peer: &VerifiedPeer,
-    mode: AuthMode,
+    auth: &mut DeviceAuth,
     allow_approval_popup: bool,
     pin_value: Option<Zeroizing<String>>,
     stream: &mut TailnetTlsStream,
@@ -858,23 +878,23 @@ async fn authorize_peer(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .pin_generation;
+    let mode = auth.mode;
+    if mode == AuthMode::RememberedDevice {
+        return Ok((
+            auth.verify(pin_value.as_deref().map(String::as_str), now_unix()),
+            pin_gen,
+        ));
+    }
     if mode == AuthMode::HostApprovalPopup {
         if !allow_approval_popup {
             return Ok((AuthStatus::Rejected, pin_gen));
         }
-        let (item, reply) = state.create_approval(peer)?;
+        let (item, reply) = state.create_approval(peer, auth.can_remember(), auth.view_only)?;
         let decision = approval_reply(stream, reply).await;
         if decision.is_err() {
-            let _ = state.respond_approval(&item.request_id, false);
+            let _ = state.respond_approval(&item.request_id, false, false);
         }
-        return Ok((
-            if decision? {
-                AuthStatus::Accepted
-            } else {
-                AuthStatus::Rejected
-            },
-            pin_gen,
-        ));
+        return Ok((auth.approve(decision?), pin_gen));
     }
     if mode != AuthMode::UnattendedPin {
         return Ok((AuthStatus::Rejected, pin_gen));
@@ -1027,7 +1047,26 @@ async fn handle_incoming(
     }
 
     let allow_popup = desktop == DesktopKind::Default;
+    let view_only = capabilities.contains(&Capability::ViewOnly);
+    let device_attempt = if allow_popup && extra.iter().any(|ext| ext == EXT_REMEMBER_DEVICE) {
+        DeviceAttempt::prepare(
+            state.store.clone(),
+            &peer,
+            scope.self_peer_id.as_deref(),
+            &fingerprint,
+            view_only,
+            now_unix(),
+        )
+    } else {
+        None
+    };
+    let can_reconnect = device_attempt
+        .as_ref()
+        .is_some_and(DeviceAttempt::can_reconnect);
     let mut auth_modes = state.auth_modes(allow_popup);
+    if can_reconnect {
+        auth_modes.push(AuthMode::RememberedDevice);
+    }
     if can_resume && resume_offer.is_some() {
         auth_modes.insert(0, AuthMode::SessionResume);
     }
@@ -1063,7 +1102,7 @@ async fn handle_incoming(
         return Err("Expected authentication".into());
     };
     let supplied_secret = pin_or_token.map(Zeroizing::new);
-    let view_only = capabilities.contains(&Capability::ViewOnly);
+    let mut auth = DeviceAuth::new(mode, view_only, device_attempt);
 
     let mut attempt_guard = AttemptGuard {
         state: &state,
@@ -1074,6 +1113,7 @@ async fn handle_incoming(
         session_id: None,
     };
     let mut retry_after_secs = None;
+    let mut resumed_devices = None;
     let (status, session_id, pin_gen, resumed, temp_vdd) = if mode == AuthMode::SessionResume {
         let slot = resume_offer
             .filter(|_| can_resume)
@@ -1086,7 +1126,7 @@ async fn handle_incoming(
             .pin_generation;
         {
             let now_desktop = query_active_input_desktop().unwrap_or(DesktopKind::Unknown);
-            let (ok, vdd) = state.consume_resume_ticket(
+            let (ok, vdd, devices) = state.consume_resume_ticket(
                 &slot,
                 &peer,
                 view_only,
@@ -1095,6 +1135,7 @@ async fn handle_incoming(
                 now_desktop,
                 supplied_secret.as_deref().map(String::as_str),
             )?;
+            resumed_devices = Some(devices);
             drop(supplied_secret);
             cleanup_guard.session_id = Some(slot.session_id.clone());
             (
@@ -1111,7 +1152,8 @@ async fn handle_incoming(
         }
     } else {
         if !(mode == AuthMode::UnattendedPin && state.has_pin()
-            || mode == AuthMode::HostApprovalPopup && allow_popup)
+            || mode == AuthMode::HostApprovalPopup && allow_popup
+            || mode == AuthMode::RememberedDevice && can_reconnect)
         {
             return Err("Authentication mode unavailable".into());
         }
@@ -1121,7 +1163,7 @@ async fn handle_incoming(
         let (st, pgen) = authorize_peer(
             &state,
             &peer,
-            mode,
+            &mut auth,
             allow_popup,
             supplied_secret,
             &mut stream,
@@ -1160,6 +1202,7 @@ async fn handle_incoming(
                 retry_after_secs,
                 reason: None,
                 resume_token: None,
+                remember_until_unix: None,
             },
         )
         .await?;
@@ -1167,14 +1210,25 @@ async fn handle_incoming(
     }
 
     let (cancel_tx, cancel_rx) = oneshot::channel();
-    let shared = Arc::new(SessionShared::new(
-        session_id.clone(),
-        peer.clone(),
-        selected.clone(),
-        view_only,
-        state.clone(),
-        temp_vdd.clone(),
-    ));
+    let (devices, mut offer) = match resumed_devices {
+        Some(devices) => (devices, None),
+        None => auth.authenticated(now_unix()),
+    };
+    if post_desktop != DesktopKind::Default {
+        offer = None;
+    }
+    let remember_until_unix = offer.as_ref().map(store::RememberOffer::until);
+    let shared = Arc::new(
+        SessionShared::new(
+            session_id.clone(),
+            peer.clone(),
+            selected.clone(),
+            view_only,
+            state.clone(),
+            temp_vdd.clone(),
+        )
+        .with_devices(devices.clone(), offer),
+    );
     let summary = shared.summary();
     if resumed {
         state.activate_resumed_session(summary, cancel_tx, temp_vdd.clone(), pin_gen)?;
@@ -1194,6 +1248,7 @@ async fn handle_incoming(
                 selected.clone(),
                 &capabilities,
                 temp_vdd,
+                devices,
             )
         })
         .transpose()?;
@@ -1206,6 +1261,7 @@ async fn handle_incoming(
             retry_after_secs: None,
             reason: None,
             resume_token: next_ticket.as_mut().map(|t| std::mem::take(&mut **t)),
+            remember_until_unix,
         },
     )
     .await?;
@@ -1541,7 +1597,7 @@ mod tests {
     #[test]
     fn extension_negotiation_requires_desktop_state_and_multi_monitor_for_vdd() {
         assert_eq!(SUPPORTED_EXTENSIONS.len(), 8);
-        assert_eq!(SUPPORTED_EXTRA_EXTENSIONS.len(), 0);
+        assert!(SUPPORTED_EXTRA_EXTENSIONS.contains(&EXT_REMEMBER_DEVICE));
         assert!(negotiate_extensions(&["filePull".into()]).is_empty());
         assert!(SUPPORTED_EXTENSIONS.contains(&EXT_FILE_TRANSFER));
         let all: Vec<String> = SUPPORTED_EXTENSIONS
@@ -1622,7 +1678,7 @@ mod tests {
     async fn approval_lifecycle_and_disconnect_and_pin_reload() {
         let (dir, state) = temp_worker_state("approval");
         let peer = sample_peer();
-        let (item, rx) = state.create_approval(&peer).unwrap();
+        let (item, rx) = state.create_approval(&peer, false, false).unwrap();
 
         let WorkerReply::Snapshot {
             pending_approvals, ..
@@ -1636,15 +1692,17 @@ mod tests {
         let (reply, exit) = state.handle_command(WorkerCommand::RespondApproval {
             request_id: item.request_id.clone(),
             allow: true,
+            remember: true,
         });
         assert!(!exit);
         assert!(matches!(reply, WorkerReply::Ack { ok: true, .. }));
-        assert!(rx.await.unwrap());
+        assert_eq!(rx.await.unwrap(), ApprovalDecision::Once);
 
         // Second response for same approval returns ok=false.
         let (dup, _) = state.handle_command(WorkerCommand::RespondApproval {
             request_id: item.request_id,
             allow: false,
+            remember: false,
         });
         assert!(matches!(dup, WorkerReply::Ack { ok: false, .. }));
 
@@ -1712,6 +1770,7 @@ mod tests {
                     vec![EXT_FILE_TRANSFER.into()],
                     &[],
                     vdd,
+                    DeviceSession::default(),
                 )
                 .unwrap();
             assert!(state.offer_resume(&peer).is_err());
@@ -1777,7 +1836,16 @@ mod tests {
         let exts = vec![EXT_SESSION_RESUME.to_owned()];
         let caps = vec![Capability::DirtyRectBgra];
         let token = state
-            .issue_resume_ticket(&attempt, &peer, 0, false, exts.clone(), &caps, vdd)
+            .issue_resume_ticket(
+                &attempt,
+                &peer,
+                0,
+                false,
+                exts.clone(),
+                &caps,
+                vdd,
+                DeviceSession::default(),
+            )
             .unwrap();
         assert_eq!(token.len(), 43);
 
@@ -1817,7 +1885,7 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
             return;
         }
-        let (ok, _) = state
+        let (ok, _, _) = state
             .consume_resume_ticket(
                 &slot,
                 &peer,
@@ -1871,10 +1939,11 @@ mod tests {
         let (_keep, mut server2) = tokio::io::duplex(32);
         let (_tx2, rx2) = oneshot::channel();
         let start = Instant::now();
-        assert!(
-            !approval_reply_with_timeout(&mut server2, rx2, Duration::from_millis(50))
+        assert_eq!(
+            approval_reply_with_timeout(&mut server2, rx2, Duration::from_millis(50))
                 .await
-                .unwrap()
+                .unwrap(),
+            ApprovalDecision::Denied
         );
         assert!(start.elapsed() >= Duration::from_millis(40));
     }

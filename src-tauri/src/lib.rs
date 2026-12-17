@@ -2,6 +2,7 @@ mod actions;
 mod autostart;
 mod clipboard;
 mod commands;
+mod device_access;
 mod display;
 mod files;
 pub mod state;
@@ -200,6 +201,11 @@ pub fn run() {
             commands::set_host_enabled,
             commands::set_unattended_pin,
             commands::respond_approval,
+            device_access::get_device_access,
+            device_access::set_remember_policy,
+            device_access::revoke_remembered_device,
+            device_access::remember_device,
+            device_access::forget_device,
             commands::connect_peer,
             commands::disconnect_session,
             commands::disconnect_host_session,

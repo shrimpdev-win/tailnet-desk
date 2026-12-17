@@ -1,0 +1,676 @@
+//! Shared by the user host and the SYSTEM worker. Their stores and DPAPI
+//! principals are distinct. Only the viewer ever persists the random secret.
+use super::{
+    dpapi_protect, dpapi_unprotect, reject_reparse_point, verify_handle_not_reparse, File,
+    HostStore, OpenOptions, OpenOptionsExt, ServiceError, FILE_FLAG_OPEN_REPARSE_POINT,
+};
+use crate::host_worker::constant_time_eq;
+use rand::{rngs::OsRng, RngCore};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::sync::{Arc, OnceLock};
+use tailnet_desk_protocol::{
+    ApprovalDecision, AuthMode, AuthStatus, DeviceAccess, RememberedDevice, DEVICE_GRANT_TTL_SECS,
+};
+use tailnet_desk_tailnet::VerifiedPeer;
+use zeroize::Zeroizing;
+
+const FILE: &str = "remembered-host.bin";
+const LOCK: &str = "remembered-host.lock";
+const MAX_DEVICES: usize = 32;
+
+fn unavailable() -> ServiceError {
+    ServiceError::AccessDenied("Device access unavailable".into())
+}
+
+fn random_id() -> Result<String, ServiceError> {
+    let mut bytes = [0; 16];
+    OsRng
+        .try_fill_bytes(&mut bytes)
+        .map_err(|_| unavailable())?;
+    Ok(format!("{:032x}", u128::from_le_bytes(bytes)))
+}
+
+pub fn device_digest(secret: &str) -> [u8; 32] {
+    Sha256::new()
+        .chain_update(b"TailnetDesk remember device v1\0")
+        .chain_update(secret.as_bytes())
+        .finalize()
+        .into()
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Binding {
+    network: String,
+    host_id: String,
+    fingerprint: String,
+    viewer_id: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Grant {
+    binding: Binding,
+    summary: RememberedDevice,
+    granted_at: u64,
+    digest: [u8; 32],
+}
+
+impl Grant {
+    fn valid_at(&self, now: u64) -> bool {
+        self.granted_at <= now
+            && now < self.summary.expires_at_unix
+            && self.granted_at.checked_add(DEVICE_GRANT_TTL_SECS)
+                == Some(self.summary.expires_at_unix)
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Book {
+    enabled: bool,
+    generation: String,
+    grants: Vec<Grant>,
+}
+
+impl Book {
+    fn find(&self, binding: &Binding, view_only: bool, now: u64) -> Option<&Grant> {
+        if !self.enabled {
+            return None;
+        }
+        self.grants.iter().find(|g| {
+            &g.binding == binding && (!g.summary.view_only || view_only) && g.valid_at(now)
+        })
+    }
+}
+
+/// Keep the lock until the PIN change or explicit host shutdown has finished.
+/// This prevents a worker from enrolling an old authentication during the change.
+#[must_use]
+pub struct DeviceChangeGuard {
+    _file: File,
+}
+
+impl HostStore {
+    fn lock_devices(&self) -> Result<DeviceChangeGuard, ServiceError> {
+        self.ensure_dir()?;
+        let path = self.dir.join(LOCK);
+        reject_reparse_point(&path)?;
+        let file = OpenOptions::new()
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(path)
+            .map_err(|_| unavailable())?;
+        verify_handle_not_reparse(&file)?;
+        // Never block an authentication or the service control thread on a
+        // lock held by another process. A busy store cannot bypass approval.
+        file.try_lock().map_err(|_| unavailable())?;
+        Ok(DeviceChangeGuard { _file: file })
+    }
+
+    fn device_book(&self) -> Result<Book, ServiceError> {
+        let Some(mut cipher) = self.read_file(FILE)? else {
+            return Ok(Book::default());
+        };
+        if cipher.len() > 256 * 1024 {
+            return Err(unavailable());
+        }
+        let data = dpapi_unprotect(&mut cipher)?;
+        let book: Book = serde_json::from_slice(&data).map_err(|_| unavailable())?;
+        if book.grants.len() > MAX_DEVICES || book.generation.len() != 32 {
+            return Err(unavailable());
+        }
+        Ok(book)
+    }
+
+    fn save_device_book(&self, book: &Book) -> Result<(), ServiceError> {
+        let mut data = Zeroizing::new(serde_json::to_vec(book).map_err(|_| unavailable())?);
+        self.write_atomic(FILE, &dpapi_protect(&mut data)?)
+    }
+
+    pub fn device_access(&self, now: u64) -> Result<DeviceAccess, ServiceError> {
+        let book = self.device_book()?;
+        Ok(DeviceAccess {
+            enabled: book.enabled,
+            devices: book
+                .grants
+                .into_iter()
+                .filter(|g| book.enabled && g.valid_at(now))
+                .map(|g| g.summary)
+                .collect(),
+        })
+    }
+
+    pub fn set_remember_policy(&self, enabled: bool) -> Result<(), ServiceError> {
+        let _guard = self.lock_devices()?;
+        if enabled && self.device_book()?.enabled {
+            return Ok(());
+        }
+        self.save_device_book(&Book {
+            enabled,
+            generation: random_id()?,
+            grants: Vec::new(),
+        })
+    }
+
+    pub fn invalidate_device_grants(&self) -> Result<DeviceChangeGuard, ServiceError> {
+        let guard = self.lock_devices()?;
+        if self.read_file(FILE)?.is_none() {
+            return Ok(guard);
+        }
+        let book = self.device_book().unwrap_or_default();
+        // Rotate even an empty policy. A consent prompt may still be open.
+        self.save_device_book(&Book {
+            enabled: book.enabled,
+            generation: random_id()?,
+            grants: Vec::new(),
+        })?;
+        Ok(guard)
+    }
+
+    pub fn revoke_remembered_device(&self, id: &str) -> Result<(), ServiceError> {
+        let _guard = self.lock_devices()?;
+        let mut book = self.device_book()?;
+        let before = book.grants.len();
+        book.grants.retain(|g| g.summary.id != id);
+        if before == book.grants.len() {
+            return Err(unavailable());
+        }
+        book.generation = random_id()?;
+        self.save_device_book(&book)
+    }
+}
+
+/// Created only for a negotiated connection on the normal interactive desktop.
+/// The epoch is captured before the user sees an approval prompt.
+pub struct DeviceAttempt {
+    store: HostStore,
+    binding: Binding,
+    generation: String,
+    peer_name: String,
+    peer_ip: String,
+    view_only: bool,
+    candidate_id: Option<String>,
+}
+
+impl DeviceAttempt {
+    pub fn prepare(
+        store: HostStore,
+        peer: &VerifiedPeer,
+        host_id: Option<&str>,
+        fingerprint: &str,
+        view_only: bool,
+        now: u64,
+    ) -> Option<Self> {
+        let host_id = host_id?;
+        if [host_id, &peer.peer_id, &peer.tailnet_name]
+            .iter()
+            .any(|s| s.trim().is_empty() || s.len() > 256 || s.chars().any(char::is_control))
+            || host_id == peer.peer_id
+            || fingerprint.len() != 64
+            || !fingerprint.bytes().all(|b| b.is_ascii_hexdigit())
+            || peer.is_expired(now)
+        {
+            return None;
+        }
+        let _guard = store.lock_devices().ok()?;
+        let book = store.device_book().ok()?;
+        if !book.enabled {
+            return None;
+        }
+        let binding = Binding {
+            network: peer.tailnet_name.clone(),
+            host_id: host_id.to_owned(),
+            fingerprint: fingerprint.to_owned(),
+            viewer_id: peer.peer_id.clone(),
+        };
+        let candidate_id = book
+            .find(&binding, view_only, now)
+            .map(|g| g.summary.id.clone());
+        Some(Self {
+            store,
+            binding,
+            generation: book.generation,
+            peer_name: peer.host_name.chars().take(128).collect(),
+            peer_ip: peer.tailscale_ip.to_string(),
+            view_only,
+            candidate_id,
+        })
+    }
+
+    pub fn can_reconnect(&self) -> bool {
+        self.candidate_id.is_some()
+    }
+
+    pub fn verify(&self, secret: Option<&str>, now: u64) -> Option<DeviceSession> {
+        let secret =
+            secret.filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))?;
+        let expected = self.candidate_id.as_ref()?;
+        let _guard = self.store.lock_devices().ok()?;
+        let book = self.store.device_book().ok()?;
+        let grant = book.find(&self.binding, self.view_only, now)?;
+        if &grant.summary.id != expected || !constant_time_eq(&grant.digest, &device_digest(secret))
+        {
+            return None;
+        }
+        let session = DeviceSession::default();
+        session.bind(self, &grant.summary)?;
+        Some(session)
+    }
+
+    /// Called once immediately after successful PIN or explicit approval.
+    pub fn offer(self, authenticated_at: u64) -> Option<RememberOffer> {
+        let _guard = self.store.lock_devices().ok()?;
+        let book = self.store.device_book().ok()?;
+        if !book.enabled || book.generation != self.generation {
+            return None;
+        }
+        let expires_at_unix = authenticated_at.checked_add(DEVICE_GRANT_TTL_SECS)?;
+        Some(RememberOffer {
+            attempt: self,
+            authenticated_at,
+            expires_at_unix,
+        })
+    }
+}
+
+/// Common authorization gate for both listeners. Only a fresh, successful
+/// authentication can produce an enrollment offer, never a resume or a grant.
+pub struct DeviceAuth {
+    pub mode: AuthMode,
+    pub view_only: bool,
+    attempt: Option<DeviceAttempt>,
+    approved: bool,
+    session: DeviceSession,
+}
+
+impl DeviceAuth {
+    pub fn new(mode: AuthMode, view_only: bool, attempt: Option<DeviceAttempt>) -> Self {
+        Self {
+            mode,
+            view_only,
+            attempt,
+            approved: false,
+            session: DeviceSession::default(),
+        }
+    }
+
+    pub fn can_remember(&self) -> bool {
+        self.attempt.is_some()
+    }
+
+    pub fn approve(&mut self, decision: ApprovalDecision) -> AuthStatus {
+        if self.mode != AuthMode::HostApprovalPopup || decision == ApprovalDecision::Denied {
+            return AuthStatus::Rejected;
+        }
+        self.approved = decision == ApprovalDecision::AllowRemember && self.can_remember();
+        self.session.view_only_limit = self.approved && self.view_only;
+        AuthStatus::Accepted
+    }
+
+    pub fn verify(&mut self, secret: Option<&str>, now: u64) -> AuthStatus {
+        if self.mode == AuthMode::RememberedDevice {
+            if let Some(verified) = self.attempt.as_ref().and_then(|a| a.verify(secret, now)) {
+                self.session = verified;
+                return AuthStatus::Accepted;
+            }
+        }
+        AuthStatus::Rejected
+    }
+
+    pub fn authenticated(self, now: u64) -> (DeviceSession, Option<RememberOffer>) {
+        let offer = if self.approved || self.mode == AuthMode::UnattendedPin {
+            self.attempt.and_then(|a| a.offer(now))
+        } else {
+            None
+        };
+        (self.session, offer)
+    }
+}
+
+pub struct RememberOffer {
+    attempt: DeviceAttempt,
+    authenticated_at: u64,
+    expires_at_unix: u64,
+}
+
+impl RememberOffer {
+    pub fn matches_view(&self, view_only: bool) -> bool {
+        self.attempt.view_only == view_only
+    }
+
+    pub fn until(&self) -> u64 {
+        self.expires_at_unix
+    }
+
+    /// Consume the offer even on failure. Neither reconnecting nor a repeated
+    /// request on the same transport can move the original expiry.
+    pub fn accept(self, session: &DeviceSession, digest: [u8; 32], now: u64) -> Option<u64> {
+        let a = self.attempt;
+        if session.lease.get().is_some()
+            || now < self.authenticated_at
+            || now >= self.expires_at_unix
+        {
+            return None;
+        }
+        let _guard = a.store.lock_devices().ok()?;
+        let mut book = a.store.device_book().ok()?;
+        if !book.enabled || book.generation != a.generation {
+            return None;
+        }
+        book.grants
+            .retain(|g| g.valid_at(now) && g.binding != a.binding);
+        if book.grants.len() >= MAX_DEVICES {
+            return None;
+        }
+        let summary = RememberedDevice {
+            id: random_id().ok()?,
+            peer_name: a.peer_name.clone(),
+            peer_ip: a.peer_ip.clone(),
+            expires_at_unix: self.expires_at_unix,
+            view_only: a.view_only,
+        };
+        book.grants.push(Grant {
+            binding: a.binding.clone(),
+            summary: summary.clone(),
+            granted_at: self.authenticated_at,
+            digest,
+        });
+        a.store.save_device_book(&book).ok()?;
+        session.bind(&a, &summary)?;
+        Some(self.expires_at_unix)
+    }
+}
+
+struct Lease {
+    store: HostStore,
+    binding: Binding,
+    id: String,
+    view_only: bool,
+}
+
+/// Shared with the existing 30-second recovery ticket, including when the
+/// viewer consents after that ticket was issued. No bearer secret lives here.
+#[derive(Clone, Default)]
+pub struct DeviceSession {
+    lease: Arc<OnceLock<Lease>>,
+    view_only_limit: bool,
+}
+
+impl DeviceSession {
+    fn bind(&self, attempt: &DeviceAttempt, grant: &RememberedDevice) -> Option<()> {
+        self.lease
+            .set(Lease {
+                store: attempt.store.clone(),
+                binding: attempt.binding.clone(),
+                id: grant.id.clone(),
+                view_only: grant.view_only,
+            })
+            .ok()
+    }
+
+    pub fn view_only(&self) -> bool {
+        self.view_only_limit || self.lease.get().is_some_and(|l| l.view_only)
+    }
+
+    pub fn permits_resume(&self, now: u64) -> bool {
+        let Some(lease) = self.lease.get() else {
+            return true;
+        };
+        let Ok(_guard) = lease.store.lock_devices() else {
+            return false;
+        };
+        lease.store.device_book().is_ok_and(|book| {
+            book.find(&lease.binding, lease.view_only, now)
+                .is_some_and(|g| g.summary.id == lease.id)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    const START: u64 = 1_800_000_000;
+    const END: u64 = START + DEVICE_GRANT_TTL_SECS;
+
+    struct Temp(HostStore);
+    impl Temp {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!("tnd-remember-{}", random_id().unwrap()));
+            Self(HostStore::for_dir(dir, false))
+        }
+    }
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(self.0.dir());
+        }
+    }
+
+    fn peer(id: &str, now: u64) -> VerifiedPeer {
+        VerifiedPeer {
+            peer_id: id.to_owned(),
+            tailnet_name: "example.test".into(),
+            tailscale_ip: "100.64.1.2".parse().unwrap(),
+            host_name: "Test viewer".into(),
+            dns_name: String::new(),
+            verified_at_unix: now,
+            ttl_secs: 300,
+        }
+    }
+
+    fn attempt(store: &HostStore, viewer: &str, view: bool, now: u64) -> DeviceAttempt {
+        DeviceAttempt::prepare(
+            store.clone(),
+            &peer(viewer, now),
+            Some("host"),
+            &"f".repeat(64),
+            view,
+            now,
+        )
+        .unwrap()
+    }
+
+    fn enroll(store: &HostStore, viewer: &str, view: bool) -> DeviceSession {
+        let mut auth = DeviceAuth::new(
+            AuthMode::HostApprovalPopup,
+            view,
+            Some(attempt(store, viewer, view, START)),
+        );
+        assert_eq!(
+            auth.approve(ApprovalDecision::AllowRemember),
+            AuthStatus::Accepted
+        );
+        let (session, offer) = auth.authenticated(START);
+        let offer = offer.unwrap();
+        assert_eq!(offer.until(), END);
+        assert_eq!(
+            offer.accept(&session, device_digest(&"a".repeat(64)), START + 29),
+            Some(END)
+        );
+        session
+    }
+
+    #[test]
+    fn default_off_once_denied_and_legacy_never_issue_a_grant() {
+        let Temp(ref store) = Temp::new();
+        let access = store.device_access(START).unwrap();
+        assert!(!access.enabled && access.devices.is_empty());
+        assert!(DeviceAttempt::prepare(
+            store.clone(),
+            &peer("viewer", START),
+            Some("host"),
+            &"f".repeat(64),
+            false,
+            START
+        )
+        .is_none());
+        store.set_remember_policy(true).unwrap();
+        for (decision, result) in [
+            (ApprovalDecision::Denied, AuthStatus::Rejected),
+            (ApprovalDecision::Once, AuthStatus::Accepted),
+        ] {
+            let mut auth = DeviceAuth::new(
+                AuthMode::HostApprovalPopup,
+                false,
+                Some(attempt(store, "viewer", false, START)),
+            );
+            assert_eq!(auth.approve(decision), result);
+            assert!(auth.authenticated(START).1.is_none());
+        }
+        let mut legacy = DeviceAuth::new(AuthMode::HostApprovalPopup, false, None);
+        assert_eq!(
+            legacy.approve(ApprovalDecision::AllowRemember),
+            AuthStatus::Accepted
+        );
+        assert!(legacy.authenticated(START).1.is_none());
+        let resume = DeviceAuth::new(
+            AuthMode::SessionResume,
+            false,
+            Some(attempt(store, "viewer", false, START)),
+        );
+        assert!(resume.authenticated(START).1.is_none());
+        let pin = DeviceAuth::new(
+            AuthMode::UnattendedPin,
+            false,
+            Some(attempt(store, "viewer", false, START)),
+        );
+        let (_, dropped) = pin.authenticated(START);
+        assert!(dropped.is_some());
+        drop(dropped);
+        assert!(store.device_access(START).unwrap().devices.is_empty());
+    }
+
+    #[test]
+    fn persisted_scope_permission_and_fixed_deadline_survive_restart_without_renewal() {
+        let Temp(ref original) = Temp::new();
+        original.set_remember_policy(true).unwrap();
+        let lease = enroll(original, "viewer", true);
+        let store = HostStore::for_dir(original.dir().to_owned(), false);
+        let cipher = fs::read(store.dir().join(FILE)).unwrap();
+        assert!(!String::from_utf8_lossy(&cipher).contains("Test viewer"));
+        let summary = store.device_access(END - 1).unwrap();
+        assert_eq!(summary.devices[0].expires_at_unix, END);
+        let public = serde_json::to_string(&summary).unwrap();
+        assert!(
+            !public.contains("digest")
+                && !public.contains("generation")
+                && !public.contains("example.test")
+        );
+        assert!(!attempt(&store, "viewer", false, START + 30).can_reconnect());
+        assert!(!attempt(&store, "other", true, START + 30).can_reconnect());
+        assert!(!attempt(&store, "viewer", true, START - 1).can_reconnect());
+        assert!(!attempt(&store, "viewer", true, END).can_reconnect());
+        assert!(store.device_access(END).unwrap().devices.is_empty());
+        assert!(lease.permits_resume(END - 1));
+        assert!(!lease.permits_resume(END));
+        assert!(lease.view_only());
+        let attempt = attempt(&store, "viewer", true, END - 1);
+        assert!(attempt.can_reconnect());
+        assert!(attempt.verify(Some(&"a".repeat(64)), END).is_none());
+        assert!(attempt.verify(Some(&"b".repeat(64)), END - 1).is_none());
+        assert!(attempt.verify(Some("123456"), END - 1).is_none());
+        let mut auth = DeviceAuth::new(AuthMode::RememberedDevice, true, Some(attempt));
+        assert_eq!(
+            auth.verify(Some(&"a".repeat(64)), END - 1),
+            AuthStatus::Accepted
+        );
+        let (bound, offer) = auth.authenticated(END - 1);
+        assert!(bound.view_only() && offer.is_none());
+        assert_eq!(
+            store.device_access(END - 1).unwrap().devices[0].expires_at_unix,
+            END
+        );
+    }
+
+    #[test]
+    fn no_transfer_between_networks_hosts_keys_or_unverified_devices() {
+        let Temp(ref store) = Temp::new();
+        store.set_remember_policy(true).unwrap();
+        enroll(store, "viewer", false);
+        let mut viewer = peer("viewer", START + 60);
+        viewer.tailscale_ip = "100.64.1.55".parse().unwrap();
+        let valid = |peer: &VerifiedPeer, id: Option<&str>, fp: &str| {
+            DeviceAttempt::prepare(store.clone(), peer, id, fp, false, START + 60)
+                .is_some_and(|a| a.can_reconnect())
+        };
+        let fp = "f".repeat(64);
+        assert!(valid(&viewer, Some("host"), &fp));
+        assert!(!valid(&viewer, None, &fp));
+        assert!(!valid(&viewer, Some("other-host"), &fp));
+        assert!(!valid(&viewer, Some("host"), &"e".repeat(64)));
+        viewer.tailnet_name = "different.test".into();
+        assert!(!valid(&viewer, Some("host"), &fp));
+        viewer.tailnet_name = "example.test".into();
+        viewer.ttl_secs = 0;
+        assert!(!valid(&viewer, Some("host"), &fp));
+    }
+
+    #[test]
+    fn targeted_revocation_is_immediate_including_inflight_and_resume() {
+        let Temp(ref store) = Temp::new();
+        store.set_remember_policy(true).unwrap();
+        let first = enroll(store, "first", false);
+        let second = enroll(store, "second", false);
+        let inflight = attempt(store, "first", false, START + 31);
+        let pending = attempt(store, "first", false, START + 31)
+            .offer(START + 31)
+            .unwrap();
+        let id = store.device_access(START + 32).unwrap().devices[0]
+            .id
+            .clone();
+        store.revoke_remembered_device(&id).unwrap();
+        assert!(!first.permits_resume(START + 33));
+        assert!(second.permits_resume(START + 33));
+        assert!(inflight.verify(Some(&"a".repeat(64)), START + 33).is_none());
+        assert!(pending
+            .accept(&DeviceSession::default(), [1; 32], START + 33)
+            .is_none());
+        assert_eq!(store.device_access(START + 33).unwrap().devices.len(), 1);
+        store.set_remember_policy(false).unwrap();
+        store.set_remember_policy(true).unwrap();
+        assert!(!second.permits_resume(START + 34));
+        assert!(!attempt(store, "second", false, START + 34).can_reconnect());
+    }
+
+    #[test]
+    fn policy_changes_invalidate_pending_offers_and_unreadable_storage_fails_closed() {
+        let Temp(ref store) = Temp::new();
+        store.set_remember_policy(true).unwrap();
+        let lease = enroll(store, "viewer", false);
+        let pending = attempt(store, "viewer", false, START + 31);
+        let guard = store.invalidate_device_grants().unwrap();
+        assert!(DeviceAttempt::prepare(
+            store.clone(),
+            &peer("viewer", START),
+            Some("host"),
+            &"f".repeat(64),
+            false,
+            START
+        )
+        .is_none());
+        assert!(!lease.permits_resume(START + 32));
+        drop(guard);
+        assert!(pending.offer(START + 32).is_none());
+        assert!(store.device_access(START + 32).unwrap().enabled);
+        let stale = attempt(store, "viewer", false, START).offer(START).unwrap();
+        assert!(stale
+            .accept(&DeviceSession::default(), [1; 32], END)
+            .is_none());
+        fs::write(store.dir().join(FILE), b"invalid").unwrap();
+        assert!(store.device_access(START).is_err());
+        assert!(DeviceAttempt::prepare(
+            store.clone(),
+            &peer("viewer", START),
+            Some("host"),
+            &"f".repeat(64),
+            false,
+            START
+        )
+        .is_none());
+        store.set_remember_policy(false).unwrap();
+        assert!(!store.device_access(START).unwrap().enabled);
+    }
+}

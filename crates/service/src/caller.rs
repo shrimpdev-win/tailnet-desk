@@ -53,6 +53,8 @@ impl Caller {
                     | ServiceIpcRequest::GetHostSnapshot
                     | ServiceIpcRequest::SetHostEnabled { .. }
                     | ServiceIpcRequest::SetUnattendedPin { .. }
+                    | ServiceIpcRequest::SetRememberPolicy { .. }
+                    | ServiceIpcRequest::RevokeRememberedDevice { .. }
                     | ServiceIpcRequest::RespondApproval { .. }
                     | ServiceIpcRequest::DisconnectHostSession
                     | ServiceIpcRequest::SetHostOptions { .. }

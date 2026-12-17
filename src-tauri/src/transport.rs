@@ -323,12 +323,16 @@ pub(crate) fn negotiated_extensions(offered: &[String]) -> Vec<String> {
 }
 
 pub(crate) fn extra_extensions() -> Vec<String> {
-    Vec::new()
+    vec![EXT_REMEMBER_DEVICE.into()]
 }
 
 pub(crate) fn split_extensions(selected: &[String]) -> (Vec<String>, Vec<String>) {
-    // Preserve the negotiated order for session resume. All supported extensions are legacy.
-    (selected.to_vec(), Vec::new())
+    // Both lists are ordered. Resuming requires the original negotiated order.
+    let extra = extra_extensions();
+    selected
+        .iter()
+        .cloned()
+        .partition(|name| !extra.contains(name))
 }
 
 pub(crate) fn negotiate(offered: &[String], extra: &[String]) -> Vec<String> {
@@ -353,6 +357,9 @@ fn check_auth_mode(mode: AuthMode, modes: &[AuthMode]) -> R<()> {
     }
     if modes.contains(&mode) {
         return Ok(());
+    }
+    if mode == AuthMode::RememberedDevice {
+        return Err(crate::device_access::REAUTHENTICATE.into());
     }
     if mode == AuthMode::HostApprovalPopup && modes.contains(&AuthMode::UnattendedPin) {
         return Err(
@@ -405,18 +412,18 @@ async fn connect_reserved(
     let port = request.port.unwrap_or(DEFAULT_PORT);
     let ip = peer_address(&request.peer_ip, port)?;
     let address = SocketAddr::from((ip, port));
-    let peer = blocking(move || {
+    let (peer, local_id) = blocking(move || {
         CliTailscaleClient::new()
-            .verify_peer(ip)
+            .verify_peer_with_local_id(ip)
             .map_err(|e| e.to_string())
     })
     .await?;
     if peer.peer_id != request.peer_id || peer.tailscale_ip != ip || peer.is_expired(now_unix()?) {
         return Err("Unverified peer".into());
     }
-    let pin = match request.mode {
+    let mut pin = match request.mode {
         AuthMode::SessionResume => return Err("Resume requires an existing session".into()),
-        AuthMode::HostApprovalPopup => None,
+        AuthMode::HostApprovalPopup | AuthMode::RememberedDevice => None,
         AuthMode::UnattendedPin => Some(
             request
                 .pin
@@ -426,6 +433,9 @@ async fn connect_reserved(
         ),
     };
     let path = storage::pin_path(&storage::directory(&app)?, &peer);
+    if request.mode == AuthMode::RememberedDevice && !path.is_file() {
+        return Err(crate::device_access::REAUTHENTICATE.into());
+    }
     let copy = path.clone();
     stage(&app, &request.peer_id, "fingerprint", None);
     let owner = app
@@ -514,6 +524,25 @@ async fn connect_reserved(
     if monitors.is_empty() && !selected.iter().any(|e| e == EXT_VIRTUAL_DISPLAY) {
         return Err("No monitor".into());
     }
+    let supports_remember = selected.iter().any(|e| e == EXT_REMEMBER_DEVICE);
+    let mut view_only_limit = false;
+    if request.mode == AuthMode::RememberedDevice {
+        if !supports_remember || first_contact {
+            return Err(crate::device_access::REAUTHENTICATE.into());
+        }
+        // Only read the credential after TLS, the verified peer, and the host's
+        // advertised fingerprint and authentication modes have all matched.
+        let (secret, restricted) = crate::device_access::proof(
+            &path,
+            &peer,
+            local_id.as_deref(),
+            &expected,
+            request.view_only,
+            now_unix()?,
+        )?;
+        pin = Some(secret);
+        view_only_limit = restricted;
+    }
     storage::remember(&path, &expected, first_contact)?;
     let mut info = info(
         reservation.id.clone(),
@@ -538,6 +567,8 @@ async fn connect_reserved(
         &request.peer_id,
         if request.mode == AuthMode::HostApprovalPopup {
             "approvalSent"
+        } else if request.mode == AuthMode::RememberedDevice {
+            "rememberVerifying"
         } else {
             "pinVerifying"
         },
@@ -550,6 +581,18 @@ async fn connect_reserved(
     let response = timeout(Duration::from_secs(36), auth_read(&mut stream))
         .await
         .map_err(|_| "Approval timed out")??;
+    let remember_until = match &response {
+        WireMessage::AuthResponse { status, .. }
+            if request.mode == AuthMode::RememberedDevice && *status != AuthStatus::Accepted =>
+        {
+            return Err(crate::device_access::REAUTHENTICATE.into());
+        }
+        WireMessage::AuthResponse {
+            remember_until_unix,
+            ..
+        } if supports_remember => *remember_until_unix,
+        _ => None,
+    };
     let (remote_id, ticket) = reconnect::accepted(response, &info.capabilities)?;
     let (clip_tx, clip_rx) = clipboard::channel();
     let (tx, rx) = mpsc::channel(64);
@@ -563,6 +606,18 @@ async fn connect_reserved(
     )
     .await?;
     let mut session = Session::new(info.clone(), Some(tx), stop);
+    session.remember.view_only = view_only_limit;
+    if let Some(until) = remember_until {
+        session.remember.set_offer(
+            request.mode,
+            &verified,
+            local_id.as_deref(),
+            &expected,
+            until,
+            info.view_only,
+        );
+    }
+    let open_timeout = if session.remember.has_offer() { 55 } else { 15 };
     session.clipboard = Some(clip_tx);
     let (request, requested) = oneshot::channel();
     session.request_reconnect = ticket.as_ref().map(|_| request);
@@ -570,13 +625,13 @@ async fn connect_reserved(
     session.peer = Some(verified.clone());
     session.endpoint = Some((address, expected));
     reservation.activate(session)?;
-    stage(&app, &info.peer_id, "opening", Some(15));
+    stage(&app, &info.peer_id, "opening", Some(open_timeout));
     session_changed(&app, &info);
     let id = info.session_id.clone();
     let guard_app = app.clone();
     let guard_id = id.clone();
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(15)).await;
+        tokio::time::sleep(Duration::from_secs(open_timeout.into())).await;
         let state = guard_app.state::<AppState>();
         let unopened = state.lock().is_ok_and(|s| {
             s.viewer(&guard_id)
@@ -676,7 +731,7 @@ async fn read_packets(
     let mut assembler = FrameChunkAssembler::new(MAX_ASSEMBLED_BYTES);
 
     let state = app.state::<AppState>();
-    let (multi, sync, images) = {
+    let (multi, sync, images, remember) = {
         let inner = state.lock()?;
         let session = inner.viewer(id)?;
         let supported = |name: &str| session.info.capabilities.iter().any(|c| c == name);
@@ -684,6 +739,7 @@ async fn read_packets(
             session.multi(),
             supported(EXT_CLIPBOARD_SYNC),
             supported(EXT_CLIPBOARD_IMAGE),
+            supported(EXT_REMEMBER_DEVICE),
         )
     };
     let mut clipboard_images = images.then(ClipboardImageAssembler::new);
@@ -771,6 +827,13 @@ async fn read_packets(
                         images.clear();
                     }
                 }
+            }
+            WireMessage::RememberDeviceResult { expires_at_unix } if remember => {
+                state
+                    .lock()?
+                    .session(id)?
+                    .remember
+                    .complete(expires_at_unix);
             }
             WireMessage::Pong { .. } => {}
             WireMessage::ActiveMonitors {
@@ -973,7 +1036,21 @@ mod handshake_tests {
     fn file_transfer_remains_available_without_remote_file_copy() {
         let legacy = extensions();
         assert!(legacy.iter().any(|e| e == EXT_FILE_TRANSFER));
-        assert!(extra_extensions().is_empty());
+        assert_eq!(legacy.len(), 8);
+        assert!(extra_extensions().iter().any(|e| e == EXT_REMEMBER_DEVICE));
+        let mixed = [
+            EXT_VIRTUAL_DISPLAY,
+            EXT_REMEMBER_DEVICE,
+            EXT_SESSION_RESUME,
+            EXT_DESKTOP_STATE,
+        ]
+        .map(str::to_owned);
+        let (base, extra) = split_extensions(&mixed);
+        assert_eq!(
+            base,
+            [EXT_VIRTUAL_DISPLAY, EXT_SESSION_RESUME, EXT_DESKTOP_STATE]
+        );
+        assert_eq!(extra, [EXT_REMEMBER_DEVICE]);
         let obsolete = ["filePull".into()];
         assert_eq!(negotiate(&legacy, &obsolete), legacy);
         assert!(negotiate(&obsolete, &obsolete).is_empty());

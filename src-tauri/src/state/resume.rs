@@ -246,6 +246,10 @@ impl Inner {
                 && ticket.peer_matches(peer)
                 && ticket.session_id == info.session_id
                 && ticket.view_only == info.view_only
+                && self.incoming.as_ref().is_some_and(|old| {
+                    (!old.devices.view_only() || info.view_only)
+                        && now_unix().is_ok_and(|now| old.devices.permits_resume(now))
+                })
                 && ticket.extensions == crate::transport::split_extensions(&info.capabilities)
                 && ticket.capabilities == features(hello)
                 && info.active_desktop == DesktopKind::Default
@@ -279,6 +283,7 @@ impl Inner {
         }
         if let Some(old) = self.incoming.as_ref() {
             session.temporary = old.temporary.clone();
+            session.devices = old.devices.clone();
         }
         self.incoming = Some(session);
         Ok(())

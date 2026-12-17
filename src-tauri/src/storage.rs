@@ -84,7 +84,7 @@ pub fn save_preferences(dir: &Path, prefs: &UiPreferencesDto) -> R<()> {
 }
 
 // User-scoped DPAPI. Never export a service key to the UI.
-fn protect(input: &mut [u8], encrypt: bool) -> R<Zeroizing<Vec<u8>>> {
+pub(crate) fn protect(input: &mut [u8], encrypt: bool) -> R<Zeroizing<Vec<u8>>> {
     let blob = CRYPT_INTEGER_BLOB {
         cbData: input.len().try_into().map_err(|_| "Invalid key size")?,
         pbData: input.as_mut_ptr(),
@@ -426,6 +426,7 @@ fn trust(path: &Path, raw: &str) -> R<bool> {
     {
         return Err("Fingerprint changed or expired. Reconnect to verify again.".into());
     }
+    crate::device_access::remove_for_pin(path)?;
     save(path, fp.as_bytes())?;
     changes.remove(path);
     Ok(true)
@@ -436,6 +437,7 @@ fn revoke(path: &Path) -> R<bool> {
         .lock()
         .map_err(|_| "Fingerprint store unavailable")?;
     changes.remove(path);
+    crate::device_access::remove_for_pin(path)?;
     match fs::remove_file(path) {
         Ok(()) => Ok(true),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),

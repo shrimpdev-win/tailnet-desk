@@ -352,6 +352,7 @@ pub fn decode_pre_auth_wire_message(bytes: &[u8]) -> Result<(WireMessage, usize)
             auth_modes,
             monitors,
             extensions,
+            extra_extensions,
             ..
         } => {
             *protocol_version == PROTOCOL_VERSION
@@ -360,15 +361,23 @@ pub fn decode_pre_auth_wire_message(bytes: &[u8]) -> Result<(WireMessage, usize)
                 && auth_modes.len() <= 8
                 && (!auth_modes.contains(&AuthMode::SessionResume)
                     || extensions.iter().any(|ext| ext == EXT_SESSION_RESUME))
+                && (!auth_modes.contains(&AuthMode::RememberedDevice)
+                    || extra_extensions
+                        .iter()
+                        .any(|ext| ext == EXT_REMEMBER_DEVICE))
                 && monitors.len() <= 64
                 && monitors.iter().all(|m| m.name.len() <= 512)
         }
         WireMessage::AuthRequest {
+            mode,
             pin_or_token,
             requester_label,
-            ..
         } => {
-            pin_or_token.as_ref().is_none_or(|s| s.len() <= 1024)
+            (*mode != AuthMode::RememberedDevice
+                || pin_or_token
+                    .as_ref()
+                    .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())))
+                && pin_or_token.as_ref().is_none_or(|s| s.len() <= 1024)
                 && requester_label.chars().count() <= 64
                 && !requester_label.chars().any(|c| {
                     c.is_control() || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
@@ -379,10 +388,13 @@ pub fn decode_pre_auth_wire_message(bytes: &[u8]) -> Result<(WireMessage, usize)
             reason,
             status,
             resume_token,
+            remember_until_unix,
             ..
         } => {
             session_id.as_ref().is_none_or(|s| s.len() <= 256)
                 && reason.as_ref().is_none_or(|s| s.len() <= 1024)
+                && remember_until_unix
+                    .is_none_or(|until| *status == AuthStatus::Accepted && until > 0)
                 && resume_token.as_ref().is_none_or(|token| {
                     *status == AuthStatus::Accepted && (1..=1024).contains(&token.len())
                 })

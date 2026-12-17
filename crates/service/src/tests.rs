@@ -380,9 +380,14 @@ fn active_console_user_may_control_host_rpcs_but_never_sas_or_unauthenticated() 
             enabled: false,
             pin: None,
         },
+        Request::SetRememberPolicy { enabled: true },
+        Request::RevokeRememberedDevice {
+            id: "test-only".into(),
+        },
         Request::RespondApproval {
             request_id: "test-only".into(),
             allow: true,
+            remember: true,
         },
         Request::DisconnectHostSession,
         Request::SetHostOptions {

@@ -19,7 +19,7 @@ use tailnet_desk_tailnet::{
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 use zeroize::Zeroizing;
 
-fn main_only(window: &WebviewWindow) -> R<()> {
+pub(crate) fn main_only(window: &WebviewWindow) -> R<()> {
     if window.label() != "main" {
         return Err("Launcher required".into());
     }
@@ -96,13 +96,15 @@ fn read_app_state(app: AppHandle) -> R<AppStateDto> {
             s.firewall = actual;
         }
     }
-    let _ = host::bridge::run(&app, |_| None);
-    state.snapshot(
+    let bridge = host::bridge::run(&app, |_| None);
+    let mut snapshot = state.snapshot(
         status,
         get_service_status(app.clone()),
         get_virtual_display_status(),
         MfH264Encoder::probe_hardware(),
-    )
+    )?;
+    snapshot.device_access = crate::device_access::snapshot(&app, &snapshot.tailnet, bridge);
+    Ok(snapshot)
 }
 
 #[tauri::command(async)]
@@ -147,6 +149,11 @@ pub async fn set_host_enabled(
     {
         return Ok(snapshot.config);
     }
+    let _devices = if !enabled {
+        Some(crate::device_access::invalidate_local(&app)?)
+    } else {
+        None
+    };
     let g = state.begin_host(enabled)?;
     let result = if enabled {
         host::enable(app.clone(), state.inner().clone(), g).await
@@ -184,6 +191,7 @@ pub async fn set_unattended_pin(
     if let Some((snapshot, _)) = service {
         return Ok(snapshot.config);
     }
+    let _devices = crate::device_access::invalidate_local(&app)?;
     let g = state.begin_pin(enabled)?;
     host_changed(&app);
     if !enabled {
@@ -221,17 +229,20 @@ pub fn respond_approval(
     state: State<'_, AppState>,
     request_id: String,
     allow: bool,
+    remember: Option<bool>,
 ) -> R<bool> {
     main_only(&window)?;
+    let remember = remember.unwrap_or(false);
     if let Some((_, ok)) = host::bridge::run(&app, |_| {
         Some(ServiceIpcRequest::RespondApproval {
             request_id: request_id.clone(),
             allow,
+            remember,
         })
     })? {
         return Ok(ok);
     }
-    state.respond_approval(&request_id, allow)
+    state.respond_approval(&request_id, allow, remember)
 }
 
 pub(crate) fn session_changed(app: &AppHandle, session: &SessionInfoDto) {

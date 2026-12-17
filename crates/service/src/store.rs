@@ -1,5 +1,7 @@
 //! Administrator UAC policy and SYSTEM-scoped host storage under `%ProgramData%\TailnetDesk`.
 use super::{desktop::is_elevated_admin_or_system, ServiceError};
+mod remember;
+pub use remember::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
