@@ -64,6 +64,9 @@ pub struct DirtyRectEncoder {
     use_zlib: bool,
     previous: Option<RawFrame>,
     compression: Compression,
+    compressor: Option<ZlibEncoder<Vec<u8>>>,
+    dirty: Vec<bool>,
+    above: Vec<usize>,
 }
 
 impl DirtyRectEncoder {
@@ -74,6 +77,9 @@ impl DirtyRectEncoder {
             use_zlib,
             previous: None,
             compression: Compression::fast(),
+            compressor: None,
+            dirty: Vec::new(),
+            above: Vec::new(),
         }
     }
 
@@ -96,10 +102,14 @@ impl VideoEncoder for DirtyRectEncoder {
 
     fn set_profile(&mut self, profile: QualityProfile, target_fps: u8) {
         // Frame pacing belongs to the capture loop. Trade compression time for bandwidth here.
-        self.compression = match profile {
+        let compression = match profile {
             QualityProfile::LowBandwidth if target_fps <= 30 => Compression::default(),
             _ => Compression::fast(),
         };
+        if compression != self.compression {
+            self.compression = compression;
+            self.compressor = None;
+        }
     }
 
     fn encode(
@@ -138,7 +148,7 @@ impl DirtyRectEncoder {
     }
 
     fn prepare(
-        &self,
+        &mut self,
         frame: &RawFrame,
         force_keyframe: bool,
         limit: usize,
@@ -153,35 +163,35 @@ impl DirtyRectEncoder {
         {
             return Err(invalid("invalid BGRA stride or buffer"));
         }
-        let previous = self.previous.as_ref().filter(|old| {
-            !force_keyframe
-                && (old.monitor_id, old.width, old.height) == (frame.monitor_id, width, height)
-        });
-        let mut rects = self.regions(frame, previous, limit)?;
+        let is_keyframe = force_keyframe
+            || self.previous.as_ref().is_none_or(|old| {
+                (old.monitor_id, old.width, old.height) != (frame.monitor_id, width, height)
+            });
+        let mut rects = self.regions(frame, is_keyframe, limit)?;
         let mut payload = Vec::new();
-        let mut tile = Vec::new();
-        let mut compressor = None;
-        let mut compressed = Vec::new();
         let count = rects.len();
         for rect in &mut rects {
             rect.data_offset = payload.len() as u32;
             if self.use_zlib {
-                tile.clear();
-                tile.reserve(image_len(rect.width, rect.height)?);
+                // Borrow rows directly. A failed write drops the unfinished stream.
+                let mut writer = self
+                    .compressor
+                    .take()
+                    .unwrap_or_else(|| ZlibEncoder::new(Vec::new(), self.compression));
                 for row in rows(rect, stride) {
-                    tile.extend_from_slice(&frame.bgra[row]);
+                    writer
+                        .write_all(&frame.bgra[row])
+                        .map_err(|e| invalid(&e.to_string()))?;
                 }
-                let writer = compressor
-                    .get_or_insert_with(|| ZlibEncoder::new(Vec::new(), self.compression));
-                writer
-                    .write_all(&tile)
-                    .map_err(|e| invalid(&e.to_string()))?;
-                // Reset ends one independent stream while retaining the compressor's workspace.
-                compressed = writer
-                    .reset(std::mem::take(&mut compressed))
+                // Reset ends one independent stream. Return its empty buffer to
+                // the next stream, even when this was the last block in a frame.
+                let mut compressed = writer
+                    .reset(Vec::new())
                     .map_err(|e| invalid(&e.to_string()))?;
                 payload.extend_from_slice(&compressed);
                 compressed.clear();
+                *writer.get_mut() = compressed;
+                self.compressor = Some(writer);
             } else {
                 for row in rows(rect, stride) {
                     payload.extend_from_slice(&frame.bgra[row]);
@@ -190,7 +200,6 @@ impl DirtyRectEncoder {
             check_wire_size(count, payload.len(), limit)?;
             rect.data_len = (payload.len() - rect.data_offset as usize) as u32;
         }
-        let is_keyframe = previous.is_none();
         Ok(EncodedFrame {
             sequence: frame.sequence,
             monitor_id: frame.monitor_id,
@@ -205,12 +214,13 @@ impl DirtyRectEncoder {
     }
 
     fn regions(
-        &self,
+        &mut self,
         frame: &RawFrame,
-        previous: Option<&RawFrame>,
+        is_keyframe: bool,
         limit: usize,
     ) -> Result<Vec<DirtyRect>, CaptureError> {
         let (width, height, stride) = (frame.width, frame.height, frame.stride as usize);
+        let previous = self.previous.as_ref().filter(|_| !is_keyframe);
         // Every tile is known to be dirty on a keyframe. Emit blocks directly.
         let (step_x, step_y) = if self.group_tiles && previous.is_none() {
             (BLOCK_WIDTH, BLOCK_HEIGHT)
@@ -218,11 +228,16 @@ impl DirtyRectEncoder {
             (self.tile_size, self.tile_size)
         };
         let merge = self.group_tiles && previous.is_some();
-        let mut above = if merge {
-            vec![usize::MAX; width.div_ceil(step_x) as usize]
-        } else {
-            Vec::new()
-        };
+        let columns = width.div_ceil(step_x) as usize;
+        let above = &mut self.above;
+        above.clear();
+        if merge {
+            above.resize(columns, usize::MAX);
+        }
+        let dirty = &mut self.dirty;
+        if previous.is_some() {
+            dirty.resize(columns, false);
+        }
         let mut rects: Vec<DirtyRect> = Vec::new();
         let mut append = |span: DirtyRect| -> Result<(), CaptureError> {
             // Vertical merging requires an identical horizontal run immediately
@@ -245,16 +260,42 @@ impl DirtyRectEncoder {
         };
         for y in (0..height).step_by(step_y as usize) {
             let h = step_y.min(height - y);
-            if let Some(old) = previous.filter(|old| merge && old.stride == frame.stride) {
-                // Skip unchanged bands with one contiguous comparison. Different
-                // padding only causes a fallback to the exact per-pixel checks.
-                let band = y as usize * stride..(y + h) as usize * stride;
-                if frame.bgra[band.clone()] == old.bgra[band] {
+            if let Some(old) = previous {
+                // Walk pixels once in row order, excluding padding. Cursor and
+                // move updates can escape dirty hints. Skip columns already marked.
+                dirty.fill(false);
+                let mut changed = 0;
+                let tile_bytes = step_x.min(width) as usize * 4;
+                let row_bytes = width as usize * 4;
+                for row in y as usize..(y + h) as usize {
+                    let a = row * stride;
+                    let b = row * old.stride as usize;
+                    let current = &frame.bgra[a..a + row_bytes];
+                    let prior = &old.bgra[b..b + row_bytes];
+                    for (tx, marked) in dirty.iter_mut().enumerate() {
+                        if *marked {
+                            continue;
+                        }
+                        let start = tx * tile_bytes;
+                        let end = (start + tile_bytes).min(row_bytes);
+                        if current[start..end] != prior[start..end] {
+                            *marked = true;
+                            changed += 1;
+                        }
+                    }
+                    if changed == columns {
+                        break;
+                    }
+                }
+                if changed == 0 {
                     continue;
                 }
             }
             let mut run: Option<DirtyRect> = None;
-            for x in (0..width).step_by(step_x as usize) {
+            for (tx, x) in (0..width).step_by(step_x as usize).enumerate() {
+                if previous.is_some() && !dirty[tx] {
+                    continue;
+                }
                 let tile = DirtyRect {
                     x,
                     y,
@@ -263,14 +304,6 @@ impl DirtyRectEncoder {
                     data_offset: 0,
                     data_len: 0,
                 };
-                // Cursor-only updates and move rectangles can escape dirty hints.
-                if previous.is_some_and(|old| {
-                    rows(&tile, stride)
-                        .zip(rows(&tile, old.stride as usize))
-                        .all(|(a, b)| frame.bgra[a] == old.bgra[b])
-                }) {
-                    continue;
-                }
                 if !merge {
                     append(tile)?;
                     continue;
@@ -445,6 +478,38 @@ mod tests {
         {
             assert_eq!(pixels, &row[..bytes]);
         }
+    }
+
+    #[test]
+    fn last_row_changes_reuse_zlib_storage_across_frames_until_the_level_changes() {
+        let mut encoder = DirtyRectEncoder::for_stream(64, true);
+        let mut f = image(129, 130, 3);
+        let mut canvas = vec![0; image_len(f.width, f.height).unwrap()];
+        verify(&encoder.encode(&f, false).unwrap(), &mut canvas, &f);
+        let buffer = encoder.compressor.as_ref().unwrap().get_ref().as_ptr();
+        encoder.set_profile(QualityProfile::Balanced, 60);
+        // Opposite corners of the first band, then the final partial band.
+        for (x, y) in [(0, 0), (128, 63), (128, 129)] {
+            f.bgra[(y * f.stride + x * 4 + 3) as usize] ^= 1;
+        }
+        let delta = encoder.encode(&f, false).unwrap();
+        assert_eq!(
+            delta
+                .rects
+                .iter()
+                .map(|r| (r.x, r.y, r.width, r.height))
+                .collect::<Vec<_>>(),
+            [(0, 0, 64, 64), (128, 0, 1, 64), (128, 128, 1, 2)]
+        );
+        verify(&delta, &mut canvas, &f);
+        assert!(encoder.encode(&f, false).unwrap().rects.is_empty());
+        assert_eq!(
+            encoder.compressor.as_ref().unwrap().get_ref().as_ptr(),
+            buffer
+        );
+        encoder.set_profile(QualityProfile::LowBandwidth, 30);
+        assert!(encoder.compressor.is_none());
+        verify(&encoder.encode(&f, true).unwrap(), &mut canvas, &f);
     }
 
     #[test]
