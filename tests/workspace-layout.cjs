@@ -38,6 +38,61 @@ test('insert before/after in either direction, swap and no-op', () => {
   assert.deepEqual(ids, [1, 2, 3, 4]);
 });
 
+test('a sash and both padded edges are drop targets even over the source', () => {
+  const boxes = [
+    { id: 0, left: 0, top: 0, width: 2174, height: 1370 },
+    { id: 3, left: 2178, top: 0, width: 382, height: 683 },
+    { id: 2, left: 2178, top: 687, width: 382, height: 683 },
+  ];
+  for (const x of [2100, 2170, 2174, 2175, 2176, 2178, 2182]) {
+    assert.deepEqual(layout.dropAt(boxes, 3, x, 445), { to: 0, edge: 'right' });
+  }
+  assert.deepEqual(layout.dropAt(boxes, 0, 2360, 685), { to: 3, edge: 'bottom' });
+  assert.deepEqual(layout.dropAt(boxes, 2, 2176, 685), { to: 0, edge: 'right' });
+  assert.deepEqual(layout.dropAt(boxes, 3, 2181, 685, 'x'), { to: 2, edge: 'left' });
+  assert.equal(layout.dropAt(boxes, 3, 2370, 465), null);
+  assert.equal(layout.dropAt(boxes, 3, -100, 120), null);
+  assert.equal(layout.dropAt(boxes, 3, NaN, 120), null);
+});
+
+test('inserting a stacked pane at the main divider creates a real slot between the other two', () => {
+  const ids = [1, 3, 2];
+  const columns = { ids, layout: 'cols-3' };
+  assert.deepEqual(layout.dropPlan(ids, 'hero-left-3', 3, 1, 'right'), columns);
+  assert.deepEqual(layout.dropPlan(ids, 'hero-left-3', 3, 2, 'left'), columns);
+  assert.deepEqual(layout.dropPlan(ids, 'cols-3', 3, 2, 'top'), { ids, layout: 'hero-left-3' });
+  assert.deepEqual(layout.dropPlan(ids, 'cols-3', 3, 1, 'bottom'), { ids: [2, 1, 3], layout: 'hero-right-3' });
+  assert.deepEqual(layout.dropPlan(ids, 'rows-3', 3, 2, 'left'), { ids, layout: 'hero-top-3' });
+  assert.deepEqual(layout.dropPlan(ids, 'rows-3', 3, 1, 'right'), { ids, layout: 'grid-2x2' });
+  assert.deepEqual(layout.dropPlan(ids, 'hero-left-3', 2, 1, 'right'), { ids: [1, 2, 3], layout: 'cols-3' });
+  assert.deepEqual(layout.dropPlan(ids, 'hero-right-3', 3, 1, 'left'), { ids: [2, 3, 1], layout: 'cols-3' });
+  assert.deepEqual(layout.dropPlan(ids, 'hero-top-3', 3, 1, 'bottom'), { ids, layout: 'rows-3' });
+  assert.deepEqual(layout.dropPlan(ids, 'film-3', 1, 2, 'left'), { ids: [3, 1, 2], layout: 'cols-3' });
+  assert.deepEqual(layout.dropPlan(ids, 'hero-left-3', 1, 2, 'top'), { ids: [3, 1, 2], layout: 'rows-3' });
+  assert.deepEqual(layout.dropPlan(ids, 'grid-2x2', 3, 2, 'top'), { ids, layout: 'rows-3' });
+  assert.deepEqual(layout.dropPlan([1, 2], 'cols-2', 1, 2, 'top'), { ids: [1, 2], layout: 'rows-2' });
+  assert.deepEqual(layout.dropPlan([1, 2], 'rows-2', 1, 2, 'right'), { ids: [2, 1], layout: 'cols-2' });
+  assert.deepEqual(layout.dropPlan([1, 2, 3, 4], 'hero-left-4', 4, 1, 'right'),
+    { ids: [1, 4, 2, 3], layout: 'cols-4' });
+  assert.deepEqual(layout.dropPlan([1, 2, 3, 4], 'hero-top-4', 4, 1, 'bottom'),
+    { ids: [1, 4, 2, 3], layout: 'rows-4' });
+  assert.deepEqual(layout.dropPlan(ids, 'hero-left-3', 3, 1, 'swap'), { ids: [3, 1, 2], layout: 'hero-left-3' });
+  assert.equal(layout.dropPlan(ids, 'cols-3', 3, 1, 'right'), null);
+  assert.equal(layout.dropPlan(ids, 'cols-3', 3, 3, 'left'), null);
+  assert.equal(layout.dropPlan(ids, 'hero-left-3', 3, 2, 'top'), null);
+  assert.equal(layout.dropPlan(ids, 'hero-left-3', 3, 2, 'invalid'), null);
+  for (const current of ['hero-left-3', 'hero-right-3', 'hero-top-3', 'film-3', 'grid-2x2']) {
+    for (const from of ids) {
+      const inserted = layout.between(ids, current, from);
+      assert.equal(inserted.ids[1], from);
+      assert.deepEqual([...inserted.ids].sort(), [1, 2, 3]);
+      assert.match(inserted.layout, /^(cols|rows)-3$/);
+    }
+  }
+  assert.equal(layout.between(ids, 'cols-3', 3), null);
+  assert.deepEqual(ids, [1, 3, 2]);
+});
+
 test('order survives hiding, detaching, rejoining, and host ID changes', () => {
   const peer = 'alpha';
   layout.place(peer, screens, [0, 45, 20, 3]);
