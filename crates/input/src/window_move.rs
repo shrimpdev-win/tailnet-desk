@@ -1,0 +1,364 @@
+//! Explicit, single-window placement. No cursor, virtual desktop, or input changes.
+mod authority;
+mod candidate;
+mod geometry;
+mod watch;
+
+use self::{
+    candidate::Candidate,
+    geometry::{size, Placement, Screen},
+    WindowMoveError::*,
+};
+use std::{
+    sync::mpsc::{self, Receiver, RecvTimeoutError, Sender},
+    thread,
+    time::{Duration, Instant},
+};
+use tailnet_desk_protocol::MonitorInfo;
+use windows::Win32::{
+    Foundation::{HWND, RECT},
+    UI::WindowsAndMessaging::{
+        SetWindowPos, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER,
+    },
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum WindowMoveError {
+    #[error("no movable foreground window")]
+    NoWindow,
+    #[error("the foreground window is on another monitor")]
+    WrongMonitor,
+    #[error("this window is protected")]
+    Protected,
+    #[error("the selected window changed")]
+    Changed,
+    #[error("the interactive desktop or monitor is unavailable")]
+    Unavailable,
+    #[error("Windows could not confirm the placement")]
+    Failed,
+}
+
+impl WindowMoveError {
+    /// Stable protocol code. Never include a caption, OS handle, or process name.
+    pub fn code(&self) -> &'static str {
+        match self {
+            NoWindow => "noWindow",
+            WrongMonitor => "wrongMonitor",
+            Protected => "protected",
+            Changed => "changed",
+            Unavailable => "unavailable",
+            Failed => "failed",
+        }
+    }
+}
+
+type Result<T> = std::result::Result<T, WindowMoveError>;
+const COMMAND_TIMEOUT: Duration = Duration::from_millis(1500);
+// The host expires selection and undo after 30 s each. Bound the worker even
+// if its owner stops processing requests and retains a stale selection.
+const WORKER_LIFETIME: Duration = Duration::from_secs(75);
+
+enum Action {
+    Move(MonitorInfo),
+    Undo,
+}
+
+struct Request {
+    action: Action,
+    deadline: Instant,
+    reply: Sender<Result<()>>,
+}
+
+/// A short-lived host-only selection. Dropping it releases the window watch. The
+/// host must verify control permission, session and display epoch before every call.
+/// Methods block briefly; use a blocking worker, never the video or input pump.
+pub struct WindowTarget {
+    title: String,
+    commands: Sender<Request>,
+}
+
+impl std::fmt::Debug for WindowTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WindowTarget").finish_non_exhaustive()
+    }
+}
+
+impl WindowTarget {
+    pub fn capture(source: &MonitorInfo) -> Result<Self> {
+        let (commands, requests) = mpsc::channel();
+        let (ready, result) = mpsc::channel();
+        let source = source.clone();
+        thread::Builder::new()
+            .name("window-placement".into())
+            .spawn(move || {
+                if let Err(err) = run(source, &ready, requests) {
+                    let _ = ready.send(Err(err));
+                }
+            })
+            .map_err(|_| Unavailable)?;
+        let title = result
+            .recv_timeout(COMMAND_TIMEOUT)
+            .map_err(|_| Unavailable)??;
+        Ok(Self { title, commands })
+    }
+
+    /// Private display text for this selection only. Do not persist or log it.
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+
+    pub fn move_to(&mut self, destination: &MonitorInfo) -> Result<()> {
+        self.submit(Action::Move(destination.clone()))
+    }
+
+    pub fn undo(&mut self) -> Result<()> {
+        self.submit(Action::Undo)
+    }
+
+    fn submit(&mut self, action: Action) -> Result<()> {
+        let (reply, result) = mpsc::channel();
+        self.commands
+            .send(Request {
+                action,
+                deadline: Instant::now() + COMMAND_TIMEOUT,
+                reply,
+            })
+            .map_err(|_| Changed)?;
+        result
+            .recv_timeout(COMMAND_TIMEOUT)
+            .map_err(|err| match err {
+                RecvTimeoutError::Timeout => Unavailable,
+                RecvTimeoutError::Disconnected => Changed,
+            })?
+    }
+}
+
+struct Desktop;
+
+impl Drop for Desktop {
+    fn drop(&mut self) {
+        // Hooks and the DPI guard must already have been released.
+        let _ = crate::release_thread_desktop();
+    }
+}
+
+fn run(
+    source: MonitorInfo,
+    ready: &Sender<Result<String>>,
+    requests: Receiver<Request>,
+) -> Result<()> {
+    // SetThreadDesktop and accessibility callbacks are thread-affine. Never borrow
+    // the caller's input, clipboard or Tokio thread for them.
+    let _desktop = Desktop;
+    crate::scope::attach_placement_thread().map_err(|_| Unavailable)?;
+    let _dpi = crate::win32::physical_dpi().map_err(|_| Unavailable)?;
+    let window = Candidate::current()?;
+    let original = Location::capture(source, &window)?;
+    let title = window.title();
+    original.verify(&window, true)?;
+    let expires = Instant::now() + WORKER_LIFETIME;
+    ready.send(Ok(title)).map_err(|_| Changed)?;
+
+    let mut moved = None;
+    while Instant::now() < expires {
+        let request = match requests.recv_timeout(Duration::from_millis(60)) {
+            Ok(request) => request,
+            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => {
+                window.poll(false, moved.is_none())?;
+                if !crate::scope::active_default() {
+                    return Err(Unavailable);
+                }
+                continue;
+            }
+        };
+        if Instant::now() >= expires {
+            let _ = request.reply.send(Err(Changed));
+            break;
+        }
+        // One move and at most one undo. A failed or uncertain write is never retried.
+        let result = match (request.action, moved.take()) {
+            (Action::Move(destination), None) => original
+                .move_to(&window, destination, request.deadline)
+                .map(|location| moved = Some(location)),
+            (Action::Undo, Some(current)) => current.undo(&window, &original, request.deadline),
+            _ => Err(Changed),
+        };
+        if request.reply.send(result).is_err() || moved.is_none() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+struct Location {
+    display: MonitorInfo,
+    screen: Screen,
+    placement: Placement,
+}
+
+impl Location {
+    fn capture(display: MonitorInfo, window: &Candidate) -> Result<Self> {
+        let screen = Screen::resolve(&display)?;
+        if !screen.contains(window.hwnd) {
+            return Err(WrongMonitor);
+        }
+        let placement = Placement::read(window.hwnd)?;
+        Ok(Self {
+            display,
+            screen,
+            placement,
+        })
+    }
+
+    fn verify(&self, window: &Candidate, foreground: bool) -> Result<()> {
+        window.check(foreground)?;
+        if Screen::resolve(&self.display)? != self.screen {
+            return Err(Unavailable);
+        }
+        if !self.screen.contains(window.hwnd) || Placement::read(window.hwnd)? != self.placement {
+            return Err(Changed);
+        }
+        window.poll(false, foreground)
+    }
+
+    fn move_to(&self, window: &Candidate, display: MonitorInfo, deadline: Instant) -> Result<Self> {
+        self.verify(window, true)?;
+        let screen = Screen::resolve(&display)?;
+        if self.display.id == display.id || self.screen == screen {
+            return Err(WrongMonitor);
+        }
+        let target = self.placement.mapped(self.screen, screen)?;
+        let placement = self.apply(window, screen, target, false, deadline)?;
+        let moved = Self {
+            display,
+            screen,
+            placement,
+        };
+        moved.verify(window, false)?;
+        Ok(moved)
+    }
+
+    fn undo(&self, window: &Candidate, original: &Self, deadline: Instant) -> Result<()> {
+        self.verify(window, false)?;
+        if Screen::resolve(&original.display)? != original.screen {
+            return Err(Unavailable);
+        }
+        self.apply(
+            window,
+            original.screen,
+            original.placement.rect,
+            true,
+            deadline,
+        )?;
+        original.verify(window, false)
+    }
+
+    fn apply(
+        &self,
+        window: &Candidate,
+        screen: Screen,
+        target: RECT,
+        restoring: bool,
+        deadline: Instant,
+    ) -> Result<Placement> {
+        if !crate::scope::active_default() {
+            return Err(Unavailable);
+        }
+        if Placement::read(window.hwnd)? != self.placement {
+            return Err(Changed);
+        }
+        window.before_write(!restoring)?;
+        if deadline.saturating_duration_since(Instant::now()) < Duration::from_millis(750) {
+            return Err(Unavailable);
+        }
+        position(window.hwnd, target)?;
+        // A posted request is not a successful move. Verify the actual settled
+        // rectangle after any DPI/layout changes, with no repeat writes.
+        let stop = Instant::now() + Duration::from_millis(550);
+        let mut last = None;
+        let mut since = Instant::now();
+        while Instant::now() < stop {
+            window.poll(true, false)?;
+            let now = Placement::read(window.hwnd)?;
+            if Some(now) != last {
+                last = Some(now);
+                since = Instant::now();
+            }
+            if screen.contains(window.hwnd)
+                && now.maximized == self.placement.maximized
+                && (if restoring {
+                    now.rect == target
+                } else {
+                    screen.fits(now)
+                })
+                && since.elapsed() >= Duration::from_millis(45)
+            {
+                return Ok(now);
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        Err(Failed)
+    }
+}
+
+fn position(hwnd: HWND, rect: RECT) -> Result<()> {
+    let (width, height) = size(rect)?;
+    // SAFETY: Only the validated HWND is addressed. Keep the maximized style,
+    // z-order and focus. Use physical screen coordinates, not WINDOWPLACEMENT's
+    // workspace coordinates. Do not block the caller on another process's queue.
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            rect.left,
+            rect.top,
+            width,
+            height,
+            SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER,
+        )
+        .map_err(|_| Failed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_can_store_selection_and_receive_only_stable_failure_codes() {
+        fn send<T: Send>() {}
+        send::<WindowTarget>();
+        assert_eq!(
+            [
+                NoWindow,
+                WrongMonitor,
+                Protected,
+                Changed,
+                Unavailable,
+                Failed
+            ]
+            .map(|e| e.code()),
+            [
+                "noWindow",
+                "wrongMonitor",
+                "protected",
+                "changed",
+                "unavailable",
+                "failed"
+            ]
+        );
+    }
+
+    #[test]
+    fn disconnected_selection_cannot_be_reused() {
+        let (commands, requests) = mpsc::channel();
+        let mut target = WindowTarget {
+            title: "Private window title".to_owned(),
+            commands,
+        };
+        assert!(!format!("{target:?}").contains(target.title()));
+        drop(requests);
+        assert_eq!(target.undo(), Err(Changed));
+    }
+}

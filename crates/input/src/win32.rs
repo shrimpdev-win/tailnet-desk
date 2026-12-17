@@ -85,7 +85,7 @@ impl Drop for DpiGuard {
     }
 }
 
-pub(super) fn validate_desktop(bounds: &VirtualDesktopBounds) -> Result<DpiGuard, InputError> {
+pub(super) fn physical_dpi() -> Result<DpiGuard, InputError> {
     // SAFETY: This per-thread setting is restored by the guard on every return path.
     let previous =
         unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
@@ -94,7 +94,11 @@ pub(super) fn validate_desktop(bounds: &VirtualDesktopBounds) -> Result<DpiGuard
             std::io::Error::last_os_error().to_string(),
         ));
     }
-    let guard = DpiGuard(previous);
+    Ok(DpiGuard(previous))
+}
+
+pub(super) fn validate_desktop(bounds: &VirtualDesktopBounds) -> Result<DpiGuard, InputError> {
+    let guard = physical_dpi()?;
     // SAFETY: These constant metric indices return physical bounds in the active DPI context.
     let current = unsafe {
         VirtualDesktopBounds {
