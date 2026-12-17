@@ -13,6 +13,7 @@ pub struct MultiMonitorCaptureManager {
     active: Vec<(u32, OutputCapture)>,
     view_only: bool,
     allow_secure_desktop: bool,
+    expected_desktop: Option<DesktopKind>,
 }
 
 impl MultiMonitorCaptureManager {
@@ -22,6 +23,7 @@ impl MultiMonitorCaptureManager {
             active: Vec::new(),
             view_only: true,
             allow_secure_desktop: false,
+            expected_desktop: None,
         })
     }
 
@@ -38,6 +40,14 @@ impl MultiMonitorCaptureManager {
         }
     }
 
+    /// Bind capture and cached snapshots to the desktop announced for this session epoch.
+    pub fn set_expected_desktop(&mut self, expected: DesktopKind) {
+        if self.expected_desktop != Some(expected) {
+            self.suspend();
+            self.expected_desktop = Some(expected);
+        }
+    }
+
     fn suspend(&mut self) {
         for (_, capture) in &mut self.active {
             capture.suspend();
@@ -49,17 +59,10 @@ impl MultiMonitorCaptureManager {
         operation: impl FnOnce(&mut Self, DesktopKind) -> Result<T, CaptureError>,
     ) -> Result<T, CaptureError> {
         let allow = self.allow_secure_desktop;
-        let current = std::cell::Cell::new(DesktopKind::Unknown);
-        let result = crate::gdi::guarded(
-            || {
-                let observed = crate::sync_thread_to_input_desktop(allow)?;
-                if current.get() != DesktopKind::Unknown && current.get() != observed {
-                    return Err(CaptureError::DesktopSwitchAccessLost);
-                }
-                current.set(observed);
-                Ok(())
-            },
-            || operation(self, current.get()),
+        let result = guard_desktop(
+            self.expected_desktop,
+            || crate::sync_thread_to_input_desktop(allow),
+            |desktop| operation(self, desktop),
         );
         if matches!(result, Err(CaptureError::DesktopSwitchAccessLost)) {
             // All outputs belong to the same desktop, including idle monitors.
@@ -211,11 +214,13 @@ impl MultiMonitorCaptureManager {
     }
 
     pub fn recover_monitor(&mut self, monitor_id: u32) -> Result<(), CaptureError> {
-        self.on_desktop(|manager, _| manager.reopen_monitor(monitor_id))
+        self.on_desktop(|manager, _| {
+            manager.output(monitor_id)?.close();
+            manager.reopen_monitor(monitor_id)
+        })
     }
 
     fn reopen_monitor(&mut self, monitor_id: u32) -> Result<(), CaptureError> {
-        self.output(monitor_id)?.close();
         let output = self
             .refresh()?
             .into_iter()
@@ -223,6 +228,22 @@ impl MultiMonitorCaptureManager {
             .ok_or(CaptureError::MonitorNotFound(monitor_id))?;
         self.output(monitor_id)?.reopen(output)
     }
+}
+
+fn guard_desktop<T>(
+    expected: Option<DesktopKind>,
+    mut observe: impl FnMut() -> Result<DesktopKind, CaptureError>,
+    operation: impl FnOnce(DesktopKind) -> Result<T, CaptureError>,
+) -> Result<T, CaptureError> {
+    let desktop = observe()?;
+    if expected.is_some_and(|kind| kind != desktop) {
+        return Err(CaptureError::DesktopSwitchAccessLost);
+    }
+    let result = operation(desktop);
+    if observe()? != desktop {
+        return Err(CaptureError::DesktopSwitchAccessLost);
+    }
+    result
 }
 
 fn replace_outputs<T, O>(
@@ -255,6 +276,33 @@ fn replace_outputs<T, O>(
 mod tests {
     use super::*;
     use std::rc::Rc;
+
+    #[test]
+    fn session_desktop_must_match_before_and_after_capture() {
+        use DesktopKind::{Default, Winlogon};
+        for (expected, other) in [(Default, Winlogon), (Winlogon, Default)] {
+            let denied = guard_desktop::<()>(
+                Some(expected),
+                || Ok(other),
+                |_| panic!("capture must not start on another desktop"),
+            );
+            assert!(matches!(denied, Err(CaptureError::DesktopSwitchAccessLost)));
+            let mut observations = [expected, other].into_iter();
+            let switched = guard_desktop(
+                Some(expected),
+                || Ok(observations.next().unwrap()),
+                |_| Ok(42),
+            );
+            assert!(matches!(
+                switched,
+                Err(CaptureError::DesktopSwitchAccessLost)
+            ));
+            assert_eq!(
+                guard_desktop(Some(expected), || Ok(expected), Ok).unwrap(),
+                expected
+            );
+        }
+    }
 
     #[test]
     #[ignore = "requires the active console and reads keyframes into memory only"]

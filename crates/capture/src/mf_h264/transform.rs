@@ -6,7 +6,6 @@ use super::{
 };
 use std::{
     mem::ManuallyDrop,
-    thread,
     time::{Duration, Instant},
 };
 use windows::{
@@ -18,6 +17,37 @@ fn pair(a: u32, b: u32) -> u64 {
     (u64::from(a) << 32) | u64::from(b)
 }
 
+#[derive(Debug, PartialEq)]
+enum Action {
+    Read,
+    Prime,
+    Drain,
+    Complete,
+}
+
+fn stalled(first: bool, primed: usize) -> Action {
+    if first && primed < 2 {
+        Action::Prime
+    } else {
+        Action::Drain
+    }
+}
+
+fn verified_picture(
+    require_idr: bool,
+    mut encode: impl FnMut() -> Result<(Vec<u8>, bool)>,
+) -> Result<(Vec<u8>, bool)> {
+    // Some drivers apply ForceKeyFrame one input late. Never forward a predicted
+    // frame in place of a required IDR, even when switching from lossless tiles.
+    for _ in 0..2 {
+        let (packet, idr) = encode()?;
+        if !require_idr || idr {
+            return Ok((packet, idr));
+        }
+    }
+    Err(failure("MFT ignored repeated IDR requests"))
+}
+
 fn media_type(mf: &Media, format: Format, encoded: bool) -> Result<IMFMediaType> {
     let ty = mf.media_type()?;
     let Format {
@@ -25,7 +55,6 @@ fn media_type(mf: &Media, format: Format, encoded: bool) -> Result<IMFMediaType>
         height,
         fps,
         bitrate,
-        ..
     } = format;
     // SAFETY: Newly created media type. The packed ratios and sizes follow MF's UINT64 layout.
     unsafe {
@@ -69,17 +98,17 @@ impl Drop for Activation {
 
 pub(super) struct Transform {
     mft: IMFTransform,
-    events: Option<IMFMediaEventGenerator>,
     codec: Option<ICodecAPI>,
     input: u32,
     output: u32,
     input_credits: u32,
-    output_credits: u32,
     next_time: i64,
-    discontinuity: bool,
+    require_idr: bool,
     headers: Headers,
     pub format: Format,
+    // Shut down the generator before joining its blocking event thread.
     _activation: Activation,
+    events: Option<media::Events>,
 }
 
 impl Transform {
@@ -135,14 +164,13 @@ impl Transform {
         }
         let mut this = Self {
             mft,
-            events,
+            events: events.map(media::Events::start).transpose()?,
             codec,
             input,
             output,
             input_credits: 0,
-            output_credits: 0,
             next_time: 0,
-            discontinuity: false,
+            require_idr: true,
             headers: Headers::default(),
             format,
             _activation: activation,
@@ -173,45 +201,111 @@ impl Transform {
         }
     }
 
-    fn wait_credit(&mut self, input: bool, deadline: Instant) -> Result<()> {
+    pub(super) fn update_rates(&mut self, format: Format) {
+        if self.format == format {
+            return;
+        }
+        debug_assert_eq!(self.format.size(), format.size());
+        // Sample timestamps and durations follow the requested FPS immediately.
+        // A driver may not allow changes to the live output type.
+        let mut applied = false;
+        if let Some(api) = &self.codec {
+            // SAFETY: All values are UINT32 controls borrowed only by SetValue.
+            unsafe {
+                applied = self.format.bitrate == format.bitrate
+                    || api
+                        .SetValue(
+                            &CODECAPI_AVEncCommonMeanBitRate,
+                            &VARIANT::from(format.bitrate),
+                        )
+                        .is_ok();
+                if self.format.fps != format.fps {
+                    let _ = api.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(format.fps * 2));
+                }
+            }
+        }
+        self.format = format;
+        if !applied {
+            // SAFETY: Negotiate a copy of the current output type on the same stream.
+            let result = unsafe { self.mft.GetOutputCurrentType(self.output) }
+                .and_then(|ty| self.set_rates(&ty));
+            if let Err(e) = result {
+                tracing::debug!(%e, "MFT retained its previous bitrate until renegotiation");
+            } else {
+                self.refresh_headers();
+            }
+        }
+    }
+
+    fn set_rates(&self, ty: &IMFMediaType) -> windows::core::Result<()> {
+        // SAFETY: Both attributes use the negotiated H.264 media type layout.
+        unsafe {
+            ty.SetUINT32(&MF_MT_AVG_BITRATE, self.format.bitrate)?;
+            ty.SetUINT64(&MF_MT_FRAME_RATE, pair(self.format.fps, 1))?;
+            self.mft.SetOutputType(self.output, ty, 0)
+        }
+    }
+
+    fn wait_input(&mut self, deadline: Instant) -> Result<()> {
         let Some(events) = &self.events else {
             return Ok(());
         };
-        loop {
-            let credit = if input {
-                &mut self.input_credits
-            } else {
-                &mut self.output_credits
-            };
-            if *credit > 0 {
-                *credit -= 1;
-                return Ok(());
-            }
-            if Instant::now() >= deadline {
-                return Err(failure("MFT event timed out"));
-            }
-            // SAFETY: GetEvent is nonblocking. All calls and credits belong to one async MFT.
-            let event = match unsafe { events.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
-                Ok(event) => event,
-                Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => {
-                    thread::sleep(Duration::from_millis(1));
-                    continue;
-                }
-                Err(e) => return Err(e.into()),
-            };
-            // SAFETY: The owned event remains live for both queries.
-            let kind = unsafe {
-                event.GetStatus()?.ok()?;
-                event.GetType()?
-            };
+        while self.input_credits == 0 {
+            let kind = events
+                .until(deadline)?
+                .ok_or_else(|| failure("MFT input timed out"))?;
             if kind == METransformNeedInput.0 as u32 {
-                self.input_credits = self.input_credits.saturating_add(1);
+                self.input_credits += 1;
             } else if kind == METransformHaveOutput.0 as u32 {
-                self.output_credits = self.output_credits.saturating_add(1);
-            } else if kind == MEError.0 as u32 {
-                return Err(failure("MFT reported a stream error"));
+                return Err(failure("MFT produced a stale picture"));
             }
         }
+        self.input_credits -= 1;
+        Ok(())
+    }
+
+    fn wait_output(
+        &mut self,
+        deadline: Instant,
+        draining: bool,
+        first: bool,
+        primed: usize,
+    ) -> Result<Action> {
+        let Some(events) = &self.events else {
+            return Ok(Action::Read);
+        };
+        // NeedInput can be speculative. Give an in-flight picture time to arrive
+        // before supplying up to two copies of the very first source image.
+        let grace = Instant::now() + Duration::from_millis(12);
+        loop {
+            let can_feed = !draining && self.input_credits != 0;
+            let until = if can_feed {
+                grace.min(deadline)
+            } else {
+                deadline
+            };
+            let Some(kind) = events.until(until)? else {
+                if can_feed && until < deadline {
+                    return Ok(stalled(first, primed));
+                }
+                return Err(failure("MFT output timed out"));
+            };
+            if kind == METransformHaveOutput.0 as u32 {
+                return Ok(Action::Read);
+            }
+            if kind == METransformNeedInput.0 as u32 {
+                self.input_credits = self.input_credits.saturating_add(1);
+            } else if draining && kind == METransformDrainComplete.0 as u32 {
+                return Ok(Action::Complete);
+            }
+        }
+    }
+
+    fn drain(&self) -> Result<()> {
+        // SAFETY: The drain command has no stream parameter. No input is
+        // submitted until the pending pictures have been consumed.
+        unsafe { self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0)? };
+        Ok(())
     }
 
     fn output_sample(&self, mf: &Media) -> Result<Option<IMFSample>> {
@@ -228,11 +322,39 @@ impl Transform {
         Ok(Some(mf.sample(info.cbSize.max(4096), info.cbAlignment)?))
     }
 
-    fn receive(&mut self, mf: &Media, deadline: Instant) -> Result<Vec<u8>> {
+    fn receive(
+        &mut self,
+        mf: &Media,
+        nv12: &[u8],
+        first: bool,
+        deadline: Instant,
+    ) -> Result<Vec<u8>> {
         let mut draining = false;
         let mut drained_picture = None;
-        for _ in 0..6 {
-            self.wait_credit(false, deadline)?;
+        let mut primed = 0;
+        for _ in 0..12 {
+            match self.wait_output(deadline, draining, first, primed)? {
+                Action::Prime => {
+                    self.submit(mf, nv12, true, deadline)?;
+                    primed += 1;
+                    continue;
+                }
+                Action::Drain => {
+                    self.drain()?;
+                    draining = true;
+                    continue;
+                }
+                Action::Complete => {
+                    self.input_credits = 0;
+                    // SAFETY: DrainComplete ends the previous input cycle.
+                    unsafe {
+                        self.mft
+                            .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?
+                    };
+                    return drained_picture.ok_or_else(|| failure("MFT drained without output"));
+                }
+                Action::Read => {}
+            }
             let mut output = [MFT_OUTPUT_DATA_BUFFER {
                 dwStreamID: self.output,
                 pSample: ManuallyDrop::new(self.output_sample(mf)?),
@@ -248,13 +370,24 @@ impl Transform {
             match result {
                 Ok(()) => {
                     if let Some(sample) = sample {
+                        if primed > 0 && !draining {
+                            // Do not label a warm-up copy as the next captured frame.
+                            self.drain()?;
+                            draining = true;
+                        }
+                        if drained_picture.is_some() {
+                            if primed == 0 {
+                                return Err(failure("unexpected extra picture while draining"));
+                            }
+                            // Later pictures may reference a discarded duplicate.
+                            self.require_idr = true;
+                            continue;
+                        }
                         let bytes = media::read_buffer(&sample)?;
                         if !draining {
                             return Ok(bytes);
                         }
-                        if drained_picture.replace(bytes).is_some() {
-                            return Err(failure("unexpected extra picture while draining"));
-                        }
+                        drained_picture = Some(bytes);
                     }
                 }
                 Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
@@ -264,24 +397,19 @@ impl Transform {
                         if ty.GetGUID(&MF_MT_SUBTYPE)? != MFVideoFormat_H264 {
                             return Err(failure("unexpected MFT format change"));
                         }
-                        self.mft.SetOutputType(self.output, &ty, 0)?;
+                        self.set_rates(&ty)?;
                     }
                     self.refresh_headers();
                 }
                 Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
                     // A synchronous encoder can delay its first picture. Drain it rather than
                     // attributing that output to a later RawFrame's sequence.
-                    if draining {
-                        self.discontinuity = true;
+                    if draining && self.events.is_none() {
                         return drained_picture
                             .ok_or_else(|| failure("MFT drained without output"));
                     }
                     if self.events.is_none() {
-                        // SAFETY: No more samples are submitted before the pending picture is read.
-                        unsafe {
-                            self.mft
-                                .ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, self.input as usize)?
-                        };
+                        self.drain()?;
                         draining = true;
                     }
                 }
@@ -291,9 +419,8 @@ impl Transform {
         Err(failure("MFT did not produce a complete picture"))
     }
 
-    pub fn encode(&mut self, mf: &Media, nv12: &[u8], force: bool) -> Result<(Vec<u8>, bool)> {
-        let deadline = Instant::now() + Duration::from_millis(750);
-        self.wait_credit(true, deadline)?;
+    fn submit(&mut self, mf: &Media, nv12: &[u8], force: bool, deadline: Instant) -> Result<()> {
+        self.wait_input(deadline)?;
         let mut info = MFT_INPUT_STREAM_INFO::default();
         // SAFETY: info is writable and the input stream is configured for NV12.
         unsafe { self.mft.GetInputStreamInfo(self.input, &mut info)? };
@@ -318,18 +445,24 @@ impl Transform {
             }
             sample.SetSampleTime(self.next_time)?;
             sample.SetSampleDuration(duration)?;
-            if self.discontinuity {
-                sample.SetUINT32(&MFSampleExtension_Discontinuity, 1)?;
-                self.discontinuity = false;
-            }
             self.mft.ProcessInput(self.input, &sample, 0)?;
         }
         self.next_time += duration;
-        let data = self.receive(mf, deadline)?;
-        if force || first {
-            self.refresh_headers();
-        }
-        self.headers.packet(&data, force || first)
+        Ok(())
+    }
+
+    pub fn encode(&mut self, mf: &Media, nv12: &[u8], force: bool) -> Result<(Vec<u8>, bool)> {
+        let deadline = Instant::now() + Duration::from_millis(750);
+        let require_idr = std::mem::take(&mut self.require_idr) || force;
+        verified_picture(require_idr, || {
+            let first = self.next_time == 0;
+            self.submit(mf, nv12, require_idr, deadline)?;
+            let data = self.receive(mf, nv12, first, deadline)?;
+            if require_idr {
+                self.refresh_headers();
+            }
+            self.headers.packet(&data, false)
+        })
     }
 }
 
@@ -341,5 +474,40 @@ impl Drop for Transform {
             let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
             let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_can_prime_twice_but_never_duplicates_steady_frames() {
+        assert_eq!(stalled(true, 0), Action::Prime);
+        assert_eq!(stalled(true, 1), Action::Prime);
+        assert_eq!(stalled(true, 2), Action::Drain);
+        assert_eq!(stalled(false, 0), Action::Drain);
+    }
+
+    #[test]
+    fn requested_idr_retries_once_and_never_forwards_a_delta() {
+        let mut count = 0;
+        let picture = verified_picture(true, || {
+            count += 1;
+            Ok((vec![count], count == 2))
+        })
+        .unwrap();
+        assert_eq!(picture, (vec![2], true));
+        count = 0;
+        assert!(verified_picture(true, || {
+            count += 1;
+            Ok((vec![], false))
+        })
+        .is_err());
+        assert_eq!(count, 2);
+        assert_eq!(
+            verified_picture(false, || Ok((vec![3], false))).unwrap(),
+            (vec![3], false)
+        );
     }
 }

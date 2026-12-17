@@ -9,11 +9,13 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
+    thread,
     time::{Duration, Instant},
 };
 use tailnet_desk_capture::{
+    pipeline::{self, FrameSample, PipelineStats},
     AdaptiveEncoder, CaptureError, MultiMonitorCaptureManager, RawFrame, VideoEncoder,
 };
 use tailnet_desk_protocol::*;
@@ -45,21 +47,40 @@ pub(super) struct Bridge {
 pub(super) struct CaptureOutput {
     frames: mpsc::Sender<Snapshot>,
     boundaries: mpsc::Sender<Boundary>,
+    thread: Arc<OnceLock<thread::Thread>>,
 }
 
 pub(super) struct WriteInput {
     frames: mpsc::Receiver<Snapshot>,
     boundaries: mpsc::Receiver<Boundary>,
+    // Drop after closing the frame receiver so capture sees shutdown on wake.
+    wake: WakeCapture,
+}
+
+struct WakeCapture(Arc<OnceLock<thread::Thread>>);
+
+impl Drop for WakeCapture {
+    fn drop(&mut self) {
+        if let Some(thread) = self.0.get() {
+            thread.unpark();
+        }
+    }
 }
 
 pub(super) fn channel() -> (CaptureOutput, WriteInput) {
     let (frames, frame_rx) = mpsc::channel(MAX_ACTIVE_MONITORS);
     let (boundaries, boundary_rx) = mpsc::channel(16);
+    let thread = Arc::new(OnceLock::new());
     (
-        CaptureOutput { frames, boundaries },
+        CaptureOutput {
+            frames,
+            boundaries,
+            thread: thread.clone(),
+        },
         WriteInput {
             frames: frame_rx,
             boundaries: boundary_rx,
+            wake: WakeCapture(thread),
         },
     )
 }
@@ -71,6 +92,7 @@ struct Snapshot {
 }
 
 struct PendingFrame {
+    capture_us: u64,
     image: RawFrame,
     key: bool,
     profile: QualityProfile,
@@ -94,25 +116,37 @@ impl Drop for FrameQueue {
 }
 
 impl FrameQueue {
-    fn push(&mut self, tx: &mpsc::Sender<Snapshot>, frame: PendingFrame) -> R<()> {
+    fn can_coalesce(&self, id: u32) -> bool {
+        self.pending.as_ref().is_some_and(|slot| {
+            slot.lock().is_ok_and(|current| {
+                current
+                    .as_ref()
+                    .is_some_and(|old| !old.key && old.image.monitor_id == id)
+            })
+        })
+    }
+
+    fn push(&mut self, tx: &mpsc::Sender<Snapshot>, mut frame: PendingFrame) -> R<bool> {
         if let Some(slot) = &self.pending {
             let mut current = slot.lock().map_err(|_| "Frame slot unavailable")?;
-            if current.as_ref().is_some_and(|old| !old.key) {
+            if let Some(old) = current.as_ref().filter(|old| !old.key) {
+                frame.image.include_skipped_damage(&old.image);
                 *current = Some(frame);
-                return Ok(());
+                return Ok(true);
             }
         }
-        // The only producer checks capacity before acquiring a frame. Do
-        // not block the capture loop on a slow video connection.
         let slot = Arc::new(Mutex::new(Some(frame)));
-        tx.try_send(Snapshot {
+        match tx.try_send(Snapshot {
             epoch: self.epoch,
             slot: slot.clone(),
             retired: self.retired.clone(),
-        })
-        .map_err(|_| "Session ended")?;
-        self.pending = Some(slot);
-        Ok(())
+        }) {
+            Ok(()) => self.pending = Some(slot),
+            // The encoder may take the coalescible slot during capture.
+            Err(mpsc::error::TrySendError::Full(_)) => return Ok(false),
+            Err(mpsc::error::TrySendError::Closed(_)) => return Err("Session ended".into()),
+        }
+        Ok(true)
     }
 }
 
@@ -131,6 +165,7 @@ fn backpressure_keeps_keyframes_and_only_the_latest_unencoded_delta() {
             .push(
                 &tx,
                 PendingFrame {
+                    capture_us: 0,
                     image,
                     key,
                     profile: QualityProfile::Auto,
@@ -340,24 +375,25 @@ impl Capture {
         Ok(())
     }
 
-    fn poll(&mut self, id: u32, profile: QualityProfile, fps: u8) -> R<()> {
-        if self.output.frames.capacity() == 0 {
-            // Leave the key request armed and poll DXGI again when the
-            // writer frees a slot. Monitor and input controls stay live.
-            return Ok(());
+    fn poll(&mut self, id: u32, profile: QualityProfile, fps: u8) -> R<bool> {
+        if self.output.frames.capacity() == 0
+            && !self.queues.get(&id).is_some_and(|q| q.can_coalesce(id))
+        {
+            return Ok(false);
         }
         if let Some(&not_before) = self.retry.get(&id) {
             if Instant::now() < not_before {
-                return Ok(());
+                return Ok(false);
             }
             if self.source.recover_monitor(id).is_err() {
                 self.retry
                     .insert(id, Instant::now() + Duration::from_millis(500));
-                return Ok(());
+                return Ok(false);
             }
             self.retry.remove(&id);
             self.keys.insert(id);
         }
+        let started = Instant::now();
         let key = self.keys.contains(&id);
         let cached = if key {
             self.source.snapshot_or_gdi_frame(id).ok()
@@ -370,7 +406,7 @@ impl Capture {
             let wait_ms = if self.active.len() == 1 { 16 } else { 0 };
             match self.source.capture_next(id, wait_ms) {
                 Ok(Some(image)) => image,
-                Ok(None) => return Ok(()),
+                Ok(None) => return Ok(false),
                 Err(
                     CaptureError::DesktopSwitchAccessLost
                     | CaptureError::DisplayModeChanged
@@ -378,17 +414,18 @@ impl Capture {
                     | CaptureError::MonitorNotFound(_),
                 ) => {
                     self.invalidate();
-                    return Ok(());
+                    return Ok(false);
                 }
                 Err(_) => {
                     self.retry
                         .insert(id, Instant::now() + Duration::from_millis(100));
-                    return Ok(());
+                    return Ok(false);
                 }
             }
         };
-        if query_active_input_desktop().ok() != Some(DesktopKind::Default)
-            || image.monitor_id != id
+        // The capture manager guards the desktop before and after acquisition.
+        let capture_us = started.elapsed().as_micros() as u64;
+        if image.monitor_id != id
             || !self
                 .layout
                 .iter()
@@ -397,9 +434,10 @@ impl Capture {
             // A changed mode requires a new geometry negotiation. Do not send
             // the new pixels before refresh can detach the affected output.
             self.invalidate();
-            return Ok(());
+            return Ok(false);
         }
-        self.queues
+        let queued = self
+            .queues
             .entry(id)
             .or_insert_with(|| FrameQueue {
                 epoch: self.epoch,
@@ -409,14 +447,20 @@ impl Capture {
             .push(
                 &self.output.frames,
                 PendingFrame {
+                    capture_us,
                     image,
                     key,
                     profile,
                     fps,
                 },
             )?;
-        self.keys.remove(&id);
-        Ok(())
+        if queued {
+            self.keys.remove(&id);
+        } else {
+            // A skipped acquisition breaks the next delta's damage chain.
+            self.keys.insert(id);
+        }
+        Ok(queued)
     }
 }
 
@@ -428,6 +472,7 @@ pub(super) fn capture(
     video: bool,
     bridge: Bridge,
 ) -> R<()> {
+    let _ = output.thread.set(thread::current());
     source.set_view_only(info.view_only);
     let initial = bridge.snapshot.borrow().clone();
     let dynamic = negotiated(&info, EXT_VIRTUAL_DISPLAY);
@@ -506,32 +551,27 @@ pub(super) fn capture(
             capture.keys.extend(capture.active.iter().copied());
         }
         if held || !capture.ready || capture.active.is_empty() {
-            std::thread::sleep(Duration::from_millis(50));
+            thread::park_timeout(Duration::from_millis(50));
             continue;
         }
-        for _ in 0..capture.active.len() {
-            if !capture.ready
-                || capture.output.frames.capacity() == 0
-                || bridge.snapshot.borrow().epoch != capture.epoch
-            {
+        let outputs = capture.active.len();
+        let profile = pipeline::profile(video, quality);
+        let mut produced = false;
+        for offset in 0..outputs {
+            if !capture.ready || bridge.snapshot.borrow().epoch != capture.epoch {
                 break;
             }
-            let index = cursor % capture.active.len();
-            cursor = index + 1;
-            let id = capture.active[index];
-            let profile = if video && index == 0 {
-                quality
-            } else {
-                QualityProfile::SharpText
-            };
-            capture.poll(id, profile, fps)?;
+            let id = capture.active[(cursor + offset) % outputs];
+            produced |= capture.poll(id, profile, fps)?;
             if !capture.ready {
                 next_check = Instant::now() + Duration::from_millis(100);
             }
         }
-        std::thread::sleep(
-            (Duration::from_secs(1) / u32::from(fps)).saturating_sub(start.elapsed()),
-        );
+        cursor = (cursor + 1) % outputs;
+        let delay = pipeline::capture_delay(outputs, produced, fps, start.elapsed());
+        if !delay.is_zero() {
+            thread::park_timeout(delay);
+        }
     }
     Ok(())
 }
@@ -544,12 +584,18 @@ struct Encoders {
 }
 
 struct PacketBatch {
+    sample: FrameSample,
     epoch: u64,
     retired: Arc<AtomicBool>,
     packets: std::vec::IntoIter<Vec<u8>>,
 }
 
 impl PacketBatch {
+    // Only an already-started legacy transfer may outlive its subscription.
+    fn into_pending(self) -> Option<Self> {
+        (!self.retired.load(Ordering::Acquire)).then_some(self)
+    }
+
     fn next(&mut self, tagged: bool, epoch: u64) -> Option<Vec<u8>> {
         // A layout/desktop boundary retires all old partial frames. Ordinary
         // subscriptions may discard chunks only on a tagged stream.
@@ -562,15 +608,32 @@ impl PacketBatch {
 }
 
 impl Encoders {
-    fn align(&mut self, snapshot: &SessionSnapshot) {
-        if self.epoch != snapshot.epoch {
+    async fn align(&mut self, snapshot: Arc<SessionSnapshot>) -> Result<(), String> {
+        let reset = self.epoch != snapshot.epoch;
+        if reset {
             self.epoch = snapshot.epoch;
-            self.encoders.clear();
             self.sequences.clear();
-        } else {
-            self.encoders
-                .retain(|id, _| snapshot.active_ids.contains(id));
         }
+        if self.encoders.is_empty()
+            || (!reset
+                && self
+                    .encoders
+                    .keys()
+                    .all(|id| snapshot.active_ids.contains(id)))
+        {
+            return Ok(());
+        }
+
+        // Retiring an MF encoder can wait on its driver thread. Finish cleanup
+        // before allocating replacement GPU sessions, off the TLS event loop.
+        let mut encoders = std::mem::take(&mut self.encoders);
+        self.encoders = tokio::task::spawn_blocking(move || {
+            encoders.retain(|id, _| !reset && snapshot.active_ids.contains(id));
+            encoders
+        })
+        .await
+        .map_err(|_| "Encoder cleanup stopped".to_owned())?;
+        Ok(())
     }
 
     async fn next(
@@ -580,17 +643,24 @@ impl Encoders {
         mut state: watch::Receiver<Arc<SessionSnapshot>>,
     ) -> R<PacketBatch> {
         loop {
-            self.align(&state.borrow_and_update());
+            let current = state.borrow_and_update().clone();
+            self.align(current).await?;
             let Snapshot {
                 epoch,
                 slot,
                 retired,
             } = tokio::select! {
                 biased;
-                _ = state.changed() => continue,
+                changed = state.changed() => {
+                    changed.map_err(|_| "Session ended")?;
+                    continue;
+                }
                 frame = source.recv() => frame.ok_or("Capture ended")?,
             };
-            self.align(&state.borrow());
+            if state.has_changed().map_err(|_| "Session ended")? {
+                let current = state.borrow_and_update().clone();
+                self.align(current).await?;
+            }
             if epoch != self.epoch || retired.load(Ordering::Acquire) {
                 continue;
             }
@@ -604,23 +674,25 @@ impl Encoders {
             if epoch != state.borrow().epoch || retired.load(Ordering::Acquire) {
                 continue;
             }
-            let packets = packets?;
+            let (packets, sample) = packets?;
             if packets.is_empty() {
                 return Err("Empty encoded frame".into());
             }
             return Ok(PacketBatch {
+                sample,
                 epoch,
                 retired,
                 packets: packets.into_iter(),
             });
         }
     }
-    fn encode(&mut self, slot: FrameSlot, tagged: bool) -> R<Vec<Vec<u8>>> {
+    fn encode(&mut self, slot: FrameSlot, tagged: bool) -> R<(Vec<Vec<u8>>, FrameSample)> {
         let mut frame = slot
             .lock()
             .map_err(|_| "Frame slot unavailable")?
             .take()
             .ok_or("Missing frame")?;
+        let started = Instant::now();
         let id = frame.image.monitor_id;
         let video = frame.profile != QualityProfile::SharpText;
         // Drop an old encoder before requesting any replacement GPU resources.
@@ -650,9 +722,15 @@ impl Encoders {
         } else {
             MAX_FRAME_PAYLOAD_BYTES
         };
-        encoder
+        let packets = encoder
             .encode_chunks_tagged(&frame.image, frame.key, max, tagged)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        let sample = FrameSample {
+            capture_us: frame.capture_us,
+            encode_us: started.elapsed().as_micros() as u64,
+            wire_bytes: 0,
+        };
+        Ok((packets, sample))
     }
 }
 
@@ -666,7 +744,8 @@ pub(super) async fn host_write(
     clipboard: crate::clipboard::Frames,
 ) -> R<()> {
     let tagged = negotiated(info, EXT_MULTI_MONITOR_STREAM);
-    write_packets(
+    let thread = input.wake.0.clone();
+    let packets = write_packets(
         writer,
         input,
         responses,
@@ -674,7 +753,19 @@ pub(super) async fn host_write(
         tagged,
         clipboard,
         |epoch, ids| super::apply_subscription(app, &info.session_id, epoch, ids, &bridge.snapshot),
-    )
+    );
+    tokio::pin!(packets);
+    // The session's reader and display manager set the shared refresh flag
+    // in the same select as this writer. Forward their wakes even when TLS
+    // is pending, without adding a polling timer to the idle session.
+    std::future::poll_fn(|cx| {
+        if bridge.refresh.load(Ordering::Acquire) {
+            if let Some(thread) = thread.get() {
+                thread.unpark();
+            }
+        }
+        std::future::Future::poll(packets.as_mut(), cx)
+    })
     .await
 }
 
@@ -687,14 +778,28 @@ async fn write_packets(
     mut clipboard: crate::clipboard::Frames,
     apply: impl Fn(u64, Vec<u32>) -> R<()>,
 ) -> R<()> {
-    let mut encoders = Encoders::default();
-    let mut beat = tokio::time::interval(Duration::from_secs(3));
-    beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut last_clip = false;
-    let mut announced = 0;
-    loop {
-        let next = encoders.next(&mut input.frames, tagged, snapshot.subscribe());
-        tokio::pin!(next);
+    // Reserve before encoding: at most one batch is ahead of the writer,
+    // even when a single TLS write is blocked for the entire frame budget.
+    let (tx, mut encoded_next) = mpsc::channel(1);
+    let encode = async {
+        let mut encoders = Encoders::default();
+        while let Ok(permit) = tx.reserve().await {
+            let batch = encoders
+                .next(&mut input.frames, tagged, snapshot.subscribe())
+                .await;
+            let failed = batch.is_err();
+            permit.send(batch);
+            if failed {
+                break;
+            }
+        }
+    };
+    let send = async {
+        let mut stats = PipelineStats::default();
+        let mut beat = tokio::time::interval(Duration::from_secs(3));
+        beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut last_clip = false;
+        let mut announced = 0;
         let mut pending: Option<PacketBatch> = None;
         loop {
             // A boundary can interrupt both encoding and a tagged transfer,
@@ -728,8 +833,8 @@ async fn write_packets(
                         apply(epoch, ids)?;
                     }
                 }
-                batch = &mut next, if pending.is_none() => {
-                    pending = Some(batch?);
+                batch = encoded_next.recv(), if pending.is_none() => {
+                    pending = batch.ok_or("Encoder stopped")??.into_pending();
                 }
                 // One clipboard chunk per turn when video is also ready.
                 // Control replies and the heartbeat take priority over both.
@@ -744,15 +849,31 @@ async fn write_packets(
                 _ = std::future::ready(()), if pending.is_some() => {
                     let current = snapshot.borrow().clone();
                     if current.desktop != DesktopKind::Default || current.epoch < announced || current.active_ids.is_empty() {
-                        break;
+                        pending = None;
+                        continue;
                     }
-                    let Some(packet) = pending.as_mut().and_then(|p|p.next(tagged,current.epoch)) else {break};
+                    let batch = pending.as_mut().expect("guarded by pending.is_some()");
+                    let Some(packet) = batch.next(tagged, current.epoch) else {
+                        pending = None;
+                        continue;
+                    };
                     timeout(Duration::from_secs(5), writer.write_all(&packet)).await
                         .map_err(|_| "Frame timeout")?.map_err(|_| "Frame send failed")?;
+                    batch.sample.wire_bytes += packet.len() as u64;
+                    if batch.packets.len() == 0 {
+                        stats.record(batch.sample);
+                        pending = None;
+                    }
                     last_clip = false;
                 }
             }
         }
+    };
+    tokio::pin!(send);
+    tokio::select! {
+        biased;
+        () = encode => send.await,
+        result = &mut send => result,
     }
 }
 
@@ -768,12 +889,13 @@ fn tagged_tiles_keep_separate_reference_frames_and_sequences() {
         let mut image = source.capture_frame(0).unwrap().unwrap();
         image.monitor_id = id;
         let slot = Arc::new(Mutex::new(Some(PendingFrame {
+            capture_us: 0,
             image,
             key: sequence == 1,
             profile: QualityProfile::SharpText,
             fps: 30,
         })));
-        let packets = encoders.encode(slot, true).unwrap();
+        let (packets, _) = encoders.encode(slot, true).unwrap();
         let mut frame = None;
         for packet in packets {
             frame = assembler.push_wire_frame(&packet).unwrap();
@@ -839,6 +961,7 @@ fn boundary_bypasses_full_video_queue_and_retires_only_removed_streams() {
             .push(
                 &capture.output.frames,
                 PendingFrame {
+                    capture_us: 0,
                     image,
                     key: true,
                     profile: QualityProfile::SharpText,
@@ -852,6 +975,7 @@ fn boundary_bypasses_full_video_queue_and_retires_only_removed_streams() {
         .active
         .iter()
         .map(|id| PacketBatch {
+            sample: FrameSample::default(),
             epoch: 0,
             retired: capture.queues[id].retired.clone(),
             packets: vec![vec![1], vec![2]].into_iter(),

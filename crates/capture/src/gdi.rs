@@ -281,8 +281,11 @@ pub(super) fn guarded<T>(
 use crate::{display, CursorState, MonitorInfo, RawFrame, RectHint};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::Win32::{
-    Foundation::POINT,
-    Graphics::Gdi::*,
+    Foundation::{POINT, RECT},
+    Graphics::{
+        Dxgi::{IDXGIFactory1, IDXGIOutput},
+        Gdi::*,
+    },
     UI::WindowsAndMessaging::{
         DrawIconEx, GetCursorInfo, GetIconInfo, CURSORINFO, CURSOR_SHOWING, DI_NORMAL, ICONINFO,
     },
@@ -290,6 +293,9 @@ use windows::Win32::{
 
 pub(super) struct GdiCapture {
     monitor: MonitorInfo,
+    desktop: DesktopKind,
+    surface: Option<Surface>,
+    winlogon_output: Option<WinlogonOutput>,
     last: Option<Instant>,
     allow_secure_desktop: bool,
 }
@@ -322,9 +328,13 @@ impl GdiCapture {
     ) -> Result<Self, CaptureError> {
         let desktop = sync_thread_to_input_desktop(allow_secure_desktop)?;
         let _dpi = display::physical_dpi()?;
-        validate_monitor(&monitor, desktop)?;
+        let mut winlogon_output = None;
+        validate_monitor(&monitor, desktop, &mut winlogon_output)?;
         Ok(Self {
             monitor,
+            desktop,
+            surface: None,
+            winlogon_output,
             last: None,
             allow_secure_desktop,
         })
@@ -334,8 +344,8 @@ impl GdiCapture {
         self.allow_secure_desktop = allow;
     }
 
-    fn verify_same_desktop(&self, expected: DesktopKind) -> Result<(), CaptureError> {
-        if sync_thread_to_input_desktop(self.allow_secure_desktop)? == expected {
+    fn verify_same_desktop(&self) -> Result<(), CaptureError> {
+        if sync_thread_to_input_desktop(self.allow_secure_desktop)? == self.desktop {
             Ok(())
         } else {
             Err(CaptureError::DesktopSwitchAccessLost)
@@ -347,17 +357,25 @@ impl GdiCapture {
         sequence: u64,
         capture_cursor: bool,
     ) -> Result<Option<RawFrame>, CaptureError> {
-        let desktop = sync_thread_to_input_desktop(self.allow_secure_desktop)?;
         if self
             .last
-            .is_some_and(|t| t.elapsed() < gdi_min_interval(desktop))
+            .is_some_and(|t| t.elapsed() < gdi_min_interval(self.desktop))
         {
             return Ok(None);
         }
+        self.snapshot(sequence, capture_cursor).map(Some)
+    }
+
+    pub fn snapshot(
+        &mut self,
+        sequence: u64,
+        capture_cursor: bool,
+    ) -> Result<RawFrame, CaptureError> {
+        self.verify_same_desktop()?;
         self.last = Some(Instant::now());
         let _dpi = display::physical_dpi()?;
         let m = &self.monitor;
-        validate_monitor(m, desktop)?;
+        validate_monitor(m, self.desktop, &mut self.winlogon_output)?;
         let (width, height) = (m.width, m.height);
         let len = crate::codec::image_len(width, height)?;
         if len > 128 * 1024 * 1024 {
@@ -365,48 +383,19 @@ impl GdiCapture {
                 "GDI image too large".into(),
             ));
         }
-        let bitmap = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: width as i32,
-                biHeight: -(height as i32),
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits = std::ptr::null_mut();
-        // SAFETY: All handles stay on this thread and Surface releases them in reverse order.
-        let mut surface = Surface::default();
+        let screen = Screen::acquire()?;
+        Surface::ensure(&mut self.surface, screen.0, (width, height))?;
+        self.verify_same_desktop()?;
+        let surface = self.surface.as_ref().ok_or(CaptureError::AccessLost)?;
+        // SAFETY: The screen DC belongs to this thread. The selected DIB covers the full copy.
         unsafe {
-            surface.screen = GetDC(None);
-            if surface.screen.is_invalid()
-                || GetDeviceCaps(surface.screen, RASTERCAPS) as u32 & RC_BITBLT == 0
-            {
-                return Err(CaptureError::UnsupportedFormat(
-                    "GDI raster copy unavailable".into(),
-                ));
-            }
-            surface.dc = CreateCompatibleDC(surface.screen);
-            if surface.dc.is_invalid() {
-                return Err(CaptureError::Backend("GDI memory DC unavailable".into()));
-            }
-            surface.bitmap =
-                CreateDIBSection(surface.screen, &bitmap, DIB_RGB_COLORS, &mut bits, None, 0)?;
-            surface.previous = SelectObject(surface.dc, surface.bitmap);
-            if surface.previous.is_invalid() || bits.is_null() {
-                return Err(CaptureError::Backend("cannot select GDI surface".into()));
-            }
-            self.verify_same_desktop(desktop)?;
             BitBlt(
                 surface.dc,
                 0,
                 0,
                 width as i32,
                 height as i32,
-                surface.screen,
+                screen.0,
                 m.origin_x,
                 m.origin_y,
                 gdi_rop(self.allow_secure_desktop),
@@ -421,15 +410,17 @@ impl GdiCapture {
         if !unsafe { GdiFlush() }.as_bool() {
             return Err(CaptureError::Backend("GDI flush failed".into()));
         }
-        self.verify_same_desktop(desktop)?;
-        validate_monitor(m, desktop)?;
-        // SAFETY: The DIB remains selected and alive through this copy. Its pitch is exactly 4*w.
-        let mut bgra = unsafe { std::slice::from_raw_parts(bits.cast::<u8>(), len) }.to_vec();
+        drop(screen);
+        self.verify_same_desktop()?;
+        validate_monitor(m, self.desktop, &mut self.winlogon_output)?;
+        // SAFETY: The selected DIB stays alive through this copy. Its pitch is exactly 4*w.
+        let mut bgra =
+            unsafe { std::slice::from_raw_parts(surface.bits.cast::<u8>(), len) }.to_vec();
         for pixel in bgra.as_chunks_mut::<4>().0 {
             pixel[3] = 255;
         }
-        self.verify_same_desktop(desktop)?;
-        Ok(Some(RawFrame {
+        self.verify_same_desktop()?;
+        Ok(RawFrame {
             monitor_id: m.id,
             sequence,
             width,
@@ -447,15 +438,73 @@ impl GdiCapture {
                 width,
                 height,
             }],
-        }))
+        })
     }
 }
 
-fn validate_monitor(m: &MonitorInfo, desktop: DesktopKind) -> Result<(), CaptureError> {
+// Winlogon can hide HMONITOR. Retain a verified output and recheck its live
+// descriptor on both sides of BitBlt, periodically refreshing CCD identity.
+struct WinlogonOutput {
+    output: IDXGIOutput,
+    factory: IDXGIFactory1,
+    verified: Instant,
+}
+
+impl WinlogonOutput {
+    fn can_reuse(age: Duration, topology_current: impl FnOnce() -> bool) -> bool {
+        age < Duration::from_secs(1) && topology_current()
+    }
+
+    fn current(&self) -> bool {
+        Self::can_reuse(self.verified.elapsed(), || {
+            // SAFETY: The retained factory owns the adapter enumeration used for this output.
+            unsafe { self.factory.IsCurrent() }.as_bool()
+        })
+    }
+
+    fn resolve(m: &MonitorInfo) -> Result<Self, CaptureError> {
+        let output = display::OutputIds::default()
+            .outputs()?
+            .into_iter()
+            .find(|o| {
+                o.info.id == m.id
+                    && o.info.name == m.name
+                    && o.info.origin_x == m.origin_x
+                    && o.info.origin_y == m.origin_y
+                    && o.info.width == m.width
+                    && o.info.height == m.height
+            })
+            .ok_or(CaptureError::DisplayModeChanged)?;
+        // SAFETY: The enumeration returned this adapter from an IDXGIFactory1.
+        let factory = unsafe { output.adapter.GetParent::<IDXGIFactory1>()? };
+        Ok(Self {
+            output: output.output,
+            factory,
+            verified: Instant::now(),
+        })
+    }
+}
+
+fn matches_monitor(m: &MonitorInfo, name: &[u16], rect: RECT) -> bool {
+    name.iter()
+        .copied()
+        .take_while(|&c| c != 0)
+        .eq(m.name.encode_utf16())
+        && rect.left == m.origin_x
+        && rect.top == m.origin_y
+        && rect.left.checked_add_unsigned(m.width) == Some(rect.right)
+        && rect.top.checked_add_unsigned(m.height) == Some(rect.bottom)
+}
+
+fn validate_monitor(
+    m: &MonitorInfo,
+    desktop: DesktopKind,
+    cached: &mut Option<WinlogonOutput>,
+) -> Result<(), CaptureError> {
     let mut info = MONITORINFOEXW::default();
     info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
     // SAFETY: MONITORINFO is the first field of this correctly sized MONITORINFOEXW.
-    unsafe {
+    let found = unsafe {
         let monitor = MonitorFromPoint(
             POINT {
                 x: m.origin_x,
@@ -463,31 +512,24 @@ fn validate_monitor(m: &MonitorInfo, desktop: DesktopKind) -> Result<(), Capture
             },
             MONITOR_DEFAULTTONULL,
         );
-        if monitor.is_invalid() || !GetMonitorInfoW(monitor, &mut info.monitorInfo).as_bool() {
-            // Winlogon may hide HMONITOR details. Require a fresh DXGI/CCD
-            // identity and an exact rectangle before touching any pixels.
-            if desktop == DesktopKind::Winlogon
-                && display::OutputIds::default().outputs()?.iter().any(|o| {
-                    o.info.id == m.id
-                        && o.info.name == m.name
-                        && o.info.origin_x == m.origin_x
-                        && o.info.origin_y == m.origin_y
-                        && o.info.width == m.width
-                        && o.info.height == m.height
-                })
-            {
-                return Ok(());
-            }
-            return Err(CaptureError::DisplayModeChanged);
+        !monitor.is_invalid() && GetMonitorInfoW(monitor, &mut info.monitorInfo).as_bool()
+    };
+    let valid = if found {
+        matches_monitor(m, &info.szDevice, info.monitorInfo.rcMonitor)
+    } else if desktop == DesktopKind::Winlogon {
+        if cached.as_ref().is_none_or(|output| !output.current()) {
+            *cached = Some(WinlogonOutput::resolve(m)?);
         }
-    }
-    let rect = info.monitorInfo.rcMonitor;
-    if display::wide(&info.szDevice) != m.name
-        || rect.left != m.origin_x
-        || rect.top != m.origin_y
-        || rect.right.abs_diff(rect.left) != m.width
-        || rect.bottom.abs_diff(rect.top) != m.height
-    {
+        let output = cached.as_ref().ok_or(CaptureError::DisplayModeChanged)?;
+        // SAFETY: The retained COM reference remains valid for this descriptor query.
+        let desc = unsafe { output.output.GetDesc()? };
+        desc.AttachedToDesktop.as_bool()
+            && matches_monitor(m, &desc.DeviceName, desc.DesktopCoordinates)
+    } else {
+        false
+    };
+    if !valid {
+        *cached = None;
         return Err(CaptureError::DisplayModeChanged);
     }
     Ok(())
@@ -536,16 +578,88 @@ fn draw_cursor(dc: HDC, m: &MonitorInfo) -> Option<CursorState> {
     }
 }
 
+struct Screen(HDC);
+
+impl Screen {
+    fn acquire() -> Result<Self, CaptureError> {
+        // SAFETY: GetDC(NULL) borrows the screen DC until this local guard drops.
+        let screen = Self(unsafe { GetDC(None) });
+        if screen.0.is_invalid()
+            || unsafe { GetDeviceCaps(screen.0, RASTERCAPS) } as u32 & RC_BITBLT == 0
+        {
+            return Err(CaptureError::UnsupportedFormat(
+                "GDI raster copy unavailable".into(),
+            ));
+        }
+        Ok(screen)
+    }
+}
+
+impl Drop for Screen {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: The screen DC is released on its acquiring thread.
+            unsafe { ReleaseDC(None, self.0) };
+        }
+    }
+}
+
 #[derive(Default)]
 struct Surface {
-    screen: HDC,
+    size: (u32, u32),
     dc: HDC,
     bitmap: HBITMAP,
     previous: HGDIOBJ,
+    bits: *mut c_void,
 }
+
+// SAFETY: Exclusive ownership transfers only the memory DC (created with a
+// non-null source DC) and its DIB, never the borrowed screen DC. No pointer
+// escapes, and GDI drawing is flushed before capture returns.
+unsafe impl Send for Surface {}
+
+impl Surface {
+    fn ensure(cache: &mut Option<Self>, screen: HDC, size: (u32, u32)) -> Result<(), CaptureError> {
+        if cache.as_ref().is_some_and(|surface| surface.size == size) {
+            return Ok(());
+        }
+        let bitmap = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: size.0 as i32,
+                biHeight: -(size.1 as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut surface = Self {
+            size,
+            ..Default::default()
+        };
+        // SAFETY: The screen is live and Surface owns all newly created resources, even on error.
+        unsafe {
+            surface.dc = CreateCompatibleDC(screen);
+            if surface.dc.is_invalid() {
+                return Err(CaptureError::Backend("GDI memory DC unavailable".into()));
+            }
+            surface.bitmap =
+                CreateDIBSection(screen, &bitmap, DIB_RGB_COLORS, &mut surface.bits, None, 0)?;
+            surface.previous = SelectObject(surface.dc, surface.bitmap);
+            if surface.previous.is_invalid() || surface.bits.is_null() {
+                return Err(CaptureError::Backend("cannot select GDI surface".into()));
+            }
+        }
+        *cache = Some(surface);
+        Ok(())
+    }
+}
+
 impl Drop for Surface {
     fn drop(&mut self) {
-        // SAFETY: Restore the borrowed object before deleting the memory DC and owned DIB.
+        // SAFETY: Restore the borrowed object and dispose of the memory DC before deleting the DIB.
         unsafe {
             if !self.previous.is_invalid() {
                 SelectObject(self.dc, self.previous);
@@ -556,9 +670,6 @@ impl Drop for Surface {
             if !self.bitmap.is_invalid() {
                 let _ = DeleteObject(self.bitmap);
             }
-            if !self.screen.is_invalid() {
-                ReleaseDC(None, self.screen);
-            }
         }
     }
 }
@@ -566,6 +677,71 @@ impl Drop for Surface {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_surface_reuses_both_handles_until_dimensions_change() {
+        // SAFETY: A memory-only source avoids touching any desktop pixels.
+        let source = unsafe { CreateCompatibleDC(None) };
+        assert!(!source.is_invalid());
+        let mut cache = None;
+        let handles = |s: &Surface| (s.dc, s.bitmap, s.bits);
+        Surface::ensure(&mut cache, source, (32, 16)).unwrap();
+        let first = handles(cache.as_ref().unwrap());
+        Surface::ensure(&mut cache, source, (32, 16)).unwrap();
+        assert_eq!(first, handles(cache.as_ref().unwrap()));
+        Surface::ensure(&mut cache, source, (16, 32)).unwrap();
+        let second = handles(cache.as_ref().unwrap());
+        assert_ne!(first.0, second.0);
+        assert_ne!(first.1, second.1);
+        drop(cache);
+        // SAFETY: This test owns the source DC and has dropped all dependent resources.
+        assert!(unsafe { DeleteDC(source) }.as_bool());
+    }
+
+    #[test]
+    fn winlogon_identity_cache_expires_or_rechecks_topology_before_reuse() {
+        assert!(WinlogonOutput::can_reuse(Duration::from_millis(55), || {
+            true
+        }));
+        assert!(!WinlogonOutput::can_reuse(
+            Duration::from_millis(55),
+            || false
+        ));
+        assert!(!WinlogonOutput::can_reuse(Duration::from_secs(1), || true));
+    }
+
+    #[test]
+    fn monitor_validation_requires_exact_device_and_physical_bounds() {
+        let monitor = MonitorInfo {
+            id: 0,
+            name: "display".into(),
+            width: 1920,
+            height: 1080,
+            origin_x: -1920,
+            origin_y: -200,
+            dpi_scale_percent: 100,
+            is_primary: false,
+            is_virtual: false,
+        };
+        let rect = RECT {
+            left: -1920,
+            top: -200,
+            right: 0,
+            bottom: 880,
+        };
+        let name: Vec<_> = "display\0extra".encode_utf16().collect();
+        assert!(matches_monitor(&monitor, &name, rect));
+        assert!(!matches_monitor(&monitor, &name[..6], rect));
+        assert!(!matches_monitor(&monitor, &name, RECT { left: 1, ..rect }));
+        assert!(!matches_monitor(
+            &monitor,
+            &name,
+            RECT {
+                right: -3840,
+                ..rect
+            }
+        ));
+    }
 
     #[test]
     #[ignore = "requires an active local Default desktop, checks metadata only"]

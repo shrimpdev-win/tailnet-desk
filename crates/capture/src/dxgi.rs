@@ -4,7 +4,7 @@ mod pointer;
 use super::{display, CaptureError, CursorState, FrameSource, MonitorInfo, RawFrame, RectHint};
 use std::{
     cell::RefCell,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tailnet_desk_protocol::DesktopKind;
 use windows::{
@@ -342,7 +342,10 @@ pub(super) struct OutputCapture {
     sequence: u64,
     allow_secure_desktop: bool,
     winlogon_fallback: bool,
+    dxgi_retry: Option<Instant>,
 }
+
+const DXGI_RETRY_INTERVAL: Duration = Duration::from_secs(3);
 
 #[derive(Default)]
 struct FirstFrame {
@@ -415,7 +418,11 @@ impl OutputCapture {
     }
 
     pub(super) fn needs_dxgi_resume(&self) -> bool {
-        self.winlogon_fallback
+        self.resume_due(Instant::now())
+    }
+
+    fn resume_due(&self, now: Instant) -> bool {
+        self.winlogon_fallback || self.dxgi_retry.is_some_and(|deadline| now >= deadline)
     }
 
     pub(super) fn matches(&self, m: &MonitorInfo) -> bool {
@@ -428,6 +435,7 @@ impl OutputCapture {
         self.fallback = None;
         self.unsupported = false;
         self.winlogon_fallback = false;
+        self.dxgi_retry = None;
     }
 
     pub(super) fn suspend(&mut self) {
@@ -439,25 +447,46 @@ impl OutputCapture {
         self.suspended
     }
 
-    fn enter_winlogon_gdi(&mut self) -> Result<(), CaptureError> {
+    fn enter_gdi(&mut self, winlogon: bool) -> Result<(), CaptureError> {
         self.close();
         let monitor = self.monitor.clone().ok_or(CaptureError::NoActiveOutputs)?;
-        self.fallback = Some(crate::gdi::GdiCapture::open_with_policy(monitor, true)?);
-        self.winlogon_fallback = true;
+        self.fallback = Some(crate::gdi::GdiCapture::open_with_policy(
+            monitor,
+            self.allow_secure_desktop,
+        )?);
+        self.winlogon_fallback = winlogon;
+        if !winlogon {
+            self.dxgi_retry = Some(Instant::now() + DXGI_RETRY_INTERVAL);
+        }
         self.suspended = false;
         Ok(())
     }
 
     pub(super) fn reopen(&mut self, output: display::Output) -> Result<(), CaptureError> {
+        if self.dxgi_retry.is_some()
+            && self.matches(&output.info)
+            && crate::gdi::sync_thread_to_input_desktop(self.allow_secure_desktop)?
+                == DesktopKind::Default
+        {
+            // One probe per interval. Preserve the working GDI surface in unsupported modes.
+            match Session::create(&output, self.allow_secure_desktop) {
+                Ok(session) => {
+                    self.close();
+                    self.session = Some(session);
+                }
+                Err(CaptureError::UnsupportedDxgi(_)) => {
+                    self.dxgi_retry = Some(Instant::now() + DXGI_RETRY_INTERVAL);
+                }
+                Err(error) => return Err(error),
+            }
+            return Ok(());
+        }
         // DXGI permits only one duplication per process on this output.
         self.close();
         self.monitor = Some(output.info.clone());
         let desktop = crate::gdi::sync_thread_to_input_desktop(self.allow_secure_desktop)?;
         if self.allow_secure_desktop && desktop == DesktopKind::Winlogon {
-            self.fallback = Some(crate::gdi::GdiCapture::open_with_policy(output.info, true)?);
-            self.winlogon_fallback = true;
-            self.suspended = false;
-            return Ok(());
+            return self.enter_gdi(true);
         }
         let allow = self.allow_secure_desktop;
         self.session = match persistent_unsupported(|| Session::create(&output, allow)) {
@@ -470,19 +499,12 @@ impl OutputCapture {
                 && crate::gdi::sync_thread_to_input_desktop(true).ok()
                     == Some(DesktopKind::Winlogon) =>
             {
-                self.fallback = Some(crate::gdi::GdiCapture::open_with_policy(output.info, true)?);
-                self.winlogon_fallback = true;
-                self.suspended = false;
-                return Ok(());
+                return self.enter_gdi(true);
             }
             Err(error) => return Err(error),
         };
         if self.session.is_none() {
-            self.fallback = Some(crate::gdi::GdiCapture::open_with_policy(
-                output.info,
-                self.allow_secure_desktop,
-            )?);
-            self.winlogon_fallback = false;
+            return self.enter_gdi(false);
         }
         self.suspended = false;
         Ok(())
@@ -496,9 +518,9 @@ impl OutputCapture {
     ) -> Result<Option<RawFrame>, CaptureError> {
         let desktop = crate::gdi::sync_thread_to_input_desktop(self.allow_secure_desktop)?;
         let next = self.sequence.wrapping_add(1);
-        if self.allow_secure_desktop && desktop == DesktopKind::Winlogon && self.fallback.is_none()
+        if self.allow_secure_desktop && desktop == DesktopKind::Winlogon && !self.winlogon_fallback
         {
-            self.enter_winlogon_gdi()?;
+            self.enter_gdi(true)?;
         }
         let result = if let Some(gdi) = self.fallback.as_mut() {
             gdi.capture(next, capture_cursor)
@@ -520,19 +542,14 @@ impl OutputCapture {
                     && crate::gdi::sync_thread_to_input_desktop(true).ok()
                         == Some(DesktopKind::Winlogon) =>
                 {
-                    self.enter_winlogon_gdi()?;
+                    self.enter_gdi(true)?;
                     self.fallback
                         .as_mut()
                         .ok_or(CaptureError::AccessLost)?
                         .capture(next, capture_cursor)
                 }
                 Err(ref error) if self.needs_gdi(error) => {
-                    self.close();
-                    let monitor = self.monitor.clone().ok_or(CaptureError::NoActiveOutputs)?;
-                    self.fallback = Some(crate::gdi::GdiCapture::open_with_policy(
-                        monitor,
-                        self.allow_secure_desktop,
-                    )?);
+                    self.enter_gdi(false)?;
                     return Ok(None);
                 }
                 Err(CaptureError::UnsupportedDxgi(_)) => {
@@ -589,7 +606,7 @@ impl OutputCapture {
                 return Ok(frame);
             }
         } else if !self.winlogon_fallback {
-            self.enter_winlogon_gdi()?;
+            self.enter_gdi(true)?;
         }
         let monitor = self
             .monitor
@@ -598,11 +615,17 @@ impl OutputCapture {
             .ok_or(CaptureError::MonitorNotFound(id))?;
         // Keep the duplication alive. A composited GDI snapshot must never
         // become the baseline for DXGI dirty rectangles or pointer updates.
-        let mut once =
-            crate::gdi::GdiCapture::open_with_policy(monitor.clone(), self.allow_secure_desktop)?;
-        let frame = once
-            .capture(self.sequence.wrapping_add(1), capture_cursor)?
-            .ok_or(CaptureError::AccessLost)?;
+        let mut once;
+        let gdi = if let Some(gdi) = self.fallback.as_mut() {
+            gdi
+        } else {
+            once = crate::gdi::GdiCapture::open_with_policy(
+                monitor.clone(),
+                self.allow_secure_desktop,
+            )?;
+            &mut once
+        };
+        let frame = gdi.snapshot(self.sequence.wrapping_add(1), capture_cursor)?;
         self.sequence = frame.sequence;
         self.initial.sent = true;
         Ok(frame)
@@ -688,7 +711,7 @@ impl FrameSource for DxgiFrameSource {
             return Err(CaptureError::MonitorNotFound(id));
         }
         self.on_default(|source| {
-            if source.capture.suspended() {
+            if source.capture.suspended() || source.capture.needs_dxgi_resume() {
                 source.open_monitor(id)?;
             }
             source
@@ -706,6 +729,22 @@ impl FrameSource for DxgiFrameSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unsupported_fallback_retries_only_after_backoff_and_close_cancels_it() {
+        let now = Instant::now();
+        let mut capture = OutputCapture {
+            dxgi_retry: Some(now + DXGI_RETRY_INTERVAL),
+            sequence: 17,
+            ..Default::default()
+        };
+        assert!(!capture.resume_due(now));
+        assert!(!capture.resume_due(now + DXGI_RETRY_INTERVAL - Duration::from_millis(1)));
+        assert!(capture.resume_due(now + DXGI_RETRY_INTERVAL));
+        capture.close();
+        assert!(!capture.resume_due(now + DXGI_RETRY_INTERVAL));
+        assert_eq!(capture.sequence, 17);
+    }
 
     #[test]
     fn idle_output_requests_one_snapshot_until_reopened() {
