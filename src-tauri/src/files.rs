@@ -41,6 +41,9 @@ const CONTROL_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_ACTIVE: usize = 8;
 // Match the service host's concurrent receive limit across picker and drop jobs.
 const MAX_SENDS_PER_PEER: usize = 2;
+// Each native event grants up to eight paths, independently of running jobs.
+const MAX_DROP_FILES: usize = 8;
+const MAX_DROP_BATCHES: usize = 8;
 const DROP_TTL: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Serialize)]
@@ -87,7 +90,7 @@ struct Pending {
 struct Registry {
     active: HashMap<String, Pending>,
     send_slots: HashMap<String, Weak<Semaphore>>,
-    drops: HashMap<String, Vec<(Instant, PathBuf)>>,
+    drops: HashMap<String, Vec<(Instant, Vec<PathBuf>)>>,
     history: TransferHistory,
     candidate: Option<picker::Candidate>,
 }
@@ -143,18 +146,37 @@ impl Transfers {
 
     fn consume_drop(&self, label: &str, path: &str) -> Option<PathBuf> {
         let mut registry = self.0.lock().ok()?;
-        let paths = registry.drops.get_mut(label)?;
-        paths.retain(|(when, _)| when.elapsed() < DROP_TTL);
-        let index = paths
-            .iter()
-            .position(|(_, p)| p.as_os_str() == std::ffi::OsStr::new(path))?;
-        Some(paths.remove(index).1)
+        let batches = registry.drops.get_mut(label)?;
+        batches.retain(|(when, _)| when.elapsed() < DROP_TTL);
+        let (batch, index) = batches.iter().enumerate().find_map(|(batch, (_, paths))| {
+            paths
+                .iter()
+                .position(|p| p.as_os_str() == std::ffi::OsStr::new(path))
+                .map(|index| (batch, index))
+        })?;
+        let granted = batches[batch].1.swap_remove(index);
+        if batches[batch].1.is_empty() {
+            batches.remove(batch);
+        }
+        Some(granted)
+    }
+
+    async fn claim_drop(&self, label: &str, path: &str) -> R<PathBuf> {
+        if let Some(file) = self.consume_drop(label, path) {
+            return Ok(file);
+        }
+        // Native and WebView event dispatch can race on a busy window thread.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        // Keep the prefix recognized by the WebView's localized error mapping.
+        self.consume_drop(label, path).ok_or_else(|| {
+            "Drop a local file into this window again (permission missing or expired)".into()
+        })
     }
 }
 
 // Native drops confer one-shot permission. Never trust a JS-supplied path by itself.
 pub(crate) fn record_drop(state: &AppState, label: &str, paths: &[PathBuf]) {
-    if paths.is_empty() || paths.len() > MAX_ACTIVE {
+    if paths.is_empty() || paths.len() > MAX_DROP_FILES {
         return;
     }
     if let Ok(mut registry) = state.transfers.0.lock() {
@@ -165,8 +187,8 @@ pub(crate) fn record_drop(state: &AppState, label: &str, paths: &[PathBuf]) {
             !pending.is_empty()
         });
         let pending = registry.drops.entry(label.to_owned()).or_default();
-        pending.extend(paths.iter().cloned().map(|path| (now, path)));
-        pending.drain(..pending.len().saturating_sub(MAX_ACTIVE));
+        pending.push((now, paths.to_vec()));
+        pending.drain(..pending.len().saturating_sub(MAX_DROP_BATCHES));
     }
 }
 
@@ -623,16 +645,10 @@ pub(crate) async fn send_file_to_peer(
 ) -> R<FileTransferDto> {
     let state = app.state::<AppState>();
     let permit = SendPermit::capture(&state, window.label(), &session_id, true)?;
-    // Native and WebView event dispatch can race on a busy window thread.
-    let dropped = if let Some(path) = state.transfers.consume_drop(window.label(), &local_path) {
-        path
-    } else {
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        state
-            .transfers
-            .consume_drop(window.label(), &local_path)
-            .ok_or("Drop a local file into this window")?
-    };
+    let dropped = state
+        .transfers
+        .claim_drop(window.label(), &local_path)
+        .await?;
     start_files(&app, &session_id, permit, vec![dropped])
         .await?
         .pop()
@@ -1815,6 +1831,57 @@ mod tests {
             .unwrap()
             .claim("host-session", "secret")
             .is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drop_claim_waits_once_for_native_dispatch_then_reports_missing_or_expired_permission()
+    {
+        let state = AppState::default();
+        let label = "viewer-a-w0";
+        let start = tokio::time::Instant::now();
+        let (result, ()) = tokio::join!(state.transfers.claim_drop(label, "late"), async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            record_drop(&state, label, &["late".into()]);
+        });
+        assert_eq!(result.unwrap(), PathBuf::from("late"));
+        assert_eq!(start.elapsed(), Duration::from_millis(150));
+        record_drop(&state, label, &["old".into()]);
+        state
+            .transfers
+            .0
+            .lock()
+            .unwrap()
+            .drops
+            .get_mut(label)
+            .unwrap()[0]
+            .0 -= DROP_TTL;
+        for path in ["old", "late", "missing"] {
+            let error = state.transfers.claim_drop(label, path).await.unwrap_err();
+            assert!(error.starts_with("Drop a local file"));
+            assert!(error.contains("permission missing or expired"));
+        }
+    }
+
+    #[test]
+    fn two_overlapping_eight_file_drops_keep_every_one_shot_grant() {
+        let state = AppState::default();
+        let label = "viewer-a-w0";
+        for batch in 0..2 {
+            let paths: Vec<_> = (0..8)
+                .map(|n| PathBuf::from(format!("{batch}-{n}")))
+                .collect();
+            record_drop(&state, label, &paths);
+        }
+        for n in 0..8 {
+            for batch in 0..2 {
+                let path = format!("{batch}-{n}");
+                assert_eq!(
+                    state.transfers.consume_drop(label, &path),
+                    Some(PathBuf::from(&path))
+                );
+                assert!(state.transfers.consume_drop(label, &path).is_none());
+            }
+        }
     }
 
     #[test]

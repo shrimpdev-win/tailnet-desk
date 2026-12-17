@@ -32,7 +32,9 @@ use tailnet_desk_protocol::{
     FRAME_FLAG_CHUNKED, FRAME_FLAG_MONITOR_TAGGED, FRAME_HEADER_LEN, MAX_CLIPBOARD_TEXT_WIRE_BYTES,
     MAX_PRE_AUTH_PAYLOAD_BYTES,
 };
-use tailnet_desk_tailnet::{CliTailscaleClient, TailnetTlsStream, TailscaleClient, VerifiedPeer};
+use tailnet_desk_tailnet::{
+    CliTailscaleClient, TailnetError, TailnetTlsStream, TailscaleClient, VerifiedPeer,
+};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     sync::{mpsc, oneshot, watch},
@@ -59,6 +61,7 @@ pub(super) fn is_transient_error(error: &str) -> bool {
             | "Send failed"
             | "Send timeout"
             | "Heartbeat lost"
+            | "Peer verification unavailable"
             | "Frame timeout"
             | "Frame send failed"
     )
@@ -1395,6 +1398,36 @@ async fn report_clipboard_admission(
     }
 }
 
+fn held_monitor_response(
+    message: &WireMessage,
+    held: bool,
+    multi: bool,
+    active: &[u32],
+) -> Option<WireMessage> {
+    if !held
+        || !multi
+        || !matches!(
+            message,
+            WireMessage::SessionControl(ControlCommand::SetActiveMonitors { .. })
+        )
+    {
+        return None;
+    }
+    // The codec requires at least one ID in ActiveMonitors.
+    Some(if active.is_empty() {
+        WireMessage::Error {
+            code: ErrorCode::CaptureUnavailable,
+            message: "No active monitors".into(),
+        }
+    } else {
+        WireMessage::ActiveMonitors {
+            monitor_ids: active.to_vec(),
+            cause: MonitorChangeCause::Rejected,
+            code: Some(ErrorCode::Unauthorized),
+        }
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn read_session_controls(
     reader: &mut (impl AsyncRead + Unpin),
@@ -1505,6 +1538,13 @@ async fn read_session_controls(
         last = Instant::now();
         released = false;
 
+        if let Some(reply) = held_monitor_response(&message, held, multi, &current.active_ids) {
+            responses
+                .send(reply)
+                .await
+                .map_err(|_| "Session ended".to_owned())?;
+            continue;
+        }
         match message {
             WireMessage::Input(InputEvent::KeyChord { steps }) => {
                 let result = actions
@@ -1725,20 +1765,6 @@ async fn read_session_controls(
                         .map_err(|_| "Session ended".to_owned())?;
                 }
             }
-            WireMessage::SessionControl(ControlCommand::SetActiveMonitors { .. })
-                if held && multi =>
-            {
-                if !current.active_ids.is_empty() {
-                    responses
-                        .send(WireMessage::ActiveMonitors {
-                            monitor_ids: current.active_ids.clone(),
-                            cause: MonitorChangeCause::Rejected,
-                            code: Some(ErrorCode::Unauthorized),
-                        })
-                        .await
-                        .map_err(|_| "Session ended".to_owned())?;
-                }
-            }
             WireMessage::HostFilePick { transfer_id, token }
                 if shared.has_ext(tailnet_desk_protocol::EXT_HOST_FILE_PICKER) =>
             {
@@ -1887,6 +1913,15 @@ async fn read_session_controls(
     Ok(())
 }
 
+fn verification_error(error: &TailnetError) -> &'static str {
+    match error {
+        TailnetError::TailscaleUnavailable(_) | TailnetError::Parse(_) => {
+            "Peer verification unavailable"
+        }
+        _ => "Peer identity changed",
+    }
+}
+
 async fn reverify_peer(peer: VerifiedPeer) -> Result<(), String> {
     loop {
         tokio::time::sleep(Duration::from_secs(45)).await;
@@ -1907,6 +1942,9 @@ async fn reverify_peer(peer: VerifiedPeer) -> Result<(), String> {
                         return Err("Peer identity changed".into());
                     }
                     break;
+                }
+                Ok(Err(e)) if !is_transient_error(verification_error(&e)) => {
+                    return Err("Peer identity changed".into())
                 }
                 _ if delay == 5 => return Err("Peer verification unavailable".into()),
                 _ => continue,
@@ -2109,6 +2147,55 @@ pub(super) fn clipboard_fixture() -> (SessionShared, std::path::PathBuf) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn held_selection_replies_before_filtering_controls() {
+        let request = WireMessage::SessionControl(ControlCommand::SetActiveMonitors {
+            monitor_ids: vec![7],
+        });
+        for active in [&[3, 1][..], &[]] {
+            let reply = held_monitor_response(&request, true, true, active).unwrap();
+            let wire = encode_wire_message(&reply).unwrap();
+            let decoded = decode_wire_message(&wire).unwrap().0;
+            if active.is_empty() {
+                assert!(matches!(
+                    decoded,
+                    WireMessage::Error {
+                        code: ErrorCode::CaptureUnavailable,
+                        ..
+                    }
+                ));
+            } else {
+                assert_eq!(
+                    decoded,
+                    WireMessage::ActiveMonitors {
+                        monitor_ids: active.to_vec(),
+                        cause: MonitorChangeCause::Rejected,
+                        code: Some(ErrorCode::Unauthorized),
+                    }
+                );
+            }
+            assert!(held_monitor_response(&request, false, true, active).is_none());
+            assert!(held_monitor_response(&request, true, false, active).is_none());
+        }
+    }
+
+    #[test]
+    fn only_cli_lookup_failures_allow_peer_reverification_grace() {
+        for error in [
+            TailnetError::TailscaleUnavailable("timeout".into()),
+            TailnetError::Parse("status".into()),
+        ] {
+            assert!(is_transient_error(verification_error(&error)));
+        }
+        for error in [
+            TailnetError::PeerNotVerified("expired".into()),
+            TailnetError::VerificationExpired,
+        ] {
+            assert_eq!(verification_error(&error), "Peer identity changed");
+            assert!(!is_transient_error(verification_error(&error)));
+        }
+    }
 
     fn chord(scans: &[u16]) -> Vec<KeyChordStep> {
         let downs = scans.iter().map(|&scancode| KeyChordStep {

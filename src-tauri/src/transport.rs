@@ -6,7 +6,7 @@ use crate::{
     state::*,
     storage,
 };
-use std::{net::SocketAddr, time::Duration};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tailnet_desk_input::{ClipboardImageData, ClipboardPayload};
 use tailnet_desk_protocol::*;
 use tailnet_desk_tailnet::{
@@ -21,6 +21,7 @@ use tokio::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
+const VIEWER_QUEUE_CAPACITY: usize = 256;
 const VIEWER_IDLE: Duration = Duration::from_secs(30);
 
 // Only locally classified transport failures can enter the resume path.
@@ -32,6 +33,7 @@ pub(crate) fn transient(error: &str) -> bool {
             | "Send failed"
             | "Send timeout"
             | "Heartbeat lost"
+            | "Peer verification unavailable"
             | crate::viewer::SUBSCRIPTION_TIMEOUT
             | "Frame timeout"
             | "Frame send failed"
@@ -181,6 +183,16 @@ pub(crate) async fn shutdown(writer: &mut (impl AsyncWrite + Unpin)) {
     .await;
 }
 
+fn verification_error(error: TailnetError) -> String {
+    match error {
+        TailnetError::TailscaleUnavailable(_) | TailnetError::Parse(_) => {
+            "Peer verification unavailable"
+        }
+        _ => "Peer identity changed",
+    }
+    .into()
+}
+
 pub(crate) async fn reverify(peer: VerifiedPeer) -> R<()> {
     loop {
         tokio::time::sleep(Duration::from_secs(45)).await;
@@ -189,7 +201,7 @@ pub(crate) async fn reverify(peer: VerifiedPeer) -> R<()> {
             blocking(move || {
                 CliTailscaleClient::new()
                     .verify_peer(ip)
-                    .map_err(|_| "Peer verification unavailable".into())
+                    .map_err(verification_error)
             })
         })
         .await?;
@@ -204,18 +216,19 @@ async fn verify_with_retry<F: std::future::Future<Output = R<VerifiedPeer>>>(
         if delay != 0 {
             tokio::time::sleep(Duration::from_secs(delay)).await;
         }
-        let Ok(current) = verify().await else {
-            continue;
+        let current = match verify().await {
+            Ok(current) => current,
+            Err(error) if error == "Peer verification unavailable" => continue,
+            Err(error) => return Err(error),
         };
         if current.peer_id != peer.peer_id
             || current.tailnet_name != peer.tailnet_name
             || current.tailscale_ip != peer.tailscale_ip
+            || current.is_expired(now_unix()?)
         {
             return Err("Peer identity changed".into());
         }
-        if !current.is_expired(now_unix()?) {
-            return Ok(());
-        }
+        return Ok(());
     }
     Err("Peer verification unavailable".into())
 }
@@ -616,7 +629,7 @@ async fn connect_reserved(
     };
     let (remote_id, ticket) = reconnect::accepted(response, &info.capabilities)?;
     let (clip_tx, clip_rx) = clipboard::channel();
-    let (tx, rx) = mpsc::channel(64);
+    let (tx, rx) = mpsc::channel(VIEWER_QUEUE_CAPACITY);
     let (stop, stopped) = oneshot::channel();
     write(
         &mut stream,
@@ -645,6 +658,7 @@ async fn connect_reserved(
     session.remote_id = remote_id;
     session.peer = Some(verified.clone());
     session.endpoint = Some((address, expected));
+    let motion = session.motion.clone();
     reservation.activate(session)?;
     stage(&app, &info.peer_id, "opening", Some(open_timeout));
     session_changed(&app, &info);
@@ -665,6 +679,7 @@ async fn connect_reserved(
     let link = reconnect::ViewerLink {
         stream,
         rx,
+        motion,
         clip_rx,
         verified,
         ticket,
@@ -677,6 +692,7 @@ async fn connect_reserved(
 
 pub(crate) async fn viewer_write(
     mut rx: mpsc::Receiver<WireMessage>,
+    motion: Arc<PointerMotion>,
     mut frames: clipboard::Frames,
     writer: &mut (impl AsyncWrite + Unpin),
     dispatch: impl Fn(&WireMessage) -> bool,
@@ -684,12 +700,17 @@ pub(crate) async fn viewer_write(
     let mut heartbeat = interval(Duration::from_millis(1500));
     loop {
         let msg = tokio::select! {
+            biased;
             _=heartbeat.tick()=>WireMessage::Ping{timestamp_ms:now_unix()?*1000},
             msg=rx.recv()=>msg.ok_or("Sender closed")?,
             bytes=frames.recv()=>{
                 let Some(bytes)=bytes.ok_or("Clipboard sender closed")?.into_wire() else {continue};
                 write_frame(writer, &bytes).await?;
                 continue;
+            }
+            _=motion.ready.notified()=>{
+                let Some(event) = motion.take() else { continue };
+                WireMessage::Input(event)
             }
         };
         if matches!(
@@ -708,9 +729,12 @@ pub(crate) async fn viewer_write(
 async fn idle_viewer_pings_every_1500_ms() {
     let (mut tx, mut rx) = tokio::io::duplex(1024);
     let (_keep, outgoing) = mpsc::channel(1);
+    let motion = Arc::default();
     let (_keep_clip, frames) = clipboard::channel();
     let writer =
-        tokio::spawn(async move { viewer_write(outgoing, frames, &mut tx, |_| false).await });
+        tokio::spawn(
+            async move { viewer_write(outgoing, motion, frames, &mut tx, |_| false).await },
+        );
     let start = tokio::time::Instant::now();
     for elapsed in [0, 1500, 3000] {
         let frame = packet(&mut rx, 1024).await.unwrap();
@@ -728,6 +752,7 @@ async fn idle_viewer_pings_every_1500_ms() {
 async fn viewer_drops_cancelled_commands_before_writing_and_keeps_the_channel_open() {
     let (mut writer, mut reader) = tokio::io::duplex(1024);
     let (queue, outgoing) = mpsc::channel(4);
+    let motion = Arc::default();
     let (_keep_clip, frames) = clipboard::channel();
     let command = |request_id| WireMessage::WindowMove {
         request: WindowMoveRequest {
@@ -747,6 +772,7 @@ async fn viewer_drops_cancelled_commands_before_writing_and_keeps_the_channel_op
     let task = tokio::spawn(async move {
         viewer_write(
             outgoing,
+            motion,
             frames,
             &mut writer,
             |msg| matches!(msg, WireMessage::WindowMove { request } if request.request_id == 2),
@@ -985,6 +1011,14 @@ async fn read_packets(
                     tracing::warn!("File transfer response rejected");
                 }
             }
+            WireMessage::Error {
+                code: ErrorCode::CaptureUnavailable,
+                ..
+            } if multi => {
+                if let Some(reply) = state.lock()?.session(id)?.change.take() {
+                    let _ = reply.send(Err("Monitor layout unavailable".into()));
+                }
+            }
             WireMessage::Error { code, .. } => {
                 let _=app.emit("tailnet://service-alert",serde_json::json!({"level":"warning","code":code,"message":"Remote operation rejected","sessionId":id}));
             }
@@ -1210,6 +1244,37 @@ mod handshake_tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn exhausted_cli_checks_allow_resume_but_expired_keys_do_not() {
+        let peer = test_peer();
+        let start = tokio::time::Instant::now();
+        let error = verify_with_retry(&peer, || {
+            std::future::ready(Err(verification_error(TailnetError::TailscaleUnavailable(
+                "timeout".into(),
+            ))))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(error, "Peer verification unavailable");
+        assert!(transient(&error));
+        let mut expired = peer.clone();
+        expired.ttl_secs = 0;
+        for result in [
+            Ok(expired),
+            Err(verification_error(TailnetError::PeerNotVerified(
+                "expired".into(),
+            ))),
+            Err(verification_error(TailnetError::VerificationExpired)),
+        ] {
+            let error = verify_with_retry(&peer, || std::future::ready(result.clone()))
+                .await
+                .unwrap_err();
+            assert_eq!(error, "Peer identity changed");
+            assert!(!transient(&error));
+        }
+        assert_eq!(start.elapsed(), Duration::from_secs(8));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn transient_peer_checks_retry_but_identity_mismatch_is_immediate() {
         let peer = test_peer();
         let mut attempts = 0;
@@ -1219,7 +1284,9 @@ mod handshake_tests {
             std::future::ready(if attempts == 4 {
                 Ok(peer.clone())
             } else {
-                Err("Timeout".into())
+                Err(verification_error(TailnetError::TailscaleUnavailable(
+                    "timeout".into(),
+                )))
             })
         })
         .await

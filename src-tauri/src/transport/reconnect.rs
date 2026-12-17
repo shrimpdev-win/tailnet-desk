@@ -4,12 +4,15 @@ use super::*;
 use tokio::time::sleep;
 
 const BACKOFF_MS: [u64; 5] = [500, 1000, 2000, 4000, 8000];
+const AUTH_BUDGET: Duration = Duration::from_secs(5);
+const RESTORE_BUDGET: Duration = Duration::from_secs(8);
 const RETRY_BUDGET: Duration = Duration::from_secs(25);
 type Ticket = Zeroizing<String>;
 
 pub(super) struct ViewerLink {
     pub stream: TailnetTlsStream,
     pub rx: mpsc::Receiver<WireMessage>,
+    pub motion: Arc<PointerMotion>,
     pub clip_rx: clipboard::Frames,
     pub verified: VerifiedPeer,
     pub ticket: Option<Ticket>,
@@ -66,6 +69,7 @@ pub(super) async fn supervise(
         let ViewerLink {
             stream,
             rx,
+            motion,
             clip_rx,
             verified,
             ticket,
@@ -81,10 +85,10 @@ pub(super) async fn supervise(
                 return;
             }
             Ok(())=&mut requested=>Err(crate::viewer::SUBSCRIPTION_TIMEOUT.into()),
-            _=reverify(verified)=>Err("Peer identity changed".into()),
+            r=reverify(verified)=>r,
             r=retry_keyframes(&app,&id)=>r,
             r=viewer_read(&app,&id,&mut reader,tagged)=>r,
-            r=viewer_write(rx,clip_rx,&mut writer, |message| {
+            r=viewer_write(rx,motion,clip_rx,&mut writer, |message| {
                 app.state::<AppState>().lock().is_ok_and(|mut inner| {
                     inner.session(&id).is_ok_and(|s| match message {
                         WireMessage::WindowMove { request } => crate::window_move::dispatch(s, request),
@@ -154,10 +158,9 @@ async fn retry(
             return Err("No viewer windows".into());
         }
         sleep(Duration::from_millis(ms)).await;
-        let attempt = timeout(Duration::from_secs(5), resume(app, id, caps, &mut ticket)).await;
-        match attempt {
-            Ok(Ok(fresh)) => return Ok(fresh),
-            Ok(Err(error)) if !transient(&error) => return Err(error),
+        match resume(app, id, caps, &mut ticket).await {
+            Ok(fresh) => return Ok(fresh),
+            Err(error) if !transient(&error) => return Err(error),
             // Once transmitted, this credential cannot be presented again.
             _ if ticket.is_empty() => return Err("Resume request interrupted".into()),
             _ => continue,
@@ -166,35 +169,31 @@ async fn retry(
     Err("Reconnect attempts exhausted".into())
 }
 
-// Own the stream only at write boundaries. Cancellation during a partial write
-// must close the socket without appending a second command to the broken frame.
-struct Restoring<S: AsyncWrite + Unpin + Send + 'static>(Option<S>);
-
-impl<S: AsyncWrite + Unpin + Send + 'static> Restoring<S> {
-    fn stream(&mut self) -> R<&mut S> {
-        self.0
-            .as_mut()
-            .ok_or_else(|| "Recovery socket unavailable".into())
+fn rotate_ticket(
+    response: WireMessage,
+    offered: &[String],
+    remote_id: &str,
+    ticket: &mut Ticket,
+) -> R<()> {
+    let (remote, rotated) = accepted(response, offered)?;
+    if remote != remote_id {
+        return Err("Host session changed".into());
     }
-
-    async fn send(&mut self, command: ControlCommand) -> R<()> {
-        let mut socket = self.0.take().ok_or("Recovery socket unavailable")?;
-        write(&mut socket, WireMessage::SessionControl(command)).await?;
-        self.0 = Some(socket);
-        Ok(())
-    }
+    *ticket = rotated.ok_or("Missing rotated credential")?;
+    Ok(())
 }
 
-impl<S: AsyncWrite + Unpin + Send + 'static> Drop for Restoring<S> {
-    fn drop(&mut self) {
-        // A cancelled post-authentication restore or a rejected subscription
-        // must relinquish the single host slot instead of starting a new grace.
-        if let Some(mut stream) = self.0.take() {
-            tokio::spawn(async move {
-                shutdown(&mut stream).await;
-            });
-        }
+// Only an explicit terminal failure should relinquish the host's grace slot.
+// Dropping this future (including during a partial write) just closes the stream.
+async fn finish_restore<S: AsyncWrite + Unpin, T>(
+    stream: &mut S,
+    result: Result<R<T>, tokio::time::error::Elapsed>,
+) -> R<T> {
+    let result = result.map_err(|_| crate::viewer::SUBSCRIPTION_TIMEOUT)?;
+    if result.as_ref().is_err_and(|error| !transient(error)) {
+        shutdown(stream).await;
     }
+    result
 }
 
 // Capture IDs can be retired or reassigned while the transport is down. Only
@@ -229,12 +228,21 @@ fn restored_monitors(
     result
 }
 
-async fn resume(
+struct Authenticated {
+    stream: TailnetTlsStream,
+    verified: VerifiedPeer,
+    old: SessionInfoDto,
+    fresh: SessionInfoDto,
+    path: std::path::PathBuf,
+    expected: String,
+}
+
+async fn authenticate(
     app: &AppHandle,
     id: &str,
     caps: &[Capability],
     ticket: &mut Ticket,
-) -> R<ViewerLink> {
+) -> R<Authenticated> {
     let state = app.state::<AppState>();
     let (prior, (address, expected), remote_id, old) = {
         let inner = state.lock()?;
@@ -332,74 +340,101 @@ async fn resume(
         },
     )
     .await?;
-    let mut socket = Restoring(Some(stream));
-    let (remote, rotated) = accepted(auth_read(socket.stream()?).await?, &offered)?;
-    if remote != remote_id {
-        return Err("Host session changed".into());
-    }
-    let rotated = rotated.ok_or("Missing rotated credential")?;
-    let prior_ids = state.lock()?.viewer(id)?.info.open_monitor_ids.clone();
-    let dynamic = offered.iter().any(|e| e == EXT_VIRTUAL_DISPLAY);
-    let restored = restored_monitors(&old.monitors, &fresh.monitors, &prior_ids);
-    let mut ids: Vec<_> = restored.iter().map(|&(_, new)| new).collect();
-    if !dynamic && (ids.is_empty() || ids.len() != prior_ids.len()) {
-        return Err("Monitor layout unavailable".into());
-    }
-    if ids.is_empty() && !fresh.monitors.is_empty() {
-        if prior_ids.len() > 1 {
-            ids.extend(fresh.monitors.iter().take(prior_ids.len()).map(|m| m.id));
-        } else {
-            ids.push(fresh.active_monitor_id);
-        }
-    }
-    let requested_screens = fresh.monitors.clone();
+    rotate_ticket(auth_read(&mut stream).await?, &offered, &remote_id, ticket)?;
     fresh.capabilities.clone_from(&old.capabilities);
-    let mut staged = Session::new(fresh, None, oneshot::channel().0);
-    let restoration = async {
-        socket
-            .send(ControlCommand::SetQuality {
+    Ok(Authenticated {
+        stream,
+        verified,
+        old,
+        fresh,
+        path,
+        expected,
+    })
+}
+
+async fn resume(
+    app: &AppHandle,
+    id: &str,
+    caps: &[Capability],
+    ticket: &mut Ticket,
+) -> R<ViewerLink> {
+    let state = app.state::<AppState>();
+    let Authenticated {
+        mut stream,
+        verified,
+        old,
+        fresh,
+        path,
+        expected,
+    } = timeout(AUTH_BUDGET, authenticate(app, id, caps, ticket))
+        .await
+        .map_err(|_| "Connection closed")??;
+
+    let restoration = timeout(RESTORE_BUDGET, async {
+        let prior_ids = state.lock()?.viewer(id)?.info.open_monitor_ids.clone();
+        let dynamic = fresh.capabilities.iter().any(|e| e == EXT_VIRTUAL_DISPLAY);
+        let restored = restored_monitors(&old.monitors, &fresh.monitors, &prior_ids);
+        let mut ids: Vec<_> = restored.iter().map(|&(_, new)| new).collect();
+        if !dynamic && (ids.is_empty() || ids.len() != prior_ids.len()) {
+            return Err("Monitor layout unavailable".into());
+        }
+        if ids.is_empty() && !fresh.monitors.is_empty() {
+            if prior_ids.len() > 1 {
+                ids.extend(fresh.monitors.iter().take(prior_ids.len()).map(|m| m.id));
+            } else {
+                ids.push(fresh.active_monitor_id);
+            }
+        }
+        let requested_screens = fresh.monitors.clone();
+        let mut staged = Session::new(fresh, None, oneshot::channel().0);
+        write(
+            &mut stream,
+            WireMessage::SessionControl(ControlCommand::SetQuality {
                 profile: old.quality,
                 target_fps: old.target_fps,
-            })
-            .await?;
+            }),
+        )
+        .await?;
         let mut tagged = MultiMonitorChunkAssembler::default();
-        if ids.is_empty() {
-            return Ok(tagged);
-        }
-        if offered.iter().any(|s| s == EXT_MULTI_MONITOR_STREAM) {
-            socket
-                .send(ControlCommand::SetActiveMonitors {
-                    monitor_ids: ids.clone(),
-                })
+        if !ids.is_empty() {
+            if staged.multi() {
+                write(
+                    &mut stream,
+                    WireMessage::SessionControl(ControlCommand::SetActiveMonitors {
+                        monitor_ids: ids.clone(),
+                    }),
+                )
                 .await?;
-            // Retained tagged video can span the subscription boundary.
-            await_subscription(socket.stream()?, &ids, &mut tagged, &mut staged).await?;
-            if !ids.contains(&staged.info.active_monitor_id) {
-                tagged.remove_monitor(staged.info.active_monitor_id);
+                // Retained tagged video can span the subscription boundary.
+                await_subscription(&mut stream, &ids, &mut tagged, &mut staged).await?;
+                if !ids.contains(&staged.info.active_monitor_id) {
+                    tagged.remove_monitor(staged.info.active_monitor_id);
+                }
+            } else {
+                write(
+                    &mut stream,
+                    WireMessage::SessionControl(ControlCommand::SelectMonitor {
+                        monitor_id: ids[0],
+                    }),
+                )
+                .await?;
             }
-        } else {
-            socket
-                .send(ControlCommand::SelectMonitor { monitor_id: ids[0] })
-                .await?;
+            write(
+                &mut stream,
+                WireMessage::SessionControl(ControlCommand::RequestKeyframe),
+            )
+            .await?;
         }
-        socket.send(ControlCommand::RequestKeyframe).await?;
-        Ok::<_, String>(tagged)
-    }
+        storage::remember(&path, &expected, false)?;
+        Ok((prior_ids, requested_screens, restored, ids, staged, tagged))
+    })
     .await;
-    let tagged = match restoration {
-        Ok(tagged) => tagged,
-        Err(e) if transient(&e) => {
-            socket.0.take();
-            *ticket = rotated;
-            return Err(e);
-        }
-        Err(e) => return Err(e),
-    };
-    storage::remember(&path, &expected, false)?;
-    let (tx, rx) = mpsc::channel(64);
+    let (prior_ids, requested_screens, restored, ids, staged, tagged) =
+        finish_restore(&mut stream, restoration).await?;
+    let (tx, rx) = mpsc::channel(VIEWER_QUEUE_CAPACITY);
     let (clip_tx, clip_rx) = clipboard::channel();
     let (request, requested) = oneshot::channel();
-    let (updated, closed) = {
+    let (updated, closed, motion) = {
         let mut inner = state.lock()?;
         let s = inner.session(id)?;
         if s.info.state != "reconnecting" || s.window_monitors.is_empty() {
@@ -408,8 +443,6 @@ async fn resume(
         if s.info.open_monitor_ids != prior_ids || requested_screens != staged.info.monitors {
             // The local or remote layout changed. Preserve the freshly rotated
             // credential and retry the remaining layout without Disconnect.
-            socket.0.take();
-            *ticket = rotated;
             return Err("Connection closed".into());
         }
         s.info.monitors = staged.info.monitors;
@@ -442,19 +475,20 @@ async fn resume(
         s.request_reconnect = Some(request);
         s.info.state = "connected".into();
         s.info.reconnect_attempt = 0;
-        (s.info.clone(), closed)
+        (s.info.clone(), closed, s.motion.clone())
     };
     for label in closed {
         crate::viewer::destroy(app, &label);
     }
     session_changed(app, &updated);
     Ok(ViewerLink {
-        stream: socket.0.take().ok_or("Recovery socket unavailable")?,
+        stream,
         rx,
+        motion,
         clip_rx,
         verified,
         tagged,
-        ticket: Some(rotated),
+        ticket: Some(std::mem::take(ticket)),
         requested,
     })
 }
@@ -521,6 +555,10 @@ async fn await_subscription(
                 cause: MonitorChangeCause::Applied,
                 ..
             } if monitor_ids == ids => return Ok(()),
+            WireMessage::Error {
+                code: ErrorCode::CaptureUnavailable,
+                ..
+            } => return Err("Connection closed".into()),
             _ => return Err("Monitor restore rejected".into()),
         }
         // Rejections can precede or follow the barrier. Consume each ACK epoch once.
@@ -625,24 +663,64 @@ mod tests {
         assert_eq!(BACKOFF_MS, [500, 1000, 2000, 4000, 8000]);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn subscription_timeout_keeps_rotated_ticket_and_sends_no_disconnect() {
+        let (mut viewer, mut host) = tokio::io::duplex(2048);
+        let mut ticket = Zeroizing::new(String::new());
+        let mut staged = test_session();
+        let mid = staged.info.active_monitor_id;
+        let start = tokio::time::Instant::now();
+        timeout(AUTH_BUDGET, async {
+            sleep(AUTH_BUDGET - Duration::from_millis(1)).await;
+            rotate_ticket(
+                WireMessage::AuthResponse {
+                    status: AuthStatus::Accepted,
+                    session_id: Some("remote".into()),
+                    retry_after_secs: None,
+                    reason: None,
+                    resume_token: Some("r".repeat(43)),
+                    remember_until_unix: None,
+                },
+                &extensions(),
+                "remote",
+                &mut ticket,
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        let mut tagged = MultiMonitorChunkAssembler::default();
+        let result = timeout(
+            RESTORE_BUDGET,
+            await_subscription(&mut viewer, &[mid], &mut tagged, &mut staged),
+        )
+        .await;
+        let error = finish_restore(&mut viewer, result).await.unwrap_err();
+        assert_eq!(error, crate::viewer::SUBSCRIPTION_TIMEOUT);
+        assert!(transient(&error));
+        assert_eq!(*ticket, "r".repeat(43));
+        assert!(start.elapsed() > AUTH_BUDGET + RESTORE_BUDGET - Duration::from_secs(1));
+        drop(viewer);
+        let mut bytes = vec![];
+        host.read_to_end(&mut bytes).await.unwrap();
+        assert!(bytes.is_empty());
+    }
+
     #[tokio::test]
-    async fn cancelled_restore_disconnects_instead_of_arming_host_grace() {
-        let (tx, mut rx) = tokio::io::duplex(2048);
-        let mut socket = Restoring(Some(tx));
-        socket.send(ControlCommand::RequestKeyframe).await.unwrap();
-        drop(socket);
-        let mut frames = Vec::new();
-        for _ in 0..3 {
-            let bytes = packet(&mut rx, 1024).await.unwrap();
-            frames.push(decode_wire_message(&bytes).unwrap().0);
-        }
+    async fn permanent_restore_rejection_releases_host_slot() {
+        let (mut tx, mut rx) = tokio::io::duplex(2048);
+        let result: R<()> =
+            finish_restore(&mut tx, Ok(Err("Monitor restore rejected".into()))).await;
+        assert!(result.is_err());
+        let release = packet(&mut rx, 1024).await.unwrap();
+        let close = packet(&mut rx, 1024).await.unwrap();
+        assert_eq!(
+            decode_wire_message(&release).unwrap().0,
+            WireMessage::Input(InputEvent::ReleaseAllKeys)
+        );
         assert!(matches!(
-            frames.as_slice(),
-            [
-                WireMessage::SessionControl(ControlCommand::RequestKeyframe),
-                WireMessage::Input(InputEvent::ReleaseAllKeys),
-                WireMessage::SessionControl(ControlCommand::Disconnect { .. })
-            ]
+            decode_wire_message(&close).unwrap().0,
+            WireMessage::SessionControl(ControlCommand::Disconnect { .. })
         ));
     }
 
