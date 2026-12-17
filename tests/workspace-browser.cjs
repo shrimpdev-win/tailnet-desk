@@ -1,0 +1,725 @@
+// The real viewer runs in an isolated browser against mock IPC. No remote
+// desktop, installed application, network service, or user profile is accessed.
+'use strict';
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { origin, launch, context } = require('./browser-support.cjs');
+const shots = process.env.TND_WORKSPACE_SHOTS;
+if (shots) fs.mkdirSync(shots, { recursive: true });
+const errors = [];
+const hotkey = 'Control+Alt+g';
+const panel = '.move-panel[aria-busy="false"]';
+const target = id => '.move-screen[data-id="' + id + '"]';
+const pane = id => '.pane[data-mon="' + id + '"]';
+const badge = id => pane(id) + ' .ptag';
+const menu = id => '.monitor-menu [data-op="' + id + '"]';
+const state = page => page.evaluate(() => TD.viewerState());
+const moves = page => page.evaluate(() => TD.mock.windowMoves);
+const shot = async (page, name) => {
+  if (shots) await page.screenshot({ path: path.join(shots, name + '.png') });
+};
+const ready = async page => {
+  await page.waitForFunction(() => window.TD?.viewerState?.()?.winIds.length && !document.querySelector('.pane.waiting'));
+  await page.waitForFunction(() => document.querySelector('#b-move').getAttribute('aria-label').includes('Ctrl'));
+};
+const untilOrder = (page, expected) => page.waitForFunction(order => TD.viewerState().winIds.join(',') === order, expected.join(','));
+const toolbar = async page => {
+  if (await page.locator('#tb').evaluate(e => e.inert)) await page.keyboard.press('Control+Alt+Home');
+  await page.locator('#tb:not([inert])').waitFor();
+};
+
+let seq = 0;
+async function viewer(ctx, params = '', lang = 'ko', theme) {
+  const p = await ctx.newPage();
+  if (theme) {
+    await p.emulateMedia({ colorScheme: theme });
+    await p.addInitScript(({ language, theme }) => {
+      localStorage.setItem('td.mock.prefs', JSON.stringify({ language, theme }));
+    }, { language: lang, theme });
+  }
+  const sid = 'sess-workspace-' + ++seq;
+  await p.goto(origin + '/viewer.html?mock=1&lang=' + lang + '&sessionId=' + sid + '&monitorId=1&' + params + '&monitors=4');
+  if (params.includes('monitors=0')) await p.waitForFunction(() => window.TD?.viewerState?.().display === 'waitingDisplay');
+  else await ready(p);
+  await p.evaluate(() => {
+    const invoke = TD.mock.invoke;
+    window.trace = { input: [], operations: [], monitors: [], frames: [], files: [] };
+    TD.mock.invoke = async (cmd, args) => {
+      if (cmd === 'window_move') trace.operations.push(args.operation.kind);
+      if (cmd === 'send_session_input') trace.input.push(args.event);
+      if (['set_window_monitors','set_session_monitors','open_viewer_window'].includes(cmd)) trace.monitors.push(cmd);
+      if (cmd === 'poll_viewer_frame' && !trace.frames.includes(args.monitorId)) trace.frames.push(args.monitorId);
+      if (cmd.includes('send_file')) trace.files.push(cmd);
+      return invoke(cmd, args);
+    };
+  });
+  return p;
+}
+
+async function select(p) {
+  await p.keyboard.press(hotkey);
+  await p.locator(panel).waitFor();
+}
+
+async function inside(p, mid) {
+  const result = await p.evaluate(id => {
+    const a = document.querySelector('.pane[data-mon="' + id + '"]').getBoundingClientRect();
+    const b = document.querySelector('.move-panel').getBoundingClientRect();
+    return b.left >= a.left && b.top >= a.top && b.right <= a.right && b.bottom <= a.bottom;
+  }, mid);
+  assert(result, 'picker escaped source pane ' + mid);
+}
+
+async function moving(ctx) {
+  const p = await viewer(ctx);
+  await p.mouse.click(420, 190);
+  await p.mouse.move(915, 521);
+  await p.evaluate(() => { trace.input = []; });
+  await select(p);
+  await inside(p, 1);
+  await shot(p, 'move-1-to-3');
+  assert.equal(await p.locator('.move-screen.chosen').count(), 0);
+  assert.equal(await p.locator('.move-screen').count(), 4);
+  assert.deepEqual(await moves(p), []);
+  await p.click(target(3));
+  await p.locator('.toast.ok .btn').nth(1).waitFor();
+  assert.deepEqual(await moves(p), [{ sourceId: 1, destinationId: 3 }]);
+  const before = await state(p);
+  assert.deepEqual(before.winIds, [1]);
+  assert.equal(before.activeMid, 1);
+  assert.deepEqual(before.openIds, [1]);
+  const trace = await p.evaluate(() => window.trace);
+  assert.deepEqual(trace.operations, ['inspect','move']);
+  assert.deepEqual(trace.monitors, []);
+  assert(!trace.frames.some(mid => mid != null && mid !== 1));
+  assert(!trace.input.some(e => e.kind === 'key' || e.kind === 'mouseButton'));
+  assert.equal(await p.locator('.pane canvas').count(), 1);
+  await p.locator('.toast.ok .btn').nth(1).click();
+  await p.waitForFunction(() => TD.mock.windowMoves.length === 2);
+  assert.equal((await moves(p))[1].undo, 1);
+  await p.keyboard.down('Control');
+  await p.keyboard.down('Alt');
+  await p.keyboard.down('g');
+  await p.keyboard.down('g');
+  await p.locator(panel).waitFor();
+  await p.hover(target(3));
+  await p.locator(target(3) + '.chosen').waitFor();
+  await p.keyboard.up('g');
+  await p.keyboard.up('Alt');
+  await p.keyboard.up('Control');
+  assert.equal((await moves(p)).length, 2);
+  await p.click(target(3));
+  await p.waitForFunction(() => TD.mock.windowMoves.length === 3);
+  assert.deepEqual(await p.evaluate(() => window.trace.operations), ['inspect','move','undo','inspect','move']);
+  await p.locator('.toast.ok .btn').first().click();
+  await untilOrder(p, [3]);
+  await ready(p);
+  await select(p);
+  await p.keyboard.press('ArrowLeft');
+  await p.keyboard.press('Enter');
+  await p.waitForFunction(() => TD.mock.windowMoves.length === 4);
+  assert.deepEqual((await moves(p)).at(-1), { sourceId: 3, destinationId: 2 });
+  await select(p);
+  await p.keyboard.press('1');
+  await p.waitForFunction(() => TD.mock.windowMoves.length === 5);
+  assert.deepEqual((await moves(p)).at(-1), { sourceId: 3, destinationId: 1 });
+  await p.close();
+  console.log('Move: tap, hold, repeat, click, two keyboard paths, undo, view and hidden-stream isolation passed.');
+}
+
+async function guard(ctx) {
+  const p = await viewer(ctx);
+  for (const y of [100, 156, 239, 380]) {
+    await p.mouse.move(130, y);
+    await p.mouse.down();
+    await p.mouse.move(834, y + 50, { steps: 6 });
+    if (y === 156) await p.keyboard.press(hotkey);
+    await p.mouse.up();
+  }
+  await p.waitForFunction(() => trace.input.filter(e => e.kind === 'mouseButton').length === 8);
+  assert.deepEqual(await p.evaluate(() => trace.operations), []);
+  assert.deepEqual(await p.evaluate(() => trace.input.filter(e => e.kind === 'mouseButton').map(e => e.pressed)),
+    [true,false,true,false,true,false,true,false]);
+  await p.evaluate(() => { trace.input = []; });
+  await select(p);
+  await p.keyboard.press('Escape');
+  await select(p);
+  await p.click(target(1));
+  await select(p);
+  const current = await p.locator(target(1)).boundingBox();
+  await p.mouse.move(current.x + current.width/2, current.y + current.height/2);
+  await p.mouse.down();
+  await p.mouse.move(4, 340);
+  await p.mouse.up();
+  assert.equal(await p.locator('.move-panel').count(), 0);
+  await select(p);
+  await p.mouse.click(4, 322);
+  await select(p);
+  await p.evaluate(() => window.dispatchEvent(new Event('blur')));
+  assert.equal(await p.locator('.move-panel').count(), 0);
+  assert.deepEqual(await moves(p), []);
+  await p.keyboard.press('Control+Alt+Space');
+  await p.locator('#qpal').waitFor();
+  await p.keyboard.press('Escape');
+  await p.locator('#qpal').waitFor({ state: 'detached' });
+  await p.keyboard.press('Control+Alt+Space');
+  await p.locator('#qpal').waitFor();
+  await p.keyboard.press('Enter');
+  await p.locator(panel).waitFor();
+  await p.keyboard.press('Escape');
+  assert(!await p.evaluate(() => trace.input.some(e => e.kind === 'key' || e.kind === 'mouseButton')));
+  await p.evaluate(() => { trace.input = []; });
+  await p.keyboard.down('ControlLeft');
+  await p.keyboard.down('AltRight');
+  await p.keyboard.press('g');
+  await p.keyboard.up('AltRight');
+  await p.keyboard.up('ControlLeft');
+  await p.locator(panel).waitFor();
+  assert(!await p.evaluate(() => trace.input.some(e => e.kind === 'key')));
+  await p.evaluate(() => TD.mock.simulateDesktop(null, 'desktopHeld'));
+  await p.locator('.move-panel').waitFor({ state: 'detached' });
+  assert.deepEqual(await moves(p), []);
+  await p.close();
+
+  for (const flag of ['viewOnly=1', 'windowMove=0', 'monitors=1']) {
+    const restricted = await viewer(ctx, flag);
+    await restricted.keyboard.press(hotkey);
+    await restricted.waitForTimeout(120);
+    assert.deepEqual(await restricted.evaluate(() => trace.operations), [], flag);
+    assert.equal(await restricted.locator('#b-move').getAttribute('aria-disabled'), 'true', flag);
+    await restricted.close();
+  }
+  console.log('Input: ordinary drags, guarded activation, menu keys, cancellation, focus loss, secure desktop and unsupported peers passed.');
+}
+
+async function arrange(ctx) {
+  const p = await viewer(ctx);
+  await toolbar(p);
+  await p.click('#b-split');
+  await untilOrder(p, [1,2,3,4]);
+  await p.click('#b-split');
+  await ready(p);
+  const sizes = () => p.locator('.ptag').evaluateAll(tags => tags.map(n => {
+    const { width, height } = n.getBoundingClientRect();
+    return [width, height];
+  }));
+  const original = await sizes();
+  await p.locator(badge(2)).press('Enter');
+  assert.deepEqual(await sizes(), original);
+  await p.evaluate(() => {
+    window.oldNodes = new Map([...document.querySelectorAll('.pane')].map(el => [el.dataset.mon, el.querySelector('canvas')]));
+    window.oldSash = document.querySelector('.split-sash');
+    trace.monitors = [];
+  });
+  for (const [x, y, expected] of [[.08,.5,[1,4,2,3]],[.92,.5,[1,2,4,3]],[.5,.5,[1,4,3,2]],[.5,.1,[1,4,2,3]],[.5,.9,[1,2,4,3]]]) {
+    const source = await p.locator(badge(4)).boundingBox();
+    const dest = await p.locator(pane(2)).boundingBox();
+    await p.mouse.move(source.x + 20, source.y + 12);
+    await p.mouse.down();
+    await p.mouse.move(dest.x + x * dest.width, dest.y + y * dest.height, { steps: 7 });
+    await p.locator(pane(2) + '.drop-target').waitFor();
+    if (x === .08) await shot(p, 'reorder-before');
+    await p.mouse.up();
+    await untilOrder(p, expected);
+    assert(await p.evaluate(() => [...document.querySelectorAll('.pane')].every(el =>
+      oldNodes.get(el.dataset.mon) === el.querySelector('canvas')) && oldSash === document.querySelector('.split-sash')));
+    await p.locator('.toast.ok .btn').first().click();
+    await untilOrder(p, [1,2,3,4]);
+  }
+  assert.deepEqual(await p.evaluate(() => trace.monitors), []);
+  await p.click(badge(4), { button: 'right' });
+  await p.click(menu('before'));
+  await untilOrder(p, [1,2,4,3]);
+  await p.click(pane(4) + ' .ptag-more');
+  await p.click(menu('move'));
+  await p.locator(panel).waitFor();
+  await inside(p,4);
+  await p.locator(target(4)).dragTo(p.locator(target(3)));
+  await p.waitForFunction(() => TD.mock.windowMoves.length === 1);
+  assert.deepEqual(await moves(p), [{ sourceId: 4, destinationId: 3 }]);
+  await p.evaluate(() => document.querySelectorAll('.toast .ib').forEach(b => b.click()));
+  await p.evaluate(() => { window.restoreOpen = window.open; window.open = () => null; });
+  await p.click(pane(4) + ' .ptag-more');
+  await p.click(menu('detach'));
+  await p.locator('.toast.err').waitFor();
+  assert.deepEqual((await state(p)).winIds,[1,2,4,3]);
+  await p.evaluate(() => { window.open = window.restoreOpen; });
+  const nextPage = p.waitForEvent('popup');
+  await p.click(pane(4) + ' .ptag-more');
+  await p.click(menu('detach'));
+  const other = await nextPage;
+  await ready(other);
+  await untilOrder(other, [4]);
+  await untilOrder(p, [1,2,3]);
+  await other.keyboard.press('Control+Alt+Space');
+  await other.locator('#qpal [data-command="moveWindow"]').click();
+  await other.locator(panel).waitFor();
+  await inside(other, 4);
+  await other.click(target(3));
+  await other.waitForFunction(() => TD.mock.windowMoves.length === 1);
+  assert.deepEqual(await moves(other), [{sourceId:4,destinationId:3}]);
+  await other.locator('.toast.ok .btn').first().click();
+  await other.waitForFunction(() => TD.mock.lastOpen?.created === false);
+  await p.bringToFront();
+  await toolbar(p);
+  await p.click('#b-pop');
+  await p.click('#popout-pop [data-v="join-4"]');
+  await untilOrder(p,[1,2,4,3]);
+  await ready(p);
+  await toolbar(p);
+  await p.click('#b-split');
+  await p.click('[data-v="hero-right-4"]');
+  await p.click('[data-v="film-4"]');
+  await p.click('[data-v="layout-reset"]');
+  await untilOrder(p, [1,2,3,4]);
+  assert.deepEqual((await state(p)).openIds.slice().sort(), [1,2,3,4]);
+  await p.close();
+  console.log('Layout: badge dimensions, five zones, undo, reusable video, menu, failure rollback, separate window, rejoin and layout reset passed.');
+}
+
+async function tools(ctx) {
+  const p = await viewer(ctx);
+  await toolbar(p);
+  await p.click('#b-pin');
+  await p.mouse.click(310, 185);
+  await p.waitForTimeout(480);
+  assert.equal(await p.locator('#handle').getAttribute('aria-expanded'), 'true');
+  await p.evaluate(() => window.dispatchEvent(new Event('blur')));
+  assert.equal(await p.locator('#b-pin').getAttribute('aria-pressed'), 'true');
+  const drag = async (sel, x, y) => {
+    const a = await p.locator(sel).boundingBox();
+    await p.mouse.move(a.x + a.width/2, a.y + a.height/2);
+    await p.mouse.down();
+    await p.mouse.move(x, y, { steps: 5 });
+    await p.keyboard.press(hotkey);
+    assert.equal(await p.locator('.move-panel').count(), 0);
+    await p.mouse.up();
+  };
+  for (const x of [1,1079]) {
+    await drag('#handle', x, 320);
+    const a = await p.locator('#handle').boundingBox();
+    assert.equal(await p.locator('#handle').getAttribute('aria-expanded'), 'true');
+    for (let i = 0; i < 20; i++) {
+      await p.mouse.click(a.x + a.width/2, a.y + a.height/2);
+      assert.deepEqual(await p.locator('#handle').boundingBox(), a);
+      assert.equal(await p.locator('#handle').getAttribute('aria-expanded'), String(i % 2 === 1), 'cycle ' + i);
+    }
+  }
+  await p.click('#b-perf');
+  assert.equal(await p.locator('#c-ms').count(), 1);
+  await p.locator('#perf-panel #c-ms').waitFor();
+  await drag('#perf-panel', 500, 511);
+  await p.setViewportSize({width: 720, height: 440});
+  await p.waitForTimeout(140);
+  const panelBox = await p.locator('#perf-panel').boundingBox();
+  assert(panelBox.x >= 0 && panelBox.y >= 0 && panelBox.x + panelBox.width <= 720 && panelBox.y + panelBox.height <= 440);
+  await shot(p, 'pinned-detached');
+  await p.hover('#perf-panel');
+  await p.click('#perf-close');
+  assert.equal(await p.locator('#chip #c-fps').count(), 1);
+  assert.equal(await p.locator('#perf-panel #c-ms').count(), 0);
+  await p.setViewportSize({ width: 1080, height: 700 });
+  await p.click('#b-custom');
+  await p.click('#custom-click-only');
+  await p.locator('#custom-click-only[aria-checked="true"][aria-busy="false"]').waitFor();
+  await p.click('#custom-reset-position');
+  assert.equal(await p.locator('#b-pin').getAttribute('aria-pressed'), 'true');
+  assert.equal((await state(p)).clickOnly, true);
+  const base = await p.locator('#handle').boundingBox();
+  assert(Math.abs(base.x + base.width/2 - 540) <= 1 && base.y < 10);
+  await p.keyboard.press('Control+Alt+Home');
+  if (await p.locator('#handle').getAttribute('aria-expanded') !== 'false') await p.keyboard.press('Control+Alt+Home');
+  await p.mouse.move(391, 352);
+  await p.mouse.move(531, 5);
+  await p.waitForTimeout(170);
+  assert.equal(await p.locator('#handle').getAttribute('aria-expanded'), 'false');
+  await p.click('#handle');
+  await p.click('#b-pin');
+  assert.equal((await state(p)).clickOnly, true);
+  assert.equal(await p.locator('#b-pin').getAttribute('aria-pressed'), 'false');
+  await p.close();
+  console.log('Tools: exact toggle geometry x40, pin, click-only, drag guard, performance detach, resize, rejoin and independent reset passed.');
+}
+
+async function limits(ctx) {
+  const p = await viewer(ctx, 'monitors=5');
+  await select(p);
+  assert.equal(await p.locator('.move-screen').count(), 5);
+  await p.keyboard.press('Escape');
+  const pop = p.waitForEvent('popup');
+  await p.click(pane(1) + ' .ptag-more');
+  await p.click(menu('detach'));
+  const other = await pop;
+  await ready(other);
+  await untilOrder(p, [2]);
+  await untilOrder(other, [1]);
+  await p.bringToFront();
+  await toolbar(p);
+  await p.click('#b-pop');
+  await p.click('#popout-pop [data-v="join-1"]');
+  await untilOrder(p, [1,2]);
+  await toolbar(p);
+  await p.click('#mseg [data-mid="3"]');
+  await untilOrder(p,[1,2,3]);
+  await p.click('#mseg [data-mid="4"]');
+  await untilOrder(p,[1,2,3,4]);
+  await ready(p);
+  await p.click('#b-move');
+  await p.locator(panel).waitFor();
+  await p.click(target(5));
+  await p.locator('.toast.ok .btn').first().waitFor();
+  assert.deepEqual((await state(p)).winIds,[1,2,3,4]);
+  await p.locator('.toast.ok .btn').first().click();
+  await p.locator('.monitor-choices').waitFor();
+  await p.click('.monitor-choices [data-v="3"]');
+  await untilOrder(p, [1,2,5,4]);
+  await ready(p);
+  assert.equal(await p.locator('canvas.rc').count(),4);
+  assert.deepEqual((await state(p)).openIds.slice().sort(),[1,2,4,5]);
+  const lastIds = () => p.evaluate(() => Object.values(JSON.parse(localStorage.getItem(TD.layout.LAST_KEY)))[0].ids);
+  assert.deepEqual(await lastIds(), [1,2,5,4]);
+  const opening = p.waitForEvent('popup');
+  await p.click(pane(1) + ' .ptag-more');
+  await p.click(menu('detach'));
+  const separate = await opening;
+  await ready(separate);
+  await untilOrder(p, [2,5,4]);
+  await select(separate);
+  await separate.click(target(3));
+  await separate.locator('.toast.ok .btn').first().click();
+  await separate.click('.monitor-choices [data-v="2"]');
+  await untilOrder(p, [3,5,4]);
+  await ready(p);
+  assert.deepEqual(await lastIds(), [1,3,5,4]);
+  await separate.close();
+  await p.close();
+  console.log('Limits: detach, rejoin, five destinations, four streams, local and cross-window replacement order passed.');
+}
+
+async function interruptions(ctx) {
+  const p = await viewer(ctx);
+  await p.evaluate(() => {
+    const invoke = TD.mock.invoke;
+    window.rejectMove = 'reject';
+    TD.mock.invoke = async (cmd, args) => {
+      if (cmd === 'send_session_input' && args.event.kind === 'mouseMove' && window.rejectMove) {
+        if (window.rejectMove === 'reject') throw Error('Wrong monitor');
+        return false;
+      }
+      return invoke(cmd, args);
+    };
+  });
+  for (const rejection of ['reject', 'false']) {
+    await p.evaluate(mode => { window.rejectMove = mode; }, rejection);
+    await p.mouse.click(450,320);
+    await p.mouse.wheel(0,120);
+    await p.waitForTimeout(70);
+  }
+  const buttons = () => p.evaluate(() => trace.input.filter(e => e.kind === 'mouseButton' || e.kind === 'mouseWheel'));
+  assert.deepEqual(await buttons(), []);
+  await p.evaluate(() => { window.rejectMove = null; trace.input = []; });
+  await p.mouse.wheel(0,-120);
+  await p.waitForFunction(() => trace.input.some(e => e.kind === 'mouseWheel'));
+  const wheel = await p.evaluate(() => trace.input.slice(-2));
+  assert.deepEqual(wheel.map(e => e.kind), ['mouseMove', 'mouseWheel']);
+  assert.equal(wheel[0].monitorId, 1);
+  await p.evaluate(() => { trace.input = []; });
+  await p.mouse.down();
+  await p.waitForFunction(() => trace.input.some(e => e.kind === 'mouseButton' && e.pressed));
+  await p.locator('canvas.rc').dispatchEvent('pointercancel', { pointerId: 1 });
+  await p.waitForFunction(() => trace.input.some(e => e.kind === 'releaseAllKeys'));
+  await p.mouse.up();
+  await select(p);
+  await p.keyboard.press('Escape');
+  await p.evaluate(() => { trace.input = []; });
+  await toolbar(p);
+  await p.click('#b-pop');
+  await p.mouse.click(550,540);
+  await p.locator('#popout-pop').waitFor({ state: 'hidden' });
+  assert.deepEqual(await buttons(), []);
+  await p.evaluate(() => {
+    TD.mock.waitFrame = true;
+    TD.mock.simulateReconnect(null, { okAt: 2, ms: 450 });
+  });
+  await p.waitForFunction(() => TD.viewerState().reconnecting);
+  await p.waitForFunction(() => !TD.viewerState().reconnecting);
+  assert.equal((await state(p)).canInput, false);
+  await p.mouse.click(220,320);
+  await p.mouse.wheel(0,120);
+  await p.keyboard.press(hotkey);
+  assert.deepEqual(await buttons(), []);
+  assert.equal(await p.locator('.move-panel').count(), 0);
+  await p.evaluate(() => { TD.mock.waitFrame = false; TD.mock.simulateDesktop(null, 'ready'); });
+  await ready(p);
+  await p.waitForFunction(() => TD.viewerState().canInput);
+  await toolbar(p);
+  await p.click('#b-split');
+  await untilOrder(p, [1,2,3,4]);
+  await p.click('#b-split');
+  await ready(p);
+  await p.click(pane(4) + ' .ptag-more');
+  await p.focus(menu('before'));
+  await p.keyboard.down('Enter');
+  await untilOrder(p, [1,2,4,3]);
+  await p.keyboard.down('Enter');
+  await p.keyboard.up('Enter');
+  assert.deepEqual(await p.evaluate(() => trace.input.filter(e => e.kind === 'key')), []);
+  await p.close();
+  console.log('Interruptions: rejected coordinates, wheel, lost capture, dismissal, reconnect before keyframe and repeated menu key passed.');
+}
+
+async function reconciliation(ctx) {
+  // Advance the host immediately after the first read. Neither desktop nor
+  // session events have listeners in this interval.
+  for (const transition of ['desktopHeld', 'disconnected']) {
+    const page = await ctx.newPage();
+    await page.route('**/scripts/viewer.js*', route => {
+      const source = fs.readFileSync(path.resolve(__dirname, '../ui/scripts/viewer.js'), 'utf8');
+      const intercept = '(' + function arm(transition) {
+        const invoke = TD.mock.invoke;
+        let reads = 0;
+        TD.mock.invoke = async (cmd, args) => {
+          const result = await invoke(cmd, args);
+          if (cmd === 'get_session_info') {
+            if (++reads === 1) {
+              if (transition === 'desktopHeld') TD.mock.simulateDesktop(null, transition);
+            } else if (transition === 'disconnected') return null;
+          }
+          return result;
+        };
+      }.toString() + ')(' + JSON.stringify(transition) + ');\n';
+      return route.fulfill({ body: intercept + source, contentType: 'text/javascript' });
+    });
+    await page.goto(origin + '/viewer.html?mock=1&sessionId=sess-sync-' + ++seq + '&monitors=2&monitorId=1');
+    await page.waitForFunction(transition => {
+      const s = window.TD?.viewerState?.();
+      return s && (transition === 'disconnected' ? s.ended : s.display === 'desktopHeld');
+    }, transition);
+    assert.equal((await state(page)).canInput, false);
+    if (transition === 'desktopHeld') {
+      await page.evaluate(() => TD.mock.simulateDesktop(null, 'ready'));
+      await ready(page);
+      await page.waitForFunction(() => TD.viewerState().canInput);
+    }
+    await page.close();
+  }
+  const p = await viewer(ctx, 'monitors=2');
+  await toolbar(p);
+  await p.click('#b-split');
+  await untilOrder(p, [1,2]);
+  await p.click('#b-split');
+  await ready(p);
+  await p.waitForFunction(() => TD.viewerState().canInput);
+  await p.locator(pane(2) + ' canvas').click();
+  assert.equal((await state(p)).activeMid, 2);
+  await p.evaluate(() => {
+    const sid = new URLSearchParams(location.search).get('sessionId');
+    TD.mock.simulateReconnect(null, { okAt: 2, ms: 800 });
+    const sessions = JSON.parse(localStorage.getItem('td.mock.sessions'));
+    const windows = JSON.parse(localStorage.getItem('td.mock.wins'));
+    const swap = id => id === 1 ? 2 : 1;
+    for (const monitor of sessions[sid].monitors) monitor.id = swap(monitor.id);
+    for (const [label, ids] of Object.entries(windows[sid].wins)) windows[sid].wins[label] = ids.map(swap);
+    localStorage.setItem('td.mock.sessions', JSON.stringify(sessions));
+    localStorage.setItem('td.mock.wins', JSON.stringify(windows));
+  });
+  await untilOrder(p, [2,1]);
+  await p.waitForFunction(() => TD.viewerState().canInput);
+  assert.equal((await state(p)).activeMid, 1);
+  await select(p);
+  await inside(p, 1);
+  await p.click(target(2));
+  await p.locator('.toast.ok .btn').nth(1).waitFor();
+  assert.deepEqual(await moves(p), [{ sourceId: 1, destinationId: 2 }]);
+  await p.close();
+  console.log('Snapshots: startup desktop hold and disconnect, restored active pane after monitor IDs swap passed.');
+}
+
+async function delays(ctx) {
+  const p = await viewer(ctx);
+  await p.evaluate(() => {
+    const invoke = TD.mock.invoke;
+    window.holdOperation = 'inspect';
+    TD.mock.invoke = async (cmd, args) => {
+      if (cmd === 'window_move' && args.operation.kind === holdOperation) {
+        const result = await invoke(cmd, args);
+        await new Promise(done => { window.reply = done; });
+        window.reply = null;
+        return result;
+      }
+      return invoke(cmd, args);
+    };
+  });
+  await p.keyboard.press(hotkey);
+  await p.waitForFunction(() => !!window.reply);
+  await p.keyboard.press('Escape');
+  await p.evaluate(() => { holdOperation = 'move'; window.reply(); });
+  await p.waitForFunction(() => !window.reply);
+  assert.equal(await p.locator('.move-panel').count(), 0);
+  await select(p);
+  await p.click(target(2));
+  await p.waitForFunction(() => !!window.reply);
+  await p.keyboard.press(hotkey);
+  await p.waitForFunction(() => document.querySelector('.toast.info'));
+  assert.deepEqual(await p.evaluate(() => trace.operations), ['inspect', 'inspect', 'move']);
+  assert.deepEqual(await moves(p), [{ sourceId: 1, destinationId: 2 }]);
+  await p.evaluate(() => { TD.mock.simulateDesktop(null, 'desktopHeld'); window.reply(); });
+  await p.waitForFunction(() => !window.reply && TD.viewerState().display === 'desktopHeld');
+  assert.equal(await p.locator('.toast.ok .btn').count(), 0);
+  assert.equal(await p.locator('.move-panel').count(), 0);
+  await p.close();
+  console.log('Delays: late inspection after cancel, repeat while busy and stale success after permission loss passed.');
+}
+
+async function editor(ctx) {
+  const p = await viewer(ctx);
+  await p.keyboard.press('Control+Alt+Space');
+  await p.click('#qpal-edit');
+  await p.click('#qa-ed .qa-entry[data-command="moveWindow"]');
+  await p.evaluate(() => {
+    const transfer = new DataTransfer();
+    transfer.items.add(new File(['not an icon'], 'ignored.png', { type: 'image/png' }));
+    for (const type of ['dragenter','dragover','drop']) {
+      document.querySelector('#qa-ed').dispatchEvent(new DragEvent(type, { dataTransfer: transfer, bubbles: true, cancelable: true }));
+    }
+  });
+  assert.deepEqual(await p.evaluate(() => [trace.files, TD.viewerState().files, TD.mock.picks]), [[],0,0]);
+  await p.click('#qa-shortcut');
+  await p.keyboard.press('Control+Alt+Shift+g');
+  await p.click('#qa-save');
+  await p.locator('#qa-ed').waitFor({ state:'detached' });
+  await p.waitForFunction(() => document.querySelector('#b-move').getAttribute('aria-label').includes('Shift'));
+  await p.keyboard.press('Control+Alt+Shift+g');
+  await p.locator(panel).waitFor();
+  await p.keyboard.press('Escape');
+  assert.deepEqual(await p.evaluate(() => trace.input.filter(e => e.kind === 'key')), []);
+  await p.keyboard.press(hotkey);
+  await p.waitForFunction(() => trace.input.some(e => e.kind === 'key'));
+  assert.equal(await p.locator('.move-panel').count(), 0);
+  await p.close();
+  console.log('Actions: editor ignores dropped files, custom Shift shortcut is local, previous chord is released.');
+}
+
+async function launchLayouts(ctx) {
+  for (const legacy of [false, true]) {
+    const p = await ctx.newPage();
+    await p.addInitScript(() => { localStorage.clear(); });
+    await p.goto(origin + '/index.html?mock=1&qaconnect=1&monitors=4&lang=ko');
+    const peer = 'nT7kQ2CNTRL';
+    await p.waitForSelector('#list .prow[data-peer]');
+    await p.evaluate(({ peer, legacy }) => {
+      const key = TD.layout.LAST_KEY;
+      TD.savePeerSetting(key, peer, { mode: 'allWindows', ids: [1,3] });
+      const invoke = TD.mock.invoke;
+      window.opened = [];
+      TD.mock.invoke = async (cmd, args) => {
+        if (cmd === 'open_viewer_window') {
+          window.opened.push(args.monitorId);
+          TD.mock.pendingWindow?.close();
+          return;
+        }
+        const result = await invoke(cmd, args);
+        if (cmd === 'connect_peer' && !legacy) {
+          // Simulate a previous inventory. Its IDs 1 and 3 now refer to different screens.
+          const old = result.monitors.map((m, i) => ({ ...m, id: [4, 3, 2, 1][i] }));
+          TD.savePeerSetting(key, peer, { mode: 'allWindows', ...TD.layout.snapshot(old, [1,3]) });
+        }
+        return result;
+      };
+    }, { peer, legacy });
+    await p.click('[data-fk="' + peer + ':connect"]');
+    await p.click('.conn-layout [data-v="last"]');
+    if (await p.locator('.conn-pin input').isVisible()) await p.click('.conn-mode .switch');
+    await p.click('.connect .dlg-f .primary');
+    await p.waitForFunction(() => window.opened.length === 2);
+    assert.deepEqual(await p.evaluate(() => window.opened), legacy ? [1,2] : [4,2]);
+    await p.close();
+  }
+  console.log('Launcher: restored matching screens across reassigned IDs, legacy mode and count only passed.');
+}
+
+async function matrix(ctx) {
+  const empty = await viewer(ctx, 'monitors=0');
+  await empty.keyboard.press(hotkey);
+  assert.deepEqual((await state(empty)).winIds, []);
+  assert.equal((await state(empty)).canInput, false);
+  assert.equal(await empty.locator('.move-panel').count(), 0);
+  await shot(empty, 'no-monitor');
+  await empty.close();
+  let cases = 0;
+  for (const lang of ['ko', 'en', 'ja', 'zh']) for (const theme of ['light', 'dark']) {
+    const p = await viewer(ctx, '', lang, theme);
+    await toolbar(p);
+    await p.click('#b-split');
+    await untilOrder(p, [1,2,3,4]);
+    await p.click('#b-split');
+    await ready(p);
+    for (const [width, height] of [[640,400],[720,440],[960,640],[1360,800]]) {
+      await p.setViewportSize({ width, height });
+      await p.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      const sizes = () => p.locator('.ptag').evaluateAll(tags => tags.map(el => {
+        const rect = el.getBoundingClientRect();
+        return [rect.width, rect.height];
+      }));
+      const initial = await sizes();
+      await p.locator(badge(4)).press('Enter');
+      assert.deepEqual(await sizes(), initial);
+      await select(p);
+      await inside(p, 4);
+      const label = [lang,theme,width].join('-');
+      const audit = await p.evaluate(() => {
+        const box = document.querySelector('.move-panel').getBoundingClientRect();
+        const items = [...document.querySelectorAll('.move-screen')];
+        return {
+          lang: TD.i18n.lang, theme: document.documentElement.dataset.theme, missing: TD.i18n.missing,
+          count: items.length, inView: box.left >= 0 && box.top >= 0 && box.right <= innerWidth && box.bottom <= innerHeight,
+          reachable: items.every(el => {
+            el.scrollIntoView({ block: 'nearest' });
+            const r = el.getBoundingClientRect();
+            return r.width >= 24 && r.height >= 24 && el.contains(document.elementFromPoint(r.left + r.width/2, r.top + r.height/2));
+          }),
+        };
+      });
+      assert.deepEqual(audit, { lang, theme, missing: [], count: 4, inView: true, reachable: true }, label + ' ' + JSON.stringify(audit));
+      if (width === 640 || width === 1360) await shot(p, 'picker-' + label);
+      await p.keyboard.press('Escape');
+      await p.locator(badge(1)).press('Enter');
+      await p.click(pane(1) + ' .ptag-more');
+      const menuBounds = await p.locator('.monitor-menu').boundingBox();
+      assert(menuBounds.x >= 0 && menuBounds.y >= 0 && menuBounds.x + menuBounds.width <= width && menuBounds.y + menuBounds.height <= height, label);
+      await p.keyboard.press('Escape');
+      assert.deepEqual(await p.evaluate(() => TD.i18n.missing), [], label);
+      cases++;
+    }
+    assert.deepEqual(await moves(p), []);
+    await p.close();
+  }
+  console.log('Visuals: no-display state and ' + cases + ' language, theme and size combinations passed.');
+}
+
+async function run() {
+  const browser = await launch();
+  try {
+    const scenarios = [moving, guard, arrange, tools, limits, interruptions, reconciliation, delays, editor, launchLayouts, matrix];
+    assert(!process.env.TND_CASE || scenarios.some(s => s.name === process.env.TND_CASE), 'Unknown TND_CASE');
+    for (const scenario of scenarios) {
+      if (process.env.TND_CASE && scenario.name !== process.env.TND_CASE) continue;
+      const ctx = await context(browser, errors);
+      try { await scenario(ctx); }
+      catch (e) {
+        for (const page of ctx.pages()) {
+          await shot(page, 'failure-' + scenario.name).catch(() => {});
+          console.error(scenario.name, await state(page).catch(() => 'No viewer'));
+        }
+        throw e;
+      } finally { await ctx.close(); }
+    }
+    assert.deepEqual(errors, []);
+  } finally {
+    if (errors.length) console.error(errors);
+    await browser.close();
+  }
+}
+
+run().catch(e => { console.error(e); process.exitCode = 1; });

@@ -26,7 +26,7 @@ RUST = {
     "potential secret in log": (
         r"\b(?:trace|debug|info|warn|error|dbg|e?print(?:ln)?)!\s*\("
         r"(?:(?!\)\s*;).)*?\b(?:pin|pin_or_token|key_der|session_id|credential|secret|"
-        r"resume_token|resume_ticket|clipboard_text|clipboard_png|png_bytes|"
+        r"resume_token|resume_ticket|proof|digest|token|window_title|clipboard_text|clipboard_png|png_bytes|"
         r"msg|request|req|dto|identity)\b"
     )
 }
@@ -43,7 +43,8 @@ def browser_fixtures():
     yield from violations("external script", '<script src="app.js" defer></script>', BROWSER | HTML)
     if not list(violations("fixture", 'tracing::warn!("bad {}", req.pin);', RUST)):
         yield "Rust PIN logging rule did not fire"
-    for field in ("resume_token", "resume_ticket", "clipboard_text", "clipboard_png", "png_bytes"):
+    for field in ("resume_token", "resume_ticket", "proof", "digest", "token", "window_title",
+                  "clipboard_text", "clipboard_png", "png_bytes"):
         if not list(violations("fixture", f'tracing::debug!("value {{:?}}", data.{field});', RUST)):
             yield f"Rust logging rule missed {field}"
 
@@ -58,7 +59,10 @@ def check(fixtures_only=False):
     for src in [root / "src-tauri/src", *(root / "crates").glob("*/src")]:
         for path in src.rglob("*.rs"):
             yield from violations(path, path.read_text(encoding="utf-8"), RUST)
-    lock = json.loads((root / "src-tauri/ci/package-lock.json").read_text())["packages"]
+    reviewed = json.loads((root / "src-tauri/ci/package-lock.json").read_text())
+    if reviewed != json.loads((root / "package-lock.json").read_text()):
+        yield "The installed and reviewed npm dependency locks differ"
+    lock = reviewed["packages"]
     if lock[""]["devDependencies"] != json.loads((root / "package.json").read_text())["devDependencies"]:
         yield "Update the CI npm lock"
     for name, pkg in lock.items():

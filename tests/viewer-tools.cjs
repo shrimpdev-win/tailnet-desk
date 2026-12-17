@@ -3,18 +3,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-function playwright() {
-  if (process.env.PLAYWRIGHT_CORE) return require(process.env.PLAYWRIGHT_CORE);
-  for (const pkg of ['playwright-core', 'playwright']) {
-    try { return require(pkg); } catch (e) { if (e.code !== 'MODULE_NOT_FOUND') throw e; }
-  }
-  const cache = path.join(process.env.LOCALAPPDATA || '', 'npm-cache', '_npx');
-  if (fs.existsSync(cache)) for (const dir of fs.readdirSync(cache)) {
-    const pkg = path.join(cache, dir, 'node_modules', 'playwright-core');
-    if (fs.existsSync(pkg)) return require(path.resolve(pkg));
-  }
-  throw Error('Set PLAYWRIGHT_CORE to the installed playwright-core directory');
-}
+const { launch } = require('./browser-support.cjs');
 
 const ui = path.resolve('ui');
 const csp = require('../src-tauri/tauri.conf.json').app.security.csp;
@@ -251,10 +240,7 @@ async function layout(context) {
 }
 
 (async () => {
-  const browser = await playwright().chromium.launch({
-    ...(process.env.CHROME_PATH ? { executablePath: process.env.CHROME_PATH } : { channel: 'chrome' }),
-    headless: true, ignoreDefaultArgs: ['--hide-scrollbars'],
-  });
+  const browser = await launch();
   try {
     const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, reducedMotion: 'reduce', deviceScaleFactor: 1.5 });
     context.setDefaultTimeout(6000);

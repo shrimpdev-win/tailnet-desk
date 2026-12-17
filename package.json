@@ -13,9 +13,11 @@
   "scripts": {
     "dev": "tauri dev",
     "build": "tauri build",
+    "test:workspace": "node --test --test-concurrency=1 tests/workspace-layout.cjs tests/workspace-browser.cjs tests/quick-actions.cjs tests/viewer-tools.cjs tests/device-access.cjs",
     "tauri": "tauri"
   },
   "devDependencies": {
-    "@tauri-apps/cli": "2.13.1"
+    "@tauri-apps/cli": "2.13.1",
+    "playwright-core": "1.65.1"
   }
 }

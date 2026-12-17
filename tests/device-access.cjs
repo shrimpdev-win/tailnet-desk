@@ -4,18 +4,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-function playwright() {
-  if (process.env.PLAYWRIGHT_CORE) return require(process.env.PLAYWRIGHT_CORE);
-  for (const pkg of ['playwright-core', 'playwright']) {
-    try { return require(pkg); } catch (e) { if (e.code !== 'MODULE_NOT_FOUND') throw e; }
-  }
-  const cache = path.join(process.env.LOCALAPPDATA || '', 'npm-cache', '_npx');
-  if (fs.existsSync(cache)) for (const dir of fs.readdirSync(cache)) {
-    const pkg = path.join(cache, dir, 'node_modules', 'playwright-core');
-    if (fs.existsSync(pkg)) return require(path.resolve(pkg));
-  }
-  throw Error('Set PLAYWRIGHT_CORE to the installed playwright-core directory');
-}
+const { launch } = require('./browser-support.cjs');
 
 const csp = require('../src-tauri/tauri.conf.json').app.security.csp;
 const ui = path.resolve('ui');
@@ -181,6 +170,22 @@ async function viewerConsent(browser) {
     assert.equal(initial.viewOnly, false);
     assert.equal(await page.evaluate(() => TD.mock.lastRequest.pin), '***');
     await disconnect(page);
+    // Tailnet discovery may not know this service host is locked yet. A
+    // PIN-only challenge must leave a usable grant for the unlocked desktop.
+    await boot(page, '&remember=1&pinRequired=1');
+    await page.locator('[data-fk="nT7kQ2CNTRL:connect"]').click();
+    await page.locator('.connect .primary').click();
+    await page.locator('.connect input[type=password]').waitFor();
+    assert.equal(await page.evaluate(() => TD.mock.lastRequest.mode), 'rememberedDevice');
+    assert.equal(await page.locator('.connect .lede').innerText(), await page.evaluate(() => TD.t(TD.i18n.CODES['auth.pinRequired'])));
+    assert.equal(await page.locator('.connect input[type=password]').inputValue(), '');
+    await page.locator('.connect .dlg-f .ghost').click();
+    await page.locator('.connect').waitFor({ state: 'detached' });
+    await page.locator('[data-fk="nT7kQ2CNTRL:connect"]').click();
+    await page.locator('.connect .remember-box').waitFor();
+    assert.equal(await page.locator('.connect input[type=password]').isVisible(), false);
+    assert.equal((await access(page)).remembered[0].expiresAtUnix, initial.expiresAtUnix);
+    assert.equal(await page.evaluate(() => TD.mock.opened.length), 0);
     await boot(page, '&remember=1');
     await page.locator('[data-fk="nT7kQ2CNTRL:connect"]').click();
     await page.locator('.connect .remember-box').waitFor();
@@ -206,6 +211,13 @@ async function viewerConsent(browser) {
     assert.equal(await page.evaluate(() => TD.mock.opened.length), 0);
     assert.equal(await page.locator('.connect input[type=password]').inputValue(), '');
     await audit(page, 'after-reauthenticate');
+    await page.locator('.connect .dlg-f .ghost').click();
+    await page.locator('.connect').waitFor({ state: 'detached' });
+    assert.equal(await page.locator('[data-peer="nT7kQ2CNTRL"] .st-t').first().innerText(), await page.evaluate(() => TD.t('다시 인증')));
+    await page.locator('[data-fk="nT7kQ2CNTRL:connect"]').click();
+    await page.locator('.connect input[type=password]').waitFor();
+    assert.equal(await page.locator('.connect input[type=password]').inputValue(), '');
+    assert.equal(await page.evaluate(() => TD.mock.opened.length), 0);
     await boot(page, '&remember=1&tofu=1');
     await page.locator('[data-fk="nT7kQ2CNTRL:connect"]').click();
     await page.locator('.connect .primary').click();
@@ -310,10 +322,7 @@ async function layout(browser) {
 }
 
 (async () => {
-  const browser = await playwright().chromium.launch({
-    ...(process.env.CHROME_PATH ? { executablePath: process.env.CHROME_PATH } : { channel: 'chrome' }),
-    headless: true,
-  });
+  const browser = await launch();
   try {
     await hostPolicy(browser);
     await viewerConsent(browser);

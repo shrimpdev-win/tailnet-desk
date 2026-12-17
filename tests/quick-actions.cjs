@@ -4,18 +4,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-function playwright() {
-  if (process.env.PLAYWRIGHT_CORE) return require(process.env.PLAYWRIGHT_CORE);
-  for (const pkg of ['playwright-core', 'playwright']) {
-    try { return require(pkg); } catch (e) { if (e.code !== 'MODULE_NOT_FOUND') throw e; }
-  }
-  const cache = path.join(process.env.LOCALAPPDATA || '', 'npm-cache', '_npx');
-  if (fs.existsSync(cache)) for (const dir of fs.readdirSync(cache)) {
-    const pkg = path.join(cache, dir, 'node_modules', 'playwright-core');
-    if (fs.existsSync(pkg)) return require(path.resolve(pkg));
-  }
-  throw Error('Set PLAYWRIGHT_CORE to the installed playwright-core directory');
-}
+const { launch } = require('./browser-support.cjs');
 
 const csp = require('../src-tauri/tauri.conf.json').app.security.csp;
 const ui = path.resolve('ui');
@@ -93,6 +82,25 @@ async function sample(page, color, type = 'png') {
 
 async function images(page) {
   const png = await sample(page, '#ff0000');
+  // A slow preview may finish after the user picked a built-in icon.
+  await page.evaluate(() => {
+    const thumbnail = TD.actionIcons.thumbnail;
+    TD.actionIcons.thumbnail = file => new Promise(resolve => {
+      window.finishThumbnail = async () => {
+        TD.actionIcons.thumbnail = thumbnail;
+        resolve(await thumbnail(file));
+      };
+    });
+  });
+  await page.setInputFiles('#qa-icon-file', png);
+  assert.equal(await page.isDisabled('#qa-save'), true);
+  const star = '.qa-icons [data-icon="star"]';
+  await page.click(star);
+  assert.equal(await page.isEnabled('#qa-save'), true, 'built-in selection must cancel the pending preview');
+  await page.evaluate(() => window.finishThumbnail());
+  assert.equal(await page.getAttribute(star, 'aria-pressed'), 'true');
+  assert.equal(await page.locator('.qa-preview img').count(), 0);
+  assert.equal(await page.isEnabled('#qa-save'), true);
   const header = Buffer.alloc(22);
   header.writeUInt16LE(1, 2); header.writeUInt16LE(1, 4);
   header[6] = 96; header[7] = 48;
@@ -279,10 +287,7 @@ async function layout(context) {
 }
 
 (async () => {
-  const browser = await playwright().chromium.launch({
-    ...(process.env.CHROME_PATH ? { executablePath: process.env.CHROME_PATH } : { channel: 'chrome' }),
-    headless: true, ignoreDefaultArgs: ['--hide-scrollbars'],
-  });
+  const browser = await launch();
   try {
     const context = await browser.newContext({ reducedMotion: 'reduce', viewport: { width: 1280, height: 800 } });
     context.setDefaultTimeout(6000);

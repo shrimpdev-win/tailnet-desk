@@ -18,6 +18,12 @@ jobs:
       - run: rustup override set ${{ matrix.rust }}
       - name: Check browser, logging and dependency policies
         run: python -B src-tauri/ci/check-policy.py
+      - name: Restore pinned browser test dependencies
+        if: matrix.rust == 'stable'
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Test the viewer and launcher with isolated peers
+        if: matrix.rust == 'stable'
+        run: npm run test:workspace
       - name: Test service configuration with mocks
         run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File src-tauri/nsis/test-service.ps1
       - name: Test upgrade rollback with mocks
