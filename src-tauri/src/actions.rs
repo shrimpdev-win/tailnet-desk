@@ -787,6 +787,7 @@ mod tests {
             "Ctrl+Alt+Shift+F1",
             "Ctrl+Shift+F10",
             "Alt+Shift+F2",
+            "Alt+Shift+KeyF",
         ] {
             assert_eq!(canonical_shortcut(key).unwrap(), key);
         }
@@ -809,7 +810,7 @@ mod tests {
             "Ctrl+Alt+F13",
             "Ctrl+Shift+F01",
             "Ctrl+Alt+Shift+Keya",
-            "Alt+Shift+KeyF",
+            "Alt+Shift+F",
             "Ctrl+Shift+Alt+F1",
         ] {
             assert!(canonical_shortcut(key).is_err(), "{key}");

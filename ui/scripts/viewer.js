@@ -1764,7 +1764,7 @@
     clearTimeout(S.move.timer);
     S.move.timer = null;
     S.move.queued = null;
-    K.held = []; K.swallow.clear();
+    K.held.clear(); K.swallow.clear();
     S.pressed.clear(); S.buttons.clear();
   }
   async function releaseAll() {
@@ -1873,7 +1873,7 @@
   // Only defer potential local shortcut prefixes. Send physical Shift even during IME composition.
   const HOLDABLE = new Set(['ControlLeft', 'ControlRight', 'AltLeft']);
   const isShift = (code) => code === 'ShiftLeft' || code === 'ShiftRight';
-  const K = { held: [], swallow: new Set() };
+  const K = { held: new Set(), swallow: new Set() };
   const modifiers = new Set(['Shift', 'Control', 'Alt', 'Meta']);
   function resolveCode(e) {
     if (TD.scancodes.fromCode(e.code)) return e.code;
@@ -1884,12 +1884,22 @@
     const k = TD.scancodes.fromCode(code);
     if (k) send({ kind: 'key', scancode: k.scancode, extended: k.extended, pressed, virtualKey: k.virtualKey });
   }
-  function flushHeld() {
-    const held = K.held; K.held = [];
-    if (!canInput() || !activePane()?.gotFrame) return;
-    for (const code of held) { S.pressed.add(code); sendKey(code, true); }
+  function modifierDown(e, code) {
+    if (isShift(code)) return e.shiftKey;
+    return code.startsWith('Control') ? e.ctrlKey : e.altKey;
   }
-  function dropHeld() { for (const code of K.held) K.swallow.add(code); K.held = []; }
+  function flushHeld(e) {
+    if (!canInput() || !activePane()?.gotFrame) { K.held.clear(); return; }
+    for (const code of K.held) {
+      // Local modifiers stay silent until a remote key confirms they are still down.
+      if (!e && K.swallow.has(code)) continue;
+      K.held.delete(code);
+      if (K.swallow.delete(code) && !modifierDown(e, code)) continue;
+      S.pressed.add(code);
+      sendKey(code, true);
+    }
+  }
+  function dropHeld() { for (const code of K.held) K.swallow.add(code); K.held.clear(); }
   function localAction(e) {
     const cmd = quick.command(e);
     if (cmd === 'search') return quick.openPalette;
@@ -1910,11 +1920,11 @@
     if (document.activeElement?.classList.contains('split-sash') && quick.command(e) !== 'toolbar') return;
     if (TD.dialogOpen() || typingTarget(document.activeElement) || S.pop === 'help') return;
     const code = resolveCode(e);
-    if (e.repeat && (K.swallow.has(code) || K.held.includes(code))) { e.preventDefault(); return; }
+    if (e.repeat && (K.swallow.has(code) || K.held.has(code))) { e.preventDefault(); return; }
     const act = localAction(e);
     if (act) {
       e.preventDefault();
-      dropHeld();
+      for (const key of K.held) K.swallow.add(key);
       K.swallow.add(code);
       if (e.repeat) return;
       stats.localShortcuts += 1;
@@ -1926,14 +1936,13 @@
     if (!canInput() || !activePane()?.gotFrame) return;
     e.preventDefault();
     const plainAltRight = code === 'AltRight' && e.key === 'Alt' && !e.isComposing && !e.getModifierState?.('AltGraph');
-    const localShift = isShift(code) && !e.isComposing && !e.getModifierState?.('AltGraph') &&
-      K.held.some(k => HOLDABLE.has(k) || k === 'AltRight');
-    if ((HOLDABLE.has(code) || plainAltRight || localShift) && Array.from(S.pressed).every(isShift) && !K.held.includes(code)) {
-      K.held.push(code);
+    const localShift = isShift(code) && !e.isComposing && !e.getModifierState?.('AltGraph');
+    if ((HOLDABLE.has(code) || plainAltRight || localShift) && Array.from(S.pressed).every(isShift) && !S.pressed.has(code)) {
+      K.held.add(code);
       return;
     }
     const k = TD.scancodes.fromCode(code);
-    if (!isShift(code)) flushHeld();
+    if (!isShift(code) && (k || e.key?.length === 1)) flushHeld(e);
     if (k) {
       // Some WebView2 / IME paths deliver Shift only as a flag on the next key.
       const temporaryShift = e.shiftKey && !/^(Shift|Control|Alt|Meta)(Left|Right)$/.test(code)
@@ -1951,13 +1960,14 @@
   });
   window.addEventListener('keyup', (e) => {
     let code = resolveCode(e);
-    if (e.key === 'Shift' && !S.pressed.has(code)) {
+    const tracked = key => S.pressed.has(key) || K.held.has(key) || K.swallow.has(key);
+    if (modifiers.has(e.key) && !e.location && !tracked(code)) {
       // Release the sole tracked side if the keyup lost its location.
-      if (S.pressed.has('ShiftRight') || K.held.includes('ShiftRight')) code = 'ShiftRight';
-      else if (S.pressed.has('ShiftLeft') || K.held.includes('ShiftLeft')) code = 'ShiftLeft';
+      const other = e.key + (code.endsWith('Right') ? 'Left' : 'Right');
+      if (tracked(other)) code = other;
     }
-    if (K.swallow.delete(code) && !S.pressed.has(code)) { e.preventDefault(); return; }
-    if (K.held.includes(code)) flushHeld();
+    if (K.swallow.delete(code) && !S.pressed.has(code)) { K.held.delete(code); e.preventDefault(); return; }
+    if (K.held.has(code)) flushHeld();
     if (!S.pressed.delete(code)) return;
     e.preventDefault();
     sendKey(code, false);
