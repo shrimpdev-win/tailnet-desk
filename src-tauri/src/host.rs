@@ -893,13 +893,17 @@ async fn read_session_controls(
     let mut view = info.view_only;
     let multi = negotiated(info, EXT_MULTI_MONITOR_STREAM);
     let can_move = multi && desktop_state && negotiated(info, EXT_MOVE_WINDOW);
-    let mut window_moves = tailnet_desk_service::window_move::WindowMoves::default();
+    let (mut window_moves, worker) = tailnet_desk_service::window_move::WindowMoves::queue();
+    tokio::pin!(worker);
     let mut actions = std::collections::VecDeque::new();
     let mut images = negotiated(info, EXT_CLIPBOARD_IMAGE).then(ClipboardImageAssembler::new);
     let mut last = Instant::now();
     let mut released = false;
     loop {
-        let Some(bytes) = read_control_frame(reader, &input, last, &mut released).await? else {
+        let Some(bytes) = (tokio::select! {
+            result = &mut worker => return result,
+            packet = read_control_frame(reader, &input, last, &mut released) => packet?,
+        }) else {
             continue;
         };
         let default = interactive();
@@ -930,8 +934,6 @@ async fn read_session_controls(
         let monitors = &current.monitors;
         if held || view || elevated {
             window_moves.revoke();
-        } else {
-            window_moves.expire();
         }
         if is_clipboard_image_frame(&bytes) {
             let Some(assembler) = images.as_mut() else {
@@ -988,32 +990,26 @@ async fn read_session_controls(
                 let live = cx.current.clone();
                 let app = cx.app.clone();
                 let id = info.session_id.clone();
-                let result = window_moves
-                    .process(request, scope, move || {
-                        let latest = live.borrow().clone();
-                        if latest.epoch != snapshot.epoch
-                            || latest.active_ids != snapshot.active_ids
-                            || latest.desktop != DesktopKind::Default
-                            || latest.monitors != snapshot.monitors
-                        {
-                            return false;
-                        }
-                        let state = app.state::<AppState>();
-                        let Ok(mut inner) = state.lock() else {
-                            return false;
-                        };
-                        inner.session(&id).is_ok_and(|s| {
-                            s.info.state == "connected"
-                                && s.display_epoch == latest.epoch
-                                && s.allows_input()
-                                && s.info.active_desktop == DesktopKind::Default
-                        })
+                window_moves.submit(request, scope, &cx.responses, move || {
+                    let latest = live.borrow().clone();
+                    if latest.epoch != snapshot.epoch
+                        || latest.active_ids != snapshot.active_ids
+                        || latest.desktop != DesktopKind::Default
+                        || latest.monitors != snapshot.monitors
+                    {
+                        return false;
+                    }
+                    let state = app.state::<AppState>();
+                    let Ok(mut inner) = state.lock() else {
+                        return false;
+                    };
+                    inner.session(&id).is_ok_and(|s| {
+                        s.info.state == "connected"
+                            && s.display_epoch == latest.epoch
+                            && s.allows_input()
+                            && s.info.active_desktop == DesktopKind::Default
                     })
-                    .await;
-                cx.responses
-                    .send(WireMessage::WindowMoveResult { result })
-                    .await
-                    .map_err(|_| "Session ended")?;
+                })?;
             }
             WireMessage::WindowMove { .. } => return Err("Window move was not negotiated".into()),
             WireMessage::RememberDevice { digest } if negotiated(info, EXT_REMEMBER_DEVICE) => {
@@ -1210,6 +1206,7 @@ async fn read_session_controls(
                     continue;
                 }
                 if view_only {
+                    window_moves.revoke();
                     if let Some(assembler) = images.as_mut() {
                         assembler.clear();
                     }

@@ -319,3 +319,128 @@ fn evicted_ids_are_not_replayed_and_new_requests_are_rate_limited() {
     );
     assert_eq!(EFFECTS.get(), (1, 0));
 }
+
+// A one-monitor scope fails Inspect before touching any real Windows HWND.
+fn single() -> MoveScope {
+    let mut scope = scope();
+    scope.monitors.truncate(1);
+    scope
+}
+
+async fn next(rx: &mut mpsc::Receiver<WireMessage>, id: u64, code: Code) {
+    let reply = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+        .await
+        .unwrap();
+    assert_eq!(
+        reply,
+        Some(WireMessage::WindowMoveResult {
+            result: Reply::new(id, code)
+        })
+    );
+}
+
+async fn stalled(
+    queue: &mut MoveQueue,
+    tx: &mpsc::Sender<WireMessage>,
+) -> std::sync::mpsc::Sender<()> {
+    let (entered, entered_rx) = tokio::sync::oneshot::channel();
+    let entered = Cell::new(Some(entered));
+    let (release, release_rx) = std::sync::mpsc::channel();
+    queue
+        .submit(req(1, inspect()), single(), tx, move || {
+            entered.take().unwrap().send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(5)).is_ok()
+        })
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), entered_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    release
+}
+
+#[tokio::test]
+async fn a_stalled_move_leaves_pong_unblocked_and_rejects_overflow_without_replay() {
+    let (mut queue, worker) = WindowMoves::queue();
+    let worker = tokio::spawn(worker);
+    let (tx, mut rx) = mpsc::channel(16);
+    let release = stalled(&mut queue, &tx).await;
+    for id in 2..=5 {
+        queue
+            .submit(req(id, inspect()), single(), &tx, || true)
+            .unwrap();
+    }
+    // Neither a status probe nor an identical retry may mask the actual receipt.
+    for request in [req(1, status()), req(3, inspect()), req(5, status())] {
+        queue.submit(request, single(), &tx, || true).unwrap();
+    }
+    tx.try_send(WireMessage::Pong { timestamp_ms: 9 }).unwrap();
+    assert_eq!(rx.try_recv(), Ok(WireMessage::Pong { timestamp_ms: 9 }));
+    queue
+        .submit(req(6, inspect()), single(), &tx, || true)
+        .unwrap();
+    next(&mut rx, 6, Code::Busy).await;
+    release.send(()).unwrap();
+    for id in 1..=5 {
+        next(&mut rx, id, Code::Unavailable).await;
+    }
+    queue
+        .submit(req(6, inspect()), single(), &tx, || true)
+        .unwrap();
+    next(&mut rx, 6, Code::Unknown).await;
+    queue
+        .submit(req(5, status()), single(), &tx, || true)
+        .unwrap();
+    next(&mut rx, 5, Code::Unavailable).await;
+    drop(queue);
+    worker.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn revocation_cancels_pending_work_even_when_control_is_immediately_restored() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (mut queue, worker) = WindowMoves::queue();
+    let worker = tokio::spawn(worker);
+    let (tx, mut rx) = mpsc::channel(8);
+    let release = stalled(&mut queue, &tx).await;
+    let attempted = Arc::new(AtomicBool::new(false));
+    let call = attempted.clone();
+    queue
+        .submit(req(2, inspect()), single(), &tx, move || {
+            call.store(true, Ordering::SeqCst);
+            true
+        })
+        .unwrap();
+    queue.revoke();
+    queue
+        .submit(req(3, inspect()), single(), &tx, || true)
+        .unwrap();
+    release.send(()).unwrap();
+    next(&mut rx, 1, Code::Forbidden).await;
+    next(&mut rx, 2, Code::Forbidden).await;
+    next(&mut rx, 3, Code::Unavailable).await;
+    assert!(!attempted.load(Ordering::SeqCst));
+    queue
+        .submit(req(2, inspect()), single(), &tx, || true)
+        .unwrap();
+    next(&mut rx, 2, Code::Unknown).await;
+    drop(queue);
+    worker.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn session_drop_must_not_drain_jobs_or_deliver_late_results() {
+    let (mut queue, worker) = WindowMoves::queue();
+    let worker = tokio::spawn(worker);
+    let (tx, mut rx) = mpsc::channel(8);
+    let release = stalled(&mut queue, &tx).await;
+    queue
+        .submit(req(2, inspect()), single(), &tx, || true)
+        .unwrap();
+    drop(queue);
+    drop(tx);
+    worker.abort();
+    assert!(worker.await.unwrap_err().is_cancelled());
+    release.send(()).unwrap();
+    assert_eq!(rx.recv().await, None);
+}

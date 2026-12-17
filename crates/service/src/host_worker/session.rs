@@ -1413,7 +1413,8 @@ async fn read_session_controls(
     let vdd = shared.has_ext(EXT_VIRTUAL_DISPLAY);
     let multi = shared.has_ext(EXT_MULTI_MONITOR_STREAM);
     let can_move = multi && desktop_state && shared.has_ext(tailnet_desk_protocol::EXT_MOVE_WINDOW);
-    let mut window_moves = crate::window_move::WindowMoves::default();
+    let (mut window_moves, worker) = crate::window_move::WindowMoves::queue();
+    tokio::pin!(worker);
     let allow_clip_img = shared.has_ext(EXT_CLIPBOARD_IMAGE);
     let allow_clip_sync = shared.has_ext(EXT_CLIPBOARD_SYNC);
     let mut images = allow_clip_img.then(ClipboardImageAssembler::new);
@@ -1425,7 +1426,10 @@ async fn read_session_controls(
     let mut released = false;
 
     loop {
-        let bytes = match read_control_frame(reader, &input, last, &mut released).await? {
+        let bytes = match tokio::select! {
+            result = &mut worker => return result,
+            packet = read_control_frame(reader, &input, last, &mut released) => packet?,
+        } {
             SessionPacket::Frame(bytes) => bytes,
             SessionPacket::Skip => continue,
             SessionPacket::OversizedInput => {
@@ -1462,8 +1466,6 @@ async fn read_session_controls(
         let view_only = shared.is_view_only();
         if held || view_only || current.desktop != DesktopKind::Default {
             window_moves.revoke();
-        } else {
-            window_moves.expire();
         }
 
         if is_clipboard_image_frame(&bytes) {
@@ -1545,23 +1547,17 @@ async fn read_session_controls(
                 let snapshot = current.clone();
                 let live = current_rx.clone();
                 let policy = shared.clone();
-                let result = window_moves
-                    .process(request, scope, move || {
-                        let latest = live.borrow().clone();
-                        latest.epoch == snapshot.epoch
-                            && latest.active_ids == snapshot.active_ids
-                            && latest.monitors == snapshot.monitors
-                            && latest.desktop == DesktopKind::Default
-                            && !policy.is_held()
-                            && !policy.is_view_only()
-                            && policy.display_epoch() == latest.epoch
-                            && query_active_input_desktop().ok() == Some(DesktopKind::Default)
-                    })
-                    .await;
-                responses
-                    .send(WireMessage::WindowMoveResult { result })
-                    .await
-                    .map_err(|_| "Session ended".to_owned())?;
+                window_moves.submit(request, scope, &responses, move || {
+                    let latest = live.borrow().clone();
+                    latest.epoch == snapshot.epoch
+                        && latest.active_ids == snapshot.active_ids
+                        && latest.monitors == snapshot.monitors
+                        && latest.desktop == DesktopKind::Default
+                        && !policy.is_held()
+                        && !policy.is_view_only()
+                        && policy.display_epoch() == latest.epoch
+                        && query_active_input_desktop().ok() == Some(DesktopKind::Default)
+                })?;
             }
             WireMessage::WindowMove { .. } => return Err("Window move was not negotiated".into()),
             WireMessage::RememberDevice { digest }
@@ -1631,6 +1627,7 @@ async fn read_session_controls(
                     continue;
                 }
                 if next_view {
+                    window_moves.revoke();
                     if let Some(asm) = images.as_mut() {
                         asm.clear();
                     }
