@@ -256,10 +256,12 @@ impl InputInjector for Win32InputInjector {
         let recovery = match self.retry_pending() {
             Ok(_) => false,
             Err(_)
-                if matches!(
-                    event,
-                    InputEvent::MouseMove { .. } | InputEvent::MouseButton { .. }
-                ) && self.queue.allows_pointer_recovery() =>
+                if !queued_up
+                    && matches!(
+                        event,
+                        InputEvent::MouseMove { .. } | InputEvent::MouseButton { .. }
+                    )
+                    && self.queue.allows_pointer_recovery() =>
             {
                 true
             }

@@ -125,7 +125,35 @@ fn focus_click(inputs: &[INPUT]) -> Result<(), (usize, InputError)> {
 }
 
 #[test]
+fn queued_mouse_up_reports_uipi_retry_failure() {
+    let bounds = VirtualDesktopBounds::from_monitors(&monitors()).unwrap();
+    let queue = PendingReleaseQueue::simulated_process(|| true);
+    let mut input = Win32InputInjector::with_release_queue(queue.clone());
+    input
+        .tracker
+        .record_mouse_button(MouseButtonKind::Left, true);
+    input.send = |_| Err((0, denied()));
+    let up = InputEvent::MouseButton {
+        button: MouseButtonKind::Left,
+        pressed: false,
+    };
+    assert!(input.inject(&up, &[], &bounds).is_err());
+    assert_eq!(queue.len(), 1);
+    assert!(queue.allows_pointer_recovery());
+
+    let error = input.inject(&up, &[], &bounds).unwrap_err();
+    assert_eq!(error.to_string(), denied().to_string());
+    assert_eq!(queue.len(), 1);
+    input.send = |_| Ok(());
+    assert_eq!(input.retry_pending().unwrap(), 1);
+    assert!(queue.is_empty());
+}
+
+#[test]
 fn uipi_recovery_allows_only_pointer_and_retries_up_on_focus_change() {
+    ELEVATED.set(true);
+    MOUSE.set(0);
+    RELEASED.set(0);
     let _dpi = win32::physical_dpi().unwrap();
     let [first, _] = monitors();
     let mut ms = [first];
