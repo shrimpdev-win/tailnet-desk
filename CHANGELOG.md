@@ -2,10 +2,10 @@
 
 ## Unreleased
 
-- Move an active app between remote monitors with **F8**, the toolbar, a monitor badge menu or a quick action. Follow the window or undo the move from the result message.
-- Insert and swap panels, detach and rejoin screens, and restore layouts by matching the host's display configuration. Move or pin the toolbar and detach the performance readout.
-- Run commands from **Customize toolbar**, control visibility with the eye icons and reopen a hidden dock from the toolbar. Viewer title bars follow the app theme. The edge controls fade away when idle.
-- Use **File manager** to send files and check this PC’s received files even with no prior transfers in the session.
+- Press **F8** to find an active remote app, including TailnetDesk or a window on another monitor. Press **Enter** to bring an off-screen window to the current display. Edit viewer shortcuts per remote PC.
+- Drop a panel on a divider to insert it between two monitors. **Done** and **Enter** keep the split. If a saved display configuration changes, the viewer opens the default layout with a notice.
+- Run commands from **Customize toolbar**, toggle buttons with the eye icons and adjust click-only opening and transparency from either bar. Viewer title bars follow the app theme. Light and dark settings use a compact header and the connection dialog has a smaller 24-hour checkbox.
+- **File manager** stays open at the bottom left when the toolbar folds or a file is dropped. Check progress and results under **Sent**, or open the local inbox under **Received**.
 - Customize the built-in move command and select local icons per host. Existing custom action slots remain available.
 - Optionally remember approved devices for up to 24 hours. Control the permission on the host and forget saved access on the viewer.
 

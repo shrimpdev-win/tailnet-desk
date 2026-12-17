@@ -39,22 +39,25 @@ Get the Windows 10/11 x64 installer from the official site in your language.
 
 ## Move the active app to a different monitor
 
-1. Click the app on the remote PC to make it active. Press **F8** in the viewer. You can release the key or hold it while pointing to a screen.
-2. Check the window title and click the destination. A number key, or the arrow keys followed by **Enter**, also works. **Esc** cancels.
+1. Press **F8** in the viewer to find the active app on the remote PC, including an app on a monitor outside your view.
+2. Check the title and click a destination. Press **Enter** to bring an off-screen app to the monitor you are viewing. You can also select a destination with a number key or the arrow keys. Press **Esc** to cancel.
 3. The app moves and the viewer stays on the current screen. Choose **View** to follow it or **Undo** to restore its position while the window and displays are unchanged.
 
-You can also choose **Move window** from the toolbar or quick actions. When viewing one of several screens, click its selected number in the toolbar to open the monitor menu. In split view, use each screen’s badge menu. Hidden monitors are available without starting additional video streams. Dragging a title bar still works normally. View-only sessions, protected windows and secure desktops cannot use this command. Both PCs must support the feature.
+Choose **Move window** from the toolbar, quick actions or a monitor menu. You can bring a window into view without opening another video stream. Title-bar drags still work normally. Update both PCs to find a window on another monitor. View-only sessions, secure desktops, elevated apps and windows that restrict capture are excluded.
 
 ## Arrange your monitors
 
 Detach selected monitors into separate windows and snap their edges together. To keep them in one viewer, choose a split template such as one large panel beside two stacked panels, one above three columns, or a 2×2 grid.
 
-Drag a divider to resize panels. **Drag a monitor badge** to the center of a panel to swap screens, to its left or top edge to insert before it, or to its right or bottom edge to insert after it. Double-click to swap with the main panel. Right-click a badge for more actions, including **Rejoin**. The badge number stays with the monitor. When you reconnect, saved layouts use the host and display configuration to match monitors. Old layouts with only numeric IDs keep the viewing mode and screen count, using the current monitor order.
+Drag a divider to resize panels. Drop a **monitor badge** onto a divider to insert it between screens. The blue line and preview indicate where it will go. Drop it in the center of another panel to swap screens or double-click to swap with the main panel. Right-click for more actions, including **Rejoin**. Monitor numbers stay with the screens.
+
+Choose **Done** or press **Enter** to close the editor and keep the layout. **End split view** keeps only the active monitor in this viewer. When you reconnect with **Last** and the display configuration has changed, the viewer opens the default layout and shows a brief notice.
 
 ![Split viewer with draggable monitor badges and adjustable dividers](docs/screenshots/tailnet-desk-viewer-split.png)
 
-- **Move and pin the toolbar.** Move the pointer to the top edge or press **Ctrl+Alt+Home**. Drag the PC name or a gap to reposition the toolbar. With **Open toolbar only on click** enabled, move near the folded location and click the arrow. Drag the detached performance numbers to either edge.
-- **Customize toolbar** lists commands you can run directly, even when hidden. Click an eye to show or hide a toolbar button. Open the shortcut list at the bottom. **Background transparency** applies to the toolbar, quick actions and the performance readout.
+- **Move and pin the toolbar.** Move the pointer to the top edge or press **Ctrl+Alt+Home**. Drag the PC name or a gap to reposition the toolbar. Drag the detached performance numbers to either edge.
+- **Customize toolbar** lists commands you can run directly, even when hidden. Click an eye to show or hide a button. Open **Shortcuts** at the bottom, choose a command, press the new keys and save. Shortcuts are saved per remote PC.
+- Both the toolbar and the dock settings offer **Open only on click** and **Background transparency**. With click-only enabled, move near either folded bar and click its arrow. Transparency also applies to the performance readout.
 - **Reopen quick actions.** Move the pointer near the middle of the configured screen edge. If the dock is hidden, use the toolbar’s quick actions button or **Ctrl+Alt+Q**.
 - **Customize actions per PC.** Press **Ctrl+Alt+Space** and choose **Edit**. Change the local shortcut, label, position or icon of **Move window** without using a custom action slot. Use the file picker for a static PNG, JPEG, WebP or ICO up to 5 MiB and 4096 pixels per side. The viewer saves a 64×64 PNG copy locally.
 - **Work without a physical display.** An optional MttVDD virtual monitor can provide a desktop on a headless host. The driver requires a separate local installation.
@@ -64,7 +67,7 @@ Drag a divider to resize panels. **Drag a monitor badge** to the center of a pan
 
 When enabled, clipboard sync works in both directions for text and images. Copying files in Explorer suppresses secondary text and image formats so file paths stay off the shared clipboard.
 
-To send a file from the viewer to the host, choose **File manager → Sent → Send file** to open the picker or drag a file into the viewer. Each regular file can be up to **10 GiB**. Transfers use a separate TLS 1.3 stream. TailnetDesk rejects symbolic links and reparse points and verifies SHA-256 before saving the completed file.
+Use **File manager → Sent → Send file** or drop a file from Explorer onto the file manager or viewer. The manager stays open in the lower left and shows progress and results under **Sent**. Each regular file can be up to **10 GiB**. Transfers use a separate TLS 1.3 stream. TailnetDesk rejects symbolic links and reparse points and verifies SHA-256 before saving the completed file.
 
 **File manager → Received** shows up to 20 recent files in this PC’s dedicated inbox and lets you open the folder. A custom folder shows only files received there during this app run.
 
