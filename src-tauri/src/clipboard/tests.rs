@@ -415,11 +415,11 @@ fn host_pull_cannot_claim_a_new_clipboard_or_desktop_after_admission() {
     assert!(pending.check_with_sequence(&inner, || 8).is_err());
     assert!(pending.check_with_sequence(&inner, || 0).is_err());
 
-    inner.session("s").unwrap().desktop_held = true;
+    inner.session("s").unwrap().desktop_held.set(true);
     assert!(Pull::bind(&inner, "s", 7).is_err());
     let host = inner.session("s").unwrap();
     host.display_epoch += 1;
-    host.desktop_held = false;
+    host.desktop_held.set(false);
     assert!(pending.check_with_sequence(&inner, || 7).is_err());
     let Pull(current) = Pull::bind(&inner, "s", 7).unwrap();
     assert!(current.check_with_sequence(&inner, || 7).is_ok());

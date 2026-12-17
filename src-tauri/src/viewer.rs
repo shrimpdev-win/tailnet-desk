@@ -98,7 +98,7 @@ async fn subscribe(app: &AppHandle, id: &str, ids: &[u32]) -> R<()> {
     let (rx, origin) = {
         let mut inner = state.lock()?;
         let s = inner.session(id)?;
-        if s.info.state != "connected" || s.desktop_held {
+        if s.info.state != "connected" || s.desktop_held.get() {
             return Err("Viewer unavailable".into());
         }
         s.validate_ids(ids)?;
@@ -540,7 +540,7 @@ async fn restore(app: &AppHandle, id: &str) {
         inner.viewer(id).is_ok_and(|s| {
             s.info.state == "connected"
                 && (s.window_monitors.is_empty()
-                    || (!s.desktop_held
+                    || (!s.desktop_held.get()
                         && !s.info.open_monitor_ids.is_empty()
                         && s.subscribed != s.info.open_monitor_ids))
         })
@@ -782,7 +782,7 @@ fn viewer_snapshot(
     };
     let mut info = session.info.clone();
     let epoch = session.display_epoch;
-    let controllable = !session.desktop_held;
+    let controllable = !session.desktop_held.get();
     if label != "main" {
         let ids = inner.check_viewer(label, session_id)?;
         if !ids.is_empty() && monitor_id.is_some_and(|mid| !ids.contains(&mid)) {
@@ -803,7 +803,7 @@ fn viewer_snapshot(
     }))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn poll_viewer_frame(
     window: WebviewWindow,
     state: State<'_, AppState>,

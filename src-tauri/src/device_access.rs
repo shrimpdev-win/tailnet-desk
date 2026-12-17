@@ -564,7 +564,7 @@ impl ViewerAccess {
 fn eligible(session: &Session) -> bool {
     session.info.state == "connected"
         && session.info.active_desktop == DesktopKind::Default
-        && !session.desktop_held
+        && !session.desktop_held.get()
         && !session.info.uipi_blocked
         && session
             .info

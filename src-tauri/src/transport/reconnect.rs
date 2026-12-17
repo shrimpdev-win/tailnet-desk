@@ -422,7 +422,7 @@ async fn resume(
         s.winlogon_control = staged.winlogon_control;
         s.info.can_remove_virtual_display = staged.info.can_remove_virtual_display;
         s.display_epoch = staged.display_epoch;
-        s.desktop_held = staged.desktop_held;
+        s.desktop_held.set(staged.desktop_held.get());
         s.reset_display();
         for tiles in s.window_monitors.values_mut() {
             *tiles = tiles
@@ -527,7 +527,7 @@ async fn await_subscription(
         if rejected
             && acknowledged == Some(staged.display_epoch)
             && replayed_epoch != acknowledged
-            && !staged.desktop_held
+            && !staged.desktop_held.get()
         {
             write(
                 reader,

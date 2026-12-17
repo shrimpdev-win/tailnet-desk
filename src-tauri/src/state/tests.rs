@@ -1258,23 +1258,24 @@ async fn cancellation_releases_only_the_original_reservation() {
 fn winlogon_requires_explicit_viewer_permission_and_respects_view_only() {
     let (stop, _) = oneshot::channel();
     let mut s = Session::new(sample_session("a".into()), None, stop);
+    let reader = s.desktop_held.clone();
     s.info.active_desktop = DesktopKind::Winlogon;
     assert!(!s.allows_input());
     s.viewer_desktop(DesktopKind::Winlogon, true, false);
-    assert!(s.allows_input() && !s.desktop_held);
+    assert!(s.allows_input() && !s.desktop_held.get());
     assert_eq!(s.info.display_state, "ready");
     s.info.view_only = true;
     assert!(!s.allows_input());
     s.info.view_only = false;
     for d in [DesktopKind::Default, DesktopKind::Winlogon] {
         s.viewer_desktop(d, false, false);
-        assert!(s.desktop_held && !s.allows_input());
+        assert!(reader.get() && s.desktop_held.get() && !s.allows_input());
         assert_eq!(s.info.display_state, "desktopHeld");
     }
     s.viewer_desktop(DesktopKind::Winlogon, true, true);
     assert!(!s.allows_input());
     s.viewer_desktop(DesktopKind::Default, true, false);
-    assert!(s.allows_input() && !s.winlogon_control);
+    assert!(!reader.get() && s.allows_input() && !s.winlogon_control);
 }
 
 #[test]
@@ -1284,10 +1285,10 @@ fn headless_and_protected_sessions_cannot_inject_or_reuse_frames() {
     assert!(s.allows_input());
     s.queue_frame(7, 1, true, vec![1]).unwrap();
     s.reset_display();
-    s.desktop_held = true;
+    s.desktop_held.set(true);
     assert!(s.poll(7).is_empty());
     assert!(!s.allows_input());
-    s.desktop_held = false;
+    s.desktop_held.set(false);
     s.info.uipi_blocked = true;
     assert!(!s.allows_input());
     s.info.uipi_blocked = false;
@@ -1364,10 +1365,10 @@ fn display_requests_require_a_live_acknowledged_epoch_even_before_probing() {
             change,
         };
         session.display_epoch = 5;
-        session.desktop_held = true;
+        session.desktop_held.set(true);
         assert!(!eligible(&session, &origin, true, Some(&req)));
         assert!(!eligible(&session, &origin, true, None));
-        session.desktop_held = false;
+        session.desktop_held.set(false);
         assert!(eligible(&session, &origin, true, Some(&req)));
         assert!(!eligible(&session, &origin, false, Some(&req)));
         assert!(!eligible(&session, &other, true, Some(&req)));

@@ -339,7 +339,7 @@ impl Link {
             || session.display_epoch != self.display_epoch
             || session.info.session_id != self.id
             || session.info.state != "connected"
-            || session.desktop_held
+            || session.desktop_held.get()
             || session.info.active_desktop != DesktopKind::Default
             || self.tx.is_closed()
             || !session

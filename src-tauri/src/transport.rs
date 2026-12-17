@@ -807,7 +807,7 @@ async fn read_packets(
     let mut assembler = FrameChunkAssembler::new(MAX_ASSEMBLED_BYTES);
 
     let state = app.state::<AppState>();
-    let (multi, sync, images, remember, moves) = {
+    let (multi, sync, images, remember, moves, desktop_held) = {
         let inner = state.lock()?;
         let session = inner.viewer(id)?;
         let supported = |name: &str| session.info.capabilities.iter().any(|c| c == name);
@@ -817,6 +817,7 @@ async fn read_packets(
             supported(EXT_CLIPBOARD_IMAGE),
             supported(EXT_REMEMBER_DEVICE),
             supported(EXT_MOVE_WINDOW),
+            session.desktop_held.clone(),
         )
     };
     let mut clipboard_images = images.then(ClipboardImageAssembler::new);
@@ -847,7 +848,7 @@ async fn read_packets(
             continue;
         }
         if bytes[6] == FrameKind::Video as u8 {
-            if state.lock()?.viewer(id)?.desktop_held {
+            if desktop_held.get() {
                 continue;
             }
             let complete = if multi {
@@ -927,7 +928,7 @@ async fn read_packets(
                     if s.info.state == "reconnecting" {
                         return Err(crate::viewer::SUBSCRIPTION_TIMEOUT.into());
                     }
-                    if s.desktop_held
+                    if s.desktop_held.get()
                         || (s.change.is_none() && cause == MonitorChangeCause::Rejected)
                     {
                         continue;

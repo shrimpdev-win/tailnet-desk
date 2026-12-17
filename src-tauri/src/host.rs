@@ -928,7 +928,7 @@ async fn read_session_controls(
             let state = cx.app.state::<AppState>();
             let mut inner = state.lock()?;
             let session = inner.session(&info.session_id)?;
-            held |= session.desktop_held || current.desktop != DesktopKind::Default;
+            held |= session.desktop_held.get() || current.desktop != DesktopKind::Default;
             elevated = session.info.uipi_blocked;
         }
         let monitors = &current.monitors;
@@ -1041,7 +1041,7 @@ async fn read_session_controls(
                     let mut inner = state.lock()?;
                     let s = inner.session(&info.session_id)?;
                     if s.display_epoch == epoch {
-                        s.desktop_held = false;
+                        s.desktop_held.set(false);
                     }
                 }
             }

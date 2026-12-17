@@ -33,7 +33,7 @@ pub(super) async fn apply(app: &AppHandle, id: &str, msg: WireMessage) -> R<bool
         (
             s.info.clone(),
             s.display_epoch,
-            s.desktop_held,
+            s.desktop_held.get(),
             change.reset,
             change.closed,
             desktop_targets(s),
@@ -84,7 +84,7 @@ pub(super) fn transition(s: &mut Session, msg: WireMessage) -> R<Option<Update>>
             }
             if epoch != s.display_epoch
                 || desktop != s.info.active_desktop
-                || (!allowed && !s.desktop_held)
+                || (!allowed && !s.desktop_held.get())
             {
                 s.display_epoch = epoch;
                 s.reset_display();
@@ -112,7 +112,7 @@ pub(super) fn transition(s: &mut Session, msg: WireMessage) -> R<Option<Update>>
             }
             if epoch > s.display_epoch {
                 s.display_epoch = epoch;
-                s.desktop_held = true;
+                s.desktop_held.set(true);
                 s.winlogon_control = false;
                 s.revoke_clipboard();
             }
@@ -120,11 +120,11 @@ pub(super) fn transition(s: &mut Session, msg: WireMessage) -> R<Option<Update>>
             s.reset_display();
             s.info.monitors = monitors;
             s.info.display_state = match availability {
-                DisplayAvailability::Ready if s.desktop_held => "desktopHeld",
+                DisplayAvailability::Ready if s.desktop_held.get() => "desktopHeld",
                 DisplayAvailability::Ready => "ready",
                 DisplayAvailability::WaitingDisplay => "waitingDisplay",
                 DisplayAvailability::DesktopHeld => {
-                    s.desktop_held = true;
+                    s.desktop_held.set(true);
                     s.winlogon_control = false;
                     "desktopHeld"
                 }
@@ -225,7 +225,7 @@ mod tests {
                 result.ack,
                 Some(WireMessage::AckState { epoch: 1 })
             ));
-            assert!(s.winlogon_control && !s.desktop_held && s.allows_input());
+            assert!(s.winlogon_control && !s.desktop_held.get() && s.allows_input());
             assert_eq!(s.info.display_state, "ready");
             assert!(s.subscribed.contains(&mid) && s.queue_frame(mid, 1, true, vec![1]).unwrap());
             transition(
@@ -238,7 +238,7 @@ mod tests {
                 },
             )
             .unwrap();
-            assert!(s.desktop_held && !s.winlogon_control);
+            assert!(s.desktop_held.get() && !s.winlogon_control);
             assert!(transition(&mut s, WireMessage::StateBarrier { epoch: 2 })
                 .unwrap()
                 .is_none());

@@ -1,7 +1,10 @@
 use std::{
     collections::{HashMap, VecDeque},
     net::{Ipv4Addr, SocketAddr},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, MutexGuard,
+    },
     time::Duration,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -356,9 +359,24 @@ struct FrameQueue {
 
 type VddReply = oneshot::Sender<R<Option<u32>>>;
 
+// The video reader holds a clone for the lifetime of its session. Policy
+// changes are still serialized by the session lock.
+#[derive(Clone, Default)]
+pub(crate) struct DesktopHold(Arc<AtomicBool>);
+
+impl DesktopHold {
+    pub fn get(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    pub fn set(&mut self, held: bool) {
+        self.0.store(held, Ordering::Release);
+    }
+}
+
 pub(crate) struct Session {
     pub info: SessionInfoDto,
-    pub desktop_held: bool,
+    pub desktop_held: DesktopHold,
     pub(crate) winlogon_control: bool,
     pub temporary: Arc<crate::display::Temporary>,
     pub display_epoch: u64,
@@ -404,7 +422,7 @@ impl Session {
             temporary: Arc::default(),
             devices: Default::default(),
             remember: Default::default(),
-            desktop_held: false,
+            desktop_held: DesktopHold::default(),
             winlogon_control: false,
             display_epoch: 0,
             vdd_request: None,
@@ -454,9 +472,10 @@ impl Session {
         }
         self.info.uipi_blocked = blocked;
         self.winlogon_control = desktop == DesktopKind::Winlogon && controllable && !blocked;
-        self.desktop_held =
-            !controllable || blocked || !(desktop == DesktopKind::Default || self.winlogon_control);
-        self.info.display_state = if self.desktop_held {
+        self.desktop_held.set(
+            !controllable || blocked || !(desktop == DesktopKind::Default || self.winlogon_control),
+        );
+        self.info.display_state = if self.desktop_held.get() {
             "desktopHeld"
         } else {
             "ready"
@@ -471,7 +490,7 @@ impl Session {
     }
 
     pub fn allows_input(&self) -> bool {
-        !self.desktop_held
+        !self.desktop_held.get()
             && !self.info.uipi_blocked
             && self.info.display_state == "ready"
             && (self.info.active_desktop == DesktopKind::Default
@@ -1259,7 +1278,7 @@ impl AppState {
     pub(crate) fn poll(&self, label: &str, id: &str, requested: Option<u32>) -> R<Vec<u8>> {
         let mut state = self.lock()?;
         let ids = state.check_viewer(label, id)?;
-        if ids.is_empty() || state.viewer(id)?.desktop_held {
+        if ids.is_empty() || state.viewer(id)?.desktop_held.get() {
             return Ok(Vec::new());
         }
         let mid = match (requested, ids.as_slice()) {
@@ -1283,7 +1302,7 @@ impl AppState {
         if session.info.state != "connected" {
             return Err("Session unavailable".into());
         }
-        if session.desktop_held
+        if session.desktop_held.get()
             && !matches!(command, ControlCommand::SetViewOnly { view_only: true })
         {
             return Err("Interactive desktop unavailable".into());

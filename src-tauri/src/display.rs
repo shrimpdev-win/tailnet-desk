@@ -36,7 +36,7 @@ pub(crate) enum Change {
 
 impl Change {
     fn allowed(self, s: &Session) -> bool {
-        if (s.desktop_held && s.info.display_state != "waitingDisplay")
+        if (s.desktop_held.get() && s.info.display_state != "waitingDisplay")
             || s.info.view_only
             || s.info.active_desktop != DesktopKind::Default
             || s.info.state != "connected"
@@ -268,7 +268,7 @@ pub(crate) fn eligible(
     // Session IDs and display epochs may repeat on resume. Channel identity cannot.
     !origin.is_closed()
         && s.sender.as_ref().is_some_and(|tx| tx.same_channel(origin))
-        && !s.desktop_held
+        && !s.desktop_held.get()
         && s.info.state == "connected"
         && s.info.active_desktop == DesktopKind::Default
         && s.info.capabilities.iter().any(|e| e == EXT_VIRTUAL_DISPLAY)

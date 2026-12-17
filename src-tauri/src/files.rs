@@ -188,7 +188,7 @@ struct Job {
 
 fn permitted(session: &Session) -> bool {
     session.info.state == "connected"
-        && !session.desktop_held
+        && !session.desktop_held.get()
         && !session.info.view_only
         && session.info.active_desktop == DesktopKind::Default
 }
@@ -1449,10 +1449,10 @@ mod tests {
         let change = |edit: fn(&mut Session)| {
             edit(state.lock().unwrap().session(&gate.session_id).unwrap());
         };
-        change(|s| s.desktop_held = true);
+        change(|s| s.desktop_held.set(true));
         assert!(gate.check_on(true).is_err());
         change(|s| {
-            s.desktop_held = false;
+            s.desktop_held.set(false);
             s.info.view_only = true;
         });
         assert!(gate.check_on(true).is_err());

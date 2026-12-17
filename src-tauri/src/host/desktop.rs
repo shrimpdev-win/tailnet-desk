@@ -56,7 +56,7 @@ pub(super) fn apply_subscription(
     let state = app.state::<AppState>();
     let mut inner = state.lock()?;
     let session = inner.session(id)?;
-    if session.desktop_held {
+    if session.desktop_held.get() {
         return Ok(());
     }
     session.apply_subscription(ids.clone())?;
@@ -248,7 +248,7 @@ fn begin_hold(state: &AppState, id: &str, next: &SessionSnapshot) -> R<()> {
     {
         let mut inner = state.lock()?;
         let s = inner.session(id)?;
-        s.desktop_held = true;
+        s.desktop_held.set(true);
         s.display_epoch = next.epoch;
         s.info.active_desktop = next.desktop;
         s.info.display_state = "desktopHeld".into();
@@ -317,7 +317,11 @@ impl Supervisor<'_> {
                 // A short desktop switch can overlap the only ACK without spanning two ticks.
                 if !held
                     && last_barrier.elapsed() >= Duration::from_secs(1)
-                    && state.lock()?.session(&self.info.session_id)?.desktop_held
+                    && state
+                        .lock()?
+                        .session(&self.info.session_id)?
+                        .desktop_held
+                        .get()
                 {
                     self.responses
                         .send(WireMessage::StateBarrier { epoch: old.epoch })
@@ -365,7 +369,7 @@ impl Supervisor<'_> {
                 let mut inner = state.lock()?;
                 let s = inner.session(&self.info.session_id)?;
                 if boundary && !held {
-                    s.desktop_held = true;
+                    s.desktop_held.set(true);
                     s.display_epoch = next.epoch;
                     s.revoke_clipboard();
                     s.subscribed = next.active_ids.clone();
@@ -481,7 +485,7 @@ mod tests {
         assert!(tx.try_reserve().is_err());
         let inner = state.lock().unwrap();
         let s = inner.incoming.as_ref().unwrap();
-        assert!(s.desktop_held && !s.allows_input());
+        assert!(s.desktop_held.get() && !s.allows_input());
         assert_eq!(s.info.active_desktop, DesktopKind::Winlogon);
         assert_eq!(s.display_epoch, 8);
         assert_eq!(s.clipboard_epoch, 1);
