@@ -92,10 +92,17 @@ const POLL: Duration = Duration::from_millis(15);
 #[serde(tag = "cmd", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub(crate) enum WorkerCommand {
     GetSnapshot,
-    RespondApproval { request_id: String, allow: bool },
+    RespondApproval {
+        request_id: String,
+        allow: bool,
+        #[serde(default)]
+        remember: bool,
+    },
     Disconnect,
     ReloadPin,
-    UpdateOptions { options: ServiceHostOptions },
+    UpdateOptions {
+        options: ServiceHostOptions,
+    },
     Shutdown,
 }
 

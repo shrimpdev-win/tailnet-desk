@@ -16,7 +16,10 @@ mod store;
 mod worker_ipc;
 pub use desktop::*;
 pub use pipe::{ServiceIpcClient, ServiceIpcServer};
-pub use store::{check_uac_control_policy, set_uac_control_policy, HostConfig, HostStore};
+pub use store::{
+    check_uac_control_policy, device_digest, set_uac_control_policy, DeviceAttempt, DeviceAuth,
+    DeviceChangeGuard, DeviceSession, HostConfig, HostStore, RememberOffer,
+};
 
 pub const SERVICE_NAME: &str = "TailnetDeskSvc";
 pub const SERVICE_DISPLAY_NAME: &str = "TailnetDesk Remote Desktop Service";

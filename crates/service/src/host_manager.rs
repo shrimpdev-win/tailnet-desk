@@ -550,6 +550,10 @@ impl HostManager {
     pub fn get_host_snapshot(&self) -> Response {
         let enabled = self.is_enabled();
         let allow_uac_control = store::check_uac_control_policy();
+        let device_access = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|elapsed| self.store.device_access(elapsed.as_secs()).ok());
         if enabled {
             if let Some(WorkerReply::Snapshot {
                 bind_ip,
@@ -570,6 +574,7 @@ impl HostManager {
                     allow_uac_control,
                     active_session,
                     pending_approvals,
+                    device_access,
                 };
             }
         }
@@ -582,6 +587,7 @@ impl HostManager {
             allow_uac_control,
             active_session: None,
             pending_approvals: Vec::new(),
+            device_access,
         }
     }
 
@@ -604,6 +610,14 @@ impl HostManager {
             }
         }
 
+        let _devices = if !enabled {
+            let Ok(guard) = self.store.invalidate_device_grants() else {
+                return Self::device_error();
+            };
+            Some(guard)
+        } else {
+            None
+        };
         let updated = {
             let mut cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
             let mut next = cfg.clone();
@@ -657,7 +671,7 @@ impl HostManager {
 
     pub fn set_unattended_pin(&self, enabled: bool, pin: Option<&str>) -> Response {
         let _guard = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
-        if enabled {
+        let credential = if enabled {
             let Some(raw) = pin.filter(|p| (6..=64).contains(&p.len())) else {
                 return Response::Error {
                     code: ErrorCode::Unauthorized,
@@ -670,6 +684,14 @@ impl HostManager {
                     message: "invalid PIN policy".into(),
                 };
             };
+            Some(cred)
+        } else {
+            None
+        };
+        let Ok(_devices) = self.store.invalidate_device_grants() else {
+            return Self::device_error();
+        };
+        if let Some(cred) = credential {
             if self.store.save_pin(&cred).is_err() {
                 return Response::Error {
                     code: ErrorCode::Internal,
@@ -686,7 +708,36 @@ impl HostManager {
         self.sync_security(WorkerCommand::ReloadPin, "unattended access updated")
     }
 
-    pub fn respond_approval(&self, request_id: &str, allow: bool) -> Response {
+    fn device_error() -> Response {
+        Response::Error {
+            code: ErrorCode::Internal,
+            message: "Device access update failed".into(),
+        }
+    }
+
+    pub fn set_remember_policy(&self, enabled: bool) -> Response {
+        let _guard = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        match self.store.set_remember_policy(enabled) {
+            Ok(()) => Response::Ack {
+                ok: true,
+                detail: "Device access policy updated".into(),
+            },
+            Err(_) => Self::device_error(),
+        }
+    }
+
+    pub fn revoke_remembered_device(&self, id: &str) -> Response {
+        let _guard = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        match self.store.revoke_remembered_device(id) {
+            Ok(()) => Response::Ack {
+                ok: true,
+                detail: "Device access revoked".into(),
+            },
+            Err(_) => Self::device_error(),
+        }
+    }
+
+    pub fn respond_approval(&self, request_id: &str, allow: bool, remember: bool) -> Response {
         if !valid_approval_id(request_id) {
             return Response::Ack {
                 ok: false,
@@ -697,6 +748,7 @@ impl HostManager {
             &WorkerCommand::RespondApproval {
                 request_id: request_id.to_owned(),
                 allow,
+                remember,
             },
             Duration::from_secs(3),
         ) {
@@ -911,11 +963,11 @@ mod tests {
 
         // Without a live worker, approval and disconnect cleanly return Ack { ok: false }.
         assert!(matches!(
-            reloaded.respond_approval("req-1", true),
+            reloaded.respond_approval("req-1", true, false),
             Response::Ack { ok: false, .. }
         ));
         assert!(matches!(
-            reloaded.respond_approval("../bad", true),
+            reloaded.respond_approval("../bad", true, false),
             Response::Ack { ok: false, .. }
         ));
         assert!(matches!(
@@ -924,5 +976,84 @@ mod tests {
         ));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn device_policy_never_enables_host_and_security_changes_retire_grants() {
+        use crate::{DeviceAttempt, DeviceSession};
+        use tailnet_desk_tailnet::VerifiedPeer;
+        let (dir, mgr) = temp_manager("device");
+        assert!(matches!(
+            mgr.set_remember_policy(true),
+            Response::Ack { ok: true, .. }
+        ));
+        assert!(!mgr.is_enabled());
+        let now = 1_800_000_000;
+        let peer = VerifiedPeer {
+            peer_id: "viewer".into(),
+            tailnet_name: "example.test".into(),
+            tailscale_ip: "100.64.1.2".parse().unwrap(),
+            host_name: "Example".into(),
+            dns_name: String::new(),
+            verified_at_unix: now,
+            ttl_secs: 300,
+        };
+        let grant = || {
+            let offer = DeviceAttempt::prepare(
+                mgr.store.clone(),
+                &peer,
+                Some("host"),
+                &"f".repeat(64),
+                false,
+                now,
+            )
+            .unwrap()
+            .offer(now)
+            .unwrap();
+            let devices = DeviceSession::default();
+            offer.accept(&devices, [1; 32], now).unwrap();
+            assert!(devices.permits_resume(now));
+            devices
+        };
+        assert!(matches!(
+            mgr.set_host_enabled(true),
+            Response::Ack { ok: true, .. }
+        ));
+        let before_pin = grant();
+        assert!(matches!(
+            mgr.set_unattended_pin(true, Some("824175")),
+            Response::Ack { ok: true, .. }
+        ));
+        assert!(!before_pin.permits_resume(now));
+        let before_change = grant();
+        assert!(matches!(
+            mgr.set_unattended_pin(true, Some("549281")),
+            Response::Ack { ok: true, .. }
+        ));
+        assert!(!before_change.permits_resume(now));
+        let before_clear = grant();
+        assert!(matches!(
+            mgr.set_unattended_pin(false, None),
+            Response::Ack { ok: true, .. }
+        ));
+        assert!(!before_clear.permits_resume(now));
+        let before_disable = grant();
+        assert!(matches!(
+            mgr.set_host_enabled(false),
+            Response::Ack { ok: true, .. }
+        ));
+        assert!(matches!(
+            mgr.set_host_enabled(true),
+            Response::Ack { ok: true, .. }
+        ));
+        assert!(!before_disable.permits_resume(now));
+        let before_revoke = grant();
+        let access = mgr.store.device_access(now).unwrap();
+        assert!(matches!(
+            mgr.revoke_remembered_device(&access.devices[0].id),
+            Response::Ack { ok: true, .. }
+        ));
+        assert!(!before_revoke.permits_resume(now));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

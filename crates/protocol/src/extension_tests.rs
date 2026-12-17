@@ -592,3 +592,60 @@ fn tagged_chunks_reject_bad_offsets_flags_and_monitor_mismatch() {
     assert!(multi.push_wire_frame(&parts[0]).is_err());
     assert!(multi.push_wire_frame(&parts[1]).is_err());
 }
+
+#[test]
+fn device_proof_requires_negotiation_and_enrollment_is_post_auth_only() {
+    for (legacy, extra, expected) in [
+        (vec![], vec![], false),
+        (vec![EXT_REMEMBER_DEVICE.to_owned()], vec![], false),
+        (vec![], vec![EXT_REMEMBER_DEVICE.to_owned()], true),
+    ] {
+        let ack = WireMessage::HelloAck {
+            protocol_version: PROTOCOL_VERSION,
+            host_name: "host".into(),
+            host_fingerprint_sha256: "fp".into(),
+            auth_modes: vec![AuthMode::HostApprovalPopup, AuthMode::RememberedDevice],
+            monitors: vec![],
+            active_desktop: DesktopKind::Default,
+            extra_extensions: extra,
+            extensions: legacy,
+        };
+        let encoded = encode_wire_message(&ack).unwrap();
+        assert_eq!(decode_pre_auth_wire_message(&encoded).is_ok(), expected);
+    }
+    for (proof, accepted) in [
+        (Some("a".repeat(64)), true),
+        (Some("a".repeat(63)), false),
+        (Some("x".repeat(64)), false),
+        (None, false),
+    ] {
+        let request = WireMessage::AuthRequest {
+            mode: AuthMode::RememberedDevice,
+            pin_or_token: proof,
+            requester_label: String::new(),
+        };
+        let bytes = encode_wire_message(&request).unwrap();
+        assert_eq!(decode_pre_auth_wire_message(&bytes).is_ok(), accepted);
+        assert!(!format!("{request:?}").contains("aaaa"));
+    }
+    for msg in [
+        WireMessage::RememberDevice { digest: [234; 32] },
+        WireMessage::RememberDeviceResult {
+            expires_at_unix: Some(999),
+        },
+    ] {
+        let bytes = encode_wire_message(&msg).unwrap();
+        assert!(decode_pre_auth_wire_message(&bytes).is_err());
+        assert_eq!(decode_wire_message(&bytes).unwrap().0, msg);
+        assert!(!format!("{msg:?}").contains("234"));
+    }
+    let rejected = WireMessage::AuthResponse {
+        status: AuthStatus::Rejected,
+        session_id: None,
+        retry_after_secs: None,
+        reason: None,
+        resume_token: None,
+        remember_until_unix: Some(100),
+    };
+    assert!(decode_pre_auth_wire_message(&encode_wire_message(&rejected).unwrap()).is_err());
+}

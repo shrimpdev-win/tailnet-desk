@@ -245,6 +245,18 @@ impl CliTailscaleClient {
         Ok(peer)
     }
 
+    /// Both identities must come from the same verified status snapshot.
+    pub fn verify_peer_with_local_id(
+        &self,
+        peer_ip: Ipv4Addr,
+    ) -> Result<(VerifiedPeer, Option<String>), TailnetError> {
+        validate_peer_ip(peer_ip)?;
+        let (status, now) = self.current_status()?;
+        let peer = Self::verify_status_peer(&status, peer_ip, now, 300, None)?;
+        let local_id = status.local.map(|node| node.id).filter(|id| !id.is_empty());
+        Ok((peer, local_id))
+    }
+
     pub fn parse_status_json(json: &str) -> Result<TailnetStatus, TailnetError> {
         let status = Status::parse(json)?;
         let peers = status
@@ -401,9 +413,8 @@ impl TailscaleClient for CliTailscaleClient {
     }
 
     fn verify_peer(&self, peer_ip: Ipv4Addr) -> Result<VerifiedPeer, TailnetError> {
-        validate_peer_ip(peer_ip)?;
-        let (status, now) = self.current_status()?;
-        Self::verify_status_peer(&status, peer_ip, now, 300, None)
+        self.verify_peer_with_local_id(peer_ip)
+            .map(|(peer, _)| peer)
     }
 
     fn ping_peer(&self, peer_ip: Ipv4Addr) -> Result<(ConnectionKind, Option<u32>), TailnetError> {

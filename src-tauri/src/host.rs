@@ -15,7 +15,9 @@ use tailnet_desk_input::{
     VirtualDesktopBounds, Win32InputInjector,
 };
 use tailnet_desk_protocol::*;
-use tailnet_desk_service::query_active_input_desktop;
+use tailnet_desk_service::{
+    query_active_input_desktop, DeviceAttempt, DeviceAuth, DeviceSession, RememberOffer,
+};
 use tailnet_desk_tailnet::{
     CliTailscaleClient, TailnetTlsListener, TailnetTlsStream, TailscaleClient, VerifiedPeer,
 };
@@ -156,14 +158,14 @@ async fn monitor_scope(scope: &Scope) {
 
 async fn approval_reply(
     reader: &mut (impl AsyncRead + Unpin),
-    reply: oneshot::Receiver<bool>,
-) -> R<bool> {
+    reply: oneshot::Receiver<ApprovalDecision>,
+) -> R<ApprovalDecision> {
     // No further wire data is legal until the AuthResponse. EOF and early data revoke the request.
     let mut byte = [0];
     tokio::select! {
         biased;
         _=reader.read(&mut byte)=>Err("Connection closed".into()),
-        result=reply=>Ok(result.unwrap_or(false))
+        result=reply=>Ok(result.unwrap_or_default())
     }
 }
 
@@ -171,14 +173,18 @@ async fn authorize(
     app: &AppHandle,
     peer: &VerifiedPeer,
     g: u64,
-    mode: AuthMode,
+    auth: &mut DeviceAuth,
     pin: Option<Zeroizing<String>>,
     stream: &mut TailnetTlsStream,
     retry_after: &mut Option<u32>,
 ) -> R<AuthStatus> {
     let state = app.state::<AppState>();
+    let mode = auth.mode;
+    if mode == AuthMode::RememberedDevice {
+        return Ok(auth.verify(pin.as_deref().map(String::as_str), now_unix()?));
+    }
     if mode == AuthMode::HostApprovalPopup {
-        let (dto, reply) = state.approval(peer.clone(), g)?;
+        let (dto, reply) = state.approval(peer.clone(), g, auth.can_remember(), auth.view_only)?;
         if let Some(w) = app.get_webview_window("main") {
             let _ = w.show();
             let _ = w.unminimize();
@@ -189,13 +195,9 @@ async fn authorize(
             Err(_) => Err("Approval unavailable".into()),
         };
         if result.is_err() {
-            let _ = state.respond_approval(&dto.request_id, false);
+            let _ = state.respond_approval(&dto.request_id, false, false);
         }
-        return Ok(if result? {
-            AuthStatus::Accepted
-        } else {
-            AuthStatus::Rejected
-        });
+        return Ok(auth.approve(result?));
     }
     if mode != AuthMode::UnattendedPin {
         return Ok(AuthStatus::Rejected);
@@ -346,6 +348,27 @@ async fn incoming(
         return Err("Interactive desktop unavailable".into());
     }
     let viewer_only = capabilities.contains(&Capability::ViewOnly);
+    let device_attempt = if selected.iter().any(|ext| ext == EXT_REMEMBER_DEVICE) {
+        let host_id = state
+            .lock()?
+            .host
+            .as_ref()
+            .and_then(|h| h.scope.self_peer_id.clone());
+        let now = now_unix()?;
+        crate::device_access::local_store(app)
+            .ok()
+            .and_then(|store| {
+                DeviceAttempt::prepare(store, &peer, host_id.as_deref(), fp, viewer_only, now)
+            })
+    } else {
+        None
+    };
+    if device_attempt
+        .as_ref()
+        .is_some_and(DeviceAttempt::can_reconnect)
+    {
+        modes.push(AuthMode::RememberedDevice);
+    }
     let mut info = info(
         String::new(),
         &peer,
@@ -382,6 +405,7 @@ async fn incoming(
         return Err("Expected authentication".into());
     };
     let pin = pin_or_token.map(Zeroizing::new);
+    let mut auth = DeviceAuth::new(mode, viewer_only, device_attempt);
     // Neither a partial handshake nor an auxiliary stream can monopolize
     // the sole desktop reservation. Approval still runs at most once.
     let mut owner = IncomingSession(app, None);
@@ -391,8 +415,16 @@ async fn incoming(
     let status = if let Some(slot) = offer {
         drop(permit);
         if mode != AuthMode::SessionResume {
-            let status =
-                authorize(app, &peer, g, mode, pin, &mut stream, &mut retry_after_secs).await?;
+            let status = authorize(
+                app,
+                &peer,
+                g,
+                &mut auth,
+                pin,
+                &mut stream,
+                &mut retry_after_secs,
+            )
+            .await?;
             if status == AuthStatus::Accepted
                 && query_active_input_desktop().ok() == Some(DesktopKind::Default)
                 && !peer.is_expired(now_unix()?)
@@ -427,7 +459,16 @@ async fn incoming(
         drop(permit);
         info.session_id = initial.id.clone();
         reservation = Some(initial);
-        authorize(app, &peer, g, mode, pin, &mut stream, &mut retry_after_secs).await?
+        authorize(
+            app,
+            &peer,
+            g,
+            &mut auth,
+            pin,
+            &mut stream,
+            &mut retry_after_secs,
+        )
+        .await?
     };
     let valid = status == AuthStatus::Accepted
         && query_active_input_desktop().ok() == Some(DesktopKind::Default)
@@ -449,6 +490,7 @@ async fn incoming(
                 session_id: None,
                 retry_after_secs,
                 resume_token: None,
+                remember_until_unix: None,
                 reason: None,
             },
         )
@@ -463,6 +505,9 @@ async fn incoming(
     let (responses, messages) = mpsc::channel(32);
     let (outbound, frames) = crate::clipboard::channel();
     let mut session = Session::new(info.clone(), Some(responses.clone()), cancel);
+    let (devices, remember_offer) = auth.authenticated(now_unix()?);
+    let remember_until_unix = remember_offer.as_ref().map(RememberOffer::until);
+    session.devices = devices;
     session.peer = Some(peer.clone());
     session.host_input = Some(input.clone());
     session.clipboard = Some(outbound);
@@ -480,6 +525,14 @@ async fn incoming(
     if state.info(&id)?.is_none() || peer.is_expired(now_unix()?) {
         return Err("Session cancelled".into());
     }
+    let devices = state
+        .lock()?
+        .incoming
+        .as_ref()
+        .filter(|s| s.info.session_id == id)
+        .ok_or("Session cancelled")?
+        .devices
+        .clone();
     let mut token = can_resume
         .then(|| {
             state
@@ -495,6 +548,7 @@ async fn incoming(
             session_id: Some(id.clone()),
             retry_after_secs: None,
             resume_token: token.as_mut().map(|t| std::mem::take(&mut **t)),
+            remember_until_unix,
             reason: None,
         },
     )
@@ -525,6 +579,8 @@ async fn incoming(
     });
     let connection = ControlContext {
         app,
+        devices,
+        remember_offer,
         responses: responses.clone(),
         current,
         clipboard,
@@ -672,6 +728,8 @@ async fn pong(responses: &mpsc::Sender<WireMessage>, timestamp_ms: u64) -> R<()>
 
 struct ControlContext<'a> {
     app: &'a AppHandle,
+    devices: DeviceSession,
+    remember_offer: Option<RememberOffer>,
     responses: mpsc::Sender<WireMessage>,
     current: watch::Receiver<Arc<SessionSnapshot>>,
     vdd: mpsc::Sender<crate::display::Request>,
@@ -879,6 +937,23 @@ async fn read_session_controls(
         last = Instant::now();
         released = false;
         match message {
+            WireMessage::RememberDevice { digest } if negotiated(info, EXT_REMEMBER_DEVICE) => {
+                if let Some(cx) = &mut context {
+                    let now = now_unix()?;
+                    let expires_at_unix = cx
+                        .remember_offer
+                        .take()
+                        .filter(|o| !held && !elevated && o.matches_view(view))
+                        .and_then(|offer| offer.accept(&cx.devices, digest, now));
+                    if expires_at_unix.is_some() {
+                        crate::commands::host_changed(cx.app);
+                    }
+                    cx.responses
+                        .send(WireMessage::RememberDeviceResult { expires_at_unix })
+                        .await
+                        .map_err(|_| "Session ended")?;
+                }
+            }
             WireMessage::Ping { timestamp_ms } => {
                 if let Some(cx) = &context {
                     pong(&cx.responses, timestamp_ms).await?;
@@ -1026,6 +1101,19 @@ async fn read_session_controls(
                 }
             }
             WireMessage::SessionControl(ControlCommand::SetViewOnly { view_only }) => {
+                if let Some(cx) = context
+                    .as_ref()
+                    .filter(|cx| !view_only && cx.devices.view_only())
+                {
+                    cx.responses
+                        .send(WireMessage::Error {
+                            code: ErrorCode::Unauthorized,
+                            message: "Fresh approval required for control".into(),
+                        })
+                        .await
+                        .map_err(|_| "Session ended")?;
+                    continue;
+                }
                 if view_only {
                     if let Some(assembler) = images.as_mut() {
                         assembler.clear();
@@ -1119,7 +1207,7 @@ mod tests {
             approval_reply(&mut server, reply).await.unwrap_err(),
             "Connection closed"
         );
-        assert!(send.send(true).is_err());
+        assert!(send.send(ApprovalDecision::Once).is_err());
     }
 
     use std::sync::atomic::{AtomicUsize, Ordering};

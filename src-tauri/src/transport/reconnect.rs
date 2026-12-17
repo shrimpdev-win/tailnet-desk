@@ -517,6 +517,7 @@ mod tests {
             retry_after_secs: None,
             reason: None,
             resume_token: token,
+            remember_until_unix: None,
         };
         let offered = extensions();
         let valid = || Some("a".repeat(43));

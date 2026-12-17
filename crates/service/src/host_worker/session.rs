@@ -482,6 +482,8 @@ pub(super) struct SessionShared {
     inner: Mutex<SessionMutable>,
     pub(super) clipboard_ready: tokio::sync::Notify,
     pub(super) temporary_vdd: super::TempVddList,
+    devices: store::DeviceSession,
+    remember_offer: Mutex<Option<store::RememberOffer>>,
 }
 
 impl SessionShared {
@@ -509,7 +511,19 @@ impl SessionShared {
                 vdd_permissions: VddPermissions::default(),
             }),
             temporary_vdd,
+            devices: store::DeviceSession::default(),
+            remember_offer: Mutex::new(None),
         }
+    }
+
+    pub(super) fn with_devices(
+        mut self,
+        devices: store::DeviceSession,
+        offer: Option<store::RememberOffer>,
+    ) -> Self {
+        self.devices = devices;
+        self.remember_offer = Mutex::new(offer);
+        self
     }
 
     pub(super) fn has_ext(&self, ext: &str) -> bool {
@@ -1506,6 +1520,26 @@ async fn read_session_controls(
                 }
             }
             _ if end_on_switch => break,
+            WireMessage::RememberDevice { digest }
+                if shared.has_ext(super::EXT_REMEMBER_DEVICE) =>
+            {
+                let offer = shared
+                    .remember_offer
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+                let expires_at_unix = offer
+                    .filter(|o| {
+                        !held
+                            && current.desktop == DesktopKind::Default
+                            && o.matches_view(view_only)
+                    })
+                    .and_then(|offer| offer.accept(&shared.devices, digest, now_unix()));
+                responses
+                    .send(WireMessage::RememberDeviceResult { expires_at_unix })
+                    .await
+                    .map_err(|_| "Session ended".to_owned())?;
+            }
             WireMessage::Ping { timestamp_ms } => {
                 responses
                     .send(WireMessage::Pong { timestamp_ms })
@@ -1542,6 +1576,16 @@ async fn read_session_controls(
             WireMessage::SessionControl(ControlCommand::SetViewOnly {
                 view_only: next_view,
             }) => {
+                if !next_view && shared.devices.view_only() {
+                    responses
+                        .send(WireMessage::Error {
+                            code: ErrorCode::Unauthorized,
+                            message: "Fresh approval required for control".into(),
+                        })
+                        .await
+                        .map_err(|_| "Session ended".to_owned())?;
+                    continue;
+                }
                 if next_view {
                     if let Some(asm) = images.as_mut() {
                         asm.clear();

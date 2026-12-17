@@ -56,6 +56,7 @@ pub(crate) struct Snapshot {
     pub config: HostConfigDto,
     pub session: Option<ServiceHostSession>,
     pub pending: Vec<PendingApprovalDto>,
+    pub device_access: Option<tailnet_desk_protocol::DeviceAccess>,
 }
 
 impl Snapshot {
@@ -69,6 +70,7 @@ impl Snapshot {
             allow_uac_control,
             active_session,
             pending_approvals,
+            device_access,
         } = response
         else {
             return Err(UNAVAILABLE.into());
@@ -90,6 +92,7 @@ impl Snapshot {
                 uac_control_ready: system && allow_uac_control,
             },
             session: active_session,
+            device_access,
             pending: pending_approvals
                 .into_iter()
                 .map(|p| PendingApprovalDto {
@@ -98,6 +101,8 @@ impl Snapshot {
                     peer_name: p.peer_name,
                     peer_ip: p.peer_ip,
                     requested_at_unix: p.requested_at_unix,
+                    can_remember: p.can_remember,
+                    view_only: p.view_only,
                 })
                 .collect(),
         })
@@ -315,6 +320,7 @@ pub fn tray_action(app: &AppHandle) -> R<()> {
         if let Some(info) = state.disconnect_host()? {
             commands::session_changed(app, &info);
         } else {
+            let _devices = crate::device_access::invalidate_local(app)?;
             state.begin_host(false)?;
             commands::host_changed(app);
         }
@@ -355,6 +361,7 @@ mod tests {
                 active_desktop: DesktopKind::Winlogon,
                 uac_control_active: true,
             }),
+            device_access: None,
             pending_approvals: requests
                 .iter()
                 .map(|id| ServiceApprovalItem {
@@ -363,6 +370,8 @@ mod tests {
                     peer_name: "P".into(),
                     peer_ip: "100.64.0.3".into(),
                     requested_at_unix: 1,
+                    can_remember: false,
+                    view_only: false,
                 })
                 .collect(),
         }
@@ -437,6 +446,7 @@ mod tests {
             Request::RespondApproval {
                 request_id: "a".into(),
                 allow: true,
+                remember: false,
             },
             Request::SetHostOptions {
                 options: Default::default(),

@@ -10,8 +10,8 @@ use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use tailnet_desk_capture::{HardwareEncoderInfo, VirtualDisplayStatus};
 use tailnet_desk_protocol::{
-    AuthMode, ControlCommand, DesktopKind, InputEvent, MonitorInfo, QualityProfile, WireMessage,
-    DEFAULT_PORT,
+    ApprovalDecision, AuthMode, ControlCommand, DesktopKind, InputEvent, MonitorInfo,
+    QualityProfile, WireMessage, DEFAULT_PORT,
 };
 use tailnet_desk_service::ServiceStatusSnapshot;
 use tailnet_desk_tailnet::{
@@ -49,6 +49,8 @@ pub struct PendingApprovalDto {
     pub peer_name: String,
     pub peer_ip: String,
     pub requested_at_unix: u64,
+    pub can_remember: bool,
+    pub view_only: bool,
 }
 
 #[derive(Deserialize)]
@@ -122,6 +124,7 @@ pub struct AppStateDto {
     pub host_session: Option<SessionInfoDto>,
     pub viewer_sessions: Vec<SessionInfoDto>,
     pub pending_approvals: Vec<PendingApprovalDto>,
+    pub(crate) device_access: crate::device_access::DeviceAccessDto,
 }
 
 pub(crate) fn now_unix() -> Result<u64, String> {
@@ -330,7 +333,7 @@ struct Pending {
     peer: VerifiedPeer,
     generation: u64,
     deadline: Instant,
-    reply: oneshot::Sender<bool>,
+    reply: oneshot::Sender<ApprovalDecision>,
 }
 
 pub(crate) const MAX_WINDOWS: usize = 6;
@@ -367,6 +370,8 @@ pub(crate) struct Session {
     pub request_reconnect: Option<oneshot::Sender<()>>,
     stop: Option<oneshot::Sender<()>>,
     pub host_input: Option<crate::host::HostSessionGuard>,
+    pub devices: tailnet_desk_service::DeviceSession,
+    pub remember: crate::device_access::ViewerAccess,
     pub peer: Option<VerifiedPeer>,
     pub endpoint: Option<(SocketAddr, String)>,
     pub remote_id: String,
@@ -394,6 +399,8 @@ impl Session {
                 vec![info.active_monitor_id]
             },
             temporary: Arc::default(),
+            devices: Default::default(),
+            remember: Default::default(),
             desktop_held: false,
             winlogon_control: false,
             display_epoch: 0,
@@ -544,6 +551,7 @@ impl Session {
         }
     }
     pub(crate) fn suspend_viewer(&mut self, attempt: u8) {
+        self.remember.cancel_offer();
         self.info.state = if attempt == 0 {
             "disconnected"
         } else {
@@ -1036,6 +1044,7 @@ impl AppState {
             host_session,
             viewer_sessions: viewers,
             pending_approvals,
+            device_access: Default::default(),
         })
     }
     pub(crate) fn begin_host(&self, enabled: bool) -> R<u64> {
@@ -1068,7 +1077,9 @@ impl AppState {
         &self,
         peer: VerifiedPeer,
         generation: u64,
-    ) -> R<(PendingApprovalDto, oneshot::Receiver<bool>)> {
+        can_remember: bool,
+        view_only: bool,
+    ) -> R<(PendingApprovalDto, oneshot::Receiver<ApprovalDecision>)> {
         let mut s = self.lock()?;
         s.expire();
         let now = now_unix()?;
@@ -1094,6 +1105,8 @@ impl AppState {
             peer_name: peer.host_name.clone(),
             peer_ip: peer.tailscale_ip.to_string(),
             requested_at_unix: now,
+            can_remember,
+            view_only,
         };
         let (reply, rx) = oneshot::channel();
         s.pending.push(Pending {
@@ -1110,18 +1123,20 @@ impl AppState {
             let Some(shared) = weak.upgrade() else { return };
             let Ok(mut s) = shared.lock() else { return };
             if let Some(i) = s.pending.iter().position(|p| p.dto.request_id == id) {
-                let _ = s.pending.remove(i).reply.send(false);
+                let _ = s.pending.remove(i).reply.send(ApprovalDecision::Denied);
             }
         });
         Ok((dto, rx))
     }
-    pub(crate) fn respond_approval(&self, id: &str, allow: bool) -> R<bool> {
+    pub(crate) fn respond_approval(&self, id: &str, allow: bool, remember: bool) -> R<bool> {
         let mut s = self.lock()?;
         s.expire();
         let Some(i) = s.pending.iter().position(|p| p.dto.request_id == id) else {
             return Ok(false);
         };
-        Ok(s.pending.remove(i).reply.send(allow).is_ok())
+        let pending = s.pending.remove(i);
+        let decision = ApprovalDecision::new(allow, remember && pending.dto.can_remember);
+        Ok(pending.reply.send(decision).is_ok())
     }
     pub(crate) fn cancel_connect(&self, peer: &str) -> bool {
         let Some((_, tx)) = self.lock().ok().and_then(|mut s| s.outgoing.remove(peer)) else {
@@ -1278,6 +1293,12 @@ impl AppState {
                 next.target_fps = *target_fps;
             }
             ControlCommand::SetViewOnly { view_only } => {
+                if !view_only && session.remember.view_only {
+                    return Err(
+                        "[td:auth.rememberViewOnly] Fresh authentication required for control"
+                            .into(),
+                    );
+                }
                 if *view_only {
                     session.send_input(InputEvent::ReleaseAllKeys)?;
                 }

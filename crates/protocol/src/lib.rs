@@ -32,6 +32,8 @@ pub const EXT_FILE_PULL: &str = "filePull";
 pub const MAX_CLIPBOARD_FILES: usize = 32;
 pub const EXT_CLIPBOARD_IMAGE: &str = "clipboardImage";
 pub const EXT_CLIPBOARD_SYNC: &str = "clipboardSync";
+pub const EXT_REMEMBER_DEVICE: &str = "rememberDevice";
+pub const DEVICE_GRANT_TTL_SECS: u64 = 24 * 60 * 60;
 pub const EXT_SESSION_RESUME: &str = "sessionResume";
 pub const EXT_DESKTOP_STATE: &str = "desktopState";
 pub const EXT_VIRTUAL_DISPLAY: &str = "virtualDisplay";
@@ -106,6 +108,7 @@ pub enum AuthMode {
     HostApprovalPopup,
     UnattendedPin,
     SessionResume,
+    RememberedDevice,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -366,6 +369,15 @@ pub enum WireMessage {
         reason: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resume_token: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remember_until_unix: Option<u64>,
+    },
+    /// Post-authentication only. The viewer retains the random secret locally.
+    RememberDevice {
+        digest: [u8; 32],
+    },
+    RememberDeviceResult {
+        expires_at_unix: Option<u64>,
     },
     SessionControl(ControlCommand),
     DesktopStateChanged {
@@ -482,6 +494,45 @@ pub struct ServiceApprovalItem {
     pub peer_name: String,
     pub peer_ip: String,
     pub requested_at_unix: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub can_remember: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub view_only: bool,
+}
+
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceAccess {
+    pub enabled: bool,
+    pub devices: Vec<RememberedDevice>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RememberedDevice {
+    pub id: String,
+    pub peer_name: String,
+    pub peer_ip: String,
+    pub expires_at_unix: u64,
+    pub view_only: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ApprovalDecision {
+    #[default]
+    Denied,
+    Once,
+    AllowRemember,
+}
+
+impl ApprovalDecision {
+    pub fn new(allow: bool, remember: bool) -> Self {
+        match (allow, remember) {
+            (false, _) => Self::Denied,
+            (true, false) => Self::Once,
+            (true, true) => Self::AllowRemember,
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -530,6 +581,14 @@ pub enum ServiceIpcRequest {
     RespondApproval {
         request_id: String,
         allow: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        remember: bool,
+    },
+    SetRememberPolicy {
+        enabled: bool,
+    },
+    RevokeRememberedDevice {
+        id: String,
     },
     DisconnectHostSession,
     SetHostOptions {
@@ -558,6 +617,8 @@ pub enum ServiceIpcResponse {
         allow_uac_control: bool,
         active_session: Option<ServiceHostSession>,
         pending_approvals: Vec<ServiceApprovalItem>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device_access: Option<DeviceAccess>,
     },
     DesktopState {
         active_session_id: u32,
@@ -602,6 +663,8 @@ impl std::fmt::Debug for ServiceIpcRequest {
                 .field("enabled", enabled)
                 .field("pin", &"[REDACTED]")
                 .finish(),
+            Self::SetRememberPolicy { .. } => f.write_str("SetRememberPolicy(..)"),
+            Self::RevokeRememberedDevice { .. } => f.write_str("RevokeRememberedDevice(..)"),
             Self::RespondApproval { .. } => f.write_str("RespondApproval(..)"),
             Self::DisconnectHostSession => f.write_str("DisconnectHostSession"),
             Self::SetHostOptions { .. } => f.write_str("SetHostOptions(..)"),
@@ -658,6 +721,8 @@ impl std::fmt::Debug for WireMessage {
                 .field("mode", mode)
                 .field("pin_or_token", &REDACTED)
                 .finish_non_exhaustive(),
+            Self::RememberDevice { .. } => f.write_str("RememberDevice([REDACTED])"),
+            Self::RememberDeviceResult { .. } => f.write_str("RememberDeviceResult(..)"),
             Self::AuthResponse { status, .. } => f
                 .debug_struct("AuthResponse")
                 .field("status", status)
