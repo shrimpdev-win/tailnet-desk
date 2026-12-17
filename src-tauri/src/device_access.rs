@@ -15,7 +15,7 @@ use std::{
     io::{ErrorKind, Read},
     os::windows::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{LazyLock, Mutex},
     time::{Duration, Instant},
 };
 use tailnet_desk_protocol::{
@@ -43,7 +43,30 @@ const CONSENT_WAIT: Duration = Duration::from_secs(4);
 const MAX_CREDENTIAL_BYTES: u64 = 8192;
 // One pending grant per pin. Forgetting cancels a pending write even if the host
 // accepts it later. Never hold this lock while waiting for a network response.
-static VIEWER_STORE: Mutex<BTreeMap<PathBuf, PathBuf>> = Mutex::new(BTreeMap::new());
+static VIEWER_STORE: LazyLock<Mutex<ViewerStore>> = LazyLock::new(Mutex::default);
+
+#[derive(Default)]
+struct ViewerStore {
+    pending: BTreeMap<PathBuf, PathBuf>,
+    displayed: BTreeMap<PathBuf, CredentialDisplay>,
+}
+
+struct CredentialDisplay {
+    viewer_key: String,
+    file: FileStamp,
+    pin: FileStamp,
+    view_only: bool,
+    expires_at_unix: u64,
+}
+
+#[derive(PartialEq, Eq)]
+struct FileStamp(u64, u64, u64);
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let m = fs::symlink_metadata(path).ok()?;
+    (m.is_file() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0)
+        .then(|| FileStamp(m.creation_time(), m.last_write_time(), m.len()))
+}
 
 #[derive(Default, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -63,7 +86,16 @@ struct SavedDevice {
 }
 
 pub(crate) fn local_store(app: &AppHandle) -> R<HostStore> {
-    Ok(HostStore::for_dir(storage::directory(app)?, false))
+    // Preserve the user host's display cache between launcher snapshots.
+    static LOCAL: Mutex<Option<HostStore>> = Mutex::new(None);
+    let dir = storage::directory(app)?;
+    let mut local = LOCAL.lock().map_err(|_| UNAVAILABLE)?;
+    if let Some(store) = local.as_ref().filter(|store| store.dir() == dir) {
+        return Ok(store.clone());
+    }
+    let store = HostStore::for_dir(dir, false);
+    *local = Some(store.clone());
+    Ok(store)
 }
 
 pub(crate) fn invalidate_local(app: &AppHandle) -> R<DeviceChangeGuard> {
@@ -214,6 +246,10 @@ impl Credential {
 
     fn load(pin: &Path, host_key: &str, viewer_key: &str, now: u64) -> Option<Self> {
         let _gate = VIEWER_STORE.lock().ok()?;
+        Self::load_locked(pin, host_key, viewer_key, now)
+    }
+
+    fn load_locked(pin: &Path, host_key: &str, viewer_key: &str, now: u64) -> Option<Self> {
         let mut cipher = read_record(&pin.with_extension("remember"), false).ok()??;
         let plain = storage::protect(&mut cipher, false).ok()?;
         let value: Self = serde_json::from_slice(&plain).ok()?;
@@ -237,7 +273,7 @@ impl Credential {
         let cipher = storage::protect(&mut plain, true).map_err(|_| UNAVAILABLE)?;
         let pin = dir.join(format!("peer-{}.sha256", self.host_key));
         let mut store = VIEWER_STORE.lock().map_err(|_| UNAVAILABLE)?;
-        if store.contains_key(&pin)
+        if store.pending.contains_key(&pin)
             || fs::read_to_string(&pin).map_err(|_| UNAVAILABLE)? != self.fingerprint
         {
             return Err(UNAVAILABLE.into());
@@ -247,7 +283,7 @@ impl Credential {
         // save() flushes the ciphertext and performs a same-directory rename.
         // The prior record remains the only active one until the host confirms.
         storage::save(&pending, &cipher).map_err(|_| UNAVAILABLE)?;
-        store.insert(pin.clone(), pending.clone());
+        store.pending.insert(pin.clone(), pending.clone());
         drop(store);
         let prepared = PreparedCredential {
             pin,
@@ -282,11 +318,11 @@ struct PreparedCredential {
 
 impl PreparedCredential {
     fn commit(self, accepted: Option<u64>, now: u64) -> R<u64> {
-        let store = VIEWER_STORE.lock().map_err(|_| UNAVAILABLE)?;
+        let mut store = VIEWER_STORE.lock().map_err(|_| UNAVAILABLE)?;
         let path = self.pin.with_extension("remember");
         if accepted != Some(self.host_until)
             || !reasonable_expiry(now, self.expires_at_unix)
-            || store.get(&self.pin) != Some(&self.pending)
+            || store.pending.get(&self.pin) != Some(&self.pending)
             || fs::read_to_string(&self.pin).map_err(|_| UNAVAILABLE)? != self.fingerprint
             || read_record(&path, true)? != self.previous
             || read_record(&self.pending, true)?.as_deref() != Some(self.cipher.as_slice())
@@ -303,6 +339,7 @@ impl PreparedCredential {
             )
         }
         .map_err(|_| UNAVAILABLE)?;
+        store.displayed.remove(&self.pin);
         Ok(self.expires_at_unix)
     }
 }
@@ -310,8 +347,8 @@ impl PreparedCredential {
 impl Drop for PreparedCredential {
     fn drop(&mut self) {
         if let Ok(mut store) = VIEWER_STORE.lock() {
-            if store.get(&self.pin) == Some(&self.pending) {
-                store.remove(&self.pin);
+            if store.pending.get(&self.pin) == Some(&self.pending) {
+                store.pending.remove(&self.pin);
             }
         }
         // On success the pending path has already been renamed.
@@ -320,6 +357,17 @@ impl Drop for PreparedCredential {
 }
 
 fn saved_devices(dir: &Path, status: &TailnetStatus, now: u64) -> Vec<SavedDevice> {
+    // Evict missing peers on each refresh. Acquire the credential gate one peer
+    // at a time so a large tailnet cannot stall an unrelated approval.
+    let Ok(mut previous) = VIEWER_STORE
+        .lock()
+        .map(|mut store| std::mem::take(&mut store.displayed))
+    else {
+        return Vec::new();
+    };
+    if !status.running {
+        return Vec::new();
+    }
     let (Some(network), Some(local)) = (
         status.tailnet_name.as_deref(),
         status.self_peer_id.as_deref(),
@@ -333,21 +381,44 @@ fn saved_devices(dir: &Path, status: &TailnetStatus, now: u64) -> Vec<SavedDevic
         .filter_map(|peer| {
             let id = storage::key(network, &peer.peer_id);
             let pin = dir.join(format!("peer-{id}.sha256"));
-            let credential = Credential::load(&pin, &id, &viewer_key, now)?;
-            Some(SavedDevice {
+            let mut store = VIEWER_STORE.lock().ok()?;
+            let file = file_stamp(&pin.with_extension("remember"))?;
+            let pin_stamp = file_stamp(&pin)?;
+            let display = match previous.remove(&pin).filter(|v| {
+                v.viewer_key == viewer_key
+                    && v.file == file
+                    && v.pin == pin_stamp
+                    && reasonable_expiry(now, v.expires_at_unix)
+            }) {
+                Some(cached) => cached,
+                None => {
+                    let credential = Credential::load_locked(&pin, &id, &viewer_key, now)?;
+                    CredentialDisplay {
+                        viewer_key: viewer_key.clone(),
+                        file,
+                        pin: pin_stamp,
+                        view_only: credential.view_only,
+                        expires_at_unix: credential.expires_at_unix,
+                    }
+                }
+            };
+            let item = SavedDevice {
                 id,
                 peer_id: peer.peer_id.clone(),
                 peer_name: peer.host_name.clone(),
-                view_only: credential.view_only,
-                expires_at_unix: credential.expires_at_unix,
-            })
+                view_only: display.view_only,
+                expires_at_unix: display.expires_at_unix,
+            };
+            store.displayed.insert(pin, display);
+            Some(item)
         })
         .collect()
 }
 
 pub(crate) fn remove_for_pin(pin: &Path) -> R<bool> {
     let mut store = VIEWER_STORE.lock().map_err(|_| UNAVAILABLE)?;
-    store.remove(pin);
+    store.pending.remove(pin);
+    store.displayed.remove(pin);
     match fs::remove_file(pin.with_extension("remember")) {
         Ok(()) => Ok(true),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -416,7 +487,7 @@ impl PendingConsent {
             || self.deadline <= Instant::now()
             || !VIEWER_STORE
                 .lock()
-                .is_ok_and(|store| store.get(&self.pin) == Some(&self.staging))
+                .is_ok_and(|store| store.pending.get(&self.pin) == Some(&self.staging))
         {
             return false;
         }
@@ -566,6 +637,7 @@ pub(crate) async fn remember_device(
             || VIEWER_STORE
                 .lock()
                 .map_err(|_| UNAVAILABLE)?
+                .pending
                 .get(&prepared.pin)
                 != Some(&prepared.pending)
         {
@@ -807,6 +879,53 @@ mod tests {
         assert!(staged.commit(Some(store.end), store.now).is_err());
         assert!(!store.record.exists());
         assert!(next.commit(Some(store.end), store.now).is_ok());
+    }
+
+    #[test]
+    fn saved_list_follows_peer_identity_file_changes_and_expiration() {
+        let store = TestStore::new();
+        let original = store.publish();
+        let mut status = test_status();
+        let list = |s: &TailnetStatus| saved_devices(&store.dir, s, store.now);
+        assert!(list(&status)[0].view_only);
+        status.peers[0].host_name = "Renamed".into();
+        assert_eq!(list(&status)[0].peer_name, "Renamed");
+        status.running = false;
+        assert!(list(&status).is_empty());
+        status.running = true;
+        assert_eq!(list(&status).len(), 1);
+        status.self_peer_id = Some("different".into());
+        assert!(list(&status).is_empty());
+        status.self_peer_id = Some("viewer".into());
+        assert_eq!(list(&status).len(), 1);
+        fs::write(&store.pin, "invalid").unwrap();
+        assert!(list(&status).is_empty());
+        fs::write(&store.pin, "e".repeat(64)).unwrap();
+        assert_eq!(list(&status).len(), 1);
+        fs::write(&store.record, b"invalid").unwrap();
+        assert!(proof(
+            &store.pin,
+            &test_peer(),
+            Some("viewer"),
+            &"e".repeat(64),
+            true,
+            store.now
+        )
+        .is_err());
+        assert!(list(&status).is_empty());
+        fs::write(&store.record, original).unwrap();
+        assert!(list(&status)[0].view_only);
+        let mut next = store.credential();
+        next.view_only = false;
+        next.prepare(&store.dir, store.end, store.now)
+            .unwrap()
+            .commit(Some(store.end), store.now)
+            .unwrap();
+        assert!(!list(&status)[0].view_only);
+        assert!(saved_devices(&store.dir, &status, store.end).is_empty());
+        assert_eq!(list(&status).len(), 1);
+        assert!(remove_for_pin(&store.pin).unwrap());
+        assert!(list(&status).is_empty());
     }
 
     #[test]

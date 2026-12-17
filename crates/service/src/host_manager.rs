@@ -555,11 +555,14 @@ impl HostManager {
     pub fn get_host_snapshot(&self) -> Response {
         let enabled = self.is_enabled();
         let allow_uac_control = store::check_uac_control_policy();
-        let device_access = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()
-            .and_then(|elapsed| self.store.device_access(elapsed.as_secs()).ok())
-            .map(Box::new);
+        // Sample the active user and expiry after any blocking worker exchange.
+        let device_access = || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .and_then(|elapsed| self.store.device_access(elapsed.as_secs()).ok())
+                .map(Box::new)
+        };
         if enabled {
             if let Some(WorkerReply::Snapshot {
                 bind_ip,
@@ -580,7 +583,7 @@ impl HostManager {
                     allow_uac_control,
                     active_session,
                     pending_approvals,
-                    device_access,
+                    device_access: device_access(),
                 };
             }
         }
@@ -593,7 +596,7 @@ impl HostManager {
             allow_uac_control,
             active_session: None,
             pending_approvals: Vec::new(),
-            device_access,
+            device_access: device_access(),
         }
     }
 
