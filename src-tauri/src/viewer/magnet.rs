@@ -562,6 +562,7 @@ mod tests {
 
     #[test]
     fn detach_modifier_is_shared_and_survives_closing_a_viewer() {
+        let _guard = crate::actions::lock_detach_binding_for_test();
         set_detach_key(DetachKey::Ctrl);
         forget(tile(1, 0, 0).hwnd);
         assert_eq!(DETACH_VK.load(Ordering::Relaxed), VK_CONTROL.0);

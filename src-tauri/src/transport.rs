@@ -146,6 +146,7 @@ pub(crate) async fn write(writer: &mut (impl AsyncWrite + Unpin), mut msg: WireM
         resume_token: Some(pin),
         ..
     }
+    | WireMessage::HostFilePick { token: pin, .. }
     | WireMessage::FileOffer { token: pin, .. }
     | WireMessage::FileStreamAttach { token: pin, .. } = &mut msg
     {
@@ -327,6 +328,7 @@ pub(crate) fn extra_extensions() -> Vec<String> {
         EXT_REMEMBER_DEVICE.into(),
         EXT_MOVE_WINDOW.into(),
         EXT_MOVE_FOREGROUND_WINDOW.into(),
+        EXT_HOST_FILE_PICKER.into(),
     ]
 }
 
@@ -344,6 +346,11 @@ pub(crate) fn negotiate(offered: &[String], extra: &[String]) -> Vec<String> {
     let mut extras = extra_extensions();
     extras.retain(|e| extra.contains(e));
     restrict_window_move_extensions(&selected, &mut extras);
+    if !selected.iter().any(|e| e == EXT_FILE_TRANSFER)
+        || !selected.iter().any(|e| e == EXT_DESKTOP_STATE)
+    {
+        extras.retain(|e| e != EXT_HOST_FILE_PICKER);
+    }
     selected.extend(extras);
     selected
 }
@@ -1104,6 +1111,18 @@ pub(crate) fn test_session() -> Session {
 #[cfg(test)]
 mod handshake_tests {
     use super::*;
+
+    #[test]
+    fn host_file_picker_requires_file_transfer_and_desktop_state() {
+        let extra = [EXT_HOST_FILE_PICKER.to_owned()];
+        for parent in [EXT_FILE_TRANSFER, EXT_DESKTOP_STATE] {
+            let only = [parent.to_string()];
+            assert_eq!(negotiate(&only, &extra), only);
+        }
+        let both = [EXT_FILE_TRANSFER.into(), EXT_DESKTOP_STATE.into()];
+        assert!(negotiate(&both, &extra).contains(&extra[0]));
+        assert!(!negotiate(&both, &[]).contains(&extra[0]));
+    }
 
     #[test]
     fn window_move_preserves_legacy_handshakes_and_requires_an_epoch() {

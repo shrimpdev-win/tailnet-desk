@@ -1107,6 +1107,22 @@ async fn read_session_controls(
                 ctl.try_send(ControlCommand::SetViewOnly { view_only: true })
                     .map_err(|_| "Control busy")?;
             }
+            msg @ WireMessage::HostFilePick { .. } if negotiated(info, EXT_HOST_FILE_PICKER) => {
+                let cx = context.as_ref().ok_or("Missing session")?;
+                if held || elevated || view {
+                    if let WireMessage::HostFilePick { transfer_id, token } = msg {
+                        drop(zeroize::Zeroizing::new(token));
+                        let _ = cx.responses.try_send(WireMessage::FileAccept {
+                            transfer_id,
+                            accepted: false,
+                            reason: Some(transfer_reason::DESKTOP.into()),
+                            saved_name: None,
+                        });
+                    }
+                } else {
+                    crate::files::handle(cx.app, &info.session_id, msg)?;
+                }
+            }
             WireMessage::FilePullRequest { transfer_id, .. } => {
                 if let Some(cx) = &context {
                     cx.responses

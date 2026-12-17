@@ -9,7 +9,7 @@ pub use helper::{
     notify_power_resume, notify_session_change, run_desktop_observer, SessionHelperLauncher,
 };
 pub use host_manager::{install_global_manager, HostManager};
-pub use host_worker::run_host_worker;
+pub use host_worker::{run_host_worker, serve_local_selection};
 mod pipe;
 mod requests;
 mod store;

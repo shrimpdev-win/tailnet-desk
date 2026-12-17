@@ -74,6 +74,17 @@ window.addEventListener('DOMContentLoaded', async () => {
       const { left, bottom } = card.getBoundingClientRect();
       return left >= 0 && left <= 24 && bottom <= innerHeight && innerHeight - bottom <= 24;
     });
+    phase = 'remote pointer must not dismiss the file manager';
+    const canvas = TD.$('canvas.rc');
+    const pointer = (type, x, buttons) => canvas.dispatchEvent(new PointerEvent(type, {
+      bubbles: true, clientX: x, clientY: 100, buttons, pointerType: 'mouse', pointerId: 1, isPrimary: true
+    }));
+    pointer('pointerdown', 280, 1);
+    pointer('pointermove', 350, 1);
+    pointer('pointerup', 350, 0);
+    if (!open() || TD.$('#file-received').ariaSelected !== 'true') throw Error();
+    TD.$('#file-sent').click();
+    if (TD.$('#sent-panel').hidden || !open()) throw Error();
     phase = 'native drag enter';
     const rect = card.getBoundingClientRect();
     const position = { x: Math.round((rect.left + rect.width / 2) * devicePixelRatio),
@@ -83,8 +94,9 @@ window.addEventListener('DOMContentLoaded', async () => {
     if (!open() || !TD.$('#drop').hidden) throw Error();
     phase = 'native drop and file offer';
     const [id, path] = await invoke('drag_fixture', { position, dropping: true });
-    await wait(() => !card.classList.contains('drop-ready') && TD.$('#sent-list .fbar'));
-    const row = TD.$('#sent-list .frow');
+    await wait(() => !card.classList.contains('drop-ready') && TD.$('#received-list .fbar'));
+    const row = TD.$('#received-list .frow');
+    if (TD.$('#file-received').ariaSelected !== 'true') throw Error();
     if (!open() || row.dataset.tid !== id || row.querySelector('.fr-name').textContent !== 'drop fixture.txt') throw Error();
     phase = 'single-use drop permission';
     const denied = await ipc.sendFileToPeer('s', path).then(() => false,
@@ -92,8 +104,15 @@ window.addEventListener('DOMContentLoaded', async () => {
     if (!denied || (await ipc.listSessionTransfers('s')).length !== 1) throw Error();
     phase = 'file manager after cancellation';
     if (!await ipc.cancelFileTransfer(id)) throw Error();
-    await wait(() => TD.$('#sent-list .frow.cancelled'));
+    await wait(() => TD.$('#received-list .frow.cancelled'));
     if (!open()) throw Error();
+    phase = 'file manager shows the actual receive failure';
+    const [nextId] = await invoke('drag_fixture', { position, dropping: true });
+    if (nextId === id) throw Error();
+    await invoke('decline_fixture', { transferId: nextId });
+    const expected = ipc.errText('Download unavailable');
+    await wait(() => TD.$('#received-list .frow.failed .fr-meta')?.textContent.includes(expected));
+    if (!open() || TD.$('#received-list .frow.failed').dataset.tid !== nextId) throw Error();
     observer.disconnect();
     TD.$('#bd-hide').click();
     if (!card.hidden) throw Error();
@@ -231,6 +250,20 @@ struct DropFixture {
 }
 
 #[tauri::command]
+fn decline_fixture(app: AppHandle, transfer_id: String) -> R<()> {
+    crate::files::handle(
+        &app,
+        "s",
+        WireMessage::FileAccept {
+            transfer_id,
+            accepted: false,
+            saved_name: None,
+            reason: Some(tailnet_desk_protocol::transfer_reason::DESTINATION.into()),
+        },
+    )
+}
+
+#[tauri::command]
 async fn drag_fixture(
     window: WebviewWindow,
     fixture: State<'_, DropFixture>,
@@ -257,9 +290,16 @@ async fn drag_fixture(
     }
     // The in-memory peer never accepts an offer, so no TLS connection starts.
     let mut peer = fixture.peer.lock().await;
-    let offer = tokio::time::timeout(Duration::from_secs(8), peer.recv())
-        .await
-        .map_err(|_| "Timed out waiting for a file offer")?;
+    let offer = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            match peer.recv().await {
+                Some(WireMessage::FileCancel { .. }) => continue,
+                message => return message,
+            }
+        }
+    })
+    .await
+    .map_err(|_| "Timed out waiting for a file offer")?;
     match offer {
         Some(WireMessage::FileOffer {
             transfer_id,
@@ -325,6 +365,7 @@ fn isolated_viewer_webview_uses_native_snapshots() {
             crate::files::cancel_file_transfer,
             check_startup_race,
             drag_fixture,
+            decline_fixture,
             set_fixture_theme,
             read_fixture_caption,
             resume_fixture,

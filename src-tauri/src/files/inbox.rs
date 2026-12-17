@@ -203,10 +203,10 @@ impl Access {
                 inner.prefs.file_receive_dir.clone(),
             )
         };
-        let location = if service {
-            Location::Service(disk::known_folder(&FOLDERID_Downloads)?)
-        } else if let Some(path) = custom {
+        let location = if let Some(path) = custom {
             Location::Custom(path.into())
+        } else if service {
+            Location::Service(disk::known_folder(&FOLDERID_Downloads)?)
         } else {
             Location::Profile(
                 std::env::var_os("USERPROFILE")

@@ -157,7 +157,8 @@ pub(crate) fn live_console(id: u32) -> bool {
     }
 }
 
-pub(crate) fn console_desktop() -> DesktopKind {
+/// Return the input desktop only for the active physical console session.
+pub fn console_desktop() -> DesktopKind {
     let active = query_active_console_session_id();
     if active == 0 || active == u32::MAX || current_session() != Some(active) {
         return DesktopKind::Unknown;

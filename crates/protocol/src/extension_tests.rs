@@ -87,6 +87,27 @@ fn handshake_omits_empty_extensions_and_enforces_limits_in_both_directions() {
 }
 
 #[test]
+fn host_file_picker_is_control_only_and_does_not_accept_paths() {
+    let id = "0a".repeat(16);
+    let secret = "c3".repeat(32);
+    for (transfer_id, token, valid) in [
+        (id.clone(), secret.clone(), true),
+        ("C:\\users\\file.txt".into(), secret.clone(), false),
+        (id.clone(), "bad".into(), false),
+        (id.clone(), "z".repeat(64), false),
+        ("f".repeat(33), secret.clone(), false),
+    ] {
+        let message = WireMessage::HostFilePick { transfer_id, token };
+        let bytes = control(&serde_json::to_string(&message).unwrap());
+        assert_eq!(encode_wire_message(&message).is_ok(), valid);
+        assert_eq!(decode_wire_message(&bytes).is_ok(), valid);
+        assert!(decode_pre_auth_wire_message(&bytes).is_err());
+        let debug = format!("{message:?}");
+        assert!(!debug.contains(&secret) && !debug.contains(&id));
+    }
+}
+
+#[test]
 fn legacy_file_pull_validates_both_directions_and_redacts_names() {
     let check = |msg: WireMessage, kind, valid| {
         let mut bytes = control(&serde_json::to_string(&msg).unwrap());

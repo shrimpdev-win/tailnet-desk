@@ -303,7 +303,7 @@
     for (const el of [tb, panel, ...$$('.pop', ov)]) observer.observe(el);
     window.addEventListener('resize', place);
     refresh();
-    return { connect, pinned: () => pinned, dragging: () => !!drag, nearTop: () => !positions.bar, settings, transparencyControl, refresh,
+    return { connect, pinned: () => pinned, dragging: () => !!drag, settings, transparencyControl, refresh,
       shortcut(value) { toolbarKey = value; refresh(); } };
   }
   window.TD.viewerTools = { create };

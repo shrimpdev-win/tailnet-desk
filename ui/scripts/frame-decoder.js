@@ -49,9 +49,28 @@
   }
 
   async function inflate(bytes, expected) {
-    const ds = new DecompressionStream('deflate'); // zlib(RFC 1950) 독립 스트림 = flate2 ZlibEncoder::reset 단위
-    const out = new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(ds)).arrayBuffer());
-    if (out.length !== expected) throw new Error('frame: inflated length mismatch');
+    // Feed a typed array directly. A Blob stream per tile schedules a file read in WebView2.
+    const ds = new DecompressionStream('deflate');
+    const writer = ds.writable.getWriter(), reader = ds.readable.getReader();
+    let out, size = 0;
+    async function collect() {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (size + value.length > expected) {
+          await reader.cancel();
+          throw new Error('frame: inflated length mismatch');
+        }
+        if (!size && value.length === expected) out = value;
+        else {
+          if (!out) out = new Uint8Array(expected);
+          out.set(value, size);
+        }
+        size += value.length;
+      }
+      if (size !== expected) throw new Error('frame: inflated length mismatch');
+    }
+    await Promise.all([collect(), writer.write(bytes), writer.close()]);
     return out;
   }
 

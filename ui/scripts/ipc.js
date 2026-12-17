@@ -23,7 +23,7 @@
     'open_transfer_folder', 'copy_transfer_path',
     // v0.4 (§11)
     'cancel_connect', 'get_pending_approvals', 'install_virtual_display', 'add_virtual_monitor', 'remove_virtual_monitor',
-    'pick_file_receive_dir', 'set_file_receive_dir', 'pick_and_send_files', 'list_session_transfers', 'viewer_inbox', 'open_viewer_inbox', 'set_peer_alias', 'set_magnetic_snap',
+    'pick_file_receive_dir', 'set_file_receive_dir', 'pick_and_send_files', 'request_host_file', 'list_session_transfers', 'viewer_inbox', 'open_viewer_inbox', 'set_peer_alias', 'set_magnetic_snap',
     'set_auto_start', 'set_toolbar_click_only',
   ]);
   const EVENTS = Object.freeze({
@@ -139,7 +139,7 @@
     connectPeer: (request) => invoke('connect_peer', { request }),
     disconnectSession: (sessionId) => invoke('disconnect_session', { sessionId }),
     sendSessionControl: (sessionId, command) => invoke('send_session_control', { sessionId, command }),
-    sendSessionInput: (sessionId, event) => invoke('send_session_input', { sessionId, event }),
+    sendSessionInput: (sessionId, event, follow = null) => invoke('send_session_input', { sessionId, event, follow }),
     syncClipboard: (sessionId, text) => invoke('sync_clipboard', { sessionId, text }),
     getServiceStatus: () => invoke('get_service_status'),
     getVirtualDisplayStatus: () => invoke('get_virtual_display_status'),
@@ -179,6 +179,7 @@
     pickFileReceiveDir: () => invoke('pick_file_receive_dir'),
     setFileReceiveDir: (dir) => invoke('set_file_receive_dir', { dir: dir == null ? null : dir }),
     pickAndSendFiles: (sessionId) => invoke('pick_and_send_files', { sessionId }),
+    requestHostFile: (sessionId) => invoke('request_host_file', { sessionId }),
     viewerInbox: (sessionId) => invoke('viewer_inbox', { sessionId }),
     openViewerInbox: (sessionId) => invoke('open_viewer_inbox', { sessionId }),
     listSessionTransfers: (sessionId) => invoke('list_session_transfers', { sessionId }),

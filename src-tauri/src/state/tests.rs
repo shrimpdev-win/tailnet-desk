@@ -799,6 +799,40 @@ fn split_windows_isolate_poll_input_and_delayed_close() {
 }
 
 #[test]
+fn positioned_input_keeps_order_and_checks_ownership_before_both_events() {
+    let state = AppState::default();
+    let (id, mut rx) = viewer_with_monitors(&state, "a", &[0, 1]);
+    let label = viewer_label(&id, 0);
+    let motion = |monitor_id, norm_x| InputEvent::MouseMove {
+        monitor_id,
+        norm_x,
+        norm_y: 0.5,
+    };
+    let wheel = InputEvent::MouseWheel {
+        delta_x: 0,
+        delta_y: -240,
+    };
+    let pair = |first, second| state.viewer_input_with(&label, &id, first, Some(second));
+    assert!(pair(motion(1, 0.1), wheel.clone()).is_err());
+    assert!(pair(motion(0, f32::NAN), wheel.clone()).is_err());
+    assert!(pair(motion(0, 1.1), wheel.clone()).is_err());
+    assert!(pair(motion(0, 0.1), InputEvent::ReleaseAllKeys).is_err());
+    assert!(pair(wheel.clone(), wheel.clone()).is_err());
+    assert!(rx.try_recv().is_err());
+    assert!(pair(motion(0, 0.1), wheel.clone()).unwrap());
+    for expected in [motion(0, 0.1), wheel.clone()] {
+        assert!(matches!(rx.try_recv(), Ok(WireMessage::Input(e)) if e == expected));
+    }
+    assert!(rx.try_recv().is_err());
+    for _ in 0..15 {
+        assert!(state.viewer_input(&label, &id, motion(0, 0.2)).unwrap());
+    }
+    assert_eq!(rx.capacity(), 1);
+    assert!(pair(motion(0, 0.3), wheel).is_err());
+    assert_eq!(rx.capacity(), 1);
+}
+
+#[test]
 fn pending_deltas_and_keyframe_recovery_are_monitor_local() {
     let state = AppState::default();
     let (id, mut rx) = viewer_with_monitors(&state, "a", &[0, 1]);

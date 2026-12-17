@@ -366,9 +366,9 @@
     const openDir = () => ipc.openDownloadsFolder().catch((e) => { errs.recvDir = { msg: ipc.errText(e) }; render(); });
     const pathEl = dir
       ? h('span', { class: 'recv-path mono ell', text: dir, attrs: { 'data-tip': dir, tabindex: '0', 'aria-label': t('받은 파일 저장 위치 {path}', { path: dir }) } })
-      : h('span', { class: 'recv-path' }, [TD.badge(t('기본값'), ''), h('span', { class: 'mono ell', text: t('다운로드\\TailnetDesk'), attrs: { 'data-tip': '%USERPROFILE%\\Downloads\\TailnetDesk' } })]);
+      : h('span', { class: 'recv-path' }, [TD.badge(t('기본값'), ''), h('span', { class: 'mono ell', text: t('다운로드\\TailnetDesk'), attrs: { 'data-tip': t('다운로드\\TailnetDesk') } })]);
     const row = h('div', { class: 'kv stack recv-dir', data: { row: 'recvDir' }, attrs: { 'aria-busy': pending ? 'true' : null } }, [
-      lbl(t('받은 파일 저장 위치'), t('다른 PC가 보낸 파일을 저장할 폴더입니다.\n로컬 고정 드라이브의 일반 폴더만 고를 수 있습니다(시스템 · 프로그램 폴더 · 네트워크 드라이브 불가).'), t('진행 중인 전송은 원래 폴더에 저장됩니다')),
+      lbl(t('받은 파일 저장 위치'), t('뷰어에서 가져온 파일은 선택한 로컬 폴더에 저장됩니다. Windows 서비스가 직접 받은 파일은 다운로드 폴더의 TailnetDesk에 저장됩니다.'), t('진행 중인 전송은 원래 폴더에 저장됩니다')),
       h('div', { class: 'recv-line' }, [
         pathEl,
         h('span', { class: 'acts2 recv-acts' }, [

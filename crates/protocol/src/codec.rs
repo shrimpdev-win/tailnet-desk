@@ -235,6 +235,12 @@ fn validate_message(msg: &WireMessage) -> Result<(), ProtocolError> {
                         && !files[..i].iter().any(|other| other.item_id == file.item_id)
                 })
         }
+        WireMessage::HostFilePick { transfer_id, token } => {
+            transfer_id.len() == 32
+                && transfer_id.bytes().all(|b| b.is_ascii_hexdigit())
+                && token.len() == 64
+                && token.bytes().all(|b| b.is_ascii_hexdigit())
+        }
         WireMessage::FilePullRequest {
             transfer_id,
             batch_id,

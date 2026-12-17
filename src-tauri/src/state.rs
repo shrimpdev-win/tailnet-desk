@@ -1344,6 +1344,28 @@ impl AppState {
     }
 
     pub(crate) fn viewer_input(&self, label: &str, id: &str, event: InputEvent) -> R<bool> {
+        self.viewer_input_with(label, id, event, None)
+    }
+
+    pub(crate) fn viewer_input_with(
+        &self,
+        label: &str,
+        id: &str,
+        event: InputEvent,
+        follow: Option<InputEvent>,
+    ) -> R<bool> {
+        // Validate both halves before sending either. Only positioned presses and
+        // wheels can share a WebView call, never a key, release or unrelated move.
+        if let Some(action) = &follow {
+            if !matches!(event, InputEvent::MouseMove { .. })
+                || !matches!(
+                    action,
+                    InputEvent::MouseButton { pressed: true, .. } | InputEvent::MouseWheel { .. }
+                )
+            {
+                return Err("Invalid positioned input".into());
+            }
+        }
         let mut state = self.lock()?;
         let ids = state.check_viewer(label, id)?;
         let s = state.session(id)?;
@@ -1351,7 +1373,8 @@ impl AppState {
             return s.release_owner(label);
         }
         if matches!(event, InputEvent::KeyChord { .. })
-            || matches!(event,InputEvent::MouseMove{monitor_id,..} if !ids.contains(&monitor_id))
+            || matches!(event, InputEvent::MouseMove { monitor_id, norm_x, norm_y }
+                if !ids.contains(&monitor_id) || !(0.0..=1.0).contains(&norm_x) || !(0.0..=1.0).contains(&norm_y))
         {
             return Err("Invalid viewer input".into());
         }
@@ -1375,7 +1398,18 @@ impl AppState {
         if let Some(old) = s.input_owner.clone().filter(|owner| owner != label) {
             s.release_owner(&old)?;
         }
-        s.send_input(event)?;
+        if let Some(action) = follow {
+            // Never queue an orphaned motion if there is room for just one event.
+            let tx = s.sender.as_ref().ok_or("Session unavailable")?;
+            let permits = tx
+                .try_reserve_many(2)
+                .map_err(|_| "Session unavailable or busy")?;
+            for (permit, input) in permits.zip([event, action]) {
+                permit.send(WireMessage::Input(input));
+            }
+        } else {
+            s.send_input(event)?;
+        }
         s.input_owner = Some(label.to_owned());
         Ok(true)
     }

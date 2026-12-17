@@ -38,7 +38,7 @@ async function viewer(ctx, peer = 'nT7kQ2CNTRL', lang = 'ko', theme = 'dark') {
 }
 
 async function open(p) {
-  // Hold the initial toolbar peek while Playwright waits for actionability.
+  // Focus an open toolbar while Playwright waits for actionability.
   if (await p.evaluate(() => {
     if (!TD.$('#tb').inert) TD.$('#chip').focus();
     return TD.$('#tb').inert;
@@ -347,6 +347,66 @@ async function heldModifiers(browser) {
   console.log('Shortcuts: repeated local commands stay local and held left/right modifiers reach the next remote key exactly once.');
 }
 
+async function imeAndWheel(browser) {
+  const ctx = await context(browser, errors);
+  const p = await viewer(ctx);
+  await p.focus('.pane.active canvas');
+  for (const [code, key, scan, vk] of [
+    ['Lang1', 'HangulMode', 114, 21], ['AltRight', 'HangulMode', 114, 21],
+    ['ControlRight', 'HanjaMode', 113, 25], ['', 'HanjaMode', 113, 25],
+  ]) {
+    await p.evaluate(([code, key]) => {
+      events.length = 0;
+      const emit = (type, code, key, isComposing = false) => document.activeElement.dispatchEvent(
+        new KeyboardEvent(type, { bubbles: true, cancelable: true, code, key, isComposing }));
+      emit('keydown', code, key, true);
+      emit('keydown', 'KeyX', 'x');
+      emit('keyup', 'KeyX', 'x');
+      emit('keyup', code, key);
+    }, [code, key]);
+    await p.waitForFunction(() => events.length >= 4);
+    assert.deepEqual(await p.evaluate(() => events.map(e => [e.scancode * (e.pressed ? 1 : -1), e.virtualKey ?? null])),
+      [[scan, vk], [-scan, vk], [45, null], [-45, null]]);
+  }
+  await open(p);
+  await capture(p, 'dock', 'Control+F5');
+  await save(p);
+  await p.focus('.pane.active canvas');
+  await p.evaluate(() => {
+    window.wheelTrace = [];
+    const invoke = TD.mock.invoke;
+    TD.mock.invoke = (cmd, args) => {
+      if (cmd === 'send_session_input') {
+        for (const e of [args.event, args.follow]) {
+          if (e && e.kind !== 'mouseMove') wheelTrace.push([e.kind, e.scancode || 0, !!e.pressed, e.deltaY || 0]);
+        }
+      }
+      return invoke(cmd, args);
+    };
+  });
+  for (const viaShortcut of [false, true]) {
+    await p.keyboard.down('ControlLeft');
+    if (viaShortcut) {
+      await p.keyboard.press('F5');
+      await p.waitForSelector('#qa-dock.open');
+      await p.keyboard.press('F5');
+      await p.waitForSelector('#qa-dock:not(.open)');
+    }
+    await p.evaluate(() => {
+      const cv = document.querySelector('.pane.active canvas'), box = cv.getBoundingClientRect();
+      cv.dispatchEvent(new WheelEvent('wheel', { bubbles: true, cancelable: true,
+        clientX: box.x + box.width / 2, clientY: box.y + box.height / 2, ctrlKey: true, deltaY: 40 }));
+    });
+    await p.keyboard.up('ControlLeft');
+    await p.waitForFunction(() => wheelTrace.length >= 3);
+    assert.deepEqual(await p.evaluate(() => wheelTrace.splice(0)), [
+      ['key', 29, true, 0], ['mouseWheel', 0, false, -48], ['key', 29, false, 0],
+    ]);
+  }
+  await ctx.close();
+  console.log('IME key aliases and Ctrl+wheel after a shortcut release exactly once.');
+}
+
 async function modifierTaps(browser) {
   const ctx = await context(browser, errors);
   const p = await viewer(ctx);
@@ -468,6 +528,7 @@ async function matrix(browser) {
   const browser = await launch();
   try {
     await heldModifiers(browser);
+    await imeAndWheel(browser);
     await modifierTaps(browser);
     await changes(browser);
     await freeKeys(browser);

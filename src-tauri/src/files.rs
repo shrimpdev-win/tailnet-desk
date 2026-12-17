@@ -1,6 +1,7 @@
 //! Session-bound control messages, with a separate pinned TLS stream per file.
 mod disk;
 mod history;
+pub(crate) mod host_pick;
 pub(crate) mod inbox;
 mod picker;
 
@@ -22,8 +23,8 @@ use std::{
 };
 use tailnet_desk_input::{clipboard_sequence, ClipboardBridge, Win32ClipboardBridge};
 use tailnet_desk_protocol::{
-    decode_file_chunk, encode_file_chunk, sanitize_transfer_filename, DesktopKind, WireMessage,
-    EXT_FILE_TRANSFER, FILE_CHUNK_SIZE, MAX_FILE_TRANSFER_BYTES,
+    decode_file_chunk, encode_file_chunk, sanitize_transfer_filename, transfer_reason, DesktopKind,
+    WireMessage, EXT_FILE_TRANSFER, FILE_CHUNK_SIZE, MAX_FILE_TRANSFER_BYTES,
 };
 use tailnet_desk_service::query_active_input_desktop;
 use tailnet_desk_tailnet::{TailnetTlsClient, TailnetTlsStream, VerifiedPeer};
@@ -66,13 +67,15 @@ fn interactive() -> bool {
 }
 
 enum Reply {
-    Accept(bool),
-    Complete(bool, Option<String>),
+    Accepted,
+    Complete(Option<String>),
+    Failed(&'static str),
     Attached(Box<TailnetTlsStream>),
 }
 
 struct Pending {
     is_host: bool,
+    picker_epoch: Option<u64>,
     dto: FileTransferDto,
     token: Option<Zeroizing<String>>,
     replies: mpsc::Sender<Reply>,
@@ -174,6 +177,7 @@ struct Job {
     dto: FileTransferDto,
     local_path: Option<PathBuf>,
     receive_dir: Option<PathBuf>,
+    service_inbox: bool,
     root_dir: Option<Root>,
     tx: mpsc::Sender<WireMessage>,
     replies: mpsc::Receiver<Reply>,
@@ -238,6 +242,23 @@ impl SendPermit {
             remote_id: session.remote_id.clone(),
         })
     }
+}
+
+enum Route<'a> {
+    Upload(&'a SendPermit),
+    Receive,
+    Request(&'a SendPermit),
+    Serve,
+}
+
+fn supports_picker(session: &Session) -> bool {
+    supports_transfer(session)
+        && [
+            tailnet_desk_protocol::EXT_HOST_FILE_PICKER,
+            tailnet_desk_protocol::EXT_DESKTOP_STATE,
+        ]
+        .iter()
+        .all(|ext| session.info.capabilities.iter().any(|c| c == ext))
 }
 
 struct Offer {
@@ -338,25 +359,31 @@ impl Job {
         }
     }
 
-    fn register(
-        app: &AppHandle,
-        session_id: &str,
-        offer: Offer,
-        permit: Option<&SendPermit>,
-    ) -> R<Self> {
+    fn register(app: &AppHandle, session_id: &str, offer: Offer, route: Route<'_>) -> R<Self> {
         let state = app.state::<AppState>();
         let mut inner = state.lock()?;
+        let permit = match route {
+            Route::Upload(p) | Route::Request(p) => Some(p),
+            Route::Receive | Route::Serve => None,
+        };
         let is_host = permit.is_none();
+        let picker = matches!(route, Route::Request(_) | Route::Serve);
+        let receiving = matches!(route, Route::Request(_) | Route::Receive);
+        let service_inbox = !is_host && inner.service_host.is_some();
         if let Some(permit) = permit.filter(|p| p.label != "main") {
             inner.check_viewer(&permit.label, session_id)?;
         }
-        let receive_dir = if is_host {
+        let receive_dir = if receiving {
             inner.prefs.file_receive_dir.as_deref().map(PathBuf::from)
         } else {
             None
         };
         let session = inner.session(session_id)?;
-        if !supports_transfer(session) || session.endpoint.is_none() != is_host || !interactive() {
+        if !supports_transfer(session)
+            || session.endpoint.is_none() != is_host
+            || !interactive()
+            || (picker && !supports_picker(session))
+        {
             return Err("File transfer is unavailable".into());
         }
         let tx = session.sender.clone().ok_or("Session unavailable")?;
@@ -371,6 +398,11 @@ impl Job {
             .lock()
             .map_err(|_| "Transfers unavailable")?;
         if registry.active.len() >= MAX_ACTIVE
+            || (picker
+                && registry
+                    .active
+                    .values()
+                    .any(|p| p.picker_epoch.is_some() && p.dto.session_id == session_id))
             || registry.active.contains_key(&offer.id)
             || registry.history.contains(&offer.id)
         {
@@ -381,12 +413,18 @@ impl Job {
         let dto = FileTransferDto {
             transfer_id: offer.id,
             session_id: session_id.into(),
-            direction: if is_host { "receive" } else { "send" },
+            direction: if receiving { "receive" } else { "send" },
             file_name: offer.name,
             bytes_sent: 0,
             total_bytes: offer.size,
+            state: if picker && is_host {
+                "selecting"
+            } else if is_host {
+                "transferring"
+            } else {
+                "queued"
+            },
             bytes_per_sec: 0,
-            state: if is_host { "transferring" } else { "queued" },
             saved_name: None,
             error: None,
         };
@@ -395,6 +433,7 @@ impl Job {
             Pending {
                 dto: dto.clone(),
                 is_host,
+                picker_epoch: picker.then_some(session.display_epoch),
                 token: is_host.then_some(offer.token),
                 replies,
                 cancel,
@@ -412,6 +451,7 @@ impl Job {
             offer_sent: false,
             local_path: None,
             receive_dir,
+            service_inbox,
             root_dir: None,
             tx,
             replies: rx,
@@ -423,7 +463,7 @@ impl Job {
     }
 
     fn emit(&self) {
-        if matches!(self.dto.state, "hashing" | "transferring") {
+        if matches!(self.dto.state, "selecting" | "hashing" | "transferring") {
             let state = self.app.state::<AppState>();
             let mut registry = state.transfers.0.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(pending) = registry.active.get_mut(&self.dto.transfer_id) {
@@ -500,7 +540,7 @@ impl Job {
                     reason: None,
                 })
             }
-            Err(e) if cancelled => {
+            Err(e) if cancelled || e == "Cancelled" => {
                 self.dto.state = "cancelled";
                 Some(WireMessage::FileCancel {
                     transfer_id,
@@ -509,13 +549,14 @@ impl Job {
             }
             Err(e) => {
                 self.dto.state = "failed";
+                let reason = transfer_reason::from_local(&e, self.dto.saved_name.is_some());
                 self.dto.error = Some(e);
                 Some(if receive {
                     if self.dto.saved_name.is_none() {
                         WireMessage::FileAccept {
                             transfer_id,
                             accepted: false,
-                            reason: Some("Download unavailable".into()),
+                            reason: Some(reason.into()),
                             saved_name: None,
                         }
                     } else {
@@ -523,7 +564,7 @@ impl Job {
                             transfer_id,
                             ok: false,
                             saved_path_label: None,
-                            reason: Some("Download failed".into()),
+                            reason: Some(reason.into()),
                         }
                     }
                 } else {
@@ -637,7 +678,7 @@ async fn start_files(
             size,
             token: Zeroizing::default(),
         };
-        let mut job = Job::register(app, id, offer, Some(&permit))?;
+        let mut job = Job::register(app, id, offer, Route::Upload(&permit))?;
         job.local_path = Some(original);
         jobs.push((job, source));
     }
@@ -742,8 +783,10 @@ async fn send(job: &mut Job, mut source: tokio::fs::File, target: SendPermit) ->
     )
     .await?;
     job.offer_sent = true;
-    if !matches!(job.reply().await?, Reply::Accept(true)) {
-        return Err("File offer declined".into());
+    match job.reply().await? {
+        Reply::Accepted => {}
+        Reply::Failed(reason) => return Err(reason.into()),
+        _ => return Err("Invalid file transfer response".into()),
     }
     let mut stream = attach_stream(job, target, token).await?;
     job.dto.state = "transferring";
@@ -771,58 +814,82 @@ async fn send(job: &mut Job, mut source: tokio::fs::File, target: SendPermit) ->
         .map_err(|_| "File flush timeout")?
         .map_err(|_| "File connection closed")?;
     match job.reply().await? {
-        Reply::Complete(true, name) => Ok(name),
-        _ => Err("Remote file verification failed".into()),
+        Reply::Complete(name) => Ok(name),
+        Reply::Failed(reason) => Err(reason.into()),
+        _ => Err("Invalid file transfer response".into()),
     }
 }
 
-async fn read_chunk(stream: &mut (impl tokio::io::AsyncRead + Unpin)) -> R<(u64, Vec<u8>)> {
+async fn read_chunk(
+    stream: &mut (impl tokio::io::AsyncRead + Unpin),
+    requested: Option<&str>,
+) -> R<(u64, Vec<u8>)> {
     let wire = timeout(IDLE, packet(stream, FILE_CHUNK_SIZE * 2 + 8))
         .await
         .map_err(|_| "File read timeout")??;
-    let (offset, bytes, consumed) = decode_file_chunk(&wire).map_err(|_| "Invalid file frame")?;
+    let (offset, bytes, consumed) = decode_file_chunk(&wire).map_err(|_| {
+        requested
+            .and_then(|id| host_pick::cancel_reason(&wire, id))
+            .unwrap_or("Invalid file frame")
+    })?;
     if consumed != wire.len() {
         return Err("Trailing file data".into());
     }
     Ok((offset, bytes))
 }
 
-async fn receive(job: &mut Job, sha256_hex: String) -> R<Partial> {
+async fn receive(job: &mut Job, source: Incoming) -> R<Partial> {
+    let (sha256_hex, connected) = match source {
+        Incoming::Upload(digest) => (digest, None),
+        Incoming::Requested(target, token) => {
+            let (digest, stream) = host_pick::request(job, target, token).await?;
+            (digest, Some(stream))
+        }
+    };
     let name = job.dto.file_name.clone();
     let size = job.dto.total_bytes;
+    let service_inbox = job.service_inbox;
     let receive_dir = job.receive_dir.take();
     let gate = Arc::new(job.gate());
     let create_gate = gate.clone();
     let (mut partial, saved) = blocking(move || {
         create_gate.check()?;
-        let dir =
-            Downloads::open_configured(receive_dir.as_deref()).map_err(|_| disk::UNAVAILABLE)?;
+        let dir = Downloads::for_receiver(receive_dir.as_deref(), service_inbox)
+            .map_err(|_| disk::UNAVAILABLE)?;
         create_gate.check()?;
         Partial::create(dir, &name, size)
     })
     .await?;
     gate.check()?;
     job.root_dir = Some(partial.root().clone());
-    send_control(
-        &job.tx,
-        WireMessage::FileAccept {
-            transfer_id: job.dto.transfer_id.clone(),
-            accepted: true,
-            reason: None,
-            saved_name: Some(saved.clone()),
-        },
-    )
-    .await?;
-    let Reply::Attached(stream) = job.reply().await? else {
-        return Err("Missing file stream".into());
+    let acceptance = WireMessage::FileAccept {
+        transfer_id: job.dto.transfer_id.clone(),
+        accepted: true,
+        reason: None,
+        saved_name: Some(saved.clone()),
     };
-    let mut stream = *stream;
+    let requested = connected.is_some();
+    let mut stream = if let Some(mut stream) = connected {
+        write(&mut stream, acceptance).await?;
+        job.dto.saved_name = Some(saved);
+        stream
+    } else {
+        send_control(&job.tx, acceptance).await?;
+        job.dto.saved_name = Some(saved);
+        let Reply::Attached(stream) = job.reply().await? else {
+            return Err("Missing file stream".into());
+        };
+        *stream
+    };
     job.dto.state = "transferring";
-    job.dto.saved_name = Some(saved);
     job.emit();
     job.started = Instant::now();
     while job.dto.bytes_sent < size {
-        let (offset, bytes) = read_chunk(&mut stream).await?;
+        let (offset, bytes) = read_chunk(
+            &mut stream,
+            requested.then_some(job.dto.transfer_id.as_str()),
+        )
+        .await?;
         let n = bytes.len();
         gate.check()?;
         let append_gate = gate.clone();
@@ -859,18 +926,40 @@ fn validate_offer(offer: &Offer, hash: &str) -> R<()> {
 
 fn accept_offer(app: &AppHandle, session_id: &str, offer: Offer, hash: String) -> R<()> {
     validate_offer(&offer, &hash)?;
-    let job = Job::register(app, session_id, offer, None)?;
-    spawn_receive(job, hash);
+    let job = Job::register(app, session_id, offer, Route::Receive)?;
+    spawn_receive(job, Incoming::Upload(hash));
     Ok(())
 }
 
-fn spawn_receive(mut job: Job, sha256_hex: String) {
+enum Incoming {
+    Upload(String),
+    Requested(SendPermit, Zeroizing<String>),
+}
+
+fn spawn_receive(mut job: Job, source: Incoming) {
     tokio::spawn(async move {
+        // Uploads and viewer-initiated requests share the same two slots on
+        // the host. Never wait here for a transfer already offered to us.
+        let slot = if let Incoming::Requested(ref target, _) = source {
+            match job.gate().wait_to_send(target, interactive).await {
+                Ok(slot) => {
+                    job.dto.state = "selecting";
+                    job.emit();
+                    Some(slot)
+                }
+                Err(error) => {
+                    job.finish(Err(error)).await;
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         let mut cancel = job.cancel.clone();
         let partial = tokio::select! {
             biased;
             _ = cancel.wait_for(|v| *v) => Err("Cancelled".into()),
-            result = receive(&mut job, sha256_hex) => result,
+            result = receive(&mut job, source) => result,
         };
         let result = match partial {
             Ok(partial) => {
@@ -918,6 +1007,7 @@ fn spawn_receive(mut job: Job, sha256_hex: String) {
             Err(e) => Err(e),
         };
         job.finish(result).await;
+        drop(slot);
     });
 }
 
@@ -925,6 +1015,9 @@ fn spawn_receive(mut job: Job, sha256_hex: String) {
 pub(crate) fn handle(app: &AppHandle, id: &str, msg: WireMessage) -> R<()> {
     let state = app.state::<AppState>();
     let (transfer_id, reply) = match msg {
+        WireMessage::HostFilePick { transfer_id, token } => {
+            return host_pick::admit(app, id, transfer_id, Zeroizing::new(token));
+        }
         WireMessage::FileOffer {
             transfer_id,
             file_name,
@@ -938,12 +1031,12 @@ pub(crate) fn handle(app: &AppHandle, id: &str, msg: WireMessage) -> R<()> {
                 size: size_bytes,
                 token: Zeroizing::new(token),
             };
-            if accept_offer(app, id, offer, sha256_hex).is_err() {
+            if let Err(error) = accept_offer(app, id, offer, sha256_hex) {
                 if let Some(tx) = &state.lock()?.session(id)?.sender {
                     let _ = tx.try_send(WireMessage::FileAccept {
                         transfer_id,
                         accepted: false,
-                        reason: Some("File offer refused".into()),
+                        reason: Some(transfer_reason::from_local(&error, false).into()),
                         saved_name: None,
                     });
                 }
@@ -953,16 +1046,29 @@ pub(crate) fn handle(app: &AppHandle, id: &str, msg: WireMessage) -> R<()> {
         WireMessage::FileAccept {
             transfer_id,
             accepted,
+            reason,
             ..
-        } => (transfer_id, Some(Reply::Accept(accepted))),
+        } => {
+            let reply = if accepted {
+                Reply::Accepted
+            } else {
+                Reply::Failed(transfer_reason::from_wire(reason.as_deref(), false))
+            };
+            (transfer_id, Some(reply))
+        }
         WireMessage::FileComplete {
             transfer_id,
             ok,
             saved_path_label,
-            ..
+            reason,
         } => {
-            let name = saved_path_label.and_then(|name| sanitize_transfer_filename(&name).ok());
-            (transfer_id, Some(Reply::Complete(ok, name)))
+            let reply = if ok {
+                let name = saved_path_label.and_then(|name| sanitize_transfer_filename(&name).ok());
+                Reply::Complete(name)
+            } else {
+                Reply::Failed(transfer_reason::from_wire(reason.as_deref(), true))
+            };
+            (transfer_id, Some(reply))
         }
         WireMessage::FileCancel { transfer_id, .. } => (transfer_id, None),
         _ => return Err("Invalid file control".into()),
@@ -978,7 +1084,7 @@ pub(crate) fn handle(app: &AppHandle, id: &str, msg: WireMessage) -> R<()> {
         .filter(|p| p.dto.session_id == id)
     {
         if let Some(reply) = reply {
-            if !pending.is_host && pending.dto.direction == "send" {
+            if !pending.is_host {
                 let _ = pending.replies.try_send(reply);
             }
         } else {
@@ -1049,7 +1155,14 @@ pub(crate) fn token_matches(expected: &[u8], supplied: &[u8]) -> bool {
 
 impl Pending {
     fn allowed(&self, session: &Session) -> bool {
-        supports_transfer(session) && self.is_host == (self.dto.direction == "receive")
+        match self.picker_epoch {
+            Some(epoch) => {
+                supports_picker(session)
+                    && self.is_host == (self.dto.direction == "send")
+                    && epoch == session.display_epoch
+            }
+            None => supports_transfer(session) && self.is_host == (self.dto.direction == "receive"),
+        }
     }
 
     fn request_cancel(&self) -> bool {
@@ -1187,8 +1300,14 @@ pub(crate) fn set_file_receive_dir(
 #[tauri::command(async)]
 pub(crate) fn open_downloads_folder(window: WebviewWindow, state: State<'_, AppState>) -> R<bool> {
     picker::owner(&window, true)?;
-    let selected = state.lock()?.prefs.file_receive_dir.clone();
-    let dir = Downloads::open_configured(selected.as_deref().map(Path::new))?;
+    let (selected, service) = {
+        let inner = state.lock()?;
+        (
+            inner.prefs.file_receive_dir.clone(),
+            inner.service_host.is_some(),
+        )
+    };
+    let dir = Downloads::for_receiver(selected.as_deref().map(Path::new), service)?;
     explorer(&dir.root.path, false)
 }
 
@@ -1253,6 +1372,7 @@ mod tests {
     pub(super) fn pending() -> Pending {
         Pending {
             is_host: true,
+            picker_epoch: None,
             dto: FileTransferDto {
                 transfer_id: "test".into(),
                 session_id: "host-session".into(),
@@ -1415,6 +1535,51 @@ mod tests {
         };
         registry.active.insert(gate.transfer_id.clone(), entry);
         (gate, target)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn return_selection_queues_with_uploads_and_rechecks_its_epoch() {
+        let (state, _rx) = sender();
+        state
+            .lock()
+            .unwrap()
+            .session("viewer")
+            .unwrap()
+            .info
+            .capabilities
+            .extend([
+                tailnet_desk_protocol::EXT_HOST_FILE_PICKER.into(),
+                tailnet_desk_protocol::EXT_DESKTOP_STATE.into(),
+            ]);
+        let (first, a) = queued_send(&state, 0);
+        let (second, b) = queued_send(&state, 1);
+        let (request, target) = queued_send(&state, 2);
+        {
+            let mut registry = state.transfers.0.lock().unwrap();
+            let pending = registry.active.get_mut("2").unwrap();
+            pending.picker_epoch = Some(target.epoch);
+            pending.dto.direction = "receive";
+        }
+        let slot = first.wait_to_send(&a, || true).await.unwrap();
+        let _other = second.wait_to_send(&b, || true).await.unwrap();
+        let waiting = request.wait_to_send(&target, || true);
+        tokio::pin!(waiting);
+        assert!(timeout(Duration::from_millis(1), &mut waiting)
+            .await
+            .is_err());
+        drop(slot);
+        let picked = waiting.await.unwrap();
+        assert_eq!(a.slots.available_permits(), 0);
+        assert!(request.check_on(true).is_ok());
+        state
+            .lock()
+            .unwrap()
+            .session("viewer")
+            .unwrap()
+            .display_epoch += 1;
+        assert!(request.check_on(true).is_err());
+        drop(picked);
+        assert_eq!(a.slots.available_permits(), 1);
     }
 
     #[tokio::test(start_paused = true)]

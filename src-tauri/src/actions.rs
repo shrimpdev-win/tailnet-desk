@@ -474,6 +474,11 @@ const RELOAD: &str =
     "빠른 액션 설정이 변경되었거나 만료되었습니다. 창을 새로고침한 후 다시 시도하세요.";
 static SNAPSHOTS: Mutex<VecDeque<Snapshot>> = Mutex::new(VecDeque::new());
 
+#[cfg(test)]
+pub(crate) fn lock_detach_binding_for_test() -> impl Drop {
+    SNAPSHOTS.lock().unwrap()
+}
+
 fn digest(config: &QuickActionsConfigDto) -> R<[u8; 32]> {
     let bytes = serde_json::to_vec(config).map_err(|e| e.to_string())?;
     Ok(Sha256::digest(bytes).into())
@@ -543,6 +548,8 @@ fn config_at(path: &Path, peer: &str, label: &str, access: Access) -> R<QuickAct
         label: label.into(),
         digest: hash,
     });
+    // Keep the native binding in the same order as reads and saves of the shared config.
+    crate::viewer::magnet::set_detach_key(config.viewer_shortcuts.detach);
     Ok(config)
 }
 
@@ -569,9 +576,7 @@ pub fn get_quick_actions(
     peer_id: String,
 ) -> R<QuickActionsConfigDto> {
     let key = peer_key(&state, window.label(), &peer_id)?;
-    let config = config_at(&path(&app)?, &key, window.label(), Access::Read)?;
-    crate::viewer::magnet::set_detach_key(config.viewer_shortcuts.detach);
-    Ok(config)
+    config_at(&path(&app)?, &key, window.label(), Access::Read)
 }
 
 #[tauri::command(async)]
@@ -592,7 +597,6 @@ pub fn save_quick_actions(
         window.label(),
         Access::Save(Box::new(config), digest(&expected)?),
     )?;
-    crate::viewer::magnet::set_detach_key(saved.viewer_shortcuts.detach);
     if ClientShortcuts::from_config(&expected) != ClientShortcuts::from_config(&saved) {
         // Each viewer reloads only its own peer data. No peer ID or binding
         // values are shared between connections in this notification.

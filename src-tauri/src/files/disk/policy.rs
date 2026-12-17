@@ -155,6 +155,24 @@ fn check_protected(path: &Path, actual: &Path, locks: &[File]) -> R<()> {
     Ok(())
 }
 
+// An absent Windows Downloads folder may be created as one leaf only.
+// Pin its existing parent chain and apply the destination policy first.
+pub(super) fn pin_service_parent(path: &Path) -> R<Vec<File>> {
+    let drive = fixed_drive(path)?;
+    let parent = path.parent().ok_or(INVALID)?;
+    let locks = lock_existing_tree(parent)?.ok_or(UNAVAILABLE)?;
+    let actual_parent = final_path(locks.last().ok_or(UNAVAILABLE)?)?;
+    if folded(&final_path(locks.first().ok_or(UNAVAILABLE)?)?) != folded(Path::new(drive)) {
+        return Err(INVALID.into());
+    }
+    check_protected(
+        path,
+        &actual_parent.join(path.file_name().ok_or(INVALID)?),
+        &locks,
+    )?;
+    Ok(locks)
+}
+
 // A redirected Windows Downloads folder can be a drive itself. Pin that
 // volume solely as the parent of the dedicated service inbox. Never return
 // a Root for the drive, or allow it as a user-selected destination.

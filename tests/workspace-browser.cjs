@@ -25,11 +25,10 @@ const ready = async page => {
 };
 const untilOrder = (page, expected) => page.waitForFunction(order => TD.viewerState().winIds.join(',') === order, expected.join(','));
 const toolbar = async page => {
-  // Enter the activation zone before looking up the chip. The initial peek can
-  // expire while the browser is waiting for a stable pointer target.
-  await page.mouse.move(page.viewportSize().width / 2, 3);
-  if (await page.locator('#tb').evaluate(e => e.inert)) await page.keyboard.press('Control+Alt+Home');
-  await page.locator('#tb:not([inert]) #chip').hover();
+  if (await page.locator('#tb').evaluate(e => e.inert)) {
+    await page.keyboard.press(await page.getAttribute('#handle', 'aria-keyshortcuts'));
+  }
+  await page.locator('#tb:not([inert]) #b-collapse').hover();
 };
 
 let seq = 0;
@@ -145,6 +144,8 @@ async function foreground(ctx) {
   await p.click(target(4));
   await p.waitForFunction(() => TD.mock.windowMoves.length === 3);
   assert.deepEqual((await moves(p))[2], { sourceId: 3, destinationId: 4 });
+  // The initial frame can precede the trace hook. Give the idle fallback one poll.
+  await p.waitForFunction(() => trace.frames.length > 0);
   assert.deepEqual(await p.evaluate(() => [trace.monitors, trace.frames, TD.viewerState().winIds]), [[], [1], [1]]);
   await p.close();
   const old = await viewer(ctx, 'windowMove=legacy');
@@ -199,7 +200,9 @@ async function guard(ctx) {
   await p.keyboard.press('Control+Alt+Space');
   await p.locator('#qpal').waitFor();
   await p.keyboard.press('Enter');
-  await p.locator(panel).waitFor();
+  await p.waitForFunction(() => TD.mock.runs.length === 1);
+  assert.equal(await p.locator('.move-panel').count(), 0);
+  await select(p);
   await p.keyboard.press('Escape');
   assert(!await p.evaluate(() => trace.input.some(e => e.kind === 'key' || e.kind === 'mouseButton')));
   await p.evaluate(() => { trace.input = []; });
@@ -339,7 +342,11 @@ async function arrange(ctx) {
   await untilOrder(other, [4]);
   await untilOrder(p, [1,2,3]);
   await other.keyboard.press('Control+Alt+Space');
-  await other.locator('#qpal [data-command="moveWindow"]').click();
+  await other.locator('#qpal-edit').waitFor();
+  assert.equal(await other.locator('#qpal [data-command="moveWindow"]').count(), 0);
+  await other.keyboard.press('Escape');
+  await toolbar(other);
+  await other.click('#b-move');
   await other.locator(panel).waitFor();
   await inside(other, 4);
   await other.click(target(3));
@@ -666,7 +673,8 @@ async function editor(ctx) {
   const p = await viewer(ctx);
   await p.keyboard.press('Control+Alt+Space');
   await p.click('#qpal-edit');
-  await p.click('#qa-ed .qa-entry[data-command="moveWindow"]');
+  await p.waitForSelector('#qa-ed .qa-entry');
+  assert.equal(await p.locator('#qa-ed .qa-entry[data-command="moveWindow"]').count(), 0);
   await p.evaluate(() => {
     const transfer = new DataTransfer();
     transfer.items.add(new File(['not an icon'], 'ignored.png', { type: 'image/png' }));
@@ -675,10 +683,15 @@ async function editor(ctx) {
     }
   });
   assert.deepEqual(await p.evaluate(() => [trace.files, TD.viewerState().files, TD.mock.picks]), [[],0,0]);
-  await p.click('#qa-shortcut');
-  await p.keyboard.press('Control+Alt+Shift+g');
-  await p.click('#qa-save');
+  await p.click('#qa-cancel');
   await p.locator('#qa-ed').waitFor({ state:'detached' });
+  await toolbar(p);
+  await p.click('#b-custom');
+  await p.click('.cp-help');
+  await p.click('#hpop [data-shortcut="move"]');
+  await p.keyboard.press('Control+Alt+Shift+g');
+  await p.click('#sk-save');
+  await p.waitForSelector('#hpop', { state: 'hidden' });
   await p.waitForFunction(() => document.querySelector('#b-move').getAttribute('aria-label').includes('Shift'));
   await p.keyboard.press('Control+Alt+Shift+g');
   await p.locator(panel).waitFor();

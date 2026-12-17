@@ -1,4 +1,4 @@
-/* 독립 원격 뷰어 (v0.4.0) — 100% 풀캔버스 + 초저지연 입력/프레임 풀
+/* Remote viewer with event-driven frame reads and per-pane input routing.
  * #b-file opens the local file manager. #b-snap controls magnetic snapping.
  *             tailnet://desktop-state → UAC 보류(desktopHeld: 연결 유지 · 픽셀 지움 · 입력 차단) / 0모니터(waitingDisplay: 가상 모니터 추가) ·
  *             uipiBlocked 안내 · 세션의 모니터 목록 변화 즉시 반영 · 원격 VDD 추가/제거 · PC 별칭 제목
@@ -34,10 +34,9 @@
     ['viewOnly', '#b-mode', 'eye', '보기 전용'], ['fullscreen', '#b-full', 'fullscreen', '전체화면'],
     ['keyframe', '#b-key', 'keyframe', '화면 새로고침'], ['sas', '#b-sas', 'shield', 'Ctrl+Alt+Del'],
   ];
-  const POPS = { files: ['#b-file', '#fcard'], split: ['#b-split', '#split-pop'], popout: ['#b-pop', '#popout-pop'], vdd: ['#b-vadd', '#vdd-pop'], q: ['#b-q', '#pop'], help: [null, '#hpop'], clip: ['#b-clip', '#clpop'], custom: ['#b-custom', '#cpop'] };
+  const POPS = { split: ['#b-split', '#split-pop'], popout: ['#b-pop', '#popout-pop'], vdd: ['#b-vadd', '#vdd-pop'], q: ['#b-q', '#pop'], help: [null, '#hpop'], clip: ['#b-clip', '#clpop'], custom: ['#b-custom', '#cpop'] };
   const MOVE_INTERVAL_MS = 8; // ~120Hz 마우스 이동 스로틀
   const RETRACT_MS = 350; // 영역 이탈 → 수축 시작 (페이드 140ms 포함 총 ≤ 490ms)
-  const FIRST_PEEK_MS = 1500;
   const IDLE_MS = 1200; // 새 프레임이 없으면 "대기"
   const FT_N = 64; // FPS 링 버퍼
   const RECONNECT_KEY = 'td.reconnect';
@@ -56,7 +55,7 @@
   /* §11.4 별칭 우선 제목 (원래 이름은 툴팁) */
   const peerTitle = () => { if (!S.info) return ''; const a = S.aliases[S.info.peerId]; return TD.safeDisplay(typeof a === 'string' && a.trim() ? a.trim() : S.info.peerName); };
   // QA/진단용 읽기 전용 카운터
-  const stats = { eventPulls: 0, rafPulls: 0, framesDrawn: 0, movesSent: 0, lastRetractMs: null, localShortcuts: 0, lastMove: null };
+  const stats = { eventPulls: 0, backupPulls: 0, movesMerged: 0, wheelsMerged: 0, framesDrawn: 0, movesSent: 0, lastRetractMs: null, localShortcuts: 0, lastMove: null };
   TD.viewerStats = stats;
 
   /* ---------- 상태 카드: 대기(200ms 뒤 등장) · 재연결 · 종료 · 오류 — spec 함수로 그려 언어를 바꾸면 다시 그림 ---------- */
@@ -99,7 +98,7 @@
 
   /* ---------- 상단 툴바: 진입 즉시 · 이탈 350ms · 캔버스 클릭 0ms ---------- */
   const ov = $('#ov'), tb = $('#tb'), pop = $('#pop'), handle = $('#handle');
-  const OV = { open: true, t: null, peek: null, inside: false, kb: false, leaveAt: 0, block: false };
+  const OV = { open: false, t: null, inside: false, kb: false, leaveAt: 0, block: false };
   const CLICK_KEY = 'td.toolbarClickOnly';
   let clickRevision = 0;
   function applyClickOnly(enabled) {
@@ -143,7 +142,7 @@
     tb.inert = !open;
     toolbarTools.refresh();
     if (!open) {
-      if (S.pop && S.pop !== 'files') setPop(null);
+      if (S.pop) setPop(null);
       OV.kb = false;
       if (OV.leaveAt) { stats.lastRetractMs = Math.round(performance.now() - OV.leaveAt); OV.leaveAt = 0; }
       if (ov.contains(document.activeElement)) focusCanvas();
@@ -151,31 +150,31 @@
   }
   function ovEnter() { clearTimeout(OV.t); OV.t = null; OV.leaveAt = 0; if (!OV.open) setOv(true); }
   function ovLeave() { if (S.clickOnly || toolbarTools.pinned() || !OV.open || OV.t) return; OV.leaveAt = performance.now(); OV.t = setTimeout(ovTry, RETRACT_MS); }
-  const ovHeld = () => TD.monitorMenu.active() || (!!S.pop && S.pop !== 'files') || !!ov.querySelector(':focus-visible') || (OV.kb && ov.contains(document.activeElement)) || TD.dialogOpen();
+  const ovHeld = () => TD.monitorMenu.active() || !!S.pop || !!ov.querySelector(':focus-visible') || (OV.kb && ov.contains(document.activeElement)) || TD.dialogOpen();
   function ovTry() {
     OV.t = null;
     if (S.clickOnly || toolbarTools.pinned() || toolbarTools.dragging() || OV.inside || ovHeld()) { OV.leaveAt = 0; return; }
     setOv(false);
   }
   function ovRecheck() { if (OV.open && !OV.inside) ovLeave(); }
-  function ovSnapClose() { clearTimeout(OV.peek); clearTimeout(OV.t); OV.t = null; OV.leaveAt = 0; if (OV.open) setOv(false, true); }
+  function ovSnapClose() { clearTimeout(OV.t); OV.t = null; OV.leaveAt = 0; if (OV.open) setOv(false, true); }
   function toggleToolbar(keyboard) {
-    if (OV.open) { OV.block = true; clearTimeout(OV.peek); setOv(false); return; }
+    if (OV.open) { OV.block = true; setOv(false); return; }
     OV.kb = keyboard;
     ovEnter();
     if (keyboard) tb.querySelector('.ib:not([hidden]):not(#b-collapse)')?.focus();
   }
-  // 이동은 "영역 안↔밖 전환" 순간만 처리 — 원격 화면에서 계속 움직여도 타이머를 연장하지 않음
+  // Only the actual folded button may expand the toolbar. The viewport edge belongs to the desktop.
   document.addEventListener('pointermove', (e) => {
-    if (S.clickOnly || S.buttons.size || e.buttons || paneDrag || drag || toolbarTools.dragging() || picker.active() || TD.monitorMenu.active()) return;
-    const inside = (toolbarTools.nearTop() && e.clientY < (OV.open ? 48 : 10)) || ov.contains(e.target);
+    if (S.clickOnly || e.pointerType !== 'mouse' || S.buttons.size || e.buttons || paneDrag || drag || toolbarTools.dragging() ||
+        picker.active() || TD.monitorMenu.active() || TD.dialogOpen()) return;
+    const inside = OV.open ? ov.contains(e.target) : handle.contains(e.target);
     if (!inside) OV.block = false;
     if (inside === OV.inside) return;
     OV.inside = inside;
     if (inside) { if (!OV.block) ovEnter(); } else ovLeave();
   }, { passive: true });
   document.documentElement.addEventListener('pointerleave', () => { OV.inside = false; OV.block = false; ovLeave(); });
-  ov.addEventListener('pointerdown', () => clearTimeout(OV.peek), true);
   ov.addEventListener('focusout', () => setTimeout(() => { if (!ov.contains(document.activeElement)) { OV.kb = false; ovRecheck(); } }, 0));
   ov.addEventListener('keydown', (e) => {
     if ((e.key === 'ArrowRight' || e.key === 'ArrowLeft') && tb.contains(document.activeElement)) {
@@ -201,27 +200,47 @@
       if (btn) $(btn).setAttribute('aria-expanded', String(kind === k));
       $(box).hidden = kind !== k;
     }
-    if (previous === 'files' && kind !== 'files') fileManager.closed();
     if (previous === 'help' && kind !== 'help') shortcutEditor.closed();
     if (!kind) { toolbarTools.refresh(); ovRecheck(); return; }
-    if (kind === 'files') fileManager.opened(byUser);
-    else if (kind === 'q') renderPop();
+    if (kind === 'q') renderPop();
     else if (kind === 'help') renderHelp();
     else if (kind === 'clip') renderClip();
     else if (kind === 'custom') renderCustom();
     else if (kind === 'split') renderSplit();
     else if (kind === 'popout') renderPopout();
     else if (kind === 'vdd') renderVdd();
-    if (kind === 'files') ovRecheck();
-    else ovEnter();
+    ovEnter();
     toolbarTools.refresh();
-    const first = kind === 'files' ? $('#file-sent') : $(POPS[kind][1]).querySelector('[aria-checked="true"], button:not(:disabled)');
-    if (first && byUser && (kind === 'files' || kind === 'help' || OV.kb || !ov.contains(document.activeElement))) first.focus({ preventScroll: true });
+    const first = $(POPS[kind][1]).querySelector('[aria-checked="true"], button:not(:disabled)');
+    if (first && byUser && (kind === 'help' || OV.kb || !ov.contains(document.activeElement))) first.focus({ preventScroll: true });
   }
   const togglePop = (k) => () => setPop(S.pop === k ? null : k);
   $('#b-q').addEventListener('click', togglePop('q'));
   $('#b-custom').addEventListener('click', togglePop('custom'));
-  $('#b-file').addEventListener('click', togglePop('files'));
+  // The transfer window stays open alongside the desktop and other tools.
+  const fileCard = $('#fcard'), fileButton = $('#b-file');
+  function openFiles(byUser) {
+    if (byUser) {
+      dropHeld();
+      if (S.pop) setPop(null);
+    }
+    if (fileCard.hidden) {
+      fileCard.hidden = false;
+      fileButton.setAttribute('aria-expanded', 'true');
+      fileManager.opened(byUser);
+    }
+    if (byUser) fileCard.querySelector('[aria-selected="true"]').focus({ preventScroll: true });
+    ovRecheck();
+  }
+  function closeFiles(refocus) {
+    if (fileCard.hidden) return;
+    fileCard.hidden = true;
+    fileButton.setAttribute('aria-expanded', 'false');
+    fileManager.closed();
+    if (refocus && OV.open) (fileButton.hidden ? $('#b-custom') : fileButton).focus({ preventScroll: true });
+    else if (refocus) focusCanvas();
+  }
+  fileButton.addEventListener('click', () => fileCard.hidden ? openFiles(true) : closeFiles(true));
   function renderHelp() {
     shortcutEditor.open();
   }
@@ -235,7 +254,6 @@
   }
   document.addEventListener('pointerdown', (e) => {
     if (!S.pop) return;
-    if (S.pop === 'files' && ov.contains(e.target)) return;
     if (!popButton(S.pop).contains(e.target) && !$(POPS[S.pop][1]).contains(e.target)) setPop(null);
   });
   ov.addEventListener('keydown', (e) => {
@@ -511,7 +529,7 @@
     el.append(badge);
     el.dataset.mon = String(mid);
     el.classList.add('waiting');
-    const pane = { mid, el, canvas: cv, ctx: cv.getContext('2d', { alpha: false }), tag, more, badge, h264: null, gotFrame: false, pulling: false, pendingPull: false, failures: 0 };
+    const pane = { mid, el, canvas: cv, ctx: cv.getContext('2d', { alpha: false }), tag, more, badge, h264: null, gotFrame: false, pulling: false, pendingPull: 0, lastRead: 0, failures: 0 };
     bindPane(pane);
     bindPaneTag(pane);
     return pane;
@@ -531,7 +549,10 @@
       return;
     }
     for (const [mid, p] of panes) if (!want.includes(mid)) { if (p.h264) p.h264.close(); p.el.remove(); panes.delete(mid); }
-    for (const mid of want) if (!panes.has(mid)) { panes.set(mid, makePane(mid)); requestKey(true); }
+    const added = want.filter(mid => !panes.has(mid));
+    for (const mid of added) panes.set(mid, makePane(mid));
+    // A keyframe request refreshes the whole subscription, including new panes.
+    if (added.length) requestKey(true);
     panesEl.className = 'panes n' + want.length;
     panesEl.replaceChildren(...want.map((mid) => panes.get(mid).el));
     S.winIds = want;
@@ -764,11 +785,13 @@
       e.preventDefault(); e.stopPropagation(); return;
     } else if (!drag && S.pop && !$('#qa-dock').contains(e.target) && $('#rail-pop').hidden) {
       const back = popButton(S.pop);
-      const auto = S.pop === 'files' && !fileManager.manual();
       setPop(null);
-      if (auto || !OV.open) focusCanvas();
+      if (!OV.open) focusCanvas();
       else back.focus({ preventScroll: true });
-    } else if (OV.open && !drag && (S.clickOnly || ov.contains(e.target)) && !$('#qa-dock').contains(e.target) &&
+    } else if (!drag && !fileCard.hidden && fileCard.contains(e.target)) {
+      closeFiles(true);
+    } else if ((isCanvas(e.target) || e.target === document.body) && localAction(e)) return;
+    else if (OV.open && !drag && (S.clickOnly || ov.contains(e.target)) && !$('#qa-dock').contains(e.target) &&
       !$('#qa-dock.open[data-mode="drawer"]') && $('#rail-pop').hidden) ovSnapClose();
     else return;
     K.swallow.add(resolveCode(e));
@@ -1571,7 +1594,7 @@
     ariaShortcut($('#b-move'), shortcut);
   }
   function ariaShortcut(el, display) {
-    if (display) el.setAttribute('aria-keyshortcuts', display.replace(/^Ctrl\+/, 'Control+'));
+    if (display) el.setAttribute('aria-keyshortcuts', display.replace(/\bCtrl\b/, 'Control').replace(/\bWin\b/, 'Meta'));
     else el.removeAttribute('aria-keyshortcuts');
   }
   function updateMonitorLabel(seg, split) {
@@ -1581,10 +1604,10 @@
   }
   $('#b-move').addEventListener('click', () => showWindowMove());
   const toolbarTools = TD.viewerTools.create({
-    toggle: toggleToolbar, open: () => OV.open, reveal: ovEnter, closePop: () => { if (S.pop !== 'files') setPop(null); }, focus: focusCanvas,
+    toggle: toggleToolbar, open: () => OV.open, reveal: ovEnter, closePop: () => setPop(null), focus: focusCanvas,
     canDrag: () => !S.buttons.size && !paneDrag && !drag && !picker.active() && !TD.monitorMenu.active() && !TD.dialogOpen(),
     prepare() {
-      clearTimeout(OV.peek); clearTimeout(OV.t); OV.t = null; OV.leaveAt = 0;
+      clearTimeout(OV.t); OV.t = null; OV.leaveAt = 0;
       TD.tooltip.hide(); dropHeld();
       if (S.pressed.size) releaseAll();
     },
@@ -1613,7 +1636,7 @@
     },
   });
   const shortcutEditor = TD.shortcuts.create({
-    host: hpop, quick, peer: peerTitle,
+    host: hpop, quick,
     close() { setPop(null); $('#b-custom').focus({ preventScroll: true }); },
   });
   /* ---------- §11.3 원격 화면 상태: ready · waitingDisplay(모니터 0) · desktopHeld(UAC 보안 화면) ---------- */
@@ -1722,21 +1745,16 @@
   // Keep file browsing available even when this session cannot send.
   const acceptsDrops = () => !TD.dialogOpen() && !picker.active() && !TD.monitorMenu.active();
   const fileManager = TD.fileManager.create({
-    sessionId, acceptsDrops, fmtSize,
+    focusCanvas,
+    sessionId, acceptsDrops, fmtSize, peerName: peerTitle,
+    canRequest: () => S.info?.capabilities?.includes('hostFilePicker'),
     canFile: () => S.info && !S.ended && !S.reconnecting && !S.info.viewOnly && canTransfer() &&
       S.info.capabilities?.includes('fileTransfer'),
     sendBlock: () => S.info?.viewOnly ? t('파일 보내기 · 보기 전용') :
       S.ended || S.reconnecting || !canTransfer() ? transferHint('파일 보내기 · 원격 화면 대기 중') :
         t('파일 보내기 · 이 PC 미지원'),
-    open: () => setPop('files', false),
-    close: refocus => {
-      if (S.pop !== 'files') return;
-      setPop(null);
-      if (refocus) {
-        if (OV.open) popButton('files').focus({ preventScroll: true });
-        else focusCanvas();
-      }
-    },
+    open: () => openFiles(false),
+    close: closeFiles,
   });
 
   /* ---------- §11.4 자석 모드 (분리 뷰어 창 가장자리 16px 자동 붙이기 · 드래그 중 Alt 로 일시 해제) ---------- */
@@ -1804,19 +1822,25 @@
     : buf && buf.buffer instanceof ArrayBuffer ? buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength)
       : Array.isArray(buf) ? new Uint8Array(buf).buffer : null);
 
-  /** 패널 하나의 프레임 1회 당기기. 이미 진행 중이면 pending 표시 → 끝나는 즉시 재실행(await 중첩 없음). */
-  async function pullFrame(p) {
-    if (S.ended || S.reconnecting || !p || panes.get(p.mid) !== p) return;
-    if (p.pulling) { p.pendingPull = true; return; }
+  // A frame-ready signal corresponds to one entry in the native per-monitor FIFO.
+  // Count signals during decode so a burst of dependent deltas drains in order.
+  async function pullFrame(p, backup = false) {
+    if (!p || !currentFrame(p, S.frameGen)) return;
+    if (p.pulling) { p.pendingPull = Math.min(4, p.pendingPull + 1); return; }
     p.pulling = true;
     try {
+      let reads = 0;
       do {
-        p.pendingPull = false;
         const gen = S.frameGen;
         const ab = toArrayBuffer(await ipc.pollViewerFrame(sessionId, p.mid));
-        if (ab && ab.byteLength) await render(p, ab, gen);
+        p.lastRead = performance.now();
+        if (ab?.byteLength) await render(p, ab, gen);
         p.failures = 0;
-      } while (p.pendingPull && !S.ended && !S.reconnecting && panes.get(p.mid) === p);
+        // A startup/recovery poll can find a full queue before listeners attached.
+        const drain = backup && ab?.byteLength && ++reads < 4;
+        if (!p.pendingPull && !drain) break;
+        if (p.pendingPull) --p.pendingPull;
+      } while (currentFrame(p, S.frameGen));
     } catch (e) {
       if (panes.get(p.mid) !== p || detaching || !targetIds().includes(p.mid)) return;
       p.failures += 1;
@@ -1825,17 +1849,23 @@
       if (p.failures > 30 && !S.reconnecting) ended(() => ({ title: t('화면을 받을 수 없습니다'), sub: ipc.errText(e), actions: [againBtn, closeBtn] }));
     } finally { p.pulling = false; }
   }
-  function rafLoop() {
+  function frameWatchdog() {
     if (S.ended) return;
-    for (const p of panes.values()) if (!p.pulling) { stats.rafPulls += 1; pullFrame(p); }
-    requestAnimationFrame(rafLoop);
+    const now = performance.now();
+    for (const p of panes.values()) {
+      if (!currentFrame(p, S.frameGen) || p.pulling || now - p.lastRead < 200) continue;
+      stats.backupPulls++;
+      pullFrame(p, true);
+    }
+    setTimeout(frameWatchdog, 250);
   }
   setInterval(renderChip, 500);
 
   /* ---------- 입력 (패널별 좌표 → 그 패널의 monitorId) ---------- */
   // Preserve FIFO across resets. Only explicit key cleanup can cross a generation boundary.
-  let inputTail = Promise.resolve();
+  let inputTail = Promise.resolve(), pendingMotion = null;
   function queueInput(invoke, cleanup = false) {
+    pendingMotion = null; // Never combine motion across a key, button, command or release.
     const gen = S.inputGen;
     const pending = inputTail.then(() => (cleanup || gen === S.inputGen) ? invoke() : false);
     inputTail = pending.catch(() => {}); // Report failures to the caller without blocking later input.
@@ -1847,6 +1877,7 @@
   }
   function invalidateInput() {
     S.inputGen += 1;
+    pendingMotion = null;
     clearTimeout(S.move.timer);
     S.move.timer = null;
     S.move.queued = null;
@@ -1870,18 +1901,44 @@
     const x = (e.clientX - r.left) / r.width, y = (e.clientY - r.top) / r.height;
     return { x: Math.min(1, Math.max(0, x)), y: Math.min(1, Math.max(0, y)), inside: x >= 0 && x <= 1 && y >= 0 && y <= 1, mid: p.mid };
   }
-  function sendMove(n, follow, press) {
+  function mergeMotion(last, pane, point, follow) {
+    if (!last || last.pane !== pane || last.follow?.kind !== follow?.kind) return false;
+    if (!follow) {
+      last.point = point;
+      stats.movesMerged++;
+      return true;
+    }
+    if (follow.kind !== 'mouseWheel' || last.point.x !== point.x || last.point.y !== point.y) return false;
+    const { deltaX: dx, deltaY: dy } = last.follow;
+    if (Math.sign(dx) !== Math.sign(follow.deltaX) || Math.sign(dy) !== Math.sign(follow.deltaY)) return false;
+    const x = dx + follow.deltaX, y = dy + follow.deltaY;
+    if (x < -32768 || x > 32767 || y < -32768 || y > 32767) return false;
+    last.follow.deltaX = x;
+    last.follow.deltaY = y;
+    stats.wheelsMerged++;
+    return true;
+  }
+  function sendMove(point, follow, press) {
     S.move.last = performance.now();
     S.move.queued = null;
-    stats.movesSent += 1;
-    stats.lastMove = { monitorId: n.mid, normX: n.x, normY: n.y };
-    const generation = S.inputGen, pane = panes.get(n.mid);
-    const current = () => generation === S.inputGen && canInput() && pane?.gotFrame && panes.get(n.mid) === pane;
-    return queueInput(async () => {
+    const generation = S.inputGen, pane = panes.get(point.mid);
+    if (mergeMotion(pendingMotion, pane, point, follow)) return;
+    const entry = { pane, point, follow };
+    const current = () => generation === S.inputGen && canInput() && pane?.gotFrame && panes.get(point.mid) === pane;
+    const request = queueInput(async () => {
+      if (entry === pendingMotion) pendingMotion = null;
       if (!current()) return;
-      const moved = await ipc.sendSessionInput(sessionId, { kind: 'mouseMove', monitorId: n.mid, normX: n.x, normY: n.y });
-      // A panel can disappear while the IPC call is pending. Never press or
-      // scroll at the previous cursor location when the target was rejected.
+      const n = entry.point;
+      stats.movesSent++;
+      stats.lastMove = { monitorId: n.mid, normX: n.x, normY: n.y };
+      const move = { kind: 'mouseMove', ...stats.lastMove };
+      // Native dispatch validates the coordinate and action under the same ownership check.
+      if (ipc.isTauri && follow) {
+        const sent = await ipc.sendSessionInput(sessionId, move, follow);
+        if (press) press.sent = !!sent;
+        return;
+      }
+      const moved = await ipc.sendSessionInput(sessionId, move);
       if (!moved || !follow || !current()) return;
       const sent = await ipc.sendSessionInput(sessionId, follow);
       if (press) press.sent = !!sent;
@@ -1889,6 +1946,8 @@
       if (!S.ended) console.warn('input', TD.i18n.code(ipc.rawErr(e)) || 'error');
       if (press && generation === S.inputGen) releaseAll();
     });
+    if (!press) pendingMotion = entry;
+    return request;
   }
   const BTN = ['left', 'middle', 'right', 'x1', 'x2'];
   function bindPane(p) {
@@ -1910,14 +1969,14 @@
       // 원격 화면 클릭 = 툴바 · 팝오버 0ms 즉시 수축 (상단에서 클릭했다면 영역을 벗어날 때까지 재개방 안 함)
       if (!TD.dialogOpen()) {
         if (!toolbarTools.pinned()) ovSnapClose();
-        OV.inside = toolbarTools.nearTop() && e.clientY < 48; OV.block = OV.inside;
+        OV.inside = OV.block = false;
       }
       setActive(p.mid);
       focusCanvas();
       const n = norm(e, p);
       if (!n.inside || !p.gotFrame) return;
       picker.point(p.mid, e);
-      flushHeld();
+      flushHeld(e);
       if (!canInput()) { if (S.info && S.info.viewOnly) TD.toast(t('보기 전용 모드입니다'), 'warn', { key: 'view-only' }); return; }
       const b = BTN[e.button]; if (!b) return;
       e.preventDefault();
@@ -1949,19 +2008,22 @@
       const clamp = (v) => Math.max(-32768, Math.min(32767, Math.round(v)));
       const dy = clamp(-e.deltaY * unit * 1.2), dx = clamp(e.deltaX * unit * 1.2);
       if (dx || dy) {
-        flushHeld();
+        flushHeld(e);
         clearTimeout(S.move.timer); S.move.timer = null;
         sendMove(n, { kind: 'mouseWheel', deltaX: dx, deltaY: dy });
       }
     }, { passive: false });
   }
 
-  // Only defer potential local shortcut prefixes. Send physical Shift even during IME composition.
-  const HOLDABLE = new Set(['ControlLeft', 'ControlRight', 'AltLeft']);
+  // Wait for the next physical key or pointer action before forwarding a modifier.
+  const HOLDABLE = /^(?:Shift|Alt|Control|Meta)(?:Left|Right)$/;
   const isShift = (code) => code === 'ShiftLeft' || code === 'ShiftRight';
   const K = { held: new Set(), swallow: new Set() };
   const modifiers = new Set(['Shift', 'Control', 'Alt', 'Meta']);
   function resolveCode(e) {
+    // Korean IME keys may be reported on the physical right Alt/Ctrl switches.
+    if (e.key === 'HangulMode') return 'Lang1';
+    if (e.key === 'HanjaMode') return 'Lang2';
     if (TD.scancodes.fromCode(e.code)) return e.code;
     if (modifiers.has(e.key)) return e.key + (e.location === 2 ? 'Right' : 'Left');
     return e.code;
@@ -1972,6 +2034,7 @@
   }
   function modifierDown(e, code) {
     if (isShift(code)) return e.shiftKey;
+    if (code.startsWith('Meta')) return e.metaKey;
     return code.startsWith('Control') ? e.ctrlKey : e.altKey;
   }
   function flushHeld(e) {
@@ -2007,6 +2070,12 @@
     if (TD.dialogOpen() || typingTarget(document.activeElement) || S.pop === 'help') return;
     const code = resolveCode(e);
     if (e.repeat && (K.swallow.has(code) || K.held.has(code))) { e.preventDefault(); return; }
+    const ae = document.activeElement;
+    const onDesktop = isCanvas(ae) || ae === document.body;
+    // Navigation and activation keys still belong to the focused local control.
+    if (!onDesktop && !e.ctrlKey && !e.altKey && !e.metaKey &&
+        (/^(?:Tab|Enter|NumpadEnter|Space|Escape|Arrow\w+|Home|End|PageUp|PageDown)$/.test(code) ||
+         ae?.matches('select, [role="combobox"]'))) return;
     const act = localAction(e);
     if (act) {
       e.preventDefault();
@@ -2017,13 +2086,11 @@
       act();
       return;
     }
-    const ae = document.activeElement;
-    if (S.pop || (ae && !isCanvas(ae) && ae !== document.body)) return;
+    if (S.pop || !onDesktop) return;
     if (!canInput() || !activePane()?.gotFrame) return;
     e.preventDefault();
-    const plainAltRight = code === 'AltRight' && e.key === 'Alt' && !e.isComposing && !e.getModifierState?.('AltGraph');
-    const localShift = isShift(code) && !e.isComposing && !e.getModifierState?.('AltGraph');
-    if ((HOLDABLE.has(code) || plainAltRight || localShift) && Array.from(S.pressed).every(isShift) && !S.pressed.has(code)) {
+    const asModifier = HOLDABLE.test(code);
+    if (asModifier && Array.from(S.pressed).every(isShift) && !S.pressed.has(code)) {
       K.held.add(code);
       return;
     }
@@ -2053,7 +2120,23 @@
       if (tracked(other)) code = other;
     }
     if (K.swallow.delete(code) && !S.pressed.has(code)) { K.held.delete(code); e.preventDefault(); return; }
-    if (K.held.has(code)) flushHeld();
+    if (K.held.has(code)) {
+      // A modifier-only shortcut fires on release, never when it prefixed a remote input.
+      const remoteFocused = isCanvas(document.activeElement) || document.activeElement === document.body;
+      const alone = [...K.held].every(key => key === code || (!K.swallow.has(key) &&
+        key.replace(/(Left|Right)$/, '') !== code.replace(/(Left|Right)$/, '') && modifierDown(e, key)));
+      const act = alone && remoteFocused && !S.pop && !S.pressed.size && !S.buttons.size &&
+        !TD.dialogOpen() && !picker.active() && !TD.monitorMenu.active() && localAction(e);
+      if (act) {
+        e.preventDefault();
+        K.held.delete(code);
+        for (const key of K.held) K.swallow.add(key);
+        stats.localShortcuts++;
+        act();
+        return;
+      }
+      flushHeld();
+    }
     if (!S.pressed.delete(code)) return;
     e.preventDefault();
     sendKey(code, false);
@@ -2280,14 +2363,10 @@
     await refreshWindowSet();
     if (S.ended) return;
     if (!refreshing && !refreshPending && !pendingWinIds && !detaching) rememberLayout();
-    // 첫 표시: 툴바를 잠깐 보여 준 뒤 접음(수축 측정에서 제외)
-    setOv(true);
-    OV.peek = setTimeout(() => {
-      if (!toolbarTools.pinned() && !toolbarTools.dragging() && !ovHeld() && !ov.matches(':hover') && !OV.inside) setOv(false);
-    }, FIRST_PEEK_MS);
+    // A saved pin or an explicit user action is the only reason to start expanded.
     focusCanvas();
-    for (const p of panes.values()) pullFrame(p);
-    requestAnimationFrame(rafLoop);
+    for (const p of panes.values()) pullFrame(p, true);
+    setTimeout(frameWatchdog, 250);
   }
   /* QA 진단용 읽기 전용 상태 */
   TD.viewerState = () => ({ winIds: S.winIds.slice(), activeMid: S.activeMid, openIds: S.openIds.slice(), reconnecting: S.reconnecting, ended: S.ended, hidden: S.hidden.slice(), clipSync: S.clipSync, clickOnly: S.clickOnly, files: fileManager.size(), fps: fpsNow(), display: S.display, uipi: S.uipi, snap: S.snap, canInput: !!canInput(), title: S.info ? peerTitle() : '', monitors: mons().map((m) => m.id), manual: fileManager.manual() });

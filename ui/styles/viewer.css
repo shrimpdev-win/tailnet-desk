@@ -736,7 +736,9 @@ body.viewer {
   justify-content: space-between;
   padding: 0 0 6px 6px;
 }
-.fc-h strong { font-size: 13.5px; font-weight: 600; }
+.fc-h strong { flex: none; font-size: 13.5px; font-weight: 600; }
+#file-direction { min-width: 0; flex: 1; margin: 0 8px; font-size: 11.5px; color: var(--fg2); }
+.fc-h .ib { flex: none; }
 .fc-h .ib, .frow .ib { width: 26px; height: 26px; }
 .fc-tabs {
   display: flex;
@@ -803,7 +805,7 @@ body.viewer {
   overflow-y: auto;
   overscroll-behavior: contain;
 }
-#received-list .frow { min-height: 36px; }
+.frow.failed .fr-meta { white-space: normal; overflow-wrap: anywhere; }
 @media (max-width: 410px) {
   .fc-foot { flex-direction: column; padding: 8px 0 2px; }
   .fc-foot .btn, .fc-inbox-tools { width: 100%; }

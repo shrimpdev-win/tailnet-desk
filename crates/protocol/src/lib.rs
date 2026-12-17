@@ -29,6 +29,8 @@ pub const FRAME_FLAG_MONITOR_TAGGED: u8 = 0x04;
 pub const EXT_MULTI_MONITOR_STREAM: &str = "multiMonitorStream";
 pub const EXT_QUICK_ACTION_CHORD: &str = "quickActionChord";
 pub const EXT_FILE_TRANSFER: &str = "fileTransfer";
+/// A single explicit host-side picker, with no remote path argument.
+pub const EXT_HOST_FILE_PICKER: &str = "hostFilePicker";
 /// Legacy wire identifier. Decode older peers' messages without advertising support.
 pub const EXT_FILE_PULL: &str = "filePull";
 pub const MAX_CLIPBOARD_FILES: usize = 32;
@@ -450,6 +452,10 @@ pub enum WireMessage {
         batch_id: String,
         item_id: u32,
     },
+    HostFilePick {
+        transfer_id: String,
+        token: String,
+    },
     FileOffer {
         transfer_id: String,
         file_name: String,
@@ -775,6 +781,7 @@ impl std::fmt::Debug for WireMessage {
                 .field("count", &files.len())
                 .finish_non_exhaustive(),
             Self::FilePullRequest { .. } => f.write_str("FilePullRequest(..)"),
+            Self::HostFilePick { .. } => f.write_str("HostFilePick(..)"),
             Self::FileOffer { size_bytes, .. } => f
                 .debug_struct("FileOffer")
                 .field("size_bytes", size_bytes)

@@ -23,7 +23,7 @@ use windows::Win32::{
         FileDispositionInfo, FileRenameInfo, GetDriveTypeW, SetFileInformationByHandle, DELETE,
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
         FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO,
-        FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
     },
 };
 
@@ -50,7 +50,7 @@ fn lock_directory(path: &Path) -> R<File> {
 
 fn lock_existing_directory(path: &Path) -> R<Option<File>> {
     let file = match OpenOptions::new()
-        .access_mode(FILE_READ_ATTRIBUTES.0)
+        .access_mode(FILE_READ_ATTRIBUTES.0 | FILE_TRAVERSE.0)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
         .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
         .open(path)
@@ -185,6 +185,15 @@ pub(super) struct Downloads {
 }
 
 impl Downloads {
+    pub(super) fn for_receiver(custom: Option<&Path>, service: bool) -> R<Self> {
+        if service && custom.is_none() {
+            return Self::service_inbox(known_folder(
+                &windows::Win32::UI::Shell::FOLDERID_Downloads,
+            )?);
+        }
+        Self::open_configured(custom)
+    }
+
     pub fn open_configured(custom: Option<&Path>) -> R<Self> {
         if let Some(path) = custom {
             return Self::existing(path);
@@ -214,6 +223,11 @@ impl Downloads {
             let _volume = policy::pin_service_drive(&target)?;
             Self::create_directory(&target)?;
             return Self::existing(&target);
+        }
+        if matches!(fs::symlink_metadata(&path), Err(e) if e.kind() == ErrorKind::NotFound) {
+            let _parent = policy::pin_service_parent(&path)?;
+            Self::create_directory(&path)?;
+            return Self::create_under(path, &["TailnetDesk"]);
         }
         Self::create_under(path, &["TailnetDesk"])
     }
@@ -434,6 +448,17 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn download_directory_cannot_be_renamed_while_pinned() {
+        let home = Profile::new();
+        let downloads = home.downloads();
+        let path = downloads.root.path.clone();
+        let moved = home.0.join("moved");
+        assert!(fs::rename(&path, &moved).is_err());
+        drop(downloads);
+        fs::rename(&path, &moved).unwrap();
+    }
+
+    #[test]
     fn service_drive_guard_only_pins_the_parent_of_the_dedicated_folder() {
         let home = Profile::new();
         let drive = home.0.ancestors().last().unwrap();
@@ -512,7 +537,7 @@ pub(super) mod tests {
         };
         let receiver = async {
             for _ in 0..2 {
-                let (offset, data) = crate::files::read_chunk(&mut rx).await.unwrap();
+                let (offset, data) = crate::files::read_chunk(&mut rx, None).await.unwrap();
                 partial.append(offset, &data).unwrap();
                 assert!(!destination.exists());
             }
@@ -590,6 +615,19 @@ pub(super) mod tests {
         assert!(!path.exists());
         assert_eq!(fs::read(dir.join(&name)).unwrap(), b"existing");
         assert!(!dir.join("report (1).txt").exists());
+    }
+
+    #[test]
+    fn service_inbox_creates_only_the_missing_downloads_leaf_under_a_pinned_parent() {
+        let home = Profile::new();
+        let base = home.0.join("사용자 다운로드");
+        let missing = home.0.join("missing").join("Downloads");
+        assert!(Downloads::service_inbox(missing.clone()).is_err());
+        assert!(!missing.parent().unwrap().exists());
+        let dir = Downloads::service_inbox(base.clone()).unwrap();
+        assert_eq!(dir.root.path, base.join("TailnetDesk"));
+        assert!(dir.root.path.is_dir());
+        assert!(Downloads::service_inbox(base).is_ok());
     }
 
     #[test]

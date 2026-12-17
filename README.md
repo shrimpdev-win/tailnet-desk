@@ -43,7 +43,7 @@ Get the Windows 10/11 x64 installer from the official site in your language.
 2. Check the title and click a destination. Press **Enter** to bring an off-screen app to the monitor you are viewing. You can also select a destination with a number key or the arrow keys. Press **Esc** to cancel.
 3. The app moves and the viewer stays on the current screen. Choose **View** to follow it or **Undo** to restore its position while the window and displays are unchanged.
 
-Choose **Move window** from the toolbar, quick actions or a monitor menu. You can bring a window into view without opening another video stream. Title-bar drags still work normally. Update both PCs to find a window on another monitor. View-only sessions, secure desktops, elevated apps and windows that restrict capture are excluded.
+Choose **Move window** from the toolbar or a monitor menu. You can bring a window into view without opening another video stream. Title-bar drags still work normally. Update both PCs to find a window on another monitor. View-only sessions, secure desktops, elevated apps and windows that restrict capture are excluded.
 
 ## Arrange your monitors
 
@@ -55,11 +55,11 @@ Choose **Done** or press **Enter** to close the editor and keep the layout. **En
 
 ![Split viewer with draggable monitor badges and adjustable dividers](docs/screenshots/tailnet-desk-viewer-split.png)
 
-- **Move and pin the toolbar.** Move the pointer to the top edge or press **Ctrl+Alt+Home**. Drag the PC name or a gap to reposition the toolbar. Drag the detached performance numbers to either edge.
-- **Customize toolbar** lists commands you can run directly, even when hidden. Click an eye to show or hide a button. Open **Shortcuts** at the bottom, choose a command, press the new keys and save. Shortcuts are saved per remote PC.
-- Both the toolbar and the dock settings offer **Open only on click** and **Background transparency**. With click-only enabled, move near either folded bar and click its arrow. Transparency also applies to the performance readout.
-- **Reopen quick actions.** Move the pointer near the middle of the configured screen edge. If the dock is hidden, use the toolbar’s quick actions button or **Ctrl+Alt+Q**.
-- **Customize actions per PC.** Press **Ctrl+Alt+Space** and choose **Edit**. Change the local shortcut, label, position or icon of **Move window** without using a custom action slot. Use the file picker for a static PNG, JPEG, WebP or ICO up to 5 MiB and 4096 pixels per side. The viewer saves a 64×64 PNG copy locally.
+- **Move and pin the toolbar.** Hover over the arrow that appears near its folded position or press **Ctrl+Alt+Home**. Drag the PC name or a gap to reposition the toolbar. Drag the detached performance numbers to either edge.
+- **Customize toolbar** lists commands you can run directly, even when hidden. Click an eye to show or hide a button. Open **Shortcuts** at the bottom, choose a command, press a key or combination and save. These bindings apply to every remote PC on this client. Some shortcuts are handled by Windows before they reach the viewer.
+- Both bars share **Open only on click** and **Background transparency**. With click-only enabled, click the arrow to open a folded bar. Transparency also applies to the performance readout.
+- **Reopen quick actions.** Hover over the arrow near the middle of the configured screen edge. If the dock is hidden, use the toolbar’s quick actions button or **Ctrl+Alt+Q**.
+- **Customize actions per PC.** Press **Ctrl+Alt+Space** and choose **Edit** to change the shortcut, label, order or icon of a personal action. Shared viewer shortcuts take priority if a key is used in both places. Use the file picker for a static PNG, JPEG, WebP or ICO up to 5 MiB and 4096 pixels per side. The viewer saves a 64×64 PNG copy locally.
 - **Work without a physical display.** An optional MttVDD virtual monitor can provide a desktop on a headless host. The driver requires a separate local installation.
 - Choose light or dark mode and switch between English, Korean, Simplified Chinese and Japanese.
 
@@ -67,11 +67,14 @@ Choose **Done** or press **Enter** to close the editor and keep the layout. **En
 
 When enabled, clipboard sync works in both directions for text and images. Copying files in Explorer suppresses secondary text and image formats so file paths stay off the shared clipboard.
 
-Use **File manager → Sent → Send file** or drop a file from Explorer onto the file manager or viewer. The manager stays open in the lower left and shows progress and results under **Sent**. Each regular file can be up to **10 GiB**. Transfers use a separate TLS 1.3 stream. TailnetDesk rejects symbolic links and reparse points and verifies SHA-256 before saving the completed file.
+The **File manager** stays open at the lower left while you select files or use the remote desktop. The tabs describe transfers from the remote PC’s perspective. The arrow in the header shows the direction.
 
-**File manager → Received** shows up to 20 recent files in this PC’s dedicated inbox and lets you open the folder. A custom folder shows only files received there during this app run.
+- **Received** shows files the remote PC receives from this PC. Click **Send file** or drag files from Explorer into the manager or viewer.
+- **Sent** shows files the remote PC sends to this PC. Click **Choose file** to open a dialog on the remote desktop. Select one file there to transfer it to this PC. Both PCs must support this feature. The folder button opens the local inbox.
 
-**Granting control lets the viewer send files without a second approval prompt.** By default, files go into the TailnetDesk folder under the host user's Downloads. Received files do not run automatically. Use view-only mode when control is unnecessary.
+Both tabs show only the current session. Each regular file can be up to **10 GiB**. Transfers use a separate TLS 1.3 connection. TailnetDesk rejects symbolic links and reparse points and verifies SHA-256 before saving the completed file.
+
+**Granting control lets the viewer send files and use the remote picker to retrieve files without a separate approval prompt.** The Windows service saves incoming files in the TailnetDesk folder under the signed-in user’s Downloads. Received files do not run automatically. Use view-only mode when control is unnecessary.
 
 ## Host and service settings
 

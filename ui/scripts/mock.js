@@ -254,6 +254,7 @@
     }
     const capabilities = ['dirtyRectBgra', 'dirtyRectZlib', 'clipboardText', 'multiMonitor', 'multiMonitorStream', 'fileTransfer'].concat(P.get('sas') === '1' ? ['sendSas'] : []);
     if (P.get('desktopState') !== '0') capabilities.push('desktopState');
+    if (P.get('oldFiles') !== '1' && capabilities.includes('desktopState')) capabilities.push('hostFilePicker');
     if (P.get('actions') !== '0') capabilities.push('quickActionChord');
     if (P.get('windowMove') !== '0' && capabilities.includes('desktopState')) {
       capabilities.push('moveWindow');
@@ -1031,7 +1032,7 @@
       return t;
     },
     async cancel_file_transfer({ transferId }) {
-      const t = transfers.get(transferId); if (!t || !['hashing', 'transferring'].includes(t.state)) return false;
+      const t = transfers.get(transferId); if (!t || !['selecting', 'hashing', 'transferring'].includes(t.state)) return false;
       clearTimeout(t.timer); t.state = 'cancelled'; t.bytesPerSec = 0;
       emitProgress(t);
       return true;
@@ -1075,6 +1076,26 @@
       if (!myLabel(sessionId) || getSession(sessionId)?.state !== 'connected') throw 'Session ended';
       TD.mock.downloadsOpened += 1;
       return true;
+    },
+    async request_host_file({ sessionId }) {
+      const info = getSession(sessionId);
+      if (!myLabel(sessionId) || info?.state !== 'connected') throw 'Session ended';
+      if (!info.capabilities.includes('hostFilePicker')) throw 'Host file picker unavailable';
+      if (info.viewOnly || info.displayState !== 'ready') throw 'File receive requires control';
+      const t = { transferId: 'rx-' + (tSeq++), sessionId, direction: 'receive', fileName: '',
+        bytesSent: 0, totalBytes: 0, bytesPerSec: 0, state: 'selecting', savedName: null, error: null };
+      if (transfers.size >= 64) transfers.delete(transfers.keys().next().value);
+      transfers.set(t.transferId, t);
+      emitProgress(t);
+      t.timer = setTimeout(() => {
+        if (t.state !== 'selecting') return;
+        t.fileName = '회의자료 12월.pdf';
+        t.totalBytes = 1933317;
+        t.state = 'transferring';
+        emitProgress(t);
+        t.timer = setTimeout(() => fileTick(t.transferId), 120);
+      }, 300);
+      return { ...t, timer: undefined };
     },
     async list_session_transfers({ sessionId }) {
       return Array.from(transfers.values()).filter((x) => x.sessionId === sessionId).slice(-20).reverse().map((x) => { const o = Object.assign({}, x); delete o.timer; delete o.fail; return o; });

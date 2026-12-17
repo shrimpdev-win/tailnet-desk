@@ -137,21 +137,12 @@ pub async fn serve_local_selection(
         &PICKER,
         PICKER_TIMEOUT,
         |permit| async move {
-            let (cancel, _live) = oneshot::channel::<()>();
-            spawn_blocking(move || {
-                // Dropping the join handle does not close a native modal dialog.
-                // Keep the permit in this thread until the dialog actually exits.
-                let _permit = permit;
-                local_user()?;
-                if cancel.is_closed() {
-                    return Err(CANCELLED);
-                }
-                crate::user_picker::pick_local()
-                    .map(|path| path.map(|p| (Access::Local, p)))
-                    .map_err(|_| NO_PICKER)
-            })
-            .await
-            .map_err(|_| NO_PICKER)?
+            let _permit = permit;
+            local_user()?;
+            crate::user_picker::pick_local_async()
+                .await
+                .map(|path| path.map(|p| (Access::Local, p)))
+                .map_err(|_| NO_PICKER)
         },
     )
     .await

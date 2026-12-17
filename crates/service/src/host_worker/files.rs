@@ -9,12 +9,14 @@
 //!   with `FILE_FLAG_OPEN_REPARSE_POINT`, verifies full SHA-256 before atomic `FileRenameInfo`
 //!   publication (never overwriting existing files), and removes `.part` on any failure/cancel.
 mod console;
+mod selection;
+pub use selection::serve_local_selection;
 
 use super::{
     constant_time_eq, random_hex_128,
     session::{now_unix, read_packet, SessionShared, SessionSnapshot},
 };
-use crate::query_active_input_desktop;
+use crate::console_desktop;
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
@@ -31,8 +33,8 @@ use std::{
     time::Duration,
 };
 use tailnet_desk_protocol::{
-    decode_file_chunk, sanitize_transfer_filename, DesktopKind, WireMessage, EXT_FILE_TRANSFER,
-    FILE_CHUNK_SIZE, MAX_FILE_TRANSFER_BYTES,
+    decode_file_chunk, sanitize_transfer_filename, transfer_reason, DesktopKind, WireMessage,
+    EXT_FILE_TRANSFER, FILE_CHUNK_SIZE, MAX_FILE_TRANSFER_BYTES,
 };
 use tailnet_desk_tailnet::{TailnetTlsStream, VerifiedPeer};
 use tokio::{
@@ -47,10 +49,10 @@ use windows::Win32::{
         SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE,
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
         FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO,
-        FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
     },
     System::Com::CoTaskMemFree,
-    UI::Shell::{FOLDERID_Downloads, SHGetKnownFolderPath, KF_FLAG_DEFAULT},
+    UI::Shell::{FOLDERID_Downloads, SHGetKnownFolderPath, KF_FLAG_DONT_VERIFY},
 };
 use zeroize::Zeroizing;
 
@@ -112,7 +114,9 @@ impl FileActor {
                 // SAFETY: SHGetKnownFolderPath resolves the target user's Downloads folder
                 // using their non-elevated token and returns a CoTaskMem-allocated path.
                 let path_str = unsafe {
-                    let ptr = SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DEFAULT, raw)
+                    // Resolve even if Downloads was deleted. Creation below happens only
+                    // under the user token after all existing parents have been checked.
+                    let ptr = SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DONT_VERIFY, raw)
                         .map_err(|_| "User Downloads folder unavailable".to_owned())?;
                     let text = ptr.to_string();
                     CoTaskMemFree(Some(ptr.0.cast()));
@@ -166,7 +170,8 @@ fn validate_local_path(path: &Path) -> Result<(), String> {
 
 fn lock_directory(path: &Path) -> Result<File, String> {
     let dir = OpenOptions::new()
-        .access_mode(FILE_READ_ATTRIBUTES.0)
+        // An attributes-only handle does not deny directory renames on Windows.
+        .access_mode(FILE_READ_ATTRIBUTES.0 | FILE_TRAVERSE.0)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
         .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
         .open(path)
@@ -192,20 +197,24 @@ impl VerifiedDownloads {
         let base = actor.with_context(|| actor.resolve_downloads_base())?;
         validate_local_path(&base)?;
         let (dir_path, locks) = actor.with_context(|| {
-            // Verify every ancestor directory component from the root down to Downloads.
-            let mut ancestors: Vec<&Path> = base.ancestors().collect();
-            ancestors.reverse();
-            let mut locks = Vec::with_capacity(ancestors.len() + 1);
-            for ancestor in ancestors {
+            // Pin parents before creating either leaf, then open the result without
+            // following reparse points. Do not synthesize missing profile ancestors.
+            let mut locks = Vec::new();
+            let ancestors: Vec<_> = base.ancestors().skip(1).collect();
+            for ancestor in ancestors.into_iter().rev() {
                 locks.push(lock_directory(ancestor)?);
             }
             let target = base.join("TailnetDesk");
-            match fs::create_dir(&target) {
-                Ok(()) => {}
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
-                Err(_) => return Err("Cannot create TailnetDesk downloads folder".into()),
+            for dir in [&base, &target] {
+                if dir.parent().is_some() {
+                    match fs::create_dir(dir) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+                        Err(_) => return Err("Cannot create downloads folder".into()),
+                    }
+                }
+                locks.push(lock_directory(dir)?);
             }
-            locks.push(lock_directory(&target)?);
             Ok((target, locks))
         })?;
         Ok(Self {
@@ -763,7 +772,102 @@ fn receive_permitted(
         && !shared.is_view_only()
         && !shared.is_held()
         && snapshot.borrow().desktop == DesktopKind::Default
-        && query_active_input_desktop().ok() == Some(DesktopKind::Default)
+        && console_desktop() == DesktopKind::Default
+}
+
+/// A picker request only reserves a one-use, peer-bound auxiliary stream. It
+/// contains no path. Only the attached stream can initiate the local dialog.
+pub(super) fn handle_host_pick(
+    transfer_id: String,
+    token: Zeroizing<String>,
+    shared: Arc<SessionShared>,
+    mut snapshot: watch::Receiver<Arc<SessionSnapshot>>,
+    responses: mpsc::Sender<WireMessage>,
+) {
+    let epoch = snapshot.borrow().epoch;
+    let allowed = shared.has_ext(tailnet_desk_protocol::EXT_HOST_FILE_PICKER)
+        && shared.has_ext(tailnet_desk_protocol::EXT_DESKTOP_STATE)
+        && receive_permitted(&shared, &snapshot);
+    let reg = if allowed {
+        shared.file_registry().register(
+            &shared.session_id,
+            &shared.peer,
+            transfer_id.clone(),
+            token,
+        )
+    } else {
+        Err(transfer_reason::DESKTOP.into())
+    };
+    let RegisteredTransfer {
+        slot,
+        attach_rx,
+        mut cancel_rx,
+    } = match reg {
+        Ok(reg) => reg,
+        Err(_) => {
+            let _ = responses.try_send(WireMessage::FileAccept {
+                transfer_id,
+                accepted: false,
+                reason: Some(
+                    if allowed {
+                        transfer_reason::BUSY
+                    } else {
+                        transfer_reason::DESKTOP
+                    }
+                    .into(),
+                ),
+                saved_name: None,
+            });
+            return;
+        }
+    };
+    tokio::spawn(async move {
+        // The slot and its cancellation channel remain live throughout the dialog and I/O.
+        let _slot = slot;
+        let starting = snapshot.clone();
+        let revoked = async {
+            loop {
+                tokio::select! {
+                    change = snapshot.changed() => if change.is_err() { break; },
+                    _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                }
+                if snapshot.borrow().epoch != epoch || !receive_permitted(&shared, &snapshot) {
+                    break;
+                }
+            }
+        };
+        let picker = async {
+            send_control(
+                &responses,
+                WireMessage::FileAccept {
+                    transfer_id: transfer_id.clone(),
+                    accepted: true,
+                    reason: None,
+                    saved_name: None,
+                },
+            )
+            .await?;
+            let stream = timeout(ATTACH_EXPIRY, attach_rx)
+                .await
+                .map_err(|_| "File stream attach timed out")?
+                .map_err(|_| "File stream attach cancelled")?;
+            if starting.borrow().epoch != epoch || !receive_permitted(&shared, &starting) {
+                return Err("Receive not permitted".to_owned());
+            }
+            selection::serve_service_selection(stream, transfer_id.clone()).await
+        };
+        tokio::select! {
+            biased;
+            _ = cancel_rx.wait_for(|v| *v) => return,
+            _ = responses.closed() => return,
+            _ = revoked => (),
+            _ = picker => return,
+        }
+        let _ = responses.try_send(WireMessage::FileCancel {
+            transfer_id,
+            reason: "Cancelled".into(),
+        });
+    });
 }
 
 pub(super) struct IncomingOffer {
@@ -783,7 +887,7 @@ pub(super) fn handle_file_offer(
     registry: FileTransferRegistry,
 ) {
     let current_desktop = snapshot.borrow().desktop;
-    let live_default = query_active_input_desktop().ok() == Some(DesktopKind::Default);
+    let live_default = console_desktop() == DesktopKind::Default;
     let effective_desktop = if live_default {
         current_desktop
     } else {
@@ -801,7 +905,17 @@ pub(super) fn handle_file_offer(
             let _ = responses.try_send(WireMessage::FileAccept {
                 transfer_id: offer.transfer_id,
                 accepted: false,
-                reason: Some("File offer refused".into()),
+                reason: Some(
+                    if effective_desktop != DesktopKind::Default
+                        || shared.is_view_only()
+                        || shared.is_held()
+                    {
+                        transfer_reason::DESKTOP
+                    } else {
+                        transfer_reason::METADATA
+                    }
+                    .into(),
+                ),
                 saved_name: None,
             });
             return;
@@ -818,7 +932,7 @@ pub(super) fn handle_file_offer(
             let _ = responses.try_send(WireMessage::FileAccept {
                 transfer_id: offer.transfer_id,
                 accepted: false,
-                reason: Some("File transfer busy".into()),
+                reason: Some(transfer_reason::BUSY.into()),
                 saved_name: None,
             });
             return;
@@ -861,17 +975,17 @@ pub(super) fn handle_file_offer(
                 transfer_id: transfer_id.clone(),
                 reason: "Cancelled".into(),
             },
-            Err(_) if !accepted_sent => WireMessage::FileAccept {
+            Err(error) if !accepted_sent => WireMessage::FileAccept {
                 transfer_id: transfer_id.clone(),
                 accepted: false,
-                reason: Some("Download unavailable".into()),
+                reason: Some(transfer_reason::from_local(&error, false).into()),
                 saved_name: None,
             },
-            Err(_) => WireMessage::FileComplete {
+            Err(error) => WireMessage::FileComplete {
                 transfer_id: transfer_id.clone(),
                 ok: false,
                 saved_path_label: None,
-                reason: Some("Download failed".into()),
+                reason: Some(transfer_reason::from_local(&error, true).into()),
             },
         };
         // A failed approval must not hold the slot for a second queue timeout.
@@ -986,6 +1100,36 @@ mod tests {
             verified_at_unix: now_unix(),
             ttl_secs: 300,
         }
+    }
+
+    #[test]
+    fn creates_missing_downloads_and_pins_it_for_both_file_types() {
+        let (root, _) = temp_actor("missing-downloads");
+        let base = root.join("Downloads");
+        let actor = FileActor::CurrentProcessForTest(base.clone());
+        let payload = b"synthetic transfer fixture";
+        let digest = format!("{:x}", Sha256::digest(payload));
+        for name in [
+            "질문리스트 10개.txt",
+            "TailnetDesk_1.0.0_x64-setup-modern.exe",
+        ] {
+            let (mut part, saved) =
+                PartialFile::create(actor.clone(), name, payload.len() as u64).unwrap();
+            assert_eq!(saved, name);
+            assert!(fs::rename(&base, root.join("moved")).is_err());
+            part.append(0, payload).unwrap();
+            part.verify(&digest).unwrap();
+            assert_eq!(part.publish(name, || Ok(())).unwrap(), name);
+            assert_eq!(
+                fs::read(base.join("TailnetDesk").join(name)).unwrap(),
+                payload
+            );
+        }
+        fs::rename(&base, root.join("moved")).unwrap();
+        let nested = FileActor::CurrentProcessForTest(root.join("absent").join("Downloads"));
+        assert!(VerifiedDownloads::open(nested).is_err());
+        assert!(!root.join("absent").exists());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

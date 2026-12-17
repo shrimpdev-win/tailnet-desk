@@ -215,6 +215,9 @@ pub(super) async fn write_wire_message(
         resume_token: Some(secret_val),
         ..
     }
+    | WireMessage::HostFilePick {
+        token: secret_val, ..
+    }
     | WireMessage::FileOffer {
         token: secret_val, ..
     }
@@ -1739,6 +1742,17 @@ async fn read_session_controls(
                         .map_err(|_| "Session ended".to_owned())?;
                 }
             }
+            WireMessage::HostFilePick { transfer_id, token }
+                if shared.has_ext(tailnet_desk_protocol::EXT_HOST_FILE_PICKER) =>
+            {
+                super::files::handle_host_pick(
+                    transfer_id,
+                    Zeroizing::new(token),
+                    shared.clone(),
+                    current_rx.clone(),
+                    responses.clone(),
+                );
+            }
             WireMessage::FileOffer {
                 transfer_id,
                 file_name,
@@ -1751,7 +1765,7 @@ async fn read_session_controls(
                     let _ = responses.try_send(WireMessage::FileAccept {
                         transfer_id,
                         accepted: false,
-                        reason: Some("File offer refused".into()),
+                        reason: Some(tailnet_desk_protocol::transfer_reason::DESKTOP.into()),
                         saved_name: None,
                     });
                 } else {

@@ -8,6 +8,68 @@ use bytes::{Buf, BufMut};
 pub const MAX_FILE_CHUNK_BYTES: usize = 256 * 1024;
 const OFFSET_LEN: usize = 8;
 
+/// Safe, stable values for the existing FileAccept/FileComplete reason field.
+/// Never pass arbitrary peer text, local paths or OS details to the other side.
+pub mod transfer_reason {
+    pub const BUSY: &str = "File transfer busy";
+    pub const DESKTOP: &str = "File receive requires control";
+    pub const USER: &str = "File receive user unavailable";
+    pub const DESTINATION: &str = "Download unavailable";
+    pub const METADATA: &str = "Invalid file offer metadata";
+    pub const VERIFY: &str = "Remote file verification failed";
+    pub const WRITE: &str = "Download failed";
+    pub const DECLINED: &str = "File offer declined";
+
+    pub fn from_wire(reason: Option<&str>, accepted: bool) -> &'static str {
+        [BUSY, DESKTOP, USER, DESTINATION, METADATA, VERIFY, WRITE]
+            .into_iter()
+            .find(|code| Some(*code) == reason)
+            .unwrap_or(if accepted { WRITE } else { DECLINED })
+    }
+
+    pub fn from_local(error: &str, accepted: bool) -> &'static str {
+        match error {
+            BUSY => BUSY,
+            "Non-elevated console user unavailable" | "Console user impersonation unavailable" => {
+                USER
+            }
+            "Transfer permission revoked"
+            | "File transfer is unavailable"
+            | "Receive not permitted"
+            | "Receive cancelled" => DESKTOP,
+            "Invalid transfer offer" | METADATA | "Unsafe file name" | "File too large" => METADATA,
+            "File size or SHA-256 mismatch" => VERIFY,
+            _ if accepted => WRITE,
+            _ => DESTINATION,
+        }
+    }
+
+    #[test]
+    fn remote_errors_are_allowlisted_and_legacy_reasons_are_generic() {
+        for code in [BUSY, DESKTOP, USER, DESTINATION, METADATA, VERIFY, WRITE] {
+            assert_eq!(from_wire(Some(code), false), code);
+        }
+        for raw in [
+            None,
+            Some("File offer refused"),
+            Some("Download failed at C:\\private"),
+        ] {
+            assert_eq!(from_wire(raw, false), DECLINED);
+            assert_eq!(from_wire(raw, true), WRITE);
+        }
+        assert_eq!(
+            from_local("Non-elevated console user unavailable", false),
+            USER
+        );
+        assert_eq!(
+            from_local("Cannot open destination directory", false),
+            DESTINATION
+        );
+        assert_eq!(from_local("File transfer is unavailable", false), DESKTOP);
+        assert_eq!(from_local("File size or SHA-256 mismatch", true), VERIFY);
+    }
+}
+
 /// Accept one Windows file component unchanged. Never strip a path prefix,
 /// rewrite an invalid name, or silently choose a different destination.
 pub fn sanitize_transfer_filename(raw: &str) -> Result<String, ProtocolError> {

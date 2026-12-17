@@ -48,9 +48,9 @@
     </div>
     <div id="pane-drag-ghost" aria-hidden="true" hidden></div>
     <div id="drop" class="drop" aria-hidden="true" hidden><span class="drop-lbl"><span class="ico i-upload" aria-hidden="true"></span><span data-i18n>파일 보내기</span></span></div>
-    <div id="ov" class="ov">
-      <button id="handle" class="handle edge-cue" type="button" aria-label="눌러서 툴바 열기 (Ctrl+Alt+Home)" aria-controls="tb" aria-expanded="true" data-tip="눌러서 툴바 열기 (Ctrl+Alt+Home)" data-i18n-attr="aria-label data-tip"></button>
-      <div id="tb" class="tb" role="toolbar" aria-label="원격 제어" data-i18n-attr="aria-label">
+    <div id="ov" class="ov idle">
+      <button id="handle" class="handle edge-cue" type="button" aria-label="눌러서 툴바 열기 (Ctrl+Alt+Home)" aria-controls="tb" aria-expanded="false" data-tip="눌러서 툴바 열기 (Ctrl+Alt+Home)" data-i18n-attr="aria-label data-tip"></button>
+      <div id="tb" class="tb" inert role="toolbar" aria-label="원격 제어" data-i18n-attr="aria-label">
         <span id="chip" class="chip" tabindex="0"><span id="c-dot" class="dot" aria-hidden="true"></span><span id="c-name" class="c-name ell"></span><span class="c-sep c-sep-ms" aria-hidden="true">·</span><span id="c-ms" class="c-num"></span><span class="c-sep" aria-hidden="true">·</span><span id="c-fps" class="c-num c-fps"></span></span>
         <span class="tsep" aria-hidden="true"></span>
         <div id="mseg" class="mseg" role="radiogroup" aria-label="모니터 전환 (Ctrl+Alt+M)"></div>
@@ -87,29 +87,31 @@
     <section id="fcard" class="pop fcard" role="dialog" aria-labelledby="file-title" hidden>
       <div class="fc-h">
         <strong id="file-title" data-i18n>파일 관리</strong>
+        <span id="file-direction" class="ell"></span>
+        <button id="file-refresh" class="ib" type="button" aria-label="새로고침" data-tip="새로고침" data-i18n-attr="aria-label data-tip"><span class="ico i-sync sm" aria-hidden="true"></span></button>
         <button id="bd-hide" class="ib" type="button" aria-label="파일 관리 닫기" data-tip="닫기 · Esc" data-i18n-attr="aria-label data-tip"><span class="ico i-close" aria-hidden="true"></span></button>
       </div>
       <div class="fc-tabs" role="tablist" aria-labelledby="file-title">
-        <button id="file-sent" type="button" role="tab" aria-selected="true" aria-controls="sent-panel"><span class="ico i-upload sm" aria-hidden="true"></span><span data-i18n>보낸 파일</span></button>
-        <button id="file-received" type="button" role="tab" aria-selected="false" aria-controls="received-panel" tabindex="-1"><span class="ico i-download sm" aria-hidden="true"></span><span data-i18n>받은 파일</span></button>
+        <button id="file-sent" type="button" role="tab" aria-selected="false" tabindex="-1" aria-controls="sent-panel"><span class="ico i-upload sm" aria-hidden="true"></span><span data-i18n>보낸 파일</span></button>
+        <button id="file-received" type="button" role="tab" aria-selected="true" aria-controls="received-panel"><span class="ico i-download sm" aria-hidden="true"></span><span data-i18n>받은 파일</span></button>
       </div>
-      <section id="sent-panel" class="fc-pane" role="tabpanel" aria-labelledby="file-sent">
+      <section id="sent-panel" class="fc-pane" role="tabpanel" aria-labelledby="file-sent" hidden>
         <ul id="sent-list" class="fc-list" hidden></ul>
         <p id="sent-empty" class="fc-empty" role="status" data-i18n>아직 보낸 파일이 없습니다</p>
         <div class="fc-foot">
-          <p id="file-send-hint"></p>
-          <button id="file-send" type="button" class="btn primary" aria-describedby="file-send-hint"><span class="ico i-plus sm" aria-hidden="true"></span><span data-i18n>파일 보내기</span></button>
+          <p id="file-receive-hint"></p>
+          <div class="fc-inbox-tools">
+            <button id="file-inbox" class="ib" type="button" aria-label="받은 파일 폴더 열기" data-tip="받은 파일 폴더 열기" data-i18n-attr="aria-label data-tip"><span class="ico i-folder sm" aria-hidden="true"></span></button>
+            <button id="file-request" type="button" class="btn primary" aria-describedby="file-receive-hint" disabled><span class="ico i-upload sm" aria-hidden="true"></span><span data-i18n>파일 선택</span></button>
+          </div>
         </div>
       </section>
-      <section id="received-panel" class="fc-pane" role="tabpanel" aria-labelledby="file-received" hidden>
+      <section id="received-panel" class="fc-pane" role="tabpanel" aria-labelledby="file-received">
         <ul id="received-list" class="fc-list" hidden></ul>
         <p id="received-empty" class="fc-empty" role="status"></p>
         <div class="fc-foot">
-          <p id="file-receive-hint"></p>
-          <div class="fc-inbox-tools">
-            <button id="file-inbox" class="btn" type="button"><span class="ico i-folder sm" aria-hidden="true"></span><span data-i18n>받은 파일 폴더 열기</span></button>
-            <button id="file-refresh" class="ib" type="button" aria-label="새로고침" data-tip="새로고침" data-i18n-attr="aria-label data-tip"><span class="ico i-sync sm" aria-hidden="true"></span></button>
-          </div>
+          <p id="file-send-hint"></p>
+          <button id="file-send" type="button" class="btn primary" aria-describedby="file-send-hint"><span class="ico i-plus sm" aria-hidden="true"></span><span data-i18n>파일 보내기</span></button>
         </div>
       </section>
     </section>

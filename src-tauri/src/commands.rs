@@ -353,11 +353,15 @@ pub fn send_session_input(
     state: State<'_, AppState>,
     session_id: String,
     event: InputEvent,
+    follow: Option<InputEvent>,
 ) -> Result<bool, String> {
     if event != InputEvent::ReleaseAllKeys && !window.is_focused().unwrap_or(false) {
         return Ok(false);
     }
-    state.viewer_input(window.label(), &session_id, event)
+    match follow {
+        Some(action) => state.viewer_input_with(window.label(), &session_id, event, Some(action)),
+        None => state.viewer_input(window.label(), &session_id, event),
+    }
 }
 
 #[tauri::command(async)]

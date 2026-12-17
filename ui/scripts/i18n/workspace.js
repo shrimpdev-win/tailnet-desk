@@ -2,6 +2,7 @@
 (() => {
   'use strict';
   const lines = [
+    ['뷰어에서 가져온 파일은 선택한 로컬 폴더에 저장됩니다. Windows 서비스가 직접 받은 파일은 다운로드 폴더의 TailnetDesk에 저장됩니다.', 'Files retrieved in the viewer use your chosen local folder. The Windows service saves incoming files in the TailnetDesk folder under Downloads.', '通过查看器取回的文件保存在所选的本地文件夹中。Windows 服务接收的文件保存在下载目录的 TailnetDesk 文件夹中。', 'ビューアーで取得したファイルは指定したローカルフォルダーに保存します。Windows サービスが受信したファイルはダウンロード内の TailnetDesk フォルダーに保存します。'],
     ['창 옮기기', 'Move window', '移动窗口', 'ウィンドウを移動'],
     ['모니터 메뉴', 'Monitor menu', '显示器菜单', 'モニターメニュー'],
     ['분할선에 놓아 끼우기 · 중앙에 놓아 교환 · 더블클릭으로 주 영역과 교체', 'Drop on a divider to insert · Drop in the middle to swap · Double-click to swap with the main pane', '拖到分隔线插入 · 拖到中央交换 · 双击与主区域交换', '境界にドロップして挿入 · 中央で入れ替え · ダブルクリックでメイン領域と交換'],

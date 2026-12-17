@@ -1,6 +1,7 @@
 //! Active-console headless `SYSTEM` host engine (`tailnet-desk-svc --host-worker <nonce>`).
 mod clipboard;
 mod files;
+pub use files::serve_local_selection;
 mod session;
 mod video;
 
@@ -56,6 +57,7 @@ const SUPPORTED_EXTRA_EXTENSIONS: &[&str] = &[
     EXT_REMEMBER_DEVICE,
     tailnet_desk_protocol::EXT_MOVE_WINDOW,
     tailnet_desk_protocol::EXT_MOVE_FOREGROUND_WINDOW,
+    tailnet_desk_protocol::EXT_HOST_FILE_PICKER,
 ];
 
 const SUPPORTED_EXTENSIONS: &[&str] = &[
@@ -1010,6 +1012,11 @@ async fn handle_incoming(
         .map(|&ext| ext.to_owned())
         .collect();
     tailnet_desk_protocol::restrict_window_move_extensions(&selected, &mut extra);
+    if !selected.iter().any(|e| e == EXT_FILE_TRANSFER)
+        || !selected.iter().any(|e| e == EXT_DESKTOP_STATE)
+    {
+        extra.retain(|e| e != tailnet_desk_protocol::EXT_HOST_FILE_PICKER);
+    }
     let can_resume = selected.iter().any(|e| e == EXT_SESSION_RESUME);
     let resume_offer = state.offer_resume(&peer)?;
     let allow_uac = store::check_uac_control_policy();
