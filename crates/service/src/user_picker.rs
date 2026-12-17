@@ -1,5 +1,6 @@
 //! Single-file selection on an unlocked console. A privileged host worker can
 //! launch a picker, but only the interactive user's process may load the UI.
+mod cancel;
 mod dialog;
 mod process;
 
@@ -194,7 +195,7 @@ pub fn run_picker(nonce: &str) -> Result<(), &'static str> {
     let session = active_session()?;
     let pipe = connect_worker_pipe(&name, false, START_TIMEOUT).map_err(|_| UNAVAILABLE)?;
     verify_server(&pipe, session)?;
-    let reply = match dialog::pick(session) {
+    let reply = match dialog::pick(session, None) {
         Ok(Some(path)) => Reply::Selected(
             path.into_os_string()
                 .into_string()
@@ -209,8 +210,14 @@ pub fn run_picker(nonce: &str) -> Result<(), &'static str> {
 
 /// Call on a dedicated blocking thread in a non-elevated desktop host.
 pub fn pick_local() -> Result<Option<PathBuf>, String> {
-    active_session()
-        .and_then(dialog::pick)
+    dialog::pick(active_session()?, None).map_err(str::to_owned)
+}
+
+/// The desktop host owns this future for exactly one connection. Dropping it
+/// requests closure of that picker on its own STA, even inside the modal loop.
+pub async fn pick_local_async() -> Result<Option<PathBuf>, String> {
+    cancel::run(|request| dialog::pick(active_session()?, Some(request)))
+        .await
         .map_err(str::to_owned)
 }
 

@@ -1,4 +1,4 @@
-use super::{console, local_path, user_sid, Checked, UNAVAILABLE};
+use super::{cancel, console, local_path, user_sid, Checked, UNAVAILABLE};
 use std::{
     os::windows::io::{FromRawHandle, OwnedHandle},
     path::PathBuf,
@@ -72,7 +72,7 @@ impl Drop for Apartment {
     }
 }
 
-pub(super) fn pick(session: u32) -> Checked<Option<PathBuf>> {
+pub(super) fn pick(session: u32, request: Option<cancel::Request>) -> Checked<Option<PathBuf>> {
     require_user(session)?;
     // SAFETY: The STA owns all COM objects until they drop before Apartment.
     // Only the selected filesystem item's string is copied out of the dialog.
@@ -99,6 +99,18 @@ pub(super) fn pick(session: u32) -> Checked<Option<PathBuf>> {
         dialog
             .SetOkButtonLabel(&HSTRING::from(confirm))
             .map_err(|_| UNAVAILABLE)?;
+        let listener = request
+            .as_ref()
+            .map(|request| {
+                let modal = dialog.clone();
+                // The listener and its COM reference stay on this STA. A failed
+                // Close during startup is retried once the modal loop is ready.
+                request.listen(move || modal.Close(HRESULT::from_win32(ERROR_CANCELLED.0)).is_ok())
+            })
+            .transpose()?;
+        if request.as_ref().is_some_and(cancel::Request::cancelled) {
+            return Ok(None);
+        }
         if !console(session) {
             return Err(UNAVAILABLE);
         }
@@ -108,6 +120,10 @@ pub(super) fn pick(session: u32) -> Checked<Option<PathBuf>> {
             } else {
                 Err(UNAVAILABLE)
             };
+        }
+        drop(listener);
+        if request.as_ref().is_some_and(cancel::Request::cancelled) {
+            return Ok(None);
         }
         require_user(session)?;
         let item = dialog.GetResult().map_err(|_| UNAVAILABLE)?;
