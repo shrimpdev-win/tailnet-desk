@@ -10,7 +10,7 @@
     ['folder', '파일 탐색기', 'Win+E'], ['terminal', '실행', 'Win+R'],
   ];
   const icons = [...presets.map(p => [p[0], p[1]]), ['search', '검색'], ['settings', '설정'],
-    ['keyboard', '키보드'], ['star', '별'], ['window', '창 옮기기']];
+    ['keyboard', '키보드'], ['star', '별'], ['window', '창']];
   const maxActions = 16;
   const defaultMoveKey = 'F8';
   const defaultViewer = Object.freeze({
@@ -24,34 +24,75 @@
     move: '창 옮기기', detach: '붙은 창 분리',
   }[id]);
   const detachKeys = ['Alt', 'Ctrl', 'Shift'];
-  const functionKeys = Array.from({ length: 12 }, (_, i) => 'F' + (i + 1));
+  const functionKeys = Array.from({ length: 24 }, (_, i) => 'F' + (i + 1));
+  // Keep the previous store shape for the local toolbar shortcut. Only remote
+  // actions are displayed, reordered and counted in the dock and its editor.
   const defaultMove = () => ({ position: 0, label: '창 옮기기', icon: 'window', localShortcut: defaultMoveKey });
-  const isMove = a => Object.hasOwn(a, 'position');
-  function ordered(config) {
-    const items = config.actions.slice();
-    items.splice(config.moveWindow.position, 0, config.moveWindow);
-    return items;
-  }
   const modifiers = { Win: 'MetaLeft', Ctrl: 'ControlLeft', Alt: 'AltLeft', Shift: 'ShiftLeft' };
   const modScan = new Map([[91, 'Win'], [92, 'Win'], [29, 'Ctrl'], [56, 'Alt'], [42, 'Shift'], [54, 'Shift']]);
   const keyboardName = code => ({ Escape: 'Esc', Delete: 'Del' }[code] || code.replace(/^(Digit|Key)/, ''));
-  const pretty = value => value ? value.replace(/\+(Digit|Key)/, '+') : '';
-  const displayName = a => (isMove(a) ? a.label === '창 옮기기' : presets.some(([id, label]) => a.id === id && a.label === label))
+  const punctuation = new Map([
+    ['Backquote', '\x60'], ['Minus', '-'], ['Equal', '='], ['BracketLeft', '['], ['BracketRight', ']'],
+    ['Backslash', '\\'], ['Semicolon', ';'], ['Quote', "'"], ['Comma', ','], ['Period', '.'], ['Slash', '/'],
+  ]);
+  const pretty = value => value ? value.replace(/[A-Za-z0-9]+$/, code =>
+    punctuation.get(code) || code.replace(/^(?:Digit(?=\d$)|Key(?=[A-Z]$))/, '')) : '';
+  const displayName = a => presets.some(([id, label]) => a.id === id && a.label === label)
     ? t(a.label) : a.label;
   const tooltip = a => [displayName(a), a.keysDisplay, pretty(a.localShortcut)].filter(Boolean).join(' · ');
   const text = (s, max) => typeof s === 'string' && s.trim() && [...s].length <= max && !/[\x00-\x1f\x7f-\x9f]/.test(s);
   const exact = (o, fields) => o && Object.keys(o).sort().join(' ') === fields;
 
+  // Local bindings name physical keys. They are independent of the remote
+  // scancode table and never become a remote key chord or a global hotkey.
+  const modifierNames = ['Ctrl', 'Alt', 'Shift', 'Win'];
+  const modifierCode = new Map([
+    ['ControlLeft', 'Ctrl'], ['ControlRight', 'Ctrl'], ['AltLeft', 'Alt'], ['AltRight', 'Alt'],
+    ['ShiftLeft', 'Shift'], ['ShiftRight', 'Shift'], ['MetaLeft', 'Win'], ['MetaRight', 'Win'],
+  ]);
+  const fallbackCode = new Map([
+    ['Control', 'ControlLeft'], ['Alt', 'AltLeft'], ['AltGraph', 'AltRight'], ['Shift', 'ShiftLeft'],
+    ['Meta', 'MetaLeft'], [' ', 'Space'], ['HangulMode', 'Lang1'], ['HanjaMode', 'Lang2'],
+    ...Array.from(punctuation, ([code, key]) => [key, code]),
+  ]);
+  // Match canonical_shortcut in actions.rs. Validate the identifier format,
+  // not a list of keyboards, modifier combinations or available commands.
+  const physical = code => /^[A-Z][A-Za-z0-9]{1,63}$/.test(code)
+    && !/^(?:Unidentified|Process|F0\d*|Key[a-z]|Digit)$/.test(code) && !modifierCode.has(code);
+  const alias = code => /^[A-Z]$/.test(code) ? 'Key' + code : /^\d$/.test(code) ? 'Digit' + code : code;
   function canonical(raw) {
-    if (typeof raw !== 'string') return null;
-    if (functionKeys.includes(raw)) return raw;
-    const s = raw.replace(/^Ctrl\+Alt\+([1-9])$/, 'Ctrl+Alt+Digit$1').replace(/^Ctrl\+Alt\+G$/, 'Ctrl+Alt+KeyG');
-    if (/^(Ctrl|Alt)\+F(?:[1-35-9]|1[0-2])$/.test(s)) return s;
-    return /^(?:Ctrl\+Alt(?:\+Shift)?|(?:Ctrl|Alt)\+Shift)\+(?:Digit[0-9]|Key[A-Z]|Home|Space|F(?:[1-9]|1[0-2]))$/.test(s) ? s : null;
+    if (typeof raw !== 'string' || !raw || raw.length > 83) return null;
+    const parts = raw.split('+');
+    if (!parts.at(-1)) return null;
+    const code = modifierNames.includes(parts.at(-1)) ? '' : alias(parts.pop());
+    const mods = modifierNames.filter(m => parts.includes(m));
+    if (mods.length !== parts.length || (code && !physical(code))) return null;
+    if (code) mods.push(code);
+    return mods.join('+');
+  }
+  function eventCode(e) {
+    if (e.code === 'AltRight' && e.key === 'HangulMode') return 'Lang1';
+    if (e.code === 'ControlRight' && e.key === 'HanjaMode') return 'Lang2';
+    if (e.code && e.code !== 'Unidentified') return e.code;
+    const key = e.key || '';
+    return fallbackCode.get(key) || alias(/^[a-z]$/.test(key) ? key.toUpperCase() : key);
   }
   function shortcutOf(e) {
-    if (e.metaKey || e.isComposing || e.getModifierState?.('AltGraph')) return null;
-    return canonical([e.ctrlKey && 'Ctrl', e.altKey && 'Alt', e.shiftKey && 'Shift', e.code].filter(Boolean).join('+'));
+    const code = eventCode(e);
+    const mod = modifierCode.get(code);
+    // A modifier tap fires on release so Ctrl can coexist with Ctrl+X.
+    if (mod ? e.type !== 'keyup' : e.type === 'keyup' || !physical(code)) return null;
+    const prefix = (e.ctrlKey || mod === 'Ctrl' ? 'Ctrl+' : '') + (e.altKey || mod === 'Alt' ? 'Alt+' : '')
+      + (e.shiftKey || mod === 'Shift' ? 'Shift+' : '') + (e.metaKey || mod === 'Win' ? 'Win+' : '');
+    return mod ? prefix.slice(0, -1) : prefix + code;
+  }
+  function recorder(assign) {
+    let pending = false;
+    return e => {
+      if (e.repeat || (e.type === 'keyup' && (!pending || !modifierCode.has(eventCode(e))))) return;
+      pending = e.type === 'keydown' && modifierCode.has(eventCode(e));
+      if (!pending) assign(shortcutOf(e));
+    };
   }
   function chordError(keys) {
     const invalid = '수정키와 일반 키를 함께 선택하세요';
@@ -159,7 +200,7 @@
   const glyph = a => a.iconPng ? h('img', { class: 'qa-image', attrs: {
     alt: '', draggable: 'false', src: 'data:image/png;base64,' + a.iconPng,
   } }) : icon(actionIcon(a));
-  const actionData = a => ({ normal: tooltip(a), ...(isMove(a) ? { command: 'moveWindow' } : { aid: a.id }) });
+  const actionData = a => ({ normal: tooltip(a), aid: a.id });
   const nameSpan = a => h('span', { class: 'ell', text: displayName(a) });
 
   function create({ blocked, run, focusCanvas, closeTop, moveWindow, moveBlock, onMoveShortcut, peerName,
@@ -210,10 +251,9 @@
     }
     function sync() {
       if (!config) return;
-      const remote = reason(false), local = reason(true);
-      if (blocked()) disarm();
+      const why = reason(false);
+      if (why) disarm();
       for (const b of $$('.qa-action')) {
-        const why = b.dataset.command === 'moveWindow' ? local : remote;
         b.disabled = !!why;
         b.dataset.tip = why || b.dataset.normal;
         if (armed && b.dataset.aid === armed) b.dataset.tip = t('한 번 더 눌러 실행');
@@ -254,7 +294,7 @@
       tab.hidden = mode !== 'drawer';
       if (tab.hidden) cue.hide();
       tab.dataset.tipPos = side === 'right' ? 'left' : 'right';
-      const grid = h('div', { class: 'qa-grid pop-scroll' }, ordered(config).map(a => {
+      const grid = h('div', { class: 'qa-grid pop-scroll', hidden: !config.actions.length }, config.actions.map(a => {
         const b = ib(actionIcon(a), tooltip(a), () => execute(a), { cls: 'qa-action', data: actionData(a),
           attrs: { 'data-tip-pos': side === 'right' ? 'left' : 'right' } });
         if (a.iconPng) b.replaceChildren(glyph(a));
@@ -457,7 +497,7 @@
       }
       function render() {
         const query = input.value.trim().toLowerCase();
-        const matches = ordered(config).filter(a => tooltip(a).toLowerCase().includes(query));
+        const matches = config.actions.filter(a => tooltip(a).toLowerCase().includes(query));
         list.replaceChildren(...matches.map(a => h('button', { type: 'button', class: 'qa-action', data: actionData(a),
           on: { click: () => execute(a) } }, [glyph(a), nameSpan(a), h('kbd', { text: a.keysDisplay || pretty(a.localShortcut) })])));
         if (!matches.length) list.append(h('p', { text: t('검색 결과가 없습니다') }));
@@ -492,52 +532,55 @@
       const error = (message, vars) => {
         feedback.textContent = stale ? t('다른 창에서 변경했습니다. 편집기를 다시 여세요') : TD.safeDisplay(t(message, vars));
       };
-      const selected = () => ordered(draft)[index];
+      const selected = () => draft.actions[index];
       function syncSave() {
         submit.disabled = stale || busy || reading || invalidShortcut;
         cancel.disabled = busy;
         body.inert = busy;
       }
       function select(n) {
-        index = Math.max(0, Math.min(n, draft.actions.length));
+        index = Math.max(0, Math.min(n, draft.actions.length - 1));
         imageJob++;
         reading = invalidShortcut = false;
         error(''); syncSave();
         renderForm();
-        $('.qa-entry.current', list).scrollIntoView({ block: 'nearest' });
+        $('.qa-entry.current', list)?.scrollIntoView({ block: 'nearest' });
         form.scrollTop = 0;
       }
-      function applyOrder(items) {
-        draft.moveWindow.position = items.indexOf(draft.moveWindow);
-        draft.actions = items.filter(a => a !== draft.moveWindow);
-      }
       function move(delta) {
-        const items = ordered(draft), to = index + delta;
+        const items = draft.actions, to = index + delta;
         if (!items[to]) return;
         [items[index], items[to]] = [items[to], items[index]];
-        applyOrder(items); select(to);
+        select(to);
         const btn = delta < 0 ? up : down;
         (btn.disabled ? $('.current', list) : btn).focus();
       }
       const add = button('추가', () => {
         if (draft.actions.length >= maxActions) return;
         draft.actions.push({ id: crypto.randomUUID(), label: '', icon: 'folder', ...preset('Win+E'), localShortcut: null, doubleClickConfirm: false });
-        select(draft.actions.length);
+        select(draft.actions.length - 1);
         $('#qa-name').focus();
       }, 'qa-add', 'sm');
       add.prepend(icon('plus', true));
       const remove = ib('trash', t('삭제'), () => {
-        if (isMove(selected())) return;
-        const items = ordered(draft);
-        items.splice(index, 1);
-        applyOrder(items); select(index);
-        $('.current', list).focus();
+        if (!selected()) return;
+        draft.actions.splice(index, 1);
+        draft.moveWindow.position = Math.min(draft.moveWindow.position, draft.actions.length);
+        select(index);
+        ($('.current', list) || add).focus();
       }, { id: 'qa-delete', sm: true });
       const reset = button('기본값', () => {
         const back = button('취소', () => prompt.close(), 'qa-reset-cancel', 'dlg');
         const restore = button('기본값 복원', () => {
           prompt.close();
+          // Reset only this editor's actions and dock. Never replace shortcuts
+          // assigned from the toolbar, even if one now owns a default action key.
+          const { moveWindow, viewerShortcuts } = original;
+          const taken = new Set([...Object.values(viewerShortcuts), moveWindow.localShortcut]);
           draft = defaults();
+          draft.viewerShortcuts = { ...viewerShortcuts };
+          draft.moveWindow = { ...moveWindow, position: Math.min(moveWindow.position, draft.actions.length) };
+          for (const a of draft.actions) if (taken.has(a.localShortcut)) a.localShortcut = null;
           renderSettings(); select(0);
           $('.current', list).focus();
         }, 'qa-reset-confirm', 'dlg primary');
@@ -557,21 +600,20 @@
       function renderList() {
         const size = draft.actions.length;
         count.textContent = size + ' / ' + maxActions;
-        count.dataset.tip = t('사용자 액션 {n}개 · 기본 명령 제외', { n: size });
+        count.dataset.tip = t('사용자 액션 {n}개', { n: size });
         add.disabled = size >= maxActions;
         add.dataset.tip = add.disabled ? t('사용자 액션은 최대 16개까지 추가할 수 있습니다.') : t('추가');
         up.disabled = index === 0;
-        down.disabled = index === size;
-        remove.disabled = isMove(selected());
-        remove.dataset.tip = t(remove.disabled ? '기본 명령은 삭제할 수 없습니다.' : '삭제');
-        list.replaceChildren(...ordered(draft).map((a, i) => h('button', {
+        down.disabled = index >= size - 1;
+        remove.disabled = !size;
+        list.replaceChildren(...draft.actions.map((a, i) => h('button', {
           class: 'qa-entry' + (i === index ? ' current' : ''), type: 'button',
           attrs: { 'aria-pressed': String(i === index), 'data-tip': tooltip(a) }, data: actionData(a),
           on: { click: () => { select(i); $('.current', list).focus(); } },
         }, [
           glyph(a), h('span', { class: 'qa-entry-text' }, [
             h('strong', { class: 'ell', text: displayName(a) || t('새 액션') }),
-            h('small', { class: 'ell', text: isMove(a) ? t('기본 명령') : a.keysDisplay }),
+            h('small', { class: 'ell', text: a.keysDisplay }),
           ]),
         ])));
       }
@@ -592,7 +634,12 @@
       });
 
       function renderForm() {
-        const a = selected(), localCommand = isMove(a);
+        const a = selected();
+        if (!a) {
+          form.replaceChildren(h('p', { class: 'qa-empty', text: t('추가 버튼을 눌러 빠른 액션을 만드세요.') }));
+          renderList();
+          return;
+        }
         const row = (...children) => h('div', { class: 'qa-line' }, children);
         const field = (key, ...children) => h('div', { class: 'qa-field' }, [h('strong', { text: t(key) }), ...children]);
         const preview = h('div', { class: 'qa-preview', attrs: { role: 'group', 'aria-label': t('미리보기') } });
@@ -666,10 +713,8 @@
         const selectedMods = () => a.keys.slice(0, a.keys.length / 2 - 1).map(k => modScan.get(k.scancode));
         function update() {
           if (!invalidShortcut) error('');
-          if (!localCommand) {
-            remote.textContent = a.keysDisplay;
-            for (const b of modButtons.children) b.setAttribute('aria-pressed', String(selectedMods().includes(b.textContent)));
-          }
+          remote.textContent = a.keysDisplay;
+          for (const b of modButtons.children) b.setAttribute('aria-pressed', String(selectedMods().includes(b.textContent)));
           local.textContent = recordLabel();
           functionKey.value = functionKeys.includes(a.localShortcut) ? a.localShortcut : '';
           local.classList.toggle('empty', !a.localShortcut);
@@ -687,9 +732,10 @@
         }
         function assignShortcut(next) {
           if (!next) { validateKey('지원하지 않는 단축키입니다'); return; }
-          const command = viewerCommands.find(id => draft.viewerShortcuts[id] === next);
+          const command = draft.moveWindow.localShortcut === next ? 'move' :
+            viewerCommands.find(id => draft.viewerShortcuts[id] === next);
           if (command) { validateKey('‘{name}’에서 이미 사용하는 단축키입니다.', { name: keyLabel(command) }); return; }
-          const conflict = ordered(draft).find(other => other !== a && canonical(other.localShortcut) === next);
+          const conflict = draft.actions.find(other => other !== a && other.localShortcut === next);
           if (conflict) { validateKey('‘{name}’에서 이미 사용하는 단축키입니다.', { name: displayName(conflict) || t('새 액션') }); return; }
           a.localShortcut = next;
           validateKey();
@@ -713,28 +759,32 @@
             setChord(chord(mods, code));
           } } }));
         }
-        for (const b of localCommand ? [local] : [remote, local]) {
+        for (const b of [remote, local]) {
+          let capture;
           const stop = () => {
+            capture = null;
             b.classList.remove('recording');
             b.textContent = b === remote ? a.keysDisplay : recordLabel();
           };
           b.addEventListener('click', () => {
             b.focus();
+            if (b.classList.contains('recording')) { stop(); return; }
+            if (b === local) capture = recorder(key => { stop(); assignShortcut(key); });
             b.classList.add('recording');
             b.textContent = t(b === remote ? '조합을 누르세요' : '키를 누르세요');
           });
           b.addEventListener('blur', stop);
+          b.addEventListener('keyup', e => capture?.(e));
           b.addEventListener('keydown', e => {
             if (!b.classList.contains('recording')) return;
             e.preventDefault(); e.stopPropagation();
+            if (capture) { capture(e); return; }
             if (e.repeat || ['Control', 'Meta', 'Alt', 'Shift'].includes(e.key)) return;
             stop();
             const mods = [e.metaKey && 'Win', e.ctrlKey && 'Ctrl', e.altKey && 'Alt', e.shiftKey && 'Shift'].filter(Boolean);
-            if (!mods.length && e.key === 'Escape') { if (b === local) validateKey(); return; }
-            if (b === remote) {
-              if (!scancodes.fromCode(e.code)) { error('수정키와 일반 키를 함께 선택하세요'); return; }
-              setChord(chord(mods.length ? mods : selectedMods(), e.code));
-            } else assignShortcut(shortcutOf(e));
+            if (!mods.length && e.key === 'Escape') return;
+            if (!scancodes.fromCode(e.code)) { error('수정키와 일반 키를 함께 선택하세요'); return; }
+            setChord(chord(mods.length ? mods : selectedMods(), e.code));
           });
         }
         const chips = h('div', { class: 'qa-presets' }, presets.map(([, , value]) =>
@@ -746,24 +796,22 @@
         }, 'qa-presets', 'sm');
         presetsButton.setAttribute('aria-expanded', 'false');
         presetsButton.setAttribute('aria-controls', 'qa-chords');
-        const task = localCommand
-          ? field('실행할 작업', h('span', { class: 'note', text: t('활성 창을 옮길 모니터 선택') }))
-          : field('원격 키 조합', row(remote, presetsButton));
+        const task = field('원격 키 조합', row(remote, presetsButton));
         const confirm = TD.switchBtn(a.doubleClickConfirm, t('두 번 눌러 실행'), on => {
           a.doubleClickConfirm = on; confirm.setAttribute('aria-checked', String(on));
         }, { id: 'qa-confirm' });
         form.replaceChildren(preview, task);
-        if (!localCommand) form.append(extra);
+        form.append(extra);
         form.append(field('표시 이름', name), field('아이콘', h('div', { class: 'qa-icon-select' }, [
           picker, h('span', { class: 'note', text: 'PNG · JPEG · WebP · ICO · 5 MiB' }),
         ])), field('내 PC 단축키', row(local, functionKey, clear)));
-        if (!localCommand) form.append(field('두 번 눌러 실행', confirm));
+        form.append(field('두 번 눌러 실행', confirm));
         update();
       }
       const cancel = button('취소', () => dialog.close(), 'qa-cancel', 'dlg');
       const submit = button('저장', async () => {
         if (stale || busy || reading || invalidShortcut) return;
-        const invalid = ordered(draft).findIndex(a => !text(a.label, 64));
+        const invalid = draft.actions.findIndex(a => !text(a.label, 64));
         if (invalid !== -1) { select(invalid); $('#qa-name').focus(); error('이름을 1~64자로 입력하세요'); return; }
         busy = true; syncSave();
         const ok = await save(draft, original);
@@ -785,7 +833,7 @@
         stale = true; syncSave(); error('');
       } };
       renderSettings(); select(0);
-      $('.current', list).focus();
+      ($('.current', list) || add).focus();
     }
 
     return {
@@ -818,11 +866,12 @@
         const value = shortcutOf(e);
         if (!value) return null;
         if (!config && value === defaultMoveKey) return () => note(loading ? '처리 중…' : '빠른 액션을 불러오지 못했습니다');
-        const a = config && ordered(config).find(item => item.localShortcut === value);
+        const a = config && (config.moveWindow.localShortcut === value ? config.moveWindow
+          : config.actions.find(item => item.localShortcut === value));
         return a ? () => execute(a) : null;
       },
     };
   }
   TD.quick = { create, defaults, normalize, fromStored,
-    keys: { defaults: () => ({ ...defaultViewer, move: defaultMoveKey }), detachKeys, name: keyLabel, pretty, shortcutOf } };
+    keys: { defaults: () => ({ ...defaultViewer, move: defaultMoveKey }), detachKeys, name: keyLabel, pretty, shortcutOf, recorder } };
 })();

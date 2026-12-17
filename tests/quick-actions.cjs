@@ -207,7 +207,9 @@ async function drawer(context) {
   await page.focus(tab);
   await page.keyboard.press('Enter');
   await check(true);
-  assert.equal(await page.evaluate(() => document.activeElement.dataset.command), 'moveWindow');
+  assert.equal(await page.evaluate(() => document.activeElement.dataset.aid), 'desktop');
+  assert.deepEqual(await page.locator('#rail .qa-action').evaluateAll(items => items.map(b => b.dataset.aid)),
+    ['desktop', 'switch', 'activity', 'history', 'capture', 'window-close']);
   await page.keyboard.press('End');
   await page.keyboard.press('Enter');
   await page.waitForSelector(pop);
@@ -296,7 +298,9 @@ async function migration(context) {
     const cleared = fromStored(old);
     old.moveWindow.localShortcut = 'Ctrl+Shift+F11';
     const custom = fromStored(old);
-    const rejects = ['F0', 'F01', 'F13', '+F8', 'KeyG', 'G', 'Ctrl+Alt+KeyQ'].map(key => {
+    const rejects = ['F0', 'F01', '+F8', 'Ctrl+', 'Ctrl++KeyM', 'Ctrl+Ctrl', 'Alt+Alt+KeyX',
+      'KeyA+KeyB', 'ControlLeft', 'Keya', 'Unidentified', 'Process', 'KeyA\n', 'A'.repeat(65),
+      'Ctrl+Alt+KeyQ', 'Alt+Ctrl+M', 'Alt+Ctrl+1'].map(key => {
       const input = defaults();
       input.moveWindow.localShortcut = key;
       try { normalize(input); return false; } catch { return true; }
@@ -310,19 +314,73 @@ async function migration(context) {
     'Ctrl+Alt+KeyG', 'Ctrl+Alt+KeyG', 'F8', null, 'Ctrl+Alt+KeyG', 'Ctrl+Shift+F11', true,
   ]);
   await edit(page);
-  assert.equal(await page.inputValue('#qa-function'), 'F8');
-  for (const key of ['F1', 'F5', 'F8', 'F11', 'F12']) {
+  assert.equal(await page.inputValue('#qa-name'), '바탕화면');
+  assert.equal(await page.locator('[data-command="moveWindow"]').count(), 0);
+  for (const [key, display] of [['g', 'G'], ['Shift+ArrowDown', 'Shift+ArrowDown'], ['Alt+Enter', 'Alt+Enter'],
+    ['Numpad2', 'Numpad2'], ['Control+Semicolon', 'Ctrl+;'], ['Tab', 'Tab'], ['Escape', 'Escape'],
+    ['Meta+x', 'Win+X'], ['Control', 'Ctrl'], ['Alt+Shift', 'Alt+Shift']]) {
+    await page.click('#qa-shortcut');
+    await page.keyboard.press(key);
+    assert.equal(await page.textContent('#qa-shortcut'), display);
+    assert.equal(await page.isEnabled('#qa-save'), true);
+  }
+  await page.selectOption('#qa-function', 'F24');
+  assert.equal(await page.inputValue('#qa-function'), 'F24');
+  for (const key of ['F1', 'F5', 'F11', 'F12']) {
     await page.click('#qa-shortcut');
     await page.keyboard.press(key);
     assert.equal(await page.inputValue('#qa-function'), key);
   }
-  await page.selectOption('#qa-function', 'F6');
-  await page.click('.qa-entry[data-aid="desktop"]');
   await page.selectOption('#qa-function', 'F8');
+  assert.equal(await page.isDisabled('#qa-save'), true);
+  assert.match(await page.textContent('.qa-error'), /창 옮기기/);
+  await page.selectOption('#qa-function', 'F6');
   await save(page);
-  assert.equal(await page.evaluate(() => quick.moveShortcut()), 'F6');
+  assert.equal(await page.evaluate(() => quick.moveShortcut()), 'F8');
   await page.evaluate(async () => { await single('F6'); await single('F8'); });
   assert.deepEqual(await page.evaluate(() => [state.moves, state.remote]), [1, ['desktop']]);
+  await page.close();
+}
+
+async function toolbarOnly(context) {
+  // Old clients kept position, label and icon for the local command even
+  // when all remote actions were deleted. It must not surface in any list.
+  const page = await open(context, 'ToolbarOnly');
+  await page.evaluate(async () => {
+    const cfg = TD.quick.defaults();
+    cfg.actions = [];
+    cfg.mode = 'pinned';
+    cfg.moveWindow = { ...cfg.moveWindow, label: 'Old local command', localShortcut: 'Ctrl+Alt+Digit1' };
+    cfg.viewerShortcuts.cycle = 'KeyJ';
+    localStorage.setItem('td.mock.actions.ToolbarOnly', JSON.stringify({ version: 4, ...cfg }));
+    await quick.reload();
+  });
+  assert.equal(await page.locator('#rail .qa-action').count(), 0);
+  assert.equal(await page.isVisible('#rail-edit'), true);
+  await page.evaluate(() => quick.openPalette());
+  assert.equal(await page.locator('#qpal .qa-action').count(), 0);
+  await page.click('#qpal-edit');
+  assert.equal(await page.locator('.qa-entry').count(), 0);
+  assert.equal(await page.isVisible('.qa-empty'), true);
+  assert.equal(await page.isDisabled('#qa-delete'), true);
+  await page.click('#qa-add');
+  await page.fill('#qa-name', 'Last item');
+  await page.click('#qa-delete');
+  assert.equal(await page.isVisible('.qa-empty'), true);
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'qa-add');
+  await save(page);
+  assert.equal(await page.evaluate(() => saved().actions.length), 0);
+  await edit(page);
+  await page.click('#qa-reset');
+  await page.click('#qa-reset-confirm');
+  await save(page);
+  const next = await page.evaluate(() => saved());
+  assert.equal(next.actions.length, 6);
+  assert.equal(next.actions[0].localShortcut, null);
+  assert.equal(next.moveWindow.localShortcut, 'Ctrl+Alt+Digit1');
+  assert.equal(next.viewerShortcuts.cycle, 'KeyJ');
+  assert.equal(await page.evaluate(() => press('Digit1')), true);
+  assert.deepEqual(await page.evaluate(() => [state.moves, state.remote]), [1, []]);
   await page.close();
 }
 
@@ -342,15 +400,15 @@ async function config(context) {
   await edit(stale);
   await edit(a);
   assert.equal(await a.textContent('.qa-device'), 'Studio-A');
-  assert.equal(await a.locator('.qa-entry').count(), 17);
+  assert.equal(await a.locator('.qa-entry').count(), 16);
   assert.equal(await a.isDisabled('#qa-add'), true);
-  assert.equal(await a.isDisabled('#qa-delete'), true);
-  assert.equal(await a.locator('#qa-key').count(), 0);
-  await a.fill('#qa-name', 'Move to screen');
+  assert.equal(await a.isDisabled('#qa-delete'), false);
+  assert.equal(await a.locator('#qa-key').count(), 1);
+  await a.fill('#qa-name', 'Desk');
   await a.click('#qa-down');
   await a.click('#qa-shortcut');
-  await a.keyboard.press('Control+Alt+1');
-  assert.match(await a.textContent('.qa-error'), /바탕화면/);
+  await a.keyboard.press('Control+Alt+2');
+  assert.match(await a.textContent('.qa-error'), /창 전환/);
   assert.equal(await a.isDisabled('#qa-save'), true);
   await a.click('#qa-shortcut');
   await a.keyboard.press('Control+Alt+Shift+2');
@@ -362,20 +420,23 @@ async function config(context) {
   for (const value of ['pinned', 'left', '2']) await a.click('.qa-controls [data-v="' + value + '"]');
   await save(a);
   const snapshot = await a.evaluate(() => saved());
-  assert.equal(snapshot.moveWindow.position, 1);
-  assert.equal(snapshot.moveWindow.localShortcut, 'Ctrl+Alt+F9');
-  assert.equal(snapshot.moveWindow.label, 'Move to screen');
-  assert.match(snapshot.moveWindow.iconPng, /^iVBOR/);
+  assert.equal(snapshot.moveWindow.localShortcut, 'F8');
+  assert.equal(snapshot.actions[1].id, 'desktop');
+  assert.equal(snapshot.actions[1].localShortcut, 'Ctrl+Alt+F9');
+  assert.equal(snapshot.actions[1].label, 'Desk');
+  assert.match(snapshot.actions[1].iconPng, /^iVBOR/);
   assert.doesNotMatch(JSON.stringify(snapshot), /Private|blob:|fakepath|data:image/);
   assert.equal(snapshot.actions.length, 16);
   assert.equal(snapshot.actions[6].id, 'moveWindow');
   assert.equal(snapshot.mode + snapshot.side + snapshot.columns, 'pinnedleft2');
   await stale.waitForSelector('#qa-save:disabled');
   assert.match(await stale.textContent('.qa-error'), /다른 창/);
-  assert.equal(await stale.evaluate(() => state.display), 'Ctrl+Alt+F9');
+  assert.equal(await stale.evaluate(() => state.display), 'F8');
   await stale.click('#qa-cancel');
-  await stale.click('#rail [data-command="moveWindow"]');
-  assert.deepEqual(await stale.evaluate(() => [state.moves, state.remote]), [1, []]);
+  assert.equal(await stale.locator('#rail [data-command="moveWindow"]').count(), 0);
+  // A custom remote action named moveWindow is not the local toolbar command.
+  await stale.click('#rail [data-aid="moveWindow"]');
+  assert.deepEqual(await stale.evaluate(() => [state.moves, state.remote]), [0, ['moveWindow']]);
   await stale.close();
   await a.close();
 
@@ -395,23 +456,24 @@ async function config(context) {
   assert.equal(await b.evaluate(() => quick.moveShortcut()), 'F8');
   assert.match(await b.textContent('.qa-error'), /저장/);
   await save(b);
-  assert.equal(await b.evaluate(() => single('F8')), false);
+  assert.equal(await b.evaluate(() => single('F8')), true);
   assert.equal(await b.evaluate(() => press('KeyG')), false);
-  assert.equal(await b.evaluate(() => state.display), '');
+  assert.equal(await b.evaluate(() => state.display), 'F8');
   const other = await b.evaluate(() => saved());
-  assert.notEqual(other.moveWindow.iconPng, snapshot.moveWindow.iconPng);
+  assert.equal(other.actions[0].localShortcut, null);
+  assert.notEqual(other.actions[0].iconPng, snapshot.actions[1].iconPng);
   await b.close();
 
   const reload = await open(context, 'Studio-A');
   assert.deepEqual(await reload.evaluate(() => saved()), snapshot);
   assert.equal(await reload.evaluate(() => press('KeyG')), false);
   assert.equal(await reload.evaluate(() => press('F9')), true);
-  assert.equal(await reload.evaluate(() => press('F9', { isComposing: true })), false);
-  await reload.evaluate(() => press('Digit1'));
+  assert.equal(await reload.evaluate(() => press('F9', { isComposing: true })), true);
+  assert.equal(await reload.evaluate(() => press('Digit1')), false);
   await reload.evaluate(() => press('Digit6'));
-  assert.deepEqual(await reload.evaluate(() => [state.moves, state.remote]), [1, ['desktop']]);
+  assert.deepEqual(await reload.evaluate(() => [state.moves, state.remote]), [0, ['desktop', 'desktop']]);
   await reload.evaluate(() => press('Digit6'));
-  assert.deepEqual(await reload.evaluate(() => state.remote), ['desktop', 'window-close']);
+  assert.deepEqual(await reload.evaluate(() => state.remote), ['desktop', 'desktop', 'window-close']);
   await edit(reload);
   await reload.click('#qa-reset');
   assert.match(await reload.textContent('.dlg.sm .lede'), /Studio-A/);
@@ -427,10 +489,10 @@ async function config(context) {
   const checkB = await open(context, 'Studio-B');
   assert.deepEqual(await checkB.evaluate(() => saved()), other);
   assert.equal(await checkB.evaluate(() => press('KeyG')), false);
-  await edit(checkB);
-  await checkB.click('#qa-shortcut');
-  await checkB.keyboard.press('Control+Alt+g');
-  await save(checkB);
+  await checkB.evaluate(() => {
+    const keys = quick.shortcuts();
+    return keys.save({ ...keys.bindings, move: 'Ctrl+Alt+KeyG' });
+  });
   assert.equal(await checkB.evaluate(() => saved().moveWindow.localShortcut), 'Ctrl+Alt+KeyG');
   await checkB.close();
   const restored = await open(context, 'Studio-B');
@@ -446,13 +508,13 @@ async function layout(context) {
     for (const [width, height, theme] of [[1280, 800, 'dark'], [840, 540, 'light'], [720, 440, 'dark'], [480, 600, 'light']]) {
       await page.setViewportSize({ width, height });
       await page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, theme);
-      for (const item of ['[data-command="moveWindow"]', '[data-aid="desktop"]']) {
+      for (const item of ['[data-aid="switch"]', '[data-aid="desktop"]']) {
         await page.click('.qa-entry' + item);
         const clips = await page.evaluate(() => Array.from(document.querySelectorAll('#qa-ed, #qa-ed *'))
           .filter(el => el.clientWidth && el.scrollWidth > el.clientWidth + 2 && !el.matches('.ell, input'))
           .map(el => [el.id || el.className, el.scrollWidth, el.clientWidth]));
         if (clips.length) errors.push({ lang, width, item, clips });
-        if (shots) await page.screenshot({ path: path.join(shots, lang + '-' + width + (item.includes('desktop') ? '-keys' : '-move') + '.png') });
+        if (shots) await page.screenshot({ path: path.join(shots, lang + '-' + width + (item.includes('desktop') ? '-keys' : '-switch') + '.png') });
       }
     }
     await page.click('#qa-add');
@@ -498,6 +560,7 @@ async function layout(context) {
     });
     await drawer(context);
     await migration(context);
+    await toolbarOnly(context);
     await config(context);
     await layout(context);
     assert.deepEqual(errors, []);

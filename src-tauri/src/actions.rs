@@ -216,41 +216,66 @@ fn valid_icon(name: &str, encoded: Option<&str>) -> bool {
     cursor.position() == bytes.len() as u64
 }
 
+// Match quick-actions.js. These identifiers are matched in the focused viewer,
+// never interpreted as remote scancodes or passed to RegisterHotKey.
+fn valid_physical_code(code: &str) -> bool {
+    (2..=64).contains(&code.len())
+        && code.as_bytes()[0].is_ascii_uppercase()
+        && code.bytes().all(|c| c.is_ascii_alphanumeric())
+        && !matches!(code.as_bytes(), [b'K', b'e', b'y', b'a'..=b'z'])
+        && !code
+            .strip_prefix("F0")
+            .is_some_and(|s| s.bytes().all(|c| c.is_ascii_digit()))
+        && !matches!(
+            code,
+            "Unidentified"
+                | "Process"
+                | "Digit"
+                | "ControlLeft"
+                | "ControlRight"
+                | "AltLeft"
+                | "AltRight"
+                | "ShiftLeft"
+                | "ShiftRight"
+                | "MetaLeft"
+                | "MetaRight"
+        )
+}
+
 fn canonical_shortcut(raw: &str) -> R<String> {
-    let (mods, code) = raw.rsplit_once('+').unwrap_or(("", raw));
-    let function = matches!(
-        code.as_bytes(),
-        [b'F', b'1'..=b'9'] | [b'F', b'1', b'0'..=b'2']
-    );
-    // Keep the old aliases, but store every new combination by physical code.
-    if mods == "Ctrl+Alt" {
-        if code == "G" {
-            return Ok("Ctrl+Alt+KeyG".into());
-        }
-        if matches!(code.as_bytes(), [b'1'..=b'9']) {
-            return Ok(format!("{mods}+Digit{code}"));
-        }
+    const MODIFIERS: [&str; 4] = ["Ctrl", "Alt", "Shift", "Win"];
+    const INVALID: &str = "Invalid local shortcut";
+    if raw.is_empty() || raw.len() > "Ctrl+Alt+Shift+Win+".len() + 64 {
+        return Err(INVALID.into());
     }
-    let valid = match mods {
-        "" => function && code == raw,
-        "Ctrl" | "Alt" => function && code != "F4",
-        "Ctrl+Alt" | "Ctrl+Alt+Shift" | "Alt+Shift" | "Ctrl+Shift" => {
-            function
-                || matches!(code, "Home" | "Space")
-                || matches!(
-                    code.strip_prefix("Key").map(str::as_bytes),
-                    Some([b'A'..=b'Z'])
-                )
-                || matches!(
-                    code.strip_prefix("Digit").map(str::as_bytes),
-                    Some([b'0'..=b'9'])
-                )
-        }
-        _ => false,
+    let mut parts: Vec<_> = raw.split('+').collect();
+    let code = if parts.last().is_some_and(|s| MODIFIERS.contains(s)) {
+        None // A standalone modifier or a modifier-only chord.
+    } else {
+        parts.pop()
     };
-    valid
-        .then(|| raw.to_owned())
-        .ok_or_else(|| "Invalid local shortcut".into())
+    let mods: Vec<_> = MODIFIERS
+        .into_iter()
+        .filter(|m| parts.contains(m))
+        .collect();
+    if mods.len() != parts.len() {
+        return Err(INVALID.into());
+    }
+    let mut result = mods.join("+");
+    if let Some(code) = code {
+        // Normalize legacy aliases before checking for collisions.
+        let physical = match code.as_bytes() {
+            [b'A'..=b'Z'] => format!("Key{code}"),
+            [b'0'..=b'9'] => format!("Digit{code}"),
+            _ if valid_physical_code(code) => code.to_owned(),
+            _ => return Err(INVALID.into()),
+        };
+        if !result.is_empty() {
+            result.push('+');
+        }
+        result.push_str(&physical);
+    }
+    Ok(result)
 }
 
 impl QuickActionsConfigDto {
@@ -767,8 +792,8 @@ mod tests {
     }
 
     #[test]
-    fn shortcuts_are_canonical_and_reserved_keys_are_not_bindable() {
-        for f in 1..=12 {
+    fn local_shortcuts_accept_physical_keys_and_arbitrary_modifiers() {
+        for f in 1..=24 {
             let key = format!("F{f}");
             assert_eq!(canonical_shortcut(&key).unwrap(), key);
         }
@@ -788,35 +813,76 @@ mod tests {
             "Ctrl+Shift+F10",
             "Alt+Shift+F2",
             "Alt+Shift+KeyF",
-        ] {
-            assert_eq!(canonical_shortcut(key).unwrap(), key);
-        }
-        for key in [
-            "Ctrl+Alt+M",
-            "Ctrl+Alt+Q",
+            "KeyG",
+            "Digit0",
+            "Lang1",
+            "Lang2",
+            "Numpad7",
+            "Escape",
+            "Backspace",
+            "Delete",
+            "Tab",
+            "Ctrl",
+            "Alt+Shift",
+            "Ctrl+ArrowLeft",
+            "Shift+Slash",
+            "Alt+NumpadAdd",
+            "Win+Semicolon",
+            "Ctrl+Alt+Shift+Win+MediaPlayPause",
             "Alt+F4",
             "Ctrl+F4",
-            "Ctrl+Alt+Shift+1",
             "Ctrl+Alt+Delete",
             "Ctrl+Alt+Tab",
             "Ctrl+Alt+End",
             "Win+F1",
+            "Ctrl+Alt+F13",
+        ] {
+            assert_eq!(canonical_shortcut(key).unwrap(), key);
+        }
+        for (alias, expected) in [
+            ("G", "KeyG"),
+            ("0", "Digit0"),
+            ("Ctrl+Alt+G", "Ctrl+Alt+KeyG"),
+            ("Ctrl+Alt+1", "Ctrl+Alt+Digit1"),
+            ("Shift+Alt", "Alt+Shift"),
+            ("Win+Shift+Ctrl+Z", "Ctrl+Shift+Win+KeyZ"),
+        ] {
+            assert_eq!(canonical_shortcut(alias).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn malformed_or_aliased_duplicate_shortcuts_are_rejected() {
+        for key in [
+            "",
             "F0",
             "F01",
-            "F13",
             "+F8",
-            "KeyG",
-            "G",
-            "Ctrl+Alt+F13",
+            "Ctrl+",
+            "Shift++KeyF",
+            "Ctrl+Ctrl",
+            "Alt+Alt+KeyG",
+            "NotAModifier+KeyA",
+            "KeyA+KeyB",
+            "Ctrl+ Alt+Tab",
+            "Unidentified",
+            "Process",
+            "ControlLeft",
+            "Shift+MetaRight",
+            "Alt+KeyA\n",
             "Ctrl+Shift+F01",
             "Ctrl+Alt+Shift+Keya",
-            "Alt+Shift+F",
-            "Ctrl+Shift+Alt+F1",
         ] {
             assert!(canonical_shortcut(key).is_err(), "{key}");
         }
+        assert!(canonical_shortcut(&"A".repeat(65)).is_err());
         let mut config = QuickActionsConfigDto::default();
         config.actions[1].local_shortcut = Some("Ctrl+Alt+Digit1".into());
+        assert!(config.validate().is_err());
+        config.actions[1].local_shortcut = Some("Alt+Ctrl+M".into());
+        assert!(config.validate().is_err());
+        config.actions[1].local_shortcut = Some("Shift+Win".into());
+        config.move_window.local_shortcut = Some("Win+Shift".into());
         assert!(config.validate().is_err());
     }
 
