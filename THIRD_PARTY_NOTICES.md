@@ -42,11 +42,16 @@ SOFTWARE.
 | [Serde](https://github.com/serde-rs/serde), [serde_json](https://github.com/serde-rs/json), [thiserror](https://github.com/dtolnay/thiserror) | 직렬화와 오류 처리 | MIT 또는 Apache-2.0 |
 | [Tokio](https://github.com/tokio-rs/tokio), [tracing](https://github.com/tokio-rs/tracing), [bytes](https://github.com/tokio-rs/bytes) | 비동기 처리, 진단, 바이트 버퍼 | MIT |
 | [flate2](https://github.com/rust-lang/flate2-rs) | 프레임 압축 | MIT 또는 Apache-2.0 |
-| [png 0.18.1](https://github.com/image-rs/image-png) | 클립보드 PNG 이미지 디코딩 및 인코딩 | MIT 또는 Apache-2.0 |
+| [png 0.18.1](https://github.com/image-rs/image-png) | 클립보드 이미지와 빠른 액션 아이콘의 PNG 처리 | MIT 또는 Apache-2.0 |
+| [base64 0.22.1](https://github.com/marshallpierce/rust-base64) | 빠른 액션 아이콘 사본의 인코딩과 디코딩 | MIT 또는 Apache-2.0 |
 | [rustls](https://github.com/rustls/rustls) | TLS | Apache-2.0, ISC 또는 MIT |
 | [zeroize](https://github.com/RustCrypto/utils/tree/master/zeroize) | 비밀 값 메모리 정리 | MIT 또는 Apache-2.0 |
 | [rcgen](https://github.com/rustls/rcgen), [rand](https://github.com/rust-random/rand), [sha2](https://github.com/RustCrypto/hashes), [hmac](https://github.com/RustCrypto/MACs) | 인증서, 난수, 해시, 메시지 인증 | MIT 또는 Apache-2.0 |
 
+
+## 개발용 브라우저 테스트
+
+[Playwright Core 1.65.1](https://github.com/microsoft/playwright)은 Apache-2.0 라이선스를 따릅니다. 개발 환경에서 설치된 브라우저를 제어하는 회귀 테스트에 사용하며, 앱에 포함하지 않습니다.
 
 ## ring 0.17.14
 

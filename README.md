@@ -37,16 +37,24 @@ Get the Windows 10/11 x64 installer from the official site in your language.
 3. On the **viewer** (the PC in front of you), select the host. Compare the SHA-256 fingerprint with the one displayed on the host before trusting it. TailnetDesk pins that fingerprint on first use (TOFU) and stops the connection if it changes.
 4. Approve the request on the host. For unattended access, the host owner can also set a PIN in advance. End a session from the app or the host's system tray. Turn off remote access to prevent new connections.
 
+## Move the active app to a different monitor
+
+1. Click the app on the remote PC to make it active. Press **Ctrl+Alt+G** in the viewer. You can release the keys or keep them held while pointing to a screen.
+2. Check the window title and click the destination. A number key, or the arrow keys followed by **Enter**, also works. **Esc** cancels.
+3. The app moves and the viewer stays on the current screen. Choose **View** to follow it or **Undo** to restore its position while the window and displays are unchanged.
+
+You can also choose **Move window** in the toolbar, the quick-action dock or the monitor badge menu. Hidden monitors are available without starting additional video streams. Dragging a title bar still works normally. View-only sessions, protected windows and secure desktops cannot use this command. Both PCs must support the feature.
+
 ## Arrange your monitors
 
 Detach selected monitors into separate windows and snap their edges together. To keep them in one viewer, choose a split template such as one large panel beside two stacked panels, one above three columns, or a 2×2 grid.
 
-Drag a divider to resize the panels. **Drag a monitor badge onto another badge's panel to swap screens without changing panel sizes.** Double-click a badge to swap its screen with the main panel.
+Drag a divider to resize panels. **Drag a monitor badge** to the center of a panel to swap screens, to its left or top edge to insert before it, or to its right or bottom edge to insert after it. Double-click to swap with the main panel. Right-click a badge for more actions, including **Rejoin**. The badge number stays with the monitor. When you reconnect, saved layouts use the host and display configuration to match monitors. Old layouts with only numeric IDs keep the viewing mode and screen count, using the current monitor order.
 
 ![Split viewer with draggable monitor badges and adjustable dividers](docs/screenshots/tailnet-desk-viewer-split.png)
 
-- **Stay clear of browser tabs.** In **Customize toolbar**, enable **Open toolbar only on click**. The frosted toolbar stays closed when the pointer reaches the top edge. Click the top-center handle or press **Ctrl+Alt+Home** to open it.
-- **Keep common actions nearby.** Use the quick-action dock for shortcuts such as switching windows or opening Task Manager.
+- **Move and pin the toolbar.** Drag the handle, press **Ctrl+Alt+Home** to toggle the toolbar, or pin it to keep it open. **Open toolbar only on click** is a separate option. Detach the performance readout to keep just latency and frame rate visible. Reset both positions in **Customize toolbar**.
+- **Customize actions per PC.** Press **Ctrl+Alt+Space** and choose **Edit**. Change the local shortcut, label, position or icon of **Move window** without using a custom action slot. Use the file picker for a static PNG, JPEG, WebP or ICO up to 5 MiB and 4096 pixels per side. The viewer saves a 64×64 PNG copy locally.
 - **Work without a physical display.** An optional MttVDD virtual monitor can provide a desktop on a headless host. The driver requires a separate local installation.
 - Choose light or dark mode and switch between English, Korean, Simplified Chinese and Japanese.
 
@@ -59,6 +67,10 @@ To send a file from the viewer to the host, click **Send file** to open the pick
 **Granting control lets the viewer send files without a second approval prompt.** By default, files go into the TailnetDesk folder under the host user's Downloads. Received files do not run automatically. Use view-only mode when control is unnecessary.
 
 ## Host and service settings
+
+The default connection policy is **Ask every time**. To allow remembered access, select **Settings → Host security → Connection security → Allow up to 24 hours** on the host. Hosting must be enabled separately. With interactive approval, the host chooses whether to allow future connections. After approval or successful unattended PIN authentication, the viewer must also opt in.
+
+The original deadline stays fixed across restarts and reconnects. View-only approval stays view-only. The host can revoke one device or clear all grants by returning to the default policy, turning off remote access, or changing or removing the PIN. The viewer can forget its local copy. Disconnect separately to end a live session.
 
 The Windows service runs a LocalSystem worker for the active console. With unattended access configured, you can connect after a restart. Control of the sign-in or lock screen (Winlogon) and UAC prompts requires permission during installation. Clipboard and file transfers stop on secure desktops.
 

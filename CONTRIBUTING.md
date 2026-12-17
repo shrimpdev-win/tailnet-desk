@@ -35,6 +35,30 @@ cargo deny --locked check licenses
 
 The license checker builds with stable even when the project uses Rust 1.92.0. Install a current stable toolchain with `rustup toolchain install stable --profile minimal` if needed.
 
+### Where to make a change
+
+- The two entry points are `ui/index.html` and `ui/viewer.html`. Load UI modules locally, use the builders in `ui/scripts/dom.js` and add translations under `ui/scripts/i18n/`. Use the existing style tokens and icons. Include a keyboard path, a cancel path and disabled states for controls.
+- The viewer owns input routing and per-window presentation. `workspace-layout.js` matches display identities and orders tiles. `src-tauri/src/viewer.rs` checks which window owns a stream. An active monitor number is meaningful only in the current host configuration.
+- Define new IPC operations in `ui/scripts/ipc.js`, register their handlers in `src-tauri/src/lib.rs` and add a local fixture in `ui/scripts/mock.js`. Keep host permission checks in Rust. For example, the window picker calls `src-tauri/src/window_move.rs`. Both host paths then use `crates/service/src/window_move.rs` and the Win32 checks in `crates/input/src/window_move/`.
+- The viewer's saved access lives in `src-tauri/src/device_access.rs`. Hosts verify grants in `crates/service/src/store/remember.rs`. Test rejection, revocation and older peers whenever changing the optional capabilities in `crates/protocol`.
+
+### Viewer and launcher regression tests
+
+After `npm ci --ignore-scripts`, run `npm run test:workspace` with Chrome or Microsoft Edge installed. The stable Windows CI job runs this suite once. Set `CHROME_PATH` to a compatible Chromium executable if needed. The tests use a temporary browser profile, the local UI and mock peers. They exercise keyboard and pointer isolation, monitor identity, splitting and rejoining, toolbar geometry, action editing, consent, expiry and revocation. Use `node tests/workspace-layout.cjs` for just the layout logic.
+
+For an isolated Windows check on an interactive desktop with two or more displays, run the following command. It moves a hidden test window between real displays, checks normal and maximized restoration and tests protection flags.
+
+```powershell
+cargo test --workspace --locked isolated_hidden_frame_placement_and_protection -- --ignored --nocapture
+```
+
+### Check on two authorized Windows PCs
+
+1. Exercise both the ordinary host and the Windows service. With a test document active on monitor 1, use **Ctrl+Alt+G** to move it to a hidden monitor. Confirm that the viewer stays on monitor 1 and the video subscription set is unchanged. Test **View**, **Undo**, a detached viewer and mixed scaling.
+2. Cancel with **Esc**, change focus, close the target and change the display configuration while the picker is open. Confirm that ordinary dragging, text selection and file drops work and that no remote keys or buttons stay pressed.
+3. Verify one-time and view-only approvals, a denied remember request, relaunch, fixed expiry, revocation and a PIN change. Test brief session recovery separately. Check Windows account switching, lock and UAC boundaries on a dedicated host.
+4. Connect to an older peer and verify ordinary viewing and control without the optional commands. Record native and browser results separately. Never include credentials, real application titles or private screen content in reports.
+
 ## Open a pull request
 
 1. Keep the change focused. Explain how to reproduce the issue and add a regression test when practical.

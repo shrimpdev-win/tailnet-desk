@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Move an active app between remote monitors with **Ctrl+Alt+G**, the toolbar, a monitor badge menu or a quick action. Follow the window or undo the move from the result message.
+- Insert and swap panels, detach and rejoin screens, and restore layouts by matching the host's display configuration. Move or pin the toolbar and detach the performance readout.
+- Customize the built-in move command and select local icons per host. Existing custom action slots remain available.
+- Optionally remember approved devices for up to 24 hours. Control the permission on the host and forget saved access on the viewer.
+
 ## v1.0.0 — 2026-12-17
 
 First public release of TailnetDesk for Windows 10 and 11 x64.
