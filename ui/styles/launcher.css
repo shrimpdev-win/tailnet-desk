@@ -1276,6 +1276,18 @@ body:has(.toasts > .toast) .rxchips {
   gap: 7px;
   font-variant-numeric: tabular-nums;
 }
+.remember-box.previous {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  color: var(--fg2);
+  font-size: 12px;
+}
+.remember-box.previous .remember-actions {
+  flex: none;
+}
 .remember-actions {
   display: flex;
   flex-wrap: wrap;
@@ -1285,8 +1297,25 @@ body:has(.toasts > .toast) .rxchips {
   align-items: flex-start;
   cursor: pointer;
 }
+.remember-check strong,
+.kv[data-row="remember-policy"] .lbl-t {
+  font-weight: 600;
+}
 .remember-check:hover {
   background: var(--fill-hi);
+}
+.remember-check:has(input:checked) {
+  background: rgba(var(--accent-rgb), 0.1);
+  box-shadow: inset 0 0 0 1px rgba(var(--accent-rgb), 0.38);
+}
+.remember-check:has(input:focus-visible) {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+.remember-check:has(input:disabled) {
+  cursor: default;
+  background: var(--fill);
+  color: var(--fg2);
 }
 .remember-check input {
   flex: 0 0 auto;
@@ -1301,12 +1330,15 @@ body:has(.toasts > .toast) .rxchips {
   color: var(--fg2);
   font: 400 12px/1.45 var(--font);
 }
-.remember-consent .lede {
-  overflow-wrap: anywhere;
-}
-.remember-consent .note {
+.remember-hint {
   margin: 0;
-  font-variant-numeric: tabular-nums;
+  color: var(--fg2);
+}
+.dlg.connect .err-msg:empty {
+  display: none;
+}
+.dlg:is(.connect, .approval) .dlg-b > * {
+  flex-shrink: 0;
 }
 .remember-policy {
   height: 32px;
@@ -1334,13 +1366,13 @@ body:has(.toasts > .toast) .rxchips {
 .kv[data-row="remember-policy"] .val {
   grid-area: control;
 }
-body.launcher .dlg-back:has(.dlg.connect, .remember-consent, #remember-host) {
+body.launcher .dlg-back:has(.dlg.connect, .dlg.approval) {
   padding-bottom: 62px;
 }
-body.launcher:has(.dlg.connect, .remember-consent, #remember-host) .toasts {
+body.launcher:has(.dlg.connect, .dlg.approval) .toasts {
   bottom: 12px;
 }
-body.launcher:has(.dlg.connect, .remember-consent, #remember-host) .toasts > .toast:not(:last-child) {
+body.launcher:has(.dlg.connect, .dlg.approval) .toasts > .toast:not(:last-child) {
   display: none;
 }
 .set-pane .kv:is([data-row="remember-policy"], [data-row^="revoke-"], [data-row^="forget-"]) .lbl {
@@ -1350,7 +1382,7 @@ body.launcher:has(.dlg.connect, .remember-consent, #remember-host) .toasts > .to
   color: var(--fg2);
   font-variant-numeric: tabular-nums;
 }
-@media (max-width: 760px) {
+@media (max-width: 650px) {
   .set-pane .kv[data-row="remember-policy"] {
     grid-template-areas: "title" "control" "help";
     grid-template-columns: minmax(0, 1fr);
@@ -1367,22 +1399,22 @@ body.launcher:has(.dlg.connect, .remember-consent, #remember-host) .toasts > .to
   font-size: 12px;
 }
 @media (max-height: 600px) {
-  body.launcher .dlg-back:has(.dlg.connect, .remember-consent, #remember-host) {
+  body.launcher .dlg-back:has(.dlg.connect, .dlg.approval) {
     padding-block: 6px;
   }
-  body.launcher:has(.dlg.connect, .remember-consent, #remember-host) .toasts {
+  body.launcher:has(.dlg.connect, .dlg.approval) .toasts {
     top: 2px;
     bottom: auto;
     width: min(560px, calc(100vw - 130px));
   }
-  .dlg.sm:is(.approval, .connect, .remember-consent):not(.btn) {
+  .dlg.sm:is(.approval, .connect):not(.btn) {
     width: min(476px, 100%);
   }
-  .dlg:is(.approval, .connect, .remember-consent) .dlg-b {
+  .dlg:is(.approval, .connect) .dlg-b {
     gap: 6px;
     padding-bottom: 8px;
   }
-  .dlg:is(.approval, .connect, .remember-consent) .dlg-f {
+  .dlg:is(.approval, .connect) .dlg-f {
     padding-block: 8px 12px;
   }
   .dlg.approval .kv {
@@ -1390,5 +1422,12 @@ body.launcher:has(.dlg.connect, .remember-consent, #remember-host) .toasts > .to
   }
   .dlg .remember-check {
     padding: 8px 10px;
+  }
+  .dlg.connect .conn-pin {
+    gap: 4px;
+    padding: 6px 10px;
+  }
+  .dlg.connect .conn-mode {
+    min-height: 30px;
   }
 }

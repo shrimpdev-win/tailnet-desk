@@ -433,46 +433,41 @@
     } catch (_) { /* A missing snapshot cannot grant permission. */ }
   }
   function rememberCheck(input, title, detail) {
+    const label = input.id + '-title', hint = input.id + '-hint';
+    input.setAttribute('aria-labelledby', label);
+    input.setAttribute('aria-describedby', hint);
     return h('label', { class: 'remember-check' }, [
-      input, h('span', {}, [h('span', { text: title }), h('small', { text: detail })]),
+      input, h('span', {}, [h('strong', { id: label, text: title }), h('small', { id: hint, text: detail })]),
     ]);
   }
-  async function offerRemember(info, alive) {
-    if (!info.capabilities?.includes('rememberDevice')) return;
-    const until = await ipc.getDeviceAccess(info.sessionId);
-    if (!until || !alive()) return;
-    const remember = !TD.dialogOpen() && await new Promise((resolve) => {
-      const check = h('input', { type: 'checkbox', id: 'remember-viewer' });
-      const submit = h('button', { type: 'button', class: 'btn dlg primary', text: t('계속'), on: { click: () => d.close('continue') } });
-      let timer;
-      const d = TD.dialog({
-        class: 'remember-consent', size: 'sm', title: t('인증을 마쳤습니다'),
-        body: h('div', { class: 'dlg-b' }, [
-          h('p', { class: 'lede', text: t('{name} · {scope}', { name: nameById(info.peerId, info.peerName), scope: TD.deviceScope(info.viewOnly) }) }),
-          rememberCheck(check, t('이 기기를 24시간 기억'), t('같은 Windows 계정으로 다시 연결할 때 인증을 건너뜁니다.')),
-          h('p', { class: 'note', text: TD.deviceTime(until) }),
-          h('p', { class: 'note', text: t('닫거나 30초가 지나면 기억하지 않고 연결합니다.') }),
-        ]),
-        foot: h('div', { class: 'dlg-f' }, [submit]),
-        initialFocus: submit,
-        onClose: (reason) => {
-          clearTimeout(timer);
-          resolve(reason === 'continue' && check.checked);
-        },
-      });
-      timer = setTimeout(() => d.close('timeout'), 30000);
-    });
-    if (!alive()) return;
-    if (!remember) {
+  // Consent belongs to a single connection attempt. Only a negotiated offer
+  // after successful authentication may be exchanged for a saved grant.
+  async function applyRemember(info, requested, alive) {
+    const unavailable = () => TD.toast(t('이번에만 연결합니다. 상대 PC의 24시간 인증 유지 설정과 승인 여부를 확인하세요.'), 'info', { key: 'remember-unavailable' });
+    if (!info.capabilities?.includes('rememberDevice')) {
+      if (requested) TD.toast(t('상대 PC가 24시간 인증 유지를 지원하지 않아 이번에만 연결합니다.'), 'info', { key: 'remember-unavailable' });
+      return;
+    }
+    if (!requested) {
       ipc.rememberDevice(info.sessionId, false).catch(() => {});
       return;
     }
-    const expires = await ipc.rememberDevice(info.sessionId, true);
-    if (expires) {
-      rejectedAccess.delete(info.peerId);
-      TD.toast(t('접속을 기억했습니다.') + ' · ' + TD.deviceTime(expires), 'ok');
-      refreshDeviceAccess();
+    const until = await ipc.getDeviceAccess(info.sessionId);
+    if (!alive()) return;
+    if (!Number.isSafeInteger(until) || until * 1000 <= Date.now()) {
+      ipc.rememberDevice(info.sessionId, false).catch(() => {});
+      unavailable();
+      return;
     }
+    const expires = await ipc.rememberDevice(info.sessionId, true);
+    if (!alive()) return;
+    if (expires !== until || expires * 1000 <= Date.now()) {
+      unavailable();
+      return;
+    }
+    rejectedAccess.delete(info.peerId);
+    TD.toast(t('인증을 유지합니다.') + ' · ' + TD.deviceTime(expires), 'ok', { key: 'remember-saved' });
+    refreshDeviceAccess();
   }
   function begin(p, viewOnly, pinRequired = false, layout = null, reauthenticate = false) {
     if (!pinRequired && TD.dialogOpen()) return;
@@ -480,7 +475,8 @@
     const saved = savedFor(p);
     if (needsAuthentication(saved)) reauthenticate = true;
     const needsControl = saved?.viewOnly && !viewOnly;
-    let useSaved = !!saved && !pinRequired && !reauthenticate && !needsControl && !p.screenLocked;
+    const locked = !!p.screenLocked || pinRequired;
+    let useSaved = !!saved && !locked && !reauthenticate && !needsControl;
     let usePin = pinRequired || !!p.unattendedReady;
     let preset = layout || presetOf(p);
     const noteId = 'pin-hint-' + p.peerId;
@@ -489,7 +485,18 @@
     const pinBox = h('div', { class: 'conn-pin', hidden: !usePin }, [input, h('span', { class: 'note', id: noteId, text: t('상대 PC에 설정된 PIN · 5회 틀리면 잠깁니다') })]);
     const goBtn = h('button', { class: 'btn dlg primary', type: 'button', on: { click: () => go() } });
     const lede = h('p', { class: 'lede' });
+    const remember = h('input', { type: 'checkbox', id: 'remember-viewer', disabled: locked,
+      attrs: { autocomplete: 'off' } });
+    const rememberRow = rememberCheck(remember, t('24시간 인증 유지'), '');
     const sync = () => {
+      const hasPrevious = !!savedBox && !savedBox.hidden && !useSaved;
+      savedBox?.classList.toggle('previous', hasPrevious);
+      lede.hidden = hasPrevious;
+      rememberRow.hidden = useSaved;
+      $('small', rememberRow).textContent = remember.disabled
+        ? t('잠금 또는 로그인 화면에서는 인증을 유지할 수 없습니다.')
+        : usePin ? t('상대 PC의 설정 › 호스트 보안에서 허용하면 같은 계정으로 다시 연결할 때 PIN 입력을 건너뜁니다.')
+          : t('상대 PC의 설정 › 호스트 보안에서 허용하고 연결 승인 시에도 선택해야 합니다.');
       pinBox.hidden = useSaved || !usePin;
       modeRow.hidden = useSaved;
       goBtn.textContent = useSaved ? t('연결') : usePin ? t('PIN으로 연결') : t('승인 요청');
@@ -510,20 +517,21 @@
       } catch (e) { err.textContent = ipc.errText(e); }
     };
     const savedDetail = h('span');
-    const savedBox = saved ? h('div', { class: 'remember-box' }, [
+    // The locked desktop needs its own PIN. Leave an existing grant untouched
+    // for the next unlocked connection and avoid offering it on this one.
+    const savedBox = saved && !locked ? h('div', { class: 'remember-box' }, [
       savedDetail,
-      reauthenticate ? h('span', { class: 'note', text: t(TD.i18n.CODES['auth.rememberExpired']) }) : null,
-      needsControl ? h('span', { class: 'note', text: t('제어하려면 새 승인을 받거나 무인 PIN으로 인증하세요.') }) : null,
       h('span', { class: 'remember-actions' }, [
         useSaved ? h('button', { class: 'btn sm', type: 'button', text: t('다시 인증'), on: { click: (ev) => { useSaved = false; ev.currentTarget.hidden = true; sync(); (usePin ? input : goBtn).focus(); } } }) : null,
         h('button', { class: 'btn sm', type: 'button', text: t('기억 삭제'), on: { click: forget } }),
       ]),
     ]) : null;
     const updateExpiry = () => {
-      if (!saved || savedBox.hidden) return;
-      savedDetail.textContent = reauthenticate
-        ? TD.deviceScope(saved.viewOnly)
-        : TD.deviceScope(saved.viewOnly) + ' · ' + TD.deviceTime(saved.expiresAtUnix);
+      if (!savedBox || savedBox.hidden) return;
+      savedDetail.textContent = reauthenticate ? t(TD.i18n.CODES['auth.rememberExpired'])
+        : TD.deviceScope(saved.viewOnly) + ' · ' + (needsControl
+          ? t('제어하려면 새 승인을 받거나 무인 PIN으로 인증하세요.')
+          : TD.deviceTime(saved.expiresAtUnix));
       if (saved.expiresAtUnix * 1000 <= Date.now()) {
         useSaved = false;
         savedBox.hidden = true;
@@ -532,7 +540,7 @@
       }
     };
     updateExpiry();
-    const timer = saved ? setInterval(updateExpiry, 1000) : null;
+    const timer = savedBox ? setInterval(updateExpiry, 1000) : null;
     const segWrap = h('span', { class: 'conn-seg' });
     const renderSeg = () => {
       const last = readLastLayout(p.peerId);
@@ -550,7 +558,8 @@
       if (!useSaved && usePin && !/^\d{6,12}$/.test(pin)) { err.textContent = t('PIN은 숫자 6~12자리입니다'); input.focus(); return; }
       d.close('submit');
       savePreset(p, preset);
-      connect(p, viewOnly, useSaved ? 'rememberedDevice' : usePin ? 'unattendedPin' : 'hostApprovalPopup', !useSaved && usePin ? pin : null, preset);
+      const requested = !useSaved && !remember.disabled && remember.checked;
+      connect(p, viewOnly, useSaved ? 'rememberedDevice' : usePin ? 'unattendedPin' : 'hostApprovalPopup', !useSaved && usePin ? pin : null, preset, requested);
     };
     input.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
     sync();
@@ -561,8 +570,7 @@
       body: h('div', { class: 'dlg-b' }, [
         h('div', { class: 'conn-peer' }, [h('span', { class: 'dot ' + (p.connectionKind === 'derp' ? 'vio' : 'ok'), attrs: { 'aria-hidden': 'true' } }), h('span', { class: 'mono', text: p.tailscaleIp }), h('span', { text: '· ' + (aliasOf(p.peerId) ? p.hostName + ' · ' : '') + pathText + (p.unattendedReady ? ' · ' + t('무인 PIN 설정됨') : '') })]),
         lede,
-        savedBox, modeRow,
-        pinBox,
+        savedBox, modeRow, pinBox, rememberRow,
         h('div', { class: 'conn-layout' }, [h('span', { class: 'lbl', text: t('화면 배치') }), segWrap]),
         err,
       ]),
@@ -570,7 +578,7 @@
       initialFocus: !useSaved && usePin ? input : goBtn,
     });
   }
-  async function connect(p, viewOnly, mode, pin, preset) {
+  async function connect(p, viewOnly, mode, pin, preset, requested) {
     const r = row(p.peerId);
     if (r.phase === 'connecting') return;
     // 단계는 tailnet://connect-stage 가 정함(onStage) — 클릭 직후는 "연결 중" (가짜 450ms 승인 대기 타이머 제거)
@@ -615,8 +623,11 @@
       return;
     }
     if (mode !== 'rememberedDevice') {
-      try { await offerRemember(info, alive); }
-      catch (e) {
+      try {
+        const matches = info.peerId === p.peerId && info.viewOnly === viewOnly;
+        await applyRemember(info, requested && matches, alive);
+      } catch (e) {
+        if (!alive()) return;
         const previous = savedFor(p);
         if (previous) rejectedAccess.set(p.peerId, previous.expiresAtUnix);
         TD.toast(ipc.errText(e), 'warn', { key: 'remember-failed' });
@@ -762,7 +773,7 @@
     if (left() <= 500) { S.answered.add(req.requestId); nextApproval(); return; }
     const who = nameById(req.peerId, req.peerName);
     const cd = h('span', { class: 'countdown mono', text: mmss(left()) });
-    const remember = req.canRemember ? h('input', { type: 'checkbox', id: 'remember-host' }) : null;
+    const remember = req.canRemember ? h('input', { type: 'checkbox', id: 'remember-host', attrs: { autocomplete: 'off' } }) : null;
     let answered = false;
     const answer = async (allow) => {
       if (answered) return;
@@ -776,7 +787,7 @@
         if (permitRemember && ok) refreshDeviceAccess();
         // false = 누락 · 중복 · 만료 · 취소 → "허용됨"으로 오해하지 않게
         if (ok === false) { TD.toast(t('이미 만료되었거나 취소된 요청입니다'), 'warn', { key: 'approval-gone' }); resyncApprovals(); }
-        else TD.toast(permitRemember ? t('{name} 재접속 허용', { name: who }) : allow ? t('{name} 연결 허용 (이번 1회)', { name: who }) : t('{name} 연결 거부', { name: who }), allow ? 'ok' : 'info');
+        else TD.toast(permitRemember ? t('{name} 연결 허용 · 상대도 선택해야 인증이 유지됩니다.', { name: who }) : allow ? t('{name} 연결 허용 (이번 1회)', { name: who }) : t('{name} 연결 거부', { name: who }), allow ? 'ok' : 'info');
       } catch (e) { TD.toast(ipc.errText(e), 'err'); }
     };
     const kv = (label, value, mono) => h('div', { class: 'kv' }, [h('span', { class: 'lbl', text: label }), h('span', { class: 'val' }, [value instanceof Node ? value : h('span', { class: (mono ? 'mono ' : '') + 'val-text ell', text: value })])]);
@@ -784,7 +795,7 @@
     const allowBtn = h('button', { class: 'btn dlg primary', type: 'button', text: remember || req.viewOnly ? t('이번 한 번만 허용') : t('허용'), disabled: true, on: { click: () => answer(true) } });
     const scope = h('span', { class: 'approval-scope', text: TD.deviceScope(req.viewOnly) });
     remember?.addEventListener('change', () => {
-      allowBtn.textContent = remember.checked ? t('재접속도 허용') : t('이번 한 번만 허용');
+      allowBtn.textContent = remember.checked ? t('24시간 허용') : t('이번 한 번만 허용');
     });
     setTimeout(() => { if (allowBtn.isConnected) allowBtn.disabled = false; }, 1500);
     const d = TD.dialog({
@@ -795,7 +806,11 @@
           : remember ? t('같은 테일넷의 PC가 이 PC에 연결하려고 합니다.') : t('같은 테일넷의 PC가 이 PC 화면을 보거나 제어하려고 합니다. 허용은 이번 1회만 적용됩니다.') }),
         kv(t('요청 PC'), who !== TD.safeDisplay(req.peerName) ? who + ' · ' + TD.safeDisplay(req.peerName) : TD.safeDisplay(req.peerName)), kv('Tailscale IP', req.peerIp, true), kv(t('남은 시간'), cd),
         remember || req.viewOnly ? kv(t('허용 범위'), scope) : null,
-        remember ? rememberCheck(remember, t('이 기기 재접속도 허용'), t('상대가 동의하면 최대 24시간 동안 {scope} 권한으로 다시 연결할 수 있습니다.', { scope: TD.deviceScope(req.viewOnly) })) : null,
+        remember
+          ? rememberCheck(remember, t('24시간 인증 유지 허용'), t('상대도 선택하면 {scope} 권한으로 다시 인증 없이 연결할 수 있습니다.', { scope: TD.deviceScope(req.viewOnly) }))
+          : h('p', { class: 'note remember-hint', text: S.app?.deviceAccess?.host?.enabled === false
+            ? t('24시간 인증 유지는 설정 › 호스트 보안에서 허용할 수 있습니다.')
+            : t('이 요청에는 24시간 인증 유지를 사용할 수 없습니다.') }),
         h('p', { class: 'guard', text: t('잘못 누르지 않도록 [허용]은 1.5초 뒤에 눌립니다.') }),
       ]),
       foot: h('div', { class: 'dlg-f' }, [
@@ -927,7 +942,7 @@
       .sort((a, b) => b.online - a.online)
       .map((p) => ({ label: nameOf(p), sub: (aliasOf(p.peerId) ? p.hostName + ' · ' : '') + p.tailscaleIp + ' · ' + (p.dnsName || p.os), dot: !p.online ? '' : p.screenLocked ? 'warn' : p.connectionKind === 'derp' ? 'vio' : 'ok', badge: pathEl(p), run: (shift) => (p.online ? begin(p, shift) : TD.toast(t('{name} 오프라인', { name: nameOf(p) }), 'warn')) }));
     const cmds = [
-      { label: t('설정 · 호스트 보안'), sub: t('원격 허용 · 방화벽 · 무인 PIN'), run: () => TD.settings.open('host') },
+      { label: t('설정 · 호스트 보안'), sub: t('원격 허용 · 24시간 인증 유지 · 무인 PIN · 방화벽'), run: () => TD.settings.open('host') },
       { label: t('설정 · 시스템 · VDD'), sub: t('TailnetDeskSvc · Ctrl+Alt+Del 정책 · 가상 모니터'), run: () => TD.settings.open('system') },
       { label: t('설정 · 화면 · 언어'), sub: t('테마 · 언어 · 기본 화질 · 클립보드 · 트레이'), run: () => TD.settings.open('display') },
       { label: t('설정 · 정보'), sub: t('버전 · GPL-3.0 · 소스 코드'), run: () => TD.settings.open('about') },

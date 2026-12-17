@@ -134,11 +134,12 @@
 
   function rememberRows(app) {
     const policy = app.deviceAccess?.host;
-    if (!policy) return [kv(t('접속 기억'), null, TD.badge(t('사용 불가'), ''), t('호스트와 서비스 버전을 확인하세요.'))];
     const key = 'remember-policy';
-    const policyControl = TD.seg(t('접속 기억'), [
+    const label = t('24시간 인증 유지');
+    if (!policy) return [kv(label, null, TD.badge(t('사용 불가'), ''), t('Windows 로그인 상태와 앱 및 서비스 버전을 확인하세요.'), key)];
+    const policyControl = TD.seg(label, [
       { value: 'always', label: t('매번 확인') },
-      { value: 'day', label: t('최대 24시간 허용') },
+      { value: 'day', label: t('허용') },
     ], policy.enabled ? 'day' : 'always', (value) => {
       const enabled = value === 'day';
       if (enabled === policy.enabled) return;
@@ -154,8 +155,8 @@
     }
     const help = policy.enabled
       ? t('매번 확인으로 바꾸거나 원격 허용을 끄거나 PIN을 변경·해제하면 모든 재접속 권한이 사라집니다.')
-      : t('기억을 허용해도 원격 허용은 자동으로 켜지지 않습니다.');
-    const rows = [kv(t('접속 기억'), null, policyControl, help, key)];
+      : t('허용하면 승인이나 무인 PIN 인증 후 재인증을 건너뛸 수 있습니다. 원격 허용 설정은 바뀌지 않습니다.');
+    const rows = [kv(label, null, policyControl, help, key)];
     for (const item of policy.devices || []) {
       if (item.expiresAtUnix * 1000 <= Date.now()) continue;
       const id = 'revoke-' + item.id;
@@ -191,17 +192,10 @@
     const modes = Array.isArray(host.authModes) ? host.authModes : ['hostApprovalPopup'].concat(host.unattendedPinConfigured ? ['unattendedPin'] : []);
     const pinOn = modes.includes('unattendedPin') || !!host.unattendedPinConfigured;
     return [
-      group(t('연결 받기'), [
+      group(t('접속 보안'), [
         kv(t('원격 허용'), t('켜면 이 PC의 Tailscale IP(100.x)에서만 연결을 받습니다.\nLAN · 공인 IP에는 열리지 않습니다.'),
           switchRow('host', t('원격 허용'), host.enabled, (on) => ipc.setHostEnabled(on), { ok: (on) => (on ? t('원격 허용 켜짐') : t('원격 허용 꺼짐')), done: setHost }),
           !host.enabled && host.firewallRuleActive ? t('꺼짐 · 방화벽 규칙만 남아 있어 다른 PC가 연결할 수 없습니다 · 켜거나 규칙을 끄세요') : t('같은 테일넷의 PC만 이 PC에 연결할 수 있습니다'), 'host'),
-        kv(t('수신 주소'), t('Tailscale 인터페이스(100.64.0.0/10)에만 바인딩합니다.'), host.enabled ? text((host.bindIp || tn.selfIp || '—') + ':' + host.port, true) : TD.badge(t('꺼짐'), '')),
-        kv(t('방화벽 규칙'), t('Windows 방화벽에 "Tailscale 100.64.0.0/10 → TCP {port}" 규칙만 추가합니다.', { port: host.port }),
-          // 원격 허용이 꺼진 채 규칙만 남은 경우에도 규칙을 끌 수 있게 (켜기는 원격 허용이 켜졌을 때만)
-          switchRow('firewall', t('방화벽 규칙'), host.firewallRuleActive, (on) => ipc.setHostFirewall(on), { ok: (on) => (on ? t('방화벽 규칙 추가') : t('방화벽 규칙 제거')), done: setHost, disabled: !host.enabled && !host.firewallRuleActive }),
-          host.enabled && !host.firewallRuleActive ? t('꺼져 있으면 다른 PC가 연결하지 못할 수 있습니다') : null, 'firewall'),
-      ]),
-      group(t('접속 보안'), [
         ...rememberRows(app),
         // B2: 승인 팝업은 끌 수 없는 기본 인증 — 항상 켜짐(점 + 글자), 무인 PIN 은 추가 방식
         kv(t('연결 승인 팝업'), t('새 승인 요청은 이 PC에서 30초 안에 허용해야 합니다.'),
@@ -211,6 +205,13 @@
             ? [TD.badge(t('설정됨'), 'ok'), h('button', { class: 'btn sm', type: 'button', text: t('변경'), attrs: { 'aria-label': t('무인 PIN 변경') }, on: { click: () => pinDialog(setHost) } }), h('button', { class: 'btn sm danger', type: 'button', text: t('해제'), attrs: { 'aria-label': t('무인 PIN 해제') }, on: { click: async () => { const r = await guard(() => ipc.setUnattendedPin(false, null), t('무인 PIN 해제')); if (r) setHost(r); } } })]
             : [TD.badge(t('꺼짐'), ''), h('button', { class: 'btn sm', type: 'button', text: t('설정'), attrs: { 'aria-label': t('무인 PIN 설정') }, on: { click: () => pinDialog(setHost) } })]),
           t('기본은 꺼짐 · 승인 팝업만 사용')),
+      ]),
+      group(t('연결 받기'), [
+        kv(t('수신 주소'), t('Tailscale 인터페이스(100.64.0.0/10)에만 바인딩합니다.'), host.enabled ? text((host.bindIp || tn.selfIp || '—') + ':' + host.port, true) : TD.badge(t('꺼짐'), '')),
+        kv(t('방화벽 규칙'), t('Windows 방화벽에 "Tailscale 100.64.0.0/10 → TCP {port}" 규칙만 추가합니다.', { port: host.port }),
+          // 원격 허용이 꺼진 채 규칙만 남은 경우에도 규칙을 끌 수 있게 (켜기는 원격 허용이 켜졌을 때만)
+          switchRow('firewall', t('방화벽 규칙'), host.firewallRuleActive, (on) => ipc.setHostFirewall(on), { ok: (on) => (on ? t('방화벽 규칙 추가') : t('방화벽 규칙 제거')), done: setHost, disabled: !host.enabled && !host.firewallRuleActive }),
+          host.enabled && !host.firewallRuleActive ? t('꺼져 있으면 다른 PC가 연결하지 못할 수 있습니다') : null, 'firewall'),
         kv(t('호스트 지문'), t('연결하는 쪽에 표시되는 이 PC의 TLS 인증서 SHA-256 지문입니다.'), host.hostFingerprintSha256
           ? h('span', { class: 'acts2' }, [text(host.hostFingerprintSha256.slice(0, 14) + '…', true, host.hostFingerprintSha256), TD.ib('copy', t('호스트 지문 복사'), () => copy(host.hostFingerprintSha256, t('지문 복사')), { tip: t('지문 복사') })])
           : TD.badge(t('없음'), '')),

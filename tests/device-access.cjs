@@ -22,8 +22,18 @@ async function boot(page, query) {
     window.open = () => null;
     const invoke = TD.mock.invoke;
     TD.mock.opened = [];
+    TD.mock.accessEvents = [];
+    TD.mock.noticeKeys = [];
+    const notify = TD.toast;
+    TD.toast = (message, tone, options) => {
+      if (options?.key) TD.mock.noticeKeys.push(options.key);
+      return notify(message, tone, options);
+    };
     TD.mock.invoke = (cmd, args) => {
+      if (cmd === 'get_device_access') TD.mock.accessEvents.push('offer');
+      if (cmd === 'remember_device') TD.mock.accessEvents.push(args.remember ? 'save' : 'skip');
       if (cmd === 'open_viewer_window') {
+        TD.mock.accessEvents.push('open');
         TD.mock.opened.push(args);
         return Promise.resolve(true);
       }
@@ -70,6 +80,12 @@ async function audit(page, name) {
       if (!r.width || !r.height) problems.push('collapsed ' + el.className);
       if (el.scrollWidth > el.clientWidth + 2) problems.push('overflow ' + el.className);
     }
+    // The initial choice and host policy must be visible without scrolling.
+    for (const el of document.querySelectorAll('.remember-check, .remember-policy')) {
+      if (!el.checkVisibility()) continue;
+      const r = el.getBoundingClientRect(), panel = el.closest('.dlg-b, .set-pane').getBoundingClientRect();
+      if (r.top < panel.top - 1 || r.bottom > panel.bottom + 1) problems.push('choice offscreen ' + el.className);
+    }
     for (const btn of document.querySelectorAll('.dlg-f button')) {
       if (!btn.checkVisibility()) continue;
       const r = btn.getBoundingClientRect();
@@ -85,7 +101,7 @@ async function audit(page, name) {
 const access = page => page.evaluate(async () => (await TD.ipc.getAppState()).deviceAccess);
 const opened = (page, n = 1) => page.waitForFunction(count => TD.mock.opened.length === count, n);
 const settings = async page => {
-  await page.evaluate(() => TD.settings.open('host'));
+  await page.locator('#settings-btn').click();
   await page.locator('#settings-panel').waitFor();
 };
 async function disconnect(page) {
@@ -94,28 +110,54 @@ async function disconnect(page) {
     for (const session of app.viewerSessions) await TD.ipc.disconnectSession(session.sessionId);
   });
 }
-async function connect(page, view = false, pin = false) {
+async function showConnect(page, view = false, pin = false) {
   const peer = pin ? 'nT7kQ2CNTRL' : 'rP5m2DCNTRL';
   await page.locator('[data-fk="' + peer + ':' + (view ? 'eye' : 'connect') + '"]').click();
+  const check = page.locator('.connect #remember-viewer');
+  await check.waitFor();
+  assert.equal(await check.isChecked(), false);
+  assert.equal(await check.isEnabled(), true);
+  assert.equal(await page.locator('#remember-viewer-title').innerText(), await page.evaluate(() => TD.t('24시간 인증 유지')));
+  const hostSettings = await page.evaluate(() => TD.t('호스트 보안'));
+  assert((await page.locator('#remember-viewer-hint').innerText()).includes(hostSettings));
+  return check;
+}
+async function connect(page, view = false, pin = false, remember = false) {
+  const check = await showConnect(page, view, pin);
+  if (remember) await check.check();
   if (pin) await page.locator('.connect input[type=password]').fill('839247');
   await page.locator('.connect .dlg-f .primary').click();
 }
-async function consent(page) {
-  const check = page.locator('#remember-viewer');
-  await check.waitFor();
-  assert.equal(await check.isChecked(), false);
-  await check.check();
-  await page.locator('.remember-consent .primary').click();
-}
+const events = page => page.evaluate(() => TD.mock.accessEvents);
+const notices = page => page.evaluate(() => TD.mock.noticeKeys);
 
 async function hostPolicy(browser) {
   const page = await open(browser, '&rememberAccepted=1');
   try {
     await settings(page);
+    assert.equal(await page.locator('[data-row=remember-policy] .lbl-t').innerText(), '24시간 인증 유지');
     assert.equal(await page.locator('.remember-policy [data-v=always]').getAttribute('aria-pressed'), 'true');
+    await audit(page, 'host-settings-default');
+    await page.keyboard.press('Escape');
+    await page.evaluate(() => TD.mock.simulateApproval(true));
+    await page.locator('.approval .remember-hint').waitFor();
+    assert.equal(await page.locator('#remember-host').count(), 0);
+    assert((await page.locator('.remember-hint').innerText()).includes('호스트 보안'));
+    await audit(page, 'host-policy-off');
+    await page.keyboard.press('Escape');
+    await page.keyboard.press('Control+k');
+    await page.locator('input[role=combobox]').fill('24시간');
+    await page.keyboard.press('Enter');
     await page.locator('.remember-policy [data-v=day]').click();
     await page.locator('.remember-policy [data-v=day][aria-pressed=true]').waitFor();
     await page.keyboard.press('Escape');
+    // Rejecting an approval must ignore even an explicitly selected checkbox.
+    await page.evaluate(() => TD.mock.simulateApproval(false));
+    await page.locator('#remember-host').check();
+    await page.locator('.approval .dlg-f .ghost').click();
+    assert.equal(await page.evaluate(() => TD.mock.lastApproval.allow), false);
+    assert.equal(await page.evaluate(() => TD.mock.lastApproval.remember), false);
+    assert.equal((await access(page)).host.devices.length, 0);
     for (const remember of [false, true]) {
       await page.evaluate(() => TD.mock.simulateApproval(true));
       const box = page.locator('#remember-host');
@@ -124,6 +166,7 @@ async function hostPolicy(browser) {
       const expected = await page.evaluate(() => TD.deviceScope(true));
       assert.equal(await page.locator('.approval-scope').textContent(), expected);
       if (remember) await box.check();
+      assert.equal(await page.locator('.approval .primary').innerText(), remember ? '24시간 허용' : '이번 한 번만 허용');
       assert.equal(await page.locator('.approval-scope').textContent(), expected);
       await audit(page, remember ? 'after-host-consent' : 'after-once');
       await page.locator('.dlg-f .btn.primary').click();
@@ -151,20 +194,24 @@ async function cannotElevate(page) {
 async function viewerConsent(browser) {
   const page = await open(browser, '&remember=1');
   try {
-    await connect(page, true);
-    const check = page.locator('#remember-viewer');
-    await check.waitFor();
-    assert.equal(await check.isChecked(), false);
-    await audit(page, 'after-consent');
+    const check = await showConnect(page, true);
+    await audit(page, 'viewer-before-approval');
     await check.check();
     await page.keyboard.press('Escape');
+    assert.deepEqual(await events(page), []);
+    assert.equal((await access(page)).remembered.length, 0);
+    // Every attempt starts unchecked. Declining must not block the viewer.
+    await connect(page, true);
     await opened(page);
+    assert.deepEqual(await events(page), ['skip', 'open']);
     assert.equal((await access(page)).remembered.length, 0);
     await cannotElevate(page);
     await disconnect(page);
-    await connect(page, false, true);
-    await consent(page);
+    await connect(page, false, true, true);
     await opened(page, 2);
+    assert.deepEqual(await events(page), ['skip', 'open', 'offer', 'save', 'open']);
+    assert((await notices(page)).includes('remember-saved'));
+    assert.equal(await page.locator('.remember-consent').count(), 0);
     const initial = (await access(page)).remembered[0];
     assert(initial.expiresAtUnix);
     assert.equal(initial.viewOnly, false);
@@ -177,6 +224,8 @@ async function viewerConsent(browser) {
     await page.locator('.connect .primary').click();
     await page.locator('.connect input[type=password]').waitFor();
     assert.equal(await page.evaluate(() => TD.mock.lastRequest.mode), 'rememberedDevice');
+    assert.equal(await page.locator('#remember-viewer').isDisabled(), true);
+    assert.equal(await page.locator('#remember-viewer').isChecked(), false);
     assert.equal(await page.locator('.connect .lede').innerText(), await page.evaluate(() => TD.t(TD.i18n.CODES['auth.pinRequired'])));
     assert.equal(await page.locator('.connect input[type=password]').inputValue(), '');
     await page.locator('.connect .dlg-f .ghost').click();
@@ -190,11 +239,13 @@ async function viewerConsent(browser) {
     await page.locator('[data-fk="nT7kQ2CNTRL:connect"]').click();
     await page.locator('.connect .remember-box').waitFor();
     await audit(page, 'after-reconnect');
+    assert.equal(await page.locator('#remember-viewer').isVisible(), false);
     assert.equal(await page.locator('.connect input[type=password]').isVisible(), false);
     await page.locator('.connect .primary').click();
     await opened(page);
     assert.equal(await page.evaluate(() => TD.mock.lastRequest.mode), 'rememberedDevice');
     assert.equal(await page.evaluate(() => TD.mock.lastRequest.pin), null);
+    assert.deepEqual(await events(page), ['open']);
     assert.equal((await access(page)).remembered[0].expiresAtUnix, initial.expiresAtUnix);
     // A full-control session may enter view-only voluntarily and return to control.
     await page.evaluate(async () => {
@@ -211,6 +262,10 @@ async function viewerConsent(browser) {
     assert.equal(await page.evaluate(() => TD.mock.opened.length), 0);
     assert.equal(await page.locator('.connect input[type=password]').inputValue(), '');
     await audit(page, 'after-reauthenticate');
+    await page.setViewportSize({ width: 720, height: 440 });
+    await audit(page, 'minimum-reauthenticate');
+    await page.setViewportSize({ width: 960, height: 640 });
+    assert.equal(await page.locator('#remember-viewer').isChecked(), false);
     await page.locator('.connect .dlg-f .ghost').click();
     await page.locator('.connect').waitFor({ state: 'detached' });
     assert.equal(await page.locator('[data-peer="nT7kQ2CNTRL"] .st-t').first().innerText(), await page.evaluate(() => TD.t('다시 인증')));
@@ -229,14 +284,18 @@ async function viewerConsent(browser) {
     await page.locator('[data-row^=forget-] button').click();
     await page.waitForFunction(async () => (await TD.ipc.getAppState()).deviceAccess.remembered.length === 0);
     await page.keyboard.press('Escape');
-    await connect(page, true);
-    await consent(page);
+    await connect(page, true, false, true);
     await opened(page);
+    assert.deepEqual(await events(page), ['offer', 'save', 'open']);
+    assert.equal((await access(page)).remembered[0].viewOnly, true);
     await cannotElevate(page);
     await disconnect(page);
     await page.locator('[data-fk="rP5m2DCNTRL:connect"]').click();
     await page.locator('.connect .remember-box').waitFor();
     await audit(page, 'after-need-control');
+    await page.setViewportSize({ width: 720, height: 440 });
+    await page.locator('.conn-mode [role=switch]').click();
+    await audit(page, 'minimum-need-control');
     assert.equal(await page.locator('.connect .conn-mode').isVisible(), true);
     await page.keyboard.press('Escape');
     await page.evaluate(() => {
@@ -251,10 +310,10 @@ async function viewerConsent(browser) {
     await page.clock.fastForward(61000);
     await page.locator('.connect .conn-mode').waitFor();
     assert.equal((await access(page)).remembered.length, 0);
+    assert.equal(await check.isChecked(), false);
     await page.locator('.connect .primary').click();
-    await check.check();
-    await page.clock.fastForward(31000);
     await opened(page);
+    assert.deepEqual(await events(page), ['skip', 'open']);
     assert.equal((await access(page)).remembered.length, 0);
   } finally { await page.context().close(); }
 }
@@ -274,18 +333,48 @@ async function edgeCases(browser) {
     await page.locator('.kv-err').waitFor();
     await audit(page, 'after-policy-error');
     await page.keyboard.press('Escape');
-    await connect(page);
-    await consent(page);
+    await connect(page, false, false, true);
     await opened(page);
+    assert.equal((await access(page)).remembered.length, 0);
+    assert((await notices(page)).includes('remember-failed'));
+    assert(!(await notices(page)).includes('remember-saved'));
+    await disconnect(page);
+
+    // A local host setting is not evidence that the remote PC has opted in.
+    await boot(page, '&rememberPolicy=1');
+    await connect(page, false, false, true);
+    await opened(page);
+    assert.deepEqual(await events(page), ['offer', 'skip', 'open']);
+    assert((await notices(page)).includes('remember-unavailable'));
+    assert(!(await notices(page)).includes('remember-saved'));
     assert.equal((await access(page)).remembered.length, 0);
     await disconnect(page);
     await boot(page, '&rememberLegacy=1');
     await settings(page);
     assert.equal(await page.locator('.remember-policy').count(), 0);
+    assert((await page.locator('[data-row=remember-policy]').innerText()).includes('사용 불가'));
+    await audit(page, 'host-unavailable');
     await page.keyboard.press('Escape');
-    await connect(page);
+    await connect(page, false, false, true);
     await opened(page);
-    assert.equal(await page.locator('#remember-viewer').count(), 0);
+    assert.deepEqual(await events(page), ['open']);
+    assert((await notices(page)).includes('remember-unavailable'));
+    assert(!(await notices(page)).includes('remember-saved'));
+    assert.equal((await access(page)).remembered.length, 0);
+    await disconnect(page);
+    await boot(page, '&remember=1');
+    await page.locator('[data-fk="pL3x9ACNTRL:connect"]').click();
+    assert.equal(await page.locator('#remember-viewer').isDisabled(), true);
+    assert.equal(await page.locator('#remember-viewer').isChecked(), false);
+    await audit(page, 'viewer-locked');
+    await page.keyboard.press('Escape');
+    const check = await showConnect(page, false, true);
+    await check.check();
+    await page.locator('.connect input[type=password]').fill('000000');
+    await page.locator('.connect .primary').click();
+    await page.waitForFunction(() => TD.mock.lastRequest && !document.querySelector('.state.busy'));
+    assert.deepEqual(await events(page), []);
+    assert.equal((await access(page)).remembered.length, 0);
   } finally { await page.context().close(); }
 }
 
@@ -300,6 +389,18 @@ async function layout(browser) {
         await page.setViewportSize({ width, height });
         await audit(page, ['after-policy', lang, theme, width].join('-'));
       }
+      await page.setViewportSize({ width: 960, height: 640 });
+      await page.keyboard.press('Escape');
+      await showConnect(page);
+      await audit(page, ['connect-approval', lang, theme].join('-'));
+      await page.setViewportSize({ width: 720, height: 440 });
+      await audit(page, ['minimum-approval-request', lang, theme].join('-'));
+      await page.locator('#remember-viewer').check();
+      await page.locator('.conn-mode [role=switch]').click();
+      assert.equal(await page.locator('#remember-viewer').isChecked(), true);
+      await audit(page, ['minimum-pin', lang, theme].join('-'));
+      await page.setViewportSize({ width: 960, height: 640 });
+      await audit(page, ['connect-pin', lang, theme].join('-'));
       await page.setViewportSize({ width: 720, height: 440 });
       await page.keyboard.press('Escape');
       await page.evaluate(() => TD.mock.simulateApproval(true));
@@ -313,9 +414,6 @@ async function layout(browser) {
       await page.setViewportSize({ width: 960, height: 640 });
       await audit(page, ['after-approval', lang, theme].join('-'));
       await page.keyboard.press('Escape');
-      await connect(page);
-      await page.locator('#remember-viewer').waitFor();
-      await audit(page, ['after-offer', lang, theme].join('-'));
       assert.deepEqual(await page.evaluate(() => TD.i18n.missing), []);
     } finally { await page.context().close(); }
   }
@@ -329,7 +427,7 @@ async function layout(browser) {
     await edgeCases(browser);
     await layout(browser);
     assert.deepEqual(errors, []);
-    console.log('Device access passed: consent, expiry, revocation, reauthentication, fingerprint, permissions and 40 locale/theme/viewport combinations.');
+    console.log('Device access passed: initial choice, PIN, approvals, session-only fallback, expiry, revocation, reauthentication, fingerprint, permissions and 40 locale/theme/viewport combinations.');
   } finally {
     if (errors.length) console.error(errors);
     await browser.close();
