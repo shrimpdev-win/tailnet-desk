@@ -149,16 +149,10 @@ pub async fn set_host_enabled(
     {
         return Ok(snapshot.config);
     }
-    let _devices = if !enabled {
-        Some(crate::device_access::invalidate_local(&app)?)
-    } else {
-        None
-    };
-    let g = state.begin_host(enabled)?;
-    let result = if enabled {
-        host::enable(app.clone(), state.inner().clone(), g).await
-    } else {
-        Ok(state.lock()?.config())
+    let result = match host::request_local(&app, state.inner(), enabled) {
+        Ok(g) if enabled => host::enable(app.clone(), state.inner().clone(), g).await,
+        Ok(_) => Ok(state.lock()?.config()),
+        Err(e) => Err(e),
     };
     host_changed(&app);
     result

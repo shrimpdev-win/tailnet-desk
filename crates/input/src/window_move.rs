@@ -30,12 +30,16 @@ pub enum WindowMoveError {
     WrongMonitor,
     #[error("this window is protected")]
     Protected,
+    #[error("permission to move this window was revoked")]
+    Forbidden,
     #[error("the selected window changed")]
     Changed,
     #[error("the interactive desktop or monitor is unavailable")]
     Unavailable,
-    #[error("Windows could not confirm the placement")]
+    #[error("Windows rejected the placement")]
     Failed,
+    #[error("Windows could not confirm the placement")]
+    Unknown,
 }
 
 impl WindowMoveError {
@@ -45,9 +49,11 @@ impl WindowMoveError {
             NoWindow => "noWindow",
             WrongMonitor => "wrongMonitor",
             Protected => "protected",
+            Forbidden => "forbidden",
             Changed => "changed",
             Unavailable => "unavailable",
             Failed => "failed",
+            Unknown => "unknown",
         }
     }
 }
@@ -65,8 +71,27 @@ enum Action {
 
 struct Request {
     action: Action,
-    deadline: Instant,
+    permit: Permit,
     reply: Sender<Result<()>>,
+}
+
+// Native validation can take time (e.g. an unresponsive window). Check the
+// live connection again on the thread that actually calls SetWindowPos.
+struct Permit {
+    deadline: Instant,
+    allowed: Box<dyn Fn() -> bool + Send>,
+}
+
+impl Permit {
+    fn before_write(&self) -> Result<()> {
+        if !(self.allowed)() {
+            return Err(Forbidden);
+        }
+        if self.deadline.saturating_duration_since(Instant::now()) < Duration::from_millis(750) {
+            return Err(Unavailable);
+        }
+        Ok(())
+    }
 }
 
 /// A short-lived host-only selection. Dropping it releases the window watch. The
@@ -107,27 +132,38 @@ impl WindowTarget {
         &self.title
     }
 
-    pub fn move_to(&mut self, destination: &MonitorInfo) -> Result<()> {
-        self.submit(Action::Move(destination.clone()))
+    pub fn move_to(
+        &mut self,
+        destination: &MonitorInfo,
+        allowed: impl Fn() -> bool + Send + 'static,
+    ) -> Result<()> {
+        self.submit(Action::Move(destination.clone()), allowed)
     }
 
-    pub fn undo(&mut self) -> Result<()> {
-        self.submit(Action::Undo)
+    pub fn undo(&mut self, allowed: impl Fn() -> bool + Send + 'static) -> Result<()> {
+        self.submit(Action::Undo, allowed)
     }
 
-    fn submit(&mut self, action: Action) -> Result<()> {
+    fn submit(
+        &mut self,
+        action: Action,
+        allowed: impl Fn() -> bool + Send + 'static,
+    ) -> Result<()> {
         let (reply, result) = mpsc::channel();
         self.commands
             .send(Request {
                 action,
-                deadline: Instant::now() + COMMAND_TIMEOUT,
+                permit: Permit {
+                    deadline: Instant::now() + COMMAND_TIMEOUT,
+                    allowed: Box::new(allowed),
+                },
                 reply,
             })
             .map_err(|_| Changed)?;
         result
             .recv_timeout(COMMAND_TIMEOUT)
             .map_err(|err| match err {
-                RecvTimeoutError::Timeout => Unavailable,
+                RecvTimeoutError::Timeout => Unknown,
                 RecvTimeoutError::Disconnected => Changed,
             })?
     }
@@ -179,9 +215,9 @@ fn run(
         // One move and at most one undo. A failed or uncertain write is never retried.
         let result = match (request.action, moved.take()) {
             (Action::Move(destination), None) => original
-                .move_to(&window, destination, request.deadline)
+                .move_to(&window, destination, &request.permit)
                 .map(|location| moved = Some(location)),
-            (Action::Undo, Some(current)) => current.undo(&window, &original, request.deadline),
+            (Action::Undo, Some(current)) => current.undo(&window, &original, &request.permit),
             _ => Err(Changed),
         };
         if request.reply.send(result).is_err() || moved.is_none() {
@@ -222,24 +258,24 @@ impl Location {
         window.poll(false, foreground)
     }
 
-    fn move_to(&self, window: &Candidate, display: MonitorInfo, deadline: Instant) -> Result<Self> {
+    fn move_to(&self, window: &Candidate, display: MonitorInfo, permit: &Permit) -> Result<Self> {
         self.verify(window, true)?;
         let screen = Screen::resolve(&display)?;
         if self.display.id == display.id || self.screen == screen {
             return Err(WrongMonitor);
         }
         let target = self.placement.mapped(self.screen, screen)?;
-        let placement = self.apply(window, screen, target, false, deadline)?;
+        let placement = self.apply(window, screen, target, false, permit)?;
         let moved = Self {
             display,
             screen,
             placement,
         };
-        moved.verify(window, false)?;
+        moved.verify(window, false).map_err(|_| Unknown)?;
         Ok(moved)
     }
 
-    fn undo(&self, window: &Candidate, original: &Self, deadline: Instant) -> Result<()> {
+    fn undo(&self, window: &Candidate, original: &Self, permit: &Permit) -> Result<()> {
         self.verify(window, false)?;
         if Screen::resolve(&original.display)? != original.screen {
             return Err(Unavailable);
@@ -249,9 +285,9 @@ impl Location {
             original.screen,
             original.placement.rect,
             true,
-            deadline,
+            permit,
         )?;
-        original.verify(window, false)
+        original.verify(window, false).map_err(|_| Unknown)
     }
 
     fn apply(
@@ -260,7 +296,7 @@ impl Location {
         screen: Screen,
         target: RECT,
         restoring: bool,
-        deadline: Instant,
+        permit: &Permit,
     ) -> Result<Placement> {
         if !crate::scope::active_default() {
             return Err(Unavailable);
@@ -269,9 +305,7 @@ impl Location {
             return Err(Changed);
         }
         window.before_write(!restoring)?;
-        if deadline.saturating_duration_since(Instant::now()) < Duration::from_millis(750) {
-            return Err(Unavailable);
-        }
+        permit.before_write()?;
         position(window.hwnd, target)?;
         // A posted request is not a successful move. Verify the actual settled
         // rectangle after any DPI/layout changes, with no repeat writes.
@@ -279,8 +313,8 @@ impl Location {
         let mut last = None;
         let mut since = Instant::now();
         while Instant::now() < stop {
-            window.poll(true, false)?;
-            let now = Placement::read(window.hwnd)?;
+            window.poll(true, false).map_err(|_| Unknown)?;
+            let now = Placement::read(window.hwnd).map_err(|_| Unknown)?;
             if Some(now) != last {
                 last = Some(now);
                 since = Instant::now();
@@ -298,7 +332,7 @@ impl Location {
             }
             thread::sleep(Duration::from_millis(10));
         }
-        Err(Failed)
+        Err(Unknown)
     }
 }
 
@@ -334,18 +368,22 @@ mod tests {
                 NoWindow,
                 WrongMonitor,
                 Protected,
+                Forbidden,
                 Changed,
                 Unavailable,
-                Failed
+                Failed,
+                Unknown
             ]
             .map(|e| e.code()),
             [
                 "noWindow",
                 "wrongMonitor",
                 "protected",
+                "forbidden",
                 "changed",
                 "unavailable",
-                "failed"
+                "failed",
+                "unknown"
             ]
         );
     }
@@ -359,6 +397,26 @@ mod tests {
         };
         assert!(!format!("{target:?}").contains(target.title()));
         drop(requests);
-        assert_eq!(target.undo(), Err(Changed));
+        assert_eq!(target.undo(|| true), Err(Changed));
+    }
+
+    #[test]
+    fn queued_write_requires_live_permission_and_time_to_verify() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        let signal = Arc::new(AtomicBool::new(true));
+        let live = signal.clone();
+        let mut permit = Permit {
+            deadline: Instant::now() + Duration::from_secs(10),
+            allowed: Box::new(move || live.load(Ordering::Acquire)),
+        };
+        assert_eq!(permit.before_write(), Ok(()));
+        signal.store(false, Ordering::Release);
+        assert_eq!(permit.before_write(), Err(Forbidden));
+        signal.store(true, Ordering::Release);
+        permit.deadline = Instant::now();
+        assert_eq!(permit.before_write(), Err(Unavailable));
     }
 }

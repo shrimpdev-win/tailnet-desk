@@ -285,6 +285,8 @@ fn validate_message(msg: &WireMessage) -> Result<(), ProtocolError> {
                     DisplayAvailability::DesktopHeld => true,
                 }
         }
+        WireMessage::WindowMove { request } => request.valid(),
+        WireMessage::WindowMoveResult { result } => result.valid(),
         WireMessage::AddVirtualMonitor {
             request_id,
             width,

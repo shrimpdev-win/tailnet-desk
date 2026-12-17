@@ -127,9 +127,28 @@ async fn subscribe(app: &AppHandle, id: &str, ids: &[u32]) -> R<()> {
 
 pub(crate) enum Change {
     Open(Option<Vec<u32>>),
-    SetWindow(Vec<u32>),
+    SetWindow { expected: Vec<u32>, ids: Vec<u32> },
+    Transfer(Vec<u32>, MonitorTransfer),
     Switch(u32),
     Replace(Vec<u32>),
+}
+
+/// Move ownership atomically. The webview supplies monitor IDs, never a trusted window label.
+#[derive(serde::Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum MonitorTransfer {
+    Separate { source: u32, replacement: u32 },
+    Join { source: u32, anchor: u32 },
+    Replace { source: u32, replacement: u32 },
+}
+
+fn same_monitors(left: &[u32], right: &[u32]) -> bool {
+    left.len() == right.len() && left.iter().all(|id| right.contains(id))
 }
 
 struct Plan {
@@ -222,9 +241,66 @@ fn plan(s: &mut Session, caller: &str, change: Change) -> R<Plan> {
             windows.insert(label.clone(), ids);
             focus = Some(label);
         }
-        Change::SetWindow(ids) => {
+        Change::SetWindow { expected, ids } => {
             s.validate_ids(&ids)?;
-            *windows.get_mut(caller).ok_or("Viewer required")? = ids;
+            let current = windows.get_mut(caller).ok_or("Viewer required")?;
+            if !same_monitors(current, &expected) {
+                return Err("Window set changed".into());
+            }
+            *current = ids;
+        }
+        Change::Transfer(expected, transfer) => {
+            s.validate_ids(&expected)?;
+            let current = windows.get(caller).ok_or("Viewer required")?;
+            if !s.multi() || !same_monitors(&expected, current) {
+                return Err("Window set changed".into());
+            }
+            match transfer {
+                MonitorTransfer::Separate {
+                    source,
+                    replacement,
+                } => {
+                    s.validate_ids(&[source, replacement])?;
+                    if current != &[source] || s.owner(replacement).is_some() {
+                        return Err("Window set changed".into());
+                    }
+                    let label = s.allocate_window()?;
+                    windows.insert(caller.to_owned(), vec![replacement]);
+                    windows.insert(label.clone(), vec![source]);
+                    focus = Some(label);
+                }
+                MonitorTransfer::Replace {
+                    source,
+                    replacement,
+                } => {
+                    s.validate_ids(&[source, replacement])?;
+                    let owner = s.owner(source).ok_or("Monitor unavailable")?;
+                    if s.owner(replacement).is_some() {
+                        return Err("Window set changed".into());
+                    }
+                    let slots = windows.get_mut(owner).ok_or("Viewer is closing")?;
+                    let slot = slots
+                        .iter_mut()
+                        .find(|id| **id == source)
+                        .ok_or("Monitor unavailable")?;
+                    *slot = replacement;
+                    focus = Some(owner.to_owned());
+                }
+                MonitorTransfer::Join { source, anchor } => {
+                    let from = s.owner(source).ok_or("Monitor unavailable")?;
+                    let to = s.owner(anchor).ok_or("Monitor unavailable")?;
+                    if from == to || (from != caller && to != caller) {
+                        return Err("Wrong viewer".into());
+                    }
+                    let remaining = windows.get_mut(from).ok_or("Viewer is closing")?;
+                    remaining.retain(|&mid| mid != source);
+                    if remaining.is_empty() {
+                        windows.remove(from);
+                    }
+                    windows.get_mut(to).ok_or("Viewer is closing")?.push(source);
+                    focus = Some(to.to_owned());
+                }
+            }
         }
         Change::Switch(mid) => {
             if let Some(existing) = s.owner(mid) {
@@ -272,7 +348,7 @@ pub(crate) async fn change(app: &AppHandle, label: &str, id: &str, change: Chang
     let state = app.state::<AppState>();
     let gate = state.lock()?.viewer(id)?.window_gate.clone();
     let _guard = gate.lock().await;
-    let in_place = matches!(change, Change::SetWindow(_));
+    let in_place = matches!(change, Change::SetWindow { .. });
     let (old, next, ids, initial) = {
         let mut inner = state.lock()?;
         authorize(&inner, label, id)?;
@@ -282,8 +358,12 @@ pub(crate) async fn change(app: &AppHandle, label: &str, id: &str, change: Chang
         }
         let old = s.window_monitors.clone();
         let next = plan(s, label, change)?;
-        let ids = inner.validate_windows(id, &next.windows)?;
+        let mut ids = inner.validate_windows(id, &next.windows)?;
         let s = inner.session(id)?;
+        // Window ownership and visual order do not change what the host is capturing.
+        if same_monitors(&ids, &s.subscribed) {
+            ids.clone_from(&s.subscribed);
+        }
         // Reserve the first subscribed window in this same transaction. In
         // particular a waiting shell needs no (invalid) empty subscription.
         let initial = old.is_empty() && s.subscribed == ids;
@@ -556,12 +636,20 @@ pub async fn set_window_monitors(
     window: WebviewWindow,
     session_id: String,
     monitor_ids: Vec<u32>,
+    transfer: Option<MonitorTransfer>,
+    expected: Option<Vec<u32>>,
 ) -> R<Vec<u32>> {
     change(
         &app,
         window.label(),
         &session_id,
-        Change::SetWindow(monitor_ids),
+        match transfer {
+            Some(op) => Change::Transfer(monitor_ids, op),
+            None => Change::SetWindow {
+                expected: expected.ok_or("Missing current monitor set")?,
+                ids: monitor_ids,
+            },
+        },
     )
     .await
 }
@@ -623,20 +711,41 @@ pub fn close_viewer_window(
     Ok(true)
 }
 
+// Events may arrive while the WebView is subscribing. Read the epoch and
+// desktop permission under the same lock as the per-window monitor list.
+#[derive(serde::Serialize)]
+pub struct ViewerSnapshot {
+    #[serde(flatten)]
+    info: SessionInfoDto,
+    epoch: u64,
+    controllable: bool,
+}
+
 #[tauri::command]
 pub fn get_session_info(
     window: WebviewWindow,
     state: State<'_, AppState>,
     session_id: String,
     monitor_id: Option<u32>,
-) -> R<Option<SessionInfoDto>> {
+) -> R<Option<ViewerSnapshot>> {
     let mut inner = state.lock()?;
-    let Ok(session) = inner.session(&session_id) else {
+    viewer_snapshot(&mut inner, window.label(), &session_id, monitor_id)
+}
+
+fn viewer_snapshot(
+    inner: &mut Inner,
+    label: &str,
+    session_id: &str,
+    monitor_id: Option<u32>,
+) -> R<Option<ViewerSnapshot>> {
+    let Ok(session) = inner.session(session_id) else {
         return Ok(None);
     };
     let mut info = session.info.clone();
-    if window.label() != "main" {
-        let ids = inner.check_viewer(window.label(), &session_id)?;
+    let epoch = session.display_epoch;
+    let controllable = !session.desktop_held;
+    if label != "main" {
+        let ids = inner.check_viewer(label, session_id)?;
         if !ids.is_empty() && monitor_id.is_some_and(|mid| !ids.contains(&mid)) {
             return Err("Wrong monitor".into());
         }
@@ -648,7 +757,11 @@ pub fn get_session_info(
         }
         info.active_monitor_id = mid;
     }
-    Ok(Some(info))
+    Ok(Some(ViewerSnapshot {
+        info,
+        epoch,
+        controllable,
+    }))
 }
 
 #[tauri::command]
@@ -709,6 +822,45 @@ mod tests {
         Session::new(info, None, oneshot::channel().0)
     }
 
+    #[test]
+    fn snapshot_reads_ownership_permission_and_epoch_together() {
+        let state = AppState::default();
+        let mut inner = state.lock().unwrap();
+        let mut s = session();
+        let owner = "viewer-s-w1";
+        s.install_windows(
+            WindowMonitors::from([(owner.into(), vec![2, 0]), ("viewer-s-w2".into(), vec![1])]),
+            vec![0, 1, 2],
+        );
+        s.display_epoch = 27;
+        s.viewer_desktop(tailnet_desk_protocol::DesktopKind::Default, false, true);
+        inner.viewers.insert("s".into(), s);
+        assert!(viewer_snapshot(&mut inner, owner, "missing", None)
+            .unwrap()
+            .is_none());
+        assert!(viewer_snapshot(&mut inner, "viewer-s-w3", "s", None).is_err());
+        assert!(viewer_snapshot(&mut inner, owner, "s", Some(1)).is_err());
+        let read = viewer_snapshot(&mut inner, owner, "s", None)
+            .unwrap()
+            .unwrap();
+        let data = serde_json::to_value(read).unwrap();
+        assert_eq!(data["epoch"], 27);
+        assert_eq!(data["displayState"], "desktopHeld");
+        assert_eq!(data["controllable"], false);
+        assert_eq!(data["uipiBlocked"], true);
+        assert_eq!(data["windowMonitors"], serde_json::json!([2, 0]));
+        assert_eq!(data["activeMonitorId"], 2);
+        let s = inner.session("s").unwrap();
+        s.viewer_desktop(tailnet_desk_protocol::DesktopKind::Default, true, false);
+        s.display_epoch = 28;
+        let read = viewer_snapshot(&mut inner, owner, "s", Some(0))
+            .unwrap()
+            .unwrap();
+        assert_eq!(read.epoch, 28);
+        assert!(read.controllable);
+        assert_eq!(read.info.active_monitor_id, 0);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn subscription_timeout_retires_only_the_original_socket_and_keeps_windows() {
         let mut s = session();
@@ -749,9 +901,27 @@ mod tests {
         let first = plan(&mut s, "main", Change::Open(None)).unwrap();
         assert_eq!(first.focus.as_deref(), Some(anchor));
         s.install_windows(first.windows, vec![0]);
-        let split = plan(&mut s, anchor, Change::SetWindow(vec![2, 0])).unwrap();
+        let split = plan(
+            &mut s,
+            anchor,
+            Change::SetWindow {
+                expected: vec![0],
+                ids: vec![2, 0],
+            },
+        )
+        .unwrap();
         assert_eq!(split.windows[anchor], [2, 0]);
         s.install_windows(split.windows, vec![2, 0]);
+        // An operation queued before the join must not remove the joined tile.
+        assert!(plan(
+            &mut s,
+            anchor,
+            Change::SetWindow {
+                expected: vec![0],
+                ids: vec![1]
+            }
+        )
+        .is_err());
         let pop = plan(&mut s, anchor, Change::Open(Some(vec![2]))).unwrap();
         assert_eq!(pop.windows[anchor], [0]);
         assert_eq!(pop.windows["viewer-s-w1"], [2]);
@@ -766,15 +936,157 @@ mod tests {
             WindowMonitors::from([(anchor.into(), vec![2, 0])]),
             vec![2, 0],
         );
-        let single = plan(&mut s, anchor, Change::SetWindow(vec![1])).unwrap();
+        let expected = s.window_monitors[anchor].clone();
+        let single = plan(
+            &mut s,
+            anchor,
+            Change::SetWindow {
+                expected,
+                ids: vec![1],
+            },
+        )
+        .unwrap();
         assert_eq!(single.windows[anchor], [1]);
         s.install_windows(single.windows, vec![1]);
         s.info.capabilities.clear();
-        assert!(plan(&mut s, anchor, Change::SetWindow(vec![0, 1])).is_err());
+        assert!(plan(
+            &mut s,
+            anchor,
+            Change::SetWindow {
+                expected: vec![1],
+                ids: vec![0, 1]
+            }
+        )
+        .is_err());
         let legacy = plan(&mut s, anchor, Change::Open(Some(vec![2]))).unwrap();
         assert_eq!(legacy.windows[anchor], [2]);
         assert_eq!(legacy.windows.len(), 1);
     }
+    #[test]
+    fn separate_and_join_preserve_the_single_owner_and_source_monitor_zero() {
+        let mut s = session();
+        let a = "viewer-s-w0";
+        let b = "viewer-s-w1";
+        let initial = plan(&mut s, "main", Change::Open(None)).unwrap();
+        s.install_windows(initial.windows, vec![0]);
+        let separate = || {
+            Change::Transfer(
+                vec![0],
+                MonitorTransfer::Separate {
+                    source: 0,
+                    replacement: 2,
+                },
+            )
+        };
+        let detached = plan(&mut s, a, separate()).unwrap();
+        assert_eq!(detached.windows[a], [2]);
+        assert_eq!(detached.windows[b], [0]);
+        assert_eq!(detached.focus.as_deref(), Some(b));
+        // Planning alone never removes the visible tile, even if creation fails.
+        assert_eq!(s.window_monitors[a], [0]);
+        s.install_windows(detached.windows, vec![2, 0]);
+        assert!(plan(&mut s, a, separate()).is_err());
+        let joined = plan(
+            &mut s,
+            b,
+            Change::Transfer(
+                vec![0],
+                MonitorTransfer::Join {
+                    source: 0,
+                    anchor: 2,
+                },
+            ),
+        )
+        .unwrap();
+        assert_eq!(joined.windows.len(), 1);
+        assert_eq!(joined.windows[a], [2, 0]);
+        assert_eq!(joined.focus.as_deref(), Some(a));
+        assert!(same_monitors(&joined.windows[a], &[0, 2]));
+        assert!(!same_monitors(&joined.windows[a], &[0, 1]));
+    }
+
+    #[test]
+    fn replacement_only_changes_the_explicitly_chosen_slot() {
+        let mut s = session();
+        let a = "viewer-s-w0";
+        let b = "viewer-s-w1";
+        s.install_windows(
+            WindowMonitors::from([(a.into(), vec![0]), (b.into(), vec![1])]),
+            vec![0, 1],
+        );
+        let op = |source, replacement| {
+            Change::Transfer(
+                vec![0],
+                MonitorTransfer::Replace {
+                    source,
+                    replacement,
+                },
+            )
+        };
+        let next = plan(&mut s, a, op(1, 2)).unwrap();
+        assert_eq!(next.windows[a], [0]);
+        assert_eq!(next.windows[b], [2]);
+        assert_eq!(next.focus.as_deref(), Some(b));
+        assert!(plan(&mut s, a, op(1, 0)).is_err());
+        assert!(plan(&mut s, a, op(2, 1)).is_err());
+        assert!(plan(&mut s, a, op(1, 3)).is_err());
+        assert_eq!(s.window_monitors[b], [1]);
+    }
+
+    #[test]
+    fn transfer_rejects_stale_owners_missing_targets_and_unrelated_windows() {
+        let mut s = session();
+        let a = "viewer-s-w0";
+        s.install_windows(
+            WindowMonitors::from([
+                (a.into(), vec![0]),
+                ("viewer-s-w1".into(), vec![1]),
+                ("viewer-s-w2".into(), vec![2]),
+            ]),
+            vec![0, 1, 2],
+        );
+        let old = s.window_monitors.clone();
+        for op in [
+            MonitorTransfer::Separate {
+                source: 0,
+                replacement: 1,
+            },
+            MonitorTransfer::Separate {
+                source: 0,
+                replacement: 3,
+            },
+            MonitorTransfer::Join {
+                source: 1,
+                anchor: 2,
+            },
+            MonitorTransfer::Join {
+                source: 0,
+                anchor: 0,
+            },
+            MonitorTransfer::Join {
+                source: 0,
+                anchor: 3,
+            },
+        ] {
+            assert!(plan(&mut s, a, Change::Transfer(vec![0], op)).is_err());
+        }
+        assert_eq!(s.window_monitors, old);
+        let joined = plan(
+            &mut s,
+            a,
+            Change::Transfer(
+                vec![0],
+                MonitorTransfer::Join {
+                    source: 1,
+                    anchor: 0,
+                },
+            ),
+        )
+        .unwrap();
+        assert_eq!(joined.windows[a], [0, 1]);
+        assert_eq!(joined.windows["viewer-s-w2"], [2]);
+    }
+
     #[test]
     fn monitor_zero_and_hyphenated_session_ids_round_trip() {
         assert_eq!(binding("viewer-abc-def-w0"), Some(("abc-def", 0)));

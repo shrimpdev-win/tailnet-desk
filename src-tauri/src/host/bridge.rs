@@ -320,9 +320,9 @@ pub fn tray_action(app: &AppHandle) -> R<()> {
         if let Some(info) = state.disconnect_host()? {
             commands::session_changed(app, &info);
         } else {
-            let _devices = crate::device_access::invalidate_local(app)?;
-            state.begin_host(false)?;
+            let stopped = super::request_local(app, &state, false);
             commands::host_changed(app);
+            stopped?;
         }
     }
     Ok(())

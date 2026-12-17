@@ -52,7 +52,8 @@ use zeroize::Zeroizing;
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(30);
 const RESUME_GRACE: Duration = Duration::from_secs(30);
 
-const SUPPORTED_EXTRA_EXTENSIONS: &[&str] = &[EXT_REMEMBER_DEVICE];
+const SUPPORTED_EXTRA_EXTENSIONS: &[&str] =
+    &[EXT_REMEMBER_DEVICE, tailnet_desk_protocol::EXT_MOVE_WINDOW];
 
 const SUPPORTED_EXTENSIONS: &[&str] = &[
     EXT_MULTI_MONITOR_STREAM,
@@ -1000,11 +1001,16 @@ async fn handle_incoming(
     }
 
     let mut selected = negotiate_extensions(&offered);
-    let extra: Vec<String> = SUPPORTED_EXTRA_EXTENSIONS
+    let mut extra: Vec<String> = SUPPORTED_EXTRA_EXTENSIONS
         .iter()
         .filter(|&&ext| extra_extensions.iter().any(|e| e == ext))
         .map(|&ext| ext.to_owned())
         .collect();
+    if !selected.iter().any(|e| e == EXT_DESKTOP_STATE)
+        || !selected.iter().any(|e| e == EXT_MULTI_MONITOR_STREAM)
+    {
+        extra.retain(|e| e != tailnet_desk_protocol::EXT_MOVE_WINDOW);
+    }
     let can_resume = selected.iter().any(|e| e == EXT_SESSION_RESUME);
     let resume_offer = state.offer_resume(&peer)?;
     let allow_uac = store::check_uac_control_policy();

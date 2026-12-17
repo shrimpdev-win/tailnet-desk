@@ -323,7 +323,7 @@ pub(crate) fn negotiated_extensions(offered: &[String]) -> Vec<String> {
 }
 
 pub(crate) fn extra_extensions() -> Vec<String> {
-    vec![EXT_REMEMBER_DEVICE.into()]
+    vec![EXT_REMEMBER_DEVICE.into(), EXT_MOVE_WINDOW.into()]
 }
 
 pub(crate) fn split_extensions(selected: &[String]) -> (Vec<String>, Vec<String>) {
@@ -338,6 +338,11 @@ pub(crate) fn split_extensions(selected: &[String]) -> (Vec<String>, Vec<String>
 pub(crate) fn negotiate(offered: &[String], extra: &[String]) -> Vec<String> {
     let mut selected = negotiated_extensions(offered);
     selected.extend(extra_extensions().into_iter().filter(|e| extra.contains(e)));
+    if !selected.iter().any(|e| e == EXT_DESKTOP_STATE)
+        || !selected.iter().any(|e| e == EXT_MULTI_MONITOR_STREAM)
+    {
+        selected.retain(|e| e != EXT_MOVE_WINDOW);
+    }
     selected
 }
 
@@ -358,14 +363,21 @@ fn check_auth_mode(mode: AuthMode, modes: &[AuthMode]) -> R<()> {
     if modes.contains(&mode) {
         return Ok(());
     }
-    if mode == AuthMode::RememberedDevice {
-        return Err(crate::device_access::REAUTHENTICATE.into());
-    }
-    if mode == AuthMode::HostApprovalPopup && modes.contains(&AuthMode::UnattendedPin) {
+    // A locked service host cannot check a grant until the desktop is back.
+    // A PIN-only challenge says nothing about the validity of that grant.
+    if matches!(
+        mode,
+        AuthMode::HostApprovalPopup | AuthMode::RememberedDevice
+    ) && modes.contains(&AuthMode::UnattendedPin)
+        && !modes.contains(&AuthMode::HostApprovalPopup)
+    {
         return Err(
             "[td:auth.pinRequired] Host is on the lock/sign-in screen; connect with unattended PIN"
                 .into(),
         );
+    }
+    if mode == AuthMode::RememberedDevice {
+        return Err(crate::device_access::REAUTHENTICATE.into());
     }
     Err("Host identity or authentication mode mismatch".into())
 }
@@ -525,7 +537,7 @@ async fn connect_reserved(
         return Err("No monitor".into());
     }
     let supports_remember = selected.iter().any(|e| e == EXT_REMEMBER_DEVICE);
-    let mut view_only_limit = false;
+    let mut view_only_limit = request.mode == AuthMode::HostApprovalPopup && request.view_only;
     if request.mode == AuthMode::RememberedDevice {
         if !supports_remember || first_contact {
             return Err(crate::device_access::REAUTHENTICATE.into());
@@ -658,6 +670,7 @@ pub(crate) async fn viewer_write(
     mut rx: mpsc::Receiver<WireMessage>,
     mut frames: clipboard::Frames,
     writer: &mut (impl AsyncWrite + Unpin),
+    dispatch: impl Fn(&WireMessage) -> bool,
 ) -> R<()> {
     let mut heartbeat = interval(Duration::from_millis(1500));
     loop {
@@ -670,6 +683,13 @@ pub(crate) async fn viewer_write(
                 continue;
             }
         };
+        if matches!(
+            &msg,
+            WireMessage::WindowMove { .. } | WireMessage::RememberDevice { .. }
+        ) && !dispatch(&msg)
+        {
+            continue;
+        }
         write(writer, msg).await?;
     }
 }
@@ -680,7 +700,8 @@ async fn idle_viewer_pings_every_1500_ms() {
     let (mut tx, mut rx) = tokio::io::duplex(1024);
     let (_keep, outgoing) = mpsc::channel(1);
     let (_keep_clip, frames) = clipboard::channel();
-    let writer = tokio::spawn(async move { viewer_write(outgoing, frames, &mut tx).await });
+    let writer =
+        tokio::spawn(async move { viewer_write(outgoing, frames, &mut tx, |_| false).await });
     let start = tokio::time::Instant::now();
     for elapsed in [0, 1500, 3000] {
         let frame = packet(&mut rx, 1024).await.unwrap();
@@ -691,6 +712,52 @@ async fn idle_viewer_pings_every_1500_ms() {
         assert_eq!(start.elapsed(), Duration::from_millis(elapsed));
     }
     writer.abort();
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn viewer_drops_cancelled_commands_before_writing_and_keeps_the_channel_open() {
+    let (mut writer, mut reader) = tokio::io::duplex(1024);
+    let (queue, outgoing) = mpsc::channel(4);
+    let (_keep_clip, frames) = clipboard::channel();
+    let command = |request_id| WireMessage::WindowMove {
+        request: WindowMoveRequest {
+            request_id,
+            epoch: 1,
+            operation: WindowMoveOperation::Inspect { source_id: 0 },
+        },
+    };
+    queue.try_send(command(1)).unwrap();
+    queue
+        .try_send(WireMessage::RememberDevice { digest: [7; 32] })
+        .unwrap();
+    queue.try_send(command(2)).unwrap();
+    queue
+        .try_send(WireMessage::SessionControl(ControlCommand::RequestKeyframe))
+        .unwrap();
+    let task = tokio::spawn(async move {
+        viewer_write(
+            outgoing,
+            frames,
+            &mut writer,
+            |msg| matches!(msg, WireMessage::WindowMove { request } if request.request_id == 2),
+        )
+        .await
+    });
+    for expected in [
+        command(2),
+        WireMessage::SessionControl(ControlCommand::RequestKeyframe),
+    ] {
+        let mut frame = packet(&mut reader, 1024).await.unwrap();
+        if matches!(
+            decode_wire_message(&frame).unwrap().0,
+            WireMessage::Ping { .. }
+        ) {
+            frame = packet(&mut reader, 1024).await.unwrap();
+        }
+        assert_eq!(decode_wire_message(&frame).unwrap().0, expected);
+    }
+    task.abort();
 }
 
 // Recovery must not depend on another desktop change or a successful try_send.
@@ -731,7 +798,7 @@ async fn read_packets(
     let mut assembler = FrameChunkAssembler::new(MAX_ASSEMBLED_BYTES);
 
     let state = app.state::<AppState>();
-    let (multi, sync, images, remember) = {
+    let (multi, sync, images, remember, moves) = {
         let inner = state.lock()?;
         let session = inner.viewer(id)?;
         let supported = |name: &str| session.info.capabilities.iter().any(|c| c == name);
@@ -740,6 +807,7 @@ async fn read_packets(
             supported(EXT_CLIPBOARD_SYNC),
             supported(EXT_CLIPBOARD_IMAGE),
             supported(EXT_REMEMBER_DEVICE),
+            supported(EXT_MOVE_WINDOW),
         )
     };
     let mut clipboard_images = images.then(ClipboardImageAssembler::new);
@@ -827,6 +895,9 @@ async fn read_packets(
                         images.clear();
                     }
                 }
+            }
+            WireMessage::WindowMoveResult { result } if moves => {
+                crate::window_move::complete(state.lock()?.session(id)?, result);
             }
             WireMessage::RememberDeviceResult { expires_at_unix } if remember => {
                 state
@@ -1033,6 +1104,31 @@ mod handshake_tests {
     use super::*;
 
     #[test]
+    fn window_move_preserves_legacy_handshakes_and_requires_an_epoch() {
+        let legacy = extensions();
+        let extra = extra_extensions();
+        assert_eq!(legacy.len(), 8);
+        assert!(!legacy.iter().any(|e| e == EXT_MOVE_WINDOW));
+        assert_eq!(negotiate(&legacy, &[]), legacy);
+        let full = negotiate(&legacy, &extra);
+        assert_eq!(split_extensions(&full), (legacy.clone(), extra));
+        let only_move = [EXT_MOVE_WINDOW.to_owned()];
+        let selected = negotiate(&legacy, &only_move);
+        assert!(selected.iter().any(|e| e == EXT_MOVE_WINDOW));
+        assert!(!selected.iter().any(|e| e == EXT_REMEMBER_DEVICE));
+        for omitted in [EXT_DESKTOP_STATE, EXT_MULTI_MONITOR_STREAM] {
+            let base = legacy
+                .iter()
+                .filter(|s| *s != omitted)
+                .cloned()
+                .collect::<Vec<_>>();
+            assert!(!negotiate(&base, &only_move)
+                .iter()
+                .any(|s| s == EXT_MOVE_WINDOW));
+        }
+    }
+
+    #[test]
     fn file_transfer_remains_available_without_remote_file_copy() {
         let legacy = extensions();
         assert!(legacy.iter().any(|e| e == EXT_FILE_TRANSFER));
@@ -1059,10 +1155,18 @@ mod handshake_tests {
 
     #[test]
     fn lock_screen_errors_are_actionable_and_redacted() {
-        assert!(
-            check_auth_mode(AuthMode::HostApprovalPopup, &[AuthMode::UnattendedPin])
+        for mode in [AuthMode::HostApprovalPopup, AuthMode::RememberedDevice] {
+            assert!(check_auth_mode(mode, &[AuthMode::UnattendedPin])
                 .unwrap_err()
-                .starts_with("[td:auth.pinRequired]")
+                .starts_with("[td:auth.pinRequired]"));
+        }
+        assert_eq!(
+            check_auth_mode(
+                AuthMode::RememberedDevice,
+                &[AuthMode::HostApprovalPopup, AuthMode::UnattendedPin]
+            )
+            .unwrap_err(),
+            crate::device_access::REAUTHENTICATE
         );
         assert!(check_auth_mode(
             AuthMode::HostApprovalPopup,

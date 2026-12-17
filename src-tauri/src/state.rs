@@ -361,6 +361,7 @@ pub(crate) struct Session {
     pub temporary: Arc<crate::display::Temporary>,
     pub display_epoch: u64,
     pub vdd_request: Option<(String, VddReply)>,
+    pub window_moves: crate::window_move::Requests,
     pub sender: Option<mpsc::Sender<WireMessage>>,
     pub clipboard: Option<crate::clipboard::Outbound>,
     pub clipboard_auto_sync: Option<bool>,
@@ -405,6 +406,7 @@ impl Session {
             winlogon_control: false,
             display_epoch: 0,
             vdd_request: None,
+            window_moves: Default::default(),
             remote_id: info.session_id.clone(),
             info,
             sender,
@@ -429,6 +431,7 @@ impl Session {
         }
     }
     pub fn reset_display(&mut self) {
+        self.window_moves.revoke();
         self.frames.clear();
         self.streams.clear();
         self.input_owner = None;
@@ -444,6 +447,9 @@ impl Session {
         blocked: bool,
     ) {
         self.info.active_desktop = desktop;
+        if !controllable || blocked || desktop != DesktopKind::Default {
+            self.window_moves.revoke();
+        }
         self.info.uipi_blocked = blocked;
         self.winlogon_control = desktop == DesktopKind::Winlogon && controllable && !blocked;
         self.desktop_held =
@@ -551,6 +557,7 @@ impl Session {
         }
     }
     pub(crate) fn suspend_viewer(&mut self, attempt: u8) {
+        self.window_moves.revoke();
         self.remember.cancel_offer();
         self.info.state = if attempt == 0 {
             "disconnected"
@@ -918,6 +925,7 @@ pub struct AppState {
     pub(crate) limiter: Arc<Mutex<AuthRateLimiter>>,
     pub(crate) transfers: crate::files::Transfers,
     pub(crate) host_gate: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) pending_device_reset: Arc<Mutex<bool>>,
     pub(crate) service_gate: Arc<Mutex<()>>,
     pub(crate) preferences_gate: Arc<Mutex<()>>,
     pub(crate) firewall_gate: Arc<tokio::sync::Mutex<()>>,
@@ -946,6 +954,7 @@ impl Default for AppState {
             pin_gate: Arc::new(Semaphore::new(1)),
             limiter: Arc::new(Mutex::new(AuthRateLimiter::new(5, 600, 900))),
             host_gate: Arc::default(),
+            pending_device_reset: Arc::default(),
             service_gate: Arc::default(),
             transfers: Default::default(),
             preferences_gate: Arc::default(),
@@ -1300,6 +1309,7 @@ impl AppState {
                     );
                 }
                 if *view_only {
+                    session.window_moves.revoke();
                     session.send_input(InputEvent::ReleaseAllKeys)?;
                 }
                 next.view_only = *view_only;
@@ -1348,6 +1358,15 @@ impl AppState {
             || ids.is_empty()
             || !ids.iter().all(|mid| s.subscribed.contains(mid))
             || s.change.is_some()
+        {
+            return Ok(false);
+        }
+        // A press or wheel event is the second half of a positioned action.
+        // Ownership may have changed after the preceding MouseMove.
+        if matches!(
+            event,
+            InputEvent::MouseButton { .. } | InputEvent::MouseWheel { .. }
+        ) && s.input_owner.as_deref() != Some(label)
         {
             return Ok(false);
         }

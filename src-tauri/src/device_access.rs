@@ -16,7 +16,7 @@ use std::{
     os::windows::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::Mutex,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tailnet_desk_protocol::{
     AuthMode, DesktopKind, DeviceAccess, ServiceIpcRequest, WireMessage, DEVICE_GRANT_TTL_SECS,
@@ -39,6 +39,7 @@ pub(crate) const REAUTHENTICATE: &str =
     "[td:auth.rememberExpired] Device access unavailable. Authenticate again.";
 const UNAVAILABLE: &str = "[td:auth.rememberUnavailable] Device access unavailable";
 const CLOCK_SKEW_SECS: u64 = 60;
+const CONSENT_WAIT: Duration = Duration::from_secs(4);
 const MAX_CREDENTIAL_BYTES: u64 = 8192;
 // One pending grant per pin. Forgetting cancels a pending write even if the host
 // accepts it later. Never hold this lock while waiting for a network response.
@@ -395,7 +396,49 @@ struct ViewerOffer {
 pub(crate) struct ViewerAccess {
     pub view_only: bool,
     offer: Option<ViewerOffer>,
-    reply: Option<oneshot::Sender<Option<u64>>>,
+    pending: Option<PendingConsent>,
+}
+
+struct PendingConsent {
+    reply: oneshot::Sender<Option<u64>>,
+    pin: PathBuf,
+    staging: PathBuf,
+    view_only: bool,
+    deadline: Instant,
+    dispatched: bool,
+}
+
+impl PendingConsent {
+    fn dispatch(&mut self, view_only: bool) -> bool {
+        if self.dispatched
+            || self.view_only != view_only
+            || self.reply.is_closed()
+            || self.deadline <= Instant::now()
+            || !VIEWER_STORE
+                .lock()
+                .is_ok_and(|store| store.get(&self.pin) == Some(&self.staging))
+        {
+            return false;
+        }
+        self.dispatched = true;
+        true
+    }
+}
+
+// A clipboard or file message ahead of consent can outlive the waiting UI.
+// Do not rotate the host grant for an abandoned staging file.
+pub(crate) fn dispatch(session: &mut Session) -> bool {
+    if eligible(session)
+        && session
+            .remember
+            .pending
+            .as_mut()
+            .is_some_and(|pending| pending.dispatch(session.info.view_only))
+    {
+        return true;
+    }
+    session.remember.pending = None;
+    false
 }
 
 impl ViewerAccess {
@@ -434,14 +477,16 @@ impl ViewerAccess {
     }
 
     pub(crate) fn complete(&mut self, expires_at_unix: Option<u64>) {
-        if let Some(reply) = self.reply.take() {
-            let _ = reply.send(expires_at_unix);
+        if let Some(pending) = self.pending.take() {
+            if pending.dispatched {
+                let _ = pending.reply.send(expires_at_unix);
+            }
         }
     }
 
     pub(crate) fn cancel_offer(&mut self) {
         self.offer = None;
-        self.reply = None;
+        self.pending = None;
     }
 }
 
@@ -530,10 +575,17 @@ pub(crate) async fn remember_device(
         sender
             .try_send(WireMessage::RememberDevice { digest })
             .map_err(|_| UNAVAILABLE)?;
-        session.remember.reply = Some(reply);
+        session.remember.pending = Some(PendingConsent {
+            reply,
+            pin: prepared.pin.clone(),
+            staging: prepared.pending.clone(),
+            deadline: Instant::now() + CONSENT_WAIT,
+            view_only: prepared.view_only,
+            dispatched: false,
+        });
         receiver
     };
-    let accepted = timeout(Duration::from_secs(4), receiver)
+    let accepted = timeout(CONSENT_WAIT, receiver)
         .await
         .map_err(|_| UNAVAILABLE)?
         .map_err(|_| UNAVAILABLE)?;
@@ -817,6 +869,39 @@ mod tests {
         assert!(!remove_for_pin(&pin).unwrap());
         assert!(pin.exists());
         assert!(proof(&pin, &peer, Some("viewer"), &fp, true, now).is_err());
+    }
+
+    #[test]
+    fn queued_consent_requires_an_active_waiter_matching_scope_and_staging_file() {
+        let fixture = TestStore::new();
+        let prepared = fixture.stage().unwrap();
+        let pending = || {
+            let (reply, receiver) = oneshot::channel();
+            (
+                PendingConsent {
+                    reply,
+                    pin: prepared.pin.clone(),
+                    staging: prepared.pending.clone(),
+                    deadline: Instant::now() + CONSENT_WAIT,
+                    view_only: true,
+                    dispatched: false,
+                },
+                receiver,
+            )
+        };
+        let (mut first, _rx) = pending();
+        assert!(!first.dispatch(false));
+        assert!(first.dispatch(true));
+        assert!(!first.dispatch(true));
+        let (mut stale, _rx) = pending();
+        stale.deadline = Instant::now();
+        assert!(!stale.dispatch(true));
+        let (mut stopped, wait) = pending();
+        drop(wait);
+        assert!(!stopped.dispatch(true));
+        let (mut forgotten, _rx) = pending();
+        remove_for_pin(&prepared.pin).unwrap();
+        assert!(!forgotten.dispatch(true));
     }
 
     #[test]

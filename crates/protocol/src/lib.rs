@@ -5,11 +5,13 @@ mod chunks;
 mod clipboard_image;
 mod codec;
 mod transfer;
+mod window_move;
 pub use chord::{is_forbidden_key_chord, KeyChordStep};
 pub use chunks::*;
 pub use clipboard_image::*;
 pub use codec::*;
 pub use transfer::*;
+pub use window_move::*;
 #[cfg(test)]
 mod display_tests;
 #[cfg(test)]
@@ -372,6 +374,13 @@ pub enum WireMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         remember_until_unix: Option<u64>,
     },
+    /// Post-authentication only. Host window handles never cross the wire.
+    WindowMove {
+        request: WindowMoveRequest,
+    },
+    WindowMoveResult {
+        result: WindowMoveResult,
+    },
     /// Post-authentication only. The viewer retains the random secret locally.
     RememberDevice {
         digest: [u8; 32],
@@ -721,6 +730,8 @@ impl std::fmt::Debug for WireMessage {
                 .field("mode", mode)
                 .field("pin_or_token", &REDACTED)
                 .finish_non_exhaustive(),
+            Self::WindowMove { request } => request.fmt(f),
+            Self::WindowMoveResult { result } => result.fmt(f),
             Self::RememberDevice { .. } => f.write_str("RememberDevice([REDACTED])"),
             Self::RememberDeviceResult { .. } => f.write_str("RememberDeviceResult(..)"),
             Self::AuthResponse { status, .. } => f

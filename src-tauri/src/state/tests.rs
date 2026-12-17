@@ -963,7 +963,10 @@ async fn both_shift_slash_sequences_reach_the_host_in_fifo_order() {
         .unwrap();
     let (_clip, frames) = crate::clipboard::channel();
     let (mut writer, mut reader) = tokio::io::duplex(1024);
-    let sent = tokio::spawn(async move { transport::viewer_write(rx, frames, &mut writer).await });
+    let sent =
+        tokio::spawn(
+            async move { transport::viewer_write(rx, frames, &mut writer, |_| false).await },
+        );
     let (ctl, _commands) = mpsc::channel(1);
     let events = Arc::new(Mutex::new(Vec::new()));
     let input = HostSessionGuard::new(Recorder(events.clone()));
@@ -1021,6 +1024,16 @@ fn stale_window_release_cannot_disarm_the_new_input_owner() {
     };
     assert!(state.viewer_input(&old, &id, event.clone()).is_err());
     assert!(state.viewer_input(&new, &id, event).unwrap());
+    assert!(!state
+        .viewer_input(
+            &old,
+            &id,
+            InputEvent::MouseWheel {
+                delta_x: 0,
+                delta_y: 120
+            }
+        )
+        .unwrap());
     assert!(!state
         .viewer_input(&old, &id, InputEvent::ReleaseAllKeys)
         .unwrap());

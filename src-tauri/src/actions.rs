@@ -272,7 +272,7 @@ struct Snapshot {
 
 enum Access {
     Read,
-    Save(QuickActionsConfigDto),
+    Save(Box<QuickActionsConfigDto>, [u8; 32]),
     Run,
 }
 
@@ -319,8 +319,13 @@ fn config_at(path: &Path, peer: &str, label: &str, access: Access) -> R<QuickAct
     if !matches!(access, Access::Read) && previous.is_none_or(|i| snapshots[i].digest != hash) {
         return Err(RELOAD.into());
     }
-    if let Access::Save(update) = access {
-        config = update;
+    if let Access::Save(update, expected) = access {
+        // A background read may already have advanced this window's snapshot.
+        // The editor must still be based on what was on disk when editing began.
+        if expected != hash {
+            return Err(RELOAD.into());
+        }
+        config = *update;
         config.validate()?;
         hash = digest(&config)?;
         // Upgrade only when the user saves. Opening or cancelling never
@@ -379,9 +384,17 @@ pub fn save_quick_actions(
     state: State<'_, AppState>,
     peer_id: String,
     config: QuickActionsConfigDto,
+    expected: QuickActionsConfigDto,
 ) -> R<QuickActionsConfigDto> {
     let key = peer_key(&state, window.label(), &peer_id)?;
-    let saved = config_at(&path(&app)?, &key, window.label(), Access::Save(config))?;
+    let mut expected = expected;
+    expected.validate()?;
+    let saved = config_at(
+        &path(&app)?,
+        &key,
+        window.label(),
+        Access::Save(Box::new(config), digest(&expected)?),
+    )?;
     let mut targets = vec![String::from("main")];
     if let Ok(inner) = state.lock() {
         for session in inner.viewers.values() {
@@ -526,6 +539,7 @@ mod tests {
         fs::write(&path, &disk).unwrap();
         let access = |peer, op| config_at(&path, peer, "viewer-legacy", op);
         let mut a = access("a", Access::Read).unwrap();
+        let original = digest(&a).unwrap();
         assert_eq!(a.actions.len(), MAX_ACTIONS);
         assert_eq!(serde_json::to_value(&a.actions).unwrap(), old["actions"]);
         assert_eq!(fs::read(&path).unwrap(), disk);
@@ -533,7 +547,7 @@ mod tests {
         a.move_window.local_shortcut = None;
         a.move_window.icon_png = Some(icon_png(64, 64));
         a.actions[15].icon_png = Some(icon_png(64, 64));
-        access("a", Access::Save(a)).unwrap();
+        access("a", Access::Save(Box::new(a), original)).unwrap();
         let saved = fs::read(&path).unwrap();
         assert_eq!(
             serde_json::from_slice::<Store>(&saved).unwrap().version,
@@ -544,13 +558,14 @@ mod tests {
         assert_eq!(b.move_window.position, 0);
         assert!(b.move_window.icon_png.is_none());
         let mut a = access("a", Access::Read).unwrap();
+        let original = digest(&a).unwrap();
         assert_eq!(a.move_window.position, 16);
         assert!(a.move_window.local_shortcut.is_none());
         assert!(a.move_window.icon_png.is_some());
         assert!(a.actions[15].icon_png.take().is_some());
         assert_eq!(serde_json::to_value(&a.actions).unwrap(), old["actions"]);
         a.move_window.icon_png = Some("damaged".into());
-        assert!(access("a", Access::Save(a)).is_err());
+        assert!(access("a", Access::Save(Box::new(a), original)).is_err());
         assert_eq!(fs::read(&path).unwrap(), saved);
         fs::remove_file(path).unwrap();
     }
@@ -619,12 +634,25 @@ mod tests {
         let first = storage::key("tailnet-a", "pc1");
         let second = storage::key("tailnet-b", "pc1");
         let mut config = config_at(&path, &first, "main", Access::Read).unwrap();
+        let original = digest(&config).unwrap();
         assert!(!path.exists());
         config.columns = 2;
         config.actions.clear();
-        config_at(&path, &first, "main", Access::Save(config)).unwrap();
+        config_at(
+            &path,
+            &first,
+            "main",
+            Access::Save(Box::new(config), original),
+        )
+        .unwrap();
         let other = config_at(&path, &second, "main", Access::Read).unwrap();
-        config_at(&path, &second, "main", Access::Save(other)).unwrap();
+        config_at(
+            &path,
+            &second,
+            "main",
+            Access::Save(Box::new(other), original),
+        )
+        .unwrap();
         let mut first_config = config_at(&path, &first, "main", Access::Read).unwrap();
         assert_eq!(first_config.columns, 2);
         assert!(first_config.actions.is_empty());
@@ -635,8 +663,15 @@ mod tests {
             1
         );
         let data = fs::read(&path).unwrap();
+        let original = digest(&first_config).unwrap();
         first_config.columns = 3;
-        assert!(config_at(&path, &first, "main", Access::Save(first_config)).is_err());
+        assert!(config_at(
+            &path,
+            &first,
+            "main",
+            Access::Save(Box::new(first_config), original)
+        )
+        .is_err());
         assert_eq!(fs::read(&path).unwrap(), data);
         fs::remove_file(path).unwrap();
     }
@@ -648,17 +683,22 @@ mod tests {
         let peer = storage::key("tailnet", "shared-pc");
         let access = |label, op| config_at(&path, &peer, label, op);
         let stale = access("viewer-a-w0", Access::Read).unwrap();
+        let original = digest(&stale).unwrap();
         let mut revised = access("viewer-a-w1", Access::Read).unwrap();
         revised.actions[0].keys = chord(&[0x38, 0x0f]);
-        access("viewer-a-w1", Access::Save(revised)).unwrap();
+        access("viewer-a-w1", Access::Save(Box::new(revised), original)).unwrap();
         assert!(access("viewer-a-w1", Access::Run).is_ok());
         assert!(matches!(access("viewer-a-w0", Access::Run), Err(e) if e == RELOAD));
-        assert!(matches!(access("viewer-a-w0", Access::Save(stale)), Err(e) if e == RELOAD));
         assert!(matches!(access("unread", Access::Run), Err(e) if e == RELOAD));
         let fresh = access("viewer-a-w0", Access::Read).unwrap();
+        // Simulate a change notification winning the race against a stale save.
+        assert!(
+            matches!(access("viewer-a-w0", Access::Save(Box::new(stale), original)), Err(e) if e == RELOAD)
+        );
+        let revision = digest(&fresh).unwrap();
         assert_eq!(fresh.actions[0].keys, chord(&[0x38, 0x0f]));
         assert!(access("viewer-a-w0", Access::Run).is_ok());
-        assert!(access("viewer-a-w0", Access::Save(fresh)).is_ok());
+        assert!(access("viewer-a-w0", Access::Save(Box::new(fresh), revision)).is_ok());
         fs::remove_file(path).unwrap();
     }
 }

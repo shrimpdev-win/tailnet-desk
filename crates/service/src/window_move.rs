@@ -1,0 +1,333 @@
+//! Per-connection window references shared by the interactive and service hosts.
+//! A request may inspect one foreground window, move it once, and undo once.
+use rand::{rngs::OsRng, RngCore};
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
+use tailnet_desk_input::{WindowMoveError, WindowTarget};
+use tailnet_desk_protocol::{
+    window_title_char, MonitorInfo, WindowMoveCode as Code, WindowMoveOperation as Op,
+    WindowMoveRequest as Request, WindowMoveResult as Reply, MAX_ACTIVE_MONITORS,
+    WINDOW_TITLE_LIMIT,
+};
+
+const TTL: Duration = Duration::from_secs(30);
+const HISTORY: usize = 32;
+const MAX_PER_SECOND: usize = 12;
+
+#[cfg(test)]
+mod tests;
+
+#[derive(Default)]
+pub struct WindowMoves(Ledger<WindowTarget>);
+
+pub struct MoveScope {
+    pub epoch: u64,
+    pub allowed: bool,
+    pub monitors: Vec<MonitorInfo>,
+    pub active_ids: Vec<u32>,
+}
+
+impl WindowMoves {
+    // This reader executes requests in wire order. No session lock is held
+    // while Windows checks the foreground window and applies the placement.
+    pub async fn process(
+        &mut self,
+        request: Request,
+        scope: MoveScope,
+        still_allowed: impl Fn() -> bool + Send + 'static,
+    ) -> Reply {
+        let id = request.request_id;
+        let mut ledger = std::mem::take(&mut self.0);
+        let (cancelled, cancel) = tokio::sync::oneshot::channel::<()>();
+        let result = tokio::task::spawn_blocking(move || {
+            let reply = ledger.handle(request, &scope, Instant::now(), move || {
+                !cancelled.is_closed() && still_allowed()
+            });
+            (ledger, reply)
+        })
+        .await;
+        drop(cancel);
+        match result {
+            Ok((ledger, reply)) => {
+                self.0 = ledger;
+                reply
+            }
+            Err(_) => {
+                // An unexpected panic must not allow replay of an older request.
+                self.0.high_water = u64::MAX;
+                Reply::new(id, Code::Failed)
+            }
+        }
+    }
+
+    pub fn revoke(&mut self) {
+        self.0.revoke();
+    }
+
+    pub fn expire(&mut self) {
+        if !self.0.targets.is_empty() || !self.0.history.is_empty() {
+            self.0.expire(Instant::now());
+        }
+    }
+}
+
+trait Target: Sized {
+    fn capture(monitor: &MonitorInfo) -> Result<Self, Code>;
+    fn title(&self) -> &str;
+    fn move_to(
+        &mut self,
+        monitor: &MonitorInfo,
+        allowed: impl Fn() -> bool + Send + 'static,
+    ) -> Result<(), Code>;
+    fn undo(&mut self, allowed: impl Fn() -> bool + Send + 'static) -> Result<(), Code>;
+}
+
+fn convert(error: WindowMoveError) -> Code {
+    match error {
+        WindowMoveError::NoWindow => Code::NoWindow,
+        WindowMoveError::WrongMonitor => Code::WrongMonitor,
+        WindowMoveError::Protected => Code::Protected,
+        WindowMoveError::Forbidden => Code::Forbidden,
+        WindowMoveError::Changed => Code::Changed,
+        WindowMoveError::Unavailable => Code::Unavailable,
+        WindowMoveError::Failed => Code::Failed,
+        WindowMoveError::Unknown => Code::Unknown,
+    }
+}
+
+impl Target for WindowTarget {
+    fn capture(monitor: &MonitorInfo) -> Result<Self, Code> {
+        Self::capture(monitor).map_err(convert)
+    }
+    fn title(&self) -> &str {
+        self.title()
+    }
+    fn move_to(
+        &mut self,
+        monitor: &MonitorInfo,
+        allowed: impl Fn() -> bool + Send + 'static,
+    ) -> Result<(), Code> {
+        self.move_to(monitor, allowed).map_err(convert)
+    }
+    fn undo(&mut self, allowed: impl Fn() -> bool + Send + 'static) -> Result<(), Code> {
+        self.undo(allowed).map_err(convert)
+    }
+}
+
+struct Selection<T> {
+    target: T,
+    token: String,
+    source: MonitorInfo,
+    moved_to: Option<MonitorInfo>,
+    issued: Instant,
+}
+
+struct Receipt {
+    request: Request,
+    reply: Reply,
+    at: Instant,
+}
+
+struct Ledger<T> {
+    epoch: Option<u64>,
+    high_water: u64,
+    targets: Vec<Selection<T>>,
+    history: VecDeque<Receipt>,
+    rate: VecDeque<Instant>,
+}
+
+impl<T> Default for Ledger<T> {
+    fn default() -> Self {
+        Self {
+            epoch: None,
+            high_water: 0,
+            targets: vec![],
+            history: VecDeque::new(),
+            rate: VecDeque::new(),
+        }
+    }
+}
+
+fn token() -> String {
+    let mut bytes = [0u8; 16];
+    OsRng.fill_bytes(&mut bytes);
+    format!("{:032x}", u128::from_be_bytes(bytes))
+}
+
+impl<T: Target> Ledger<T> {
+    fn revoke(&mut self) {
+        self.targets.clear();
+        self.history.clear();
+        self.epoch = None;
+    }
+
+    fn expire(&mut self, now: Instant) {
+        self.targets.retain(|s| now.duration_since(s.issued) < TTL);
+        self.history.retain(|r| now.duration_since(r.at) < TTL);
+    }
+
+    fn handle(
+        &mut self,
+        request: Request,
+        scope: &MoveScope,
+        now: Instant,
+        still_allowed: impl Fn() -> bool + Send + 'static,
+    ) -> Reply {
+        let id = request.request_id;
+        let source = request.operation.source();
+        if self.epoch != Some(scope.epoch) || !scope.allowed {
+            self.revoke();
+            self.epoch = Some(scope.epoch);
+        }
+        self.expire(now);
+        if !request.valid() || !scope.allowed || !still_allowed() {
+            self.revoke();
+            self.high_water = self.high_water.max(id);
+            return Reply::new(id, Code::Forbidden);
+        }
+        if request.epoch != scope.epoch {
+            self.high_water = self.high_water.max(id);
+            return Reply::new(id, Code::Changed);
+        }
+        let status = matches!(request.operation, Op::Status { .. });
+        if let Some(receipt) = self.history.iter().find(|r| r.request.request_id == id) {
+            return if receipt.request == request
+                || (status && receipt.request.operation.source() == source)
+            {
+                receipt.reply.clone()
+            } else {
+                Reply::new(id, Code::Changed)
+            };
+        }
+        if status || id <= self.high_water {
+            return Reply::new(id, Code::Unknown);
+        }
+        self.high_water = id;
+        self.rate
+            .retain(|at| now.duration_since(*at) < Duration::from_secs(1));
+        let reply = if self.rate.len() >= MAX_PER_SECOND {
+            Reply::new(id, Code::Busy)
+        } else {
+            self.rate.push_back(now);
+            self.perform(&request, scope, now, still_allowed)
+                .unwrap_or_else(|code| Reply::new(id, code))
+        };
+        if self.history.len() == HISTORY {
+            self.history.pop_front();
+        }
+        self.history.push_back(Receipt {
+            request,
+            reply: reply.clone(),
+            at: now,
+        });
+        reply
+    }
+
+    fn perform(
+        &mut self,
+        request: &Request,
+        scope: &MoveScope,
+        now: Instant,
+        still_allowed: impl Fn() -> bool + Send + 'static,
+    ) -> Result<Reply, Code> {
+        let id = request.request_id;
+        let src = request.operation.source();
+        let source = scope
+            .monitors
+            .iter()
+            .find(|m| m.id == src)
+            .ok_or(Code::Unavailable)?;
+        if !matches!(request.operation, Op::Undo { .. }) && !scope.active_ids.contains(&src) {
+            return Err(Code::WrongMonitor);
+        }
+        match &request.operation {
+            Op::Inspect { .. } => {
+                if scope.monitors.len() < 2 {
+                    return Err(Code::Unavailable);
+                }
+                // A newer inspection on a screen supersedes its outstanding picker.
+                self.targets
+                    .retain(|s| s.source.id != src || s.moved_to.is_some());
+                if self.targets.len() >= MAX_ACTIVE_MONITORS * 2 {
+                    return Err(Code::Busy);
+                }
+                let target = T::capture(source)?;
+                if !still_allowed() {
+                    self.revoke();
+                    return Err(Code::Forbidden);
+                }
+                let mut reply = Reply::new(id, Code::Ready);
+                reply.title = Some(
+                    target
+                        .title()
+                        .chars()
+                        .filter(|ch| window_title_char(*ch))
+                        .take(WINDOW_TITLE_LIMIT)
+                        .collect(),
+                );
+                let token = token();
+                reply.token = Some(token.clone());
+                self.targets.push(Selection {
+                    target,
+                    token,
+                    source: source.clone(),
+                    moved_to: None,
+                    issued: now,
+                });
+                Ok(reply)
+            }
+            Op::Move { token: key, .. } | Op::Undo { token: key, .. } => {
+                let pos = self
+                    .targets
+                    .iter()
+                    .position(|s| &s.token == key)
+                    .ok_or(Code::Expired)?;
+                if &self.targets[pos].source != source {
+                    return Err(Code::Changed);
+                }
+                let mut selection = self.targets.swap_remove(pos);
+                let issued = selection.issued;
+                let permitted = move || still_allowed() && issued.elapsed() < TTL;
+                if let Op::Move { destination_id, .. } = &request.operation {
+                    if selection.moved_to.is_some() {
+                        return Err(Code::Changed);
+                    }
+                    let dest = scope
+                        .monitors
+                        .iter()
+                        .find(|m| m.id == *destination_id)
+                        .ok_or(Code::Unavailable)?;
+                    if !permitted() {
+                        self.revoke();
+                        return Err(Code::Forbidden);
+                    }
+                    selection.target.move_to(dest, permitted)?;
+                    selection.moved_to = Some(dest.clone());
+                    selection.issued = now;
+                    selection.token = token();
+                    let mut reply = Reply::new(id, Code::Moved);
+                    reply.token = Some(selection.token.clone());
+                    // Each viewer only offers its latest undo for a given source.
+                    self.targets
+                        .retain(|s| s.source.id != src || s.moved_to.is_none());
+                    self.targets.push(selection);
+                    Ok(reply)
+                } else {
+                    let dest = selection.moved_to.as_ref().ok_or(Code::Changed)?;
+                    if !scope.monitors.contains(dest) {
+                        return Err(Code::Unavailable);
+                    }
+                    if !permitted() {
+                        self.revoke();
+                        return Err(Code::Forbidden);
+                    }
+                    selection.target.undo(permitted)?;
+                    Ok(Reply::new(id, Code::Undone))
+                }
+            }
+            Op::Status { .. } => Err(Code::Unknown),
+        }
+    }
+}

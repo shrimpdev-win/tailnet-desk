@@ -35,6 +35,31 @@ mod desktop;
 mod video;
 use desktop::{apply_subscription, SessionSnapshot};
 
+pub(crate) fn request_local(app: &AppHandle, state: &AppState, enabled: bool) -> R<u64> {
+    let mut pending = state
+        .pending_device_reset
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let failed = "[td:auth.rememberUnavailable] Device access unavailable";
+    if enabled {
+        let store = crate::device_access::local_store(app)?;
+        if *pending {
+            let _guard = store.invalidate_device_grants().map_err(|_| failed)?;
+        }
+        store.finish_device_reset().map_err(|_| failed)?;
+        *pending = false;
+        state.begin_host(true)
+    } else {
+        let generation = state.begin_host(false)?;
+        *pending = true;
+        crate::device_access::local_store(app)?
+            .retire_after_stop()
+            .map_err(|_| failed)?;
+        *pending = false;
+        Ok(generation)
+    }
+}
+
 pub async fn enable(app: AppHandle, state: AppState, g: u64) -> R<HostConfigDto> {
     let _gate = state.host_gate.lock().await;
     let scope = blocking(|| {
@@ -867,6 +892,8 @@ async fn read_session_controls(
     let vdd = negotiated(info, EXT_VIRTUAL_DISPLAY);
     let mut view = info.view_only;
     let multi = negotiated(info, EXT_MULTI_MONITOR_STREAM);
+    let can_move = multi && desktop_state && negotiated(info, EXT_MOVE_WINDOW);
+    let mut window_moves = tailnet_desk_service::window_move::WindowMoves::default();
     let mut actions = std::collections::VecDeque::new();
     let mut images = negotiated(info, EXT_CLIPBOARD_IMAGE).then(ClipboardImageAssembler::new);
     let mut last = Instant::now();
@@ -886,6 +913,7 @@ async fn read_session_controls(
             let snapshot = cx.current.borrow_and_update().clone();
             if !Arc::ptr_eq(&current, &snapshot) {
                 if current.epoch != snapshot.epoch {
+                    window_moves.revoke();
                     if let Some(images) = images.as_mut() {
                         images.clear();
                     }
@@ -900,6 +928,11 @@ async fn read_session_controls(
             elevated = session.info.uipi_blocked;
         }
         let monitors = &current.monitors;
+        if held || view || elevated {
+            window_moves.revoke();
+        } else {
+            window_moves.expire();
+        }
         if is_clipboard_image_frame(&bytes) {
             let Some(assembler) = images.as_mut() else {
                 continue;
@@ -937,6 +970,51 @@ async fn read_session_controls(
         last = Instant::now();
         released = false;
         match message {
+            WireMessage::WindowMove { request } if can_move => {
+                let cx = context.as_ref().ok_or("Missing session")?;
+                let scope = tailnet_desk_service::window_move::MoveScope {
+                    epoch: current.epoch,
+                    allowed: !held
+                        && !elevated
+                        && !view
+                        && bounds.is_some()
+                        && default
+                        && current.desktop == DesktopKind::Default,
+                    monitors: current.monitors.clone(),
+                    active_ids: current.active_ids.clone(),
+                };
+                let snapshot = current.clone();
+                let live = cx.current.clone();
+                let app = cx.app.clone();
+                let id = info.session_id.clone();
+                let result = window_moves
+                    .process(request, scope, move || {
+                        let latest = live.borrow().clone();
+                        if latest.epoch != snapshot.epoch
+                            || latest.active_ids != snapshot.active_ids
+                            || latest.desktop != DesktopKind::Default
+                            || latest.monitors != snapshot.monitors
+                        {
+                            return false;
+                        }
+                        let state = app.state::<AppState>();
+                        let Ok(mut inner) = state.lock() else {
+                            return false;
+                        };
+                        inner.session(&id).is_ok_and(|s| {
+                            s.info.state == "connected"
+                                && s.display_epoch == latest.epoch
+                                && s.allows_input()
+                                && s.info.active_desktop == DesktopKind::Default
+                        })
+                    })
+                    .await;
+                cx.responses
+                    .send(WireMessage::WindowMoveResult { result })
+                    .await
+                    .map_err(|_| "Session ended")?;
+            }
+            WireMessage::WindowMove { .. } => return Err("Window move was not negotiated".into()),
             WireMessage::RememberDevice { digest } if negotiated(info, EXT_REMEMBER_DEVICE) => {
                 if let Some(cx) = &mut context {
                     let now = now_unix()?;

@@ -84,7 +84,15 @@ pub(super) async fn supervise(
             _=reverify(verified)=>Err("Peer identity changed".into()),
             r=retry_keyframes(&app,&id)=>r,
             r=viewer_read(&app,&id,&mut reader,tagged)=>r,
-            r=viewer_write(rx,clip_rx,&mut writer)=>r,
+            r=viewer_write(rx,clip_rx,&mut writer, |message| {
+                app.state::<AppState>().lock().is_ok_and(|mut inner| {
+                    inner.session(&id).is_ok_and(|s| match message {
+                        WireMessage::WindowMove { request } => crate::window_move::dispatch(s, request),
+                        WireMessage::RememberDevice { .. } => crate::device_access::dispatch(s),
+                        _ => false,
+                    })
+                })
+            })=>r,
             _=async {
                 let _=clipboard::watch(&app,&id,false).await;
                 std::future::pending::<()>().await
@@ -187,6 +195,38 @@ impl<S: AsyncWrite + Unpin + Send + 'static> Drop for Restoring<S> {
             });
         }
     }
+}
+
+// Capture IDs can be retired or reassigned while the transport is down. Only
+// bind a previous window to a monitor with an unambiguous match on both sides.
+fn restored_monitors(
+    previous: &[MonitorInfo],
+    fresh: &[MonitorInfo],
+    prior_ids: &[u32],
+) -> Vec<(u32, u32)> {
+    let same = |a: &MonitorInfo, b: &MonitorInfo| {
+        a.name == b.name
+            && a.is_virtual == b.is_virtual
+            && a.origin_x == b.origin_x
+            && a.origin_y == b.origin_y
+            && a.width == b.width
+            && a.height == b.height
+            && a.dpi_scale_percent == b.dpi_scale_percent
+    };
+    let mut result = Vec::new();
+    for &id in prior_ids {
+        let Some(old) = previous.iter().find(|m| m.id == id) else {
+            continue;
+        };
+        if previous.iter().filter(|m| same(m, old)).count() != 1 {
+            continue;
+        }
+        let mut matches = fresh.iter().filter(|m| same(m, old));
+        if let (Some(current), None) = (matches.next(), matches.next()) {
+            result.push((id, current.id));
+        }
+    }
+    result
 }
 
 async fn resume(
@@ -300,14 +340,19 @@ async fn resume(
     let rotated = rotated.ok_or("Missing rotated credential")?;
     let prior_ids = state.lock()?.viewer(id)?.info.open_monitor_ids.clone();
     let dynamic = offered.iter().any(|e| e == EXT_VIRTUAL_DISPLAY);
-    let mut ids = prior_ids.clone();
-    ids.retain(|mid| fresh.monitors.iter().any(|m| m.id == *mid));
-    if !dynamic && (ids.is_empty() || ids != prior_ids) {
+    let restored = restored_monitors(&old.monitors, &fresh.monitors, &prior_ids);
+    let mut ids: Vec<_> = restored.iter().map(|&(_, new)| new).collect();
+    if !dynamic && (ids.is_empty() || ids.len() != prior_ids.len()) {
         return Err("Monitor layout unavailable".into());
     }
     if ids.is_empty() && !fresh.monitors.is_empty() {
-        ids.push(fresh.active_monitor_id);
+        if prior_ids.len() > 1 {
+            ids.extend(fresh.monitors.iter().take(prior_ids.len()).map(|m| m.id));
+        } else {
+            ids.push(fresh.active_monitor_id);
+        }
     }
+    let requested_screens = fresh.monitors.clone();
     fresh.capabilities.clone_from(&old.capabilities);
     let mut staged = Session::new(fresh, None, oneshot::channel().0);
     let restoration = async {
@@ -360,8 +405,8 @@ async fn resume(
         if s.info.state != "reconnecting" || s.window_monitors.is_empty() {
             return Err("Session ended".into());
         }
-        if s.info.open_monitor_ids != prior_ids {
-            // A window closed during restore. Preserve the freshly rotated
+        if s.info.open_monitor_ids != prior_ids || requested_screens != staged.info.monitors {
+            // The local or remote layout changed. Preserve the freshly rotated
             // credential and retry the remaining layout without Disconnect.
             socket.0.take();
             *ticket = rotated;
@@ -379,6 +424,17 @@ async fn resume(
         s.display_epoch = staged.display_epoch;
         s.desktop_held = staged.desktop_held;
         s.reset_display();
+        for tiles in s.window_monitors.values_mut() {
+            *tiles = tiles
+                .iter()
+                .filter_map(|id| {
+                    restored
+                        .iter()
+                        .find(|(old, _)| old == id)
+                        .map(|&(_, new)| new)
+                })
+                .collect();
+        }
         let closed = crate::viewer::reconcile_layout(s, &ids);
         s.peer = Some(verified.clone());
         s.sender = Some(tx);
@@ -490,6 +546,36 @@ async fn await_subscription(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_remaps_host_ids_per_screen_and_discards_ambiguous_outputs() {
+        let screen = |id, x| MonitorInfo {
+            id,
+            name: "same model".into(),
+            width: 1920,
+            height: 1080,
+            origin_x: x,
+            origin_y: 0,
+            dpi_scale_percent: 125,
+            is_virtual: false,
+            is_primary: x == 0,
+        };
+        let before = [screen(0, -1920), screen(2, 0), screen(9, 1920)];
+        let after = [screen(0, 0), screen(2, 1920), screen(4, -1920)];
+        assert_eq!(
+            restored_monitors(&before, &after, &[9, 0, 2]),
+            [(9, 2), (0, 4), (2, 0)]
+        );
+        let mut changed = after.to_vec();
+        changed[0].is_virtual = true;
+        changed.push(screen(7, 1920));
+        assert_eq!(restored_monitors(&before, &changed, &[9, 0, 2]), [(0, 4)]);
+        assert_eq!(
+            restored_monitors(&changed, &before, &[0, 2, 4, 7]),
+            [(4, 0)]
+        );
+        assert!(restored_monitors(&before, &[], &[0, 2]).is_empty());
+    }
 
     #[test]
     fn only_transport_losses_are_retryable_and_credentials_require_negotiation() {

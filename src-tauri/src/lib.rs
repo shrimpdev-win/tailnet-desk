@@ -8,6 +8,7 @@ mod files;
 pub mod state;
 mod viewer;
 mod window_icon;
+mod window_move;
 
 mod host;
 mod storage;
@@ -226,6 +227,7 @@ pub fn run() {
             actions::get_quick_actions,
             actions::save_quick_actions,
             actions::run_quick_action,
+            window_move::window_move,
             storage::trust_peer_fingerprint,
             storage::revoke_peer_fingerprint,
             files::send_file_to_peer,
