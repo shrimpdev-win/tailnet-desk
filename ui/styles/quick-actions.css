@@ -118,6 +118,7 @@
   font-size: 12.5px;
 }
 .qa-sidebar .qa-line { gap: 5px; }
+.qa-empty { margin: auto; text-align: center; color: var(--fg2); font-size: 12.5px; }
 #qa-delete { margin-left: 0; }
 .qa-preview {
   display: flex;
@@ -180,6 +181,10 @@
   display: block;
   text-align: left;
   min-width: 0;
+  white-space: normal;
+  height: auto;
+  min-height: 30px;
+  overflow-wrap: anywhere;
 }
 .qa-error { min-width: 0; }
 
@@ -219,5 +224,4 @@
   .qa-preview kbd { max-width: 48%; }
   #qa-ed .dlg-f { flex-wrap: wrap; padding: 8px 12px 12px; }
   .qa-error:not(:empty) { flex-basis: 100%; }
-  .qa-form .qa-line .qa-capture { white-space: normal; height: auto; min-height: 30px; overflow-wrap: anywhere; }
 }

@@ -15,7 +15,6 @@
   justify-content: start;
 }
 #hpop .pp-h strong { flex: none; color: var(--fg); }
-.sk-peer { min-width: 0; font-size: 11.5px; font-weight: 500; color: var(--fg2); }
 #hpop .pp-h .ib { flex: none; margin-left: auto; }
 .sk-list { overflow-y: auto; overscroll-behavior: contain; min-width: 0; padding: 3px; }
 .sk-row {
@@ -36,7 +35,15 @@
   cursor: pointer;
   transition: background-color .12s;
 }
-.sk-row + .sk-row, .sk-list > details { margin-top: 1px; }
+.sk-entry { display: flex; align-items: center; gap: 3px; }
+.sk-entry .sk-row { min-width: 0; flex: 1; }
+.sk-entry .sk-row kbd { max-width: 64%; overflow-wrap: anywhere; white-space: normal; }
+.sk-entry .sk-clear { width: 24px; height: 24px; color: var(--fg2); }
+.sk-entry .sk-clear:disabled { visibility: hidden; }
+@media (hover: hover) {
+  .sk-entry:not(:hover):not(:focus-within) .sk-clear { opacity: 0; }
+}
+.sk-entry + .sk-entry, .sk-list > details { margin-top: 1px; }
 .sk-row:hover, .sk-row:focus-within { background: var(--fill); }
 .sk-row[aria-pressed="true"] { background: var(--accent-tint, rgba(var(--accent-rgb), .14)); }
 .sk-row > span:first-child { min-width: 0; overflow-wrap: anywhere; }
@@ -72,7 +79,7 @@
 }
 .sk-monitors[open] summary span:first-child::after { transform: rotate(225deg); margin-bottom: 0; }
 .sk-monitors[open] .sk-summary { display: none; }
-.sk-monitors button { padding-left: 19px; }
+.sk-monitors .sk-row { padding-left: 19px; }
 .sk-note {
   margin: 0;
   padding: 0 6px;
