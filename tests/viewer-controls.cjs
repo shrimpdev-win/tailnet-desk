@@ -420,7 +420,7 @@ async function surfaces(browser) {
   await idle();
   const cueHidden = selector => p.waitForFunction(selector => {
     const style = getComputedStyle(TD.$(selector));
-    return style.opacity === '0' && style.pointerEvents === 'none';
+    return style.visibility === 'hidden' && style.opacity === '0' && style.pointerEvents === 'none';
   }, selector);
   await p.mouse.move(620, 370);
   await cueHidden('#handle');
@@ -443,6 +443,9 @@ async function surfaces(browser) {
   const glass = () => p.evaluate(() => ['#tb', '#handle', '#cpop', '#fcard', '#rail', '#rail-pop', '#rail-tab', '.perf-values', '#perf-close']
     .map(s => getComputedStyle(TD.$(s)).backgroundColor));
   const colors = await glass();
+  assert.deepEqual(await p.evaluate(() =>
+    ['#tb', '#handle', '#fcard', '#rail', '#rail-tab', '.perf-values', '#perf-close']
+      .filter(s => getComputedStyle(TD.$(s)).backdropFilter !== 'none')), []);
   assert.ok(colors.every(color => color === colors[0] && /, 0\.6\)$/.test(color)), colors.join('/'));
   await p.click('#b-custom');
   await p.mouse.move(1240, 400);

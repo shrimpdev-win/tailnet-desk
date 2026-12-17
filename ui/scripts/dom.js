@@ -214,19 +214,25 @@
   // A hidden cue has no hit area. Observe motion on the existing canvas instead of
   // reserving an invisible strip that would intercept remote clicks or drags.
   function edgeCue(button, nearby) {
-    let timer;
+    let timer = 0, visible = false, lastMove = 0;
     const hide = () => {
+      if (!visible) return;
       clearTimeout(timer);
+      visible = false;
       button.classList.remove('cue-visible');
     };
     const reveal = () => {
+      const now = performance.now();
+      if (visible && now - lastMove < 150) return;
+      lastMove = now;
+      if (!visible) button.classList.add('cue-visible');
+      visible = true;
       clearTimeout(timer);
-      button.classList.add('cue-visible');
       timer = setTimeout(hide, 1000);
     };
     document.addEventListener('pointermove', e => {
       if (!button.hidden && !button.inert && !e.buttons && nearby(e)) reveal();
-      else if (button.classList.contains('cue-visible')) hide();
+      else hide();
     }, { capture: true, passive: true });
     document.documentElement.addEventListener('pointerleave', hide);
     window.addEventListener('blur', hide);

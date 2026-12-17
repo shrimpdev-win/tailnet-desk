@@ -136,6 +136,7 @@
   }
   function setOv(open, snap) {
     OV.open = open;
+    if (open) renderChip();
     handle.setAttribute('aria-expanded', String(open));
     ov.classList.toggle('snap', !!snap);
     ov.classList.toggle('idle', !open);
@@ -517,6 +518,10 @@
   const targetIds = () => pendingWinIds || S.winIds;
   const elsewhere = (id) => !inWin(id) && !targetIds().includes(id) && S.openIds.includes(id);
   const isSplit = () => S.winIds.length > 1;
+  // The fit rectangle can change without a canvas resize when panes swap places.
+  function invalidateRects() { for (const p of panes.values()) p.rect = null; }
+  const canvasBounds = new ResizeObserver(invalidateRects);
+  window.addEventListener('scroll', invalidateRects, { capture: true, passive: true });
   function makePane(mid) {
     let el = seedPane;
     seedPane = null;
@@ -530,6 +535,7 @@
     el.dataset.mon = String(mid);
     el.classList.add('waiting');
     const pane = { mid, el, canvas: cv, ctx: cv.getContext('2d', { alpha: false }), tag, more, badge, h264: null, gotFrame: false, pulling: false, pendingPull: 0, lastRead: 0, failures: 0 };
+    canvasBounds.observe(cv);
     bindPane(pane);
     bindPaneTag(pane);
     return pane;
@@ -543,12 +549,12 @@
     if (!want.length) {
       // 0모니터(§11.3): 창은 유지하고 화면만 비움 → waitingDisplay 카드
       if (!mons().length) {
-        for (const p of panes.values()) { clearPane(p); p.el.remove(); }
+        for (const p of panes.values()) { clearPane(p); canvasBounds.unobserve(p.canvas); p.el.remove(); }
         panes.clear(); S.winIds = []; S.gotFrame = false; installLayout(); stage.classList.remove('split');
       }
       return;
     }
-    for (const [mid, p] of panes) if (!want.includes(mid)) { if (p.h264) p.h264.close(); p.el.remove(); panes.delete(mid); }
+    for (const [mid, p] of panes) if (!want.includes(mid)) { if (p.h264) p.h264.close(); canvasBounds.unobserve(p.canvas); p.el.remove(); panes.delete(mid); }
     const added = want.filter(mid => !panes.has(mid));
     for (const mid of added) panes.set(mid, makePane(mid));
     // A keyframe request refreshes the whole subscription, including new panes.
@@ -602,6 +608,7 @@
     const end = panesEl.querySelector('.split-sash');
     for (const id of ids) panesEl.insertBefore(panes.get(id).el, end);
     S.winIds = ids;
+    invalidateRects();
     TD.layout.place(S.info.peerId, mons(), ids);
     S.activeMid = active;
     if (choice !== template) installLayout(choice, restore);
@@ -945,7 +952,7 @@
     return task.finally(() => {
       if (pendingWinIds !== goal) return;
       pendingWinIds = null;
-      renderSeg(); renderMoveButton(); quick.sync();
+      renderSeg(); renderMoveButton();
       if (refreshPending) refreshWindowSet();
     });
   }
@@ -1065,6 +1072,7 @@
     return Math.max(15, left, Math.min(85, right, value));
   }
   function paintRatios() {
+    invalidateRects();
     if (!template) return;
     for (const axis of ['x', 'y']) {
       const keys = axes(axis);
@@ -1153,6 +1161,7 @@
   window.addEventListener('blur', finishDrag);
   window.addEventListener('resize', paintRatios);
   function installLayout(choice, restore = null) {
+    invalidateRects();
     orderRevision++;
     cancelPaneDrag();
     finishDrag();
@@ -1424,20 +1433,25 @@
     const cap = (S.info && S.info.targetFps) || 60;
     return Math.min(n, cap);
   }
+  const chipName = $('#c-name'), chipDot = $('#c-dot'), chipMs = $('#c-ms'), fpsEl = $('#c-fps');
+  function setText(el, value) { if (el.textContent !== value) el.textContent = value; }
   function renderChip() {
-    quick.sync();
+    if (!OV.open && $('#perf-panel').hidden) return;
     const i = S.info;
-    $('#c-name').textContent = i ? peerTitle() : t('연결 중');
-    const kind = S.path || 'unknown';
-    $('#c-dot').className = 'dot ' + (S.ended ? 'err' : S.reconnecting ? 'warn' : kind === 'direct' ? 'ok' : kind === 'derp' ? 'vio' : '');
-    $('#c-ms').textContent = S.ended ? t('종료') : S.reconnecting ? t('재연결 중') : S.latency != null ? S.latency + 'ms' : '—';
-    const fpsEl = $('#c-fps');
+    if (OV.open) {
+      setText(chipName, i ? peerTitle() : t('연결 중'));
+      const kind = S.path || 'unknown';
+      const dot = 'dot ' + (S.ended ? 'err' : S.reconnecting ? 'warn' : kind === 'direct' ? 'ok' : kind === 'derp' ? 'vio' : '');
+      if (chipDot.className !== dot) chipDot.className = dot;
+    }
+    setText(chipMs, S.ended ? t('종료') : S.reconnecting ? t('재연결 중') : S.latency != null ? S.latency + 'ms' : '—');
     const idle = !S.ended && !S.reconnecting && S.gotFrame && performance.now() - S.lastFrameAt > IDLE_MS;
     const uac = i?.activeDesktop === 'winlogon' && canInput();
     fpsEl.classList.toggle('uac', uac);
     fpsEl.classList.toggle('idle', idle && !uac);
-    fpsEl.textContent = S.ended || S.reconnecting ? '' : S.display === 'desktopHeld' ? t('보안 화면') : S.display === 'waitingDisplay' ? t('화면 없음') : i && i.activeDesktop === 'winlogon' ? (uac ? t('UAC 제어') : t('잠금')) : idle ? t('대기') : fpsNow() + 'fps';
-    fpsEl.dataset.tip = uac ? t('UAC 보안 화면 제어') : t('화면 변화가 있을 때만 프레임을 전송합니다 · 대기는 정상입니다');
+    setText(fpsEl, S.ended || S.reconnecting ? '' : S.display === 'desktopHeld' ? t('보안 화면') : S.display === 'waitingDisplay' ? t('화면 없음') : i && i.activeDesktop === 'winlogon' ? (uac ? t('UAC 제어') : t('잠금')) : idle ? t('대기') : fpsNow() + 'fps');
+    const tip = uac ? t('UAC 보안 화면 제어') : t('화면 변화가 있을 때만 프레임을 전송합니다 · 대기는 정상입니다');
+    if (fpsEl.dataset.tip !== tip) fpsEl.dataset.tip = tip;
   }
   function setTitle() {
     if (!S.info) return;
@@ -1457,6 +1471,7 @@
   }
   function setScale(v) {
     S.scale = v;
+    invalidateRects();
     stage.classList.toggle('fit', v === 'fit');
     stage.classList.toggle('actual', v === 'actual');
     renderToolbar();
@@ -1587,6 +1602,7 @@
   });
   function showWindowMove(id = S.activeMid) { return picker.open(id); }
   function renderMoveButton(shortcut = quick.moveShortcut?.()) {
+    quick.sync();
     const reason = moveBlock();
     const tip = t('창 옮기기') + (shortcut ? ' · ' + shortcut : '');
     setDisabled($('#b-move'), !!reason, reason, tip);
@@ -1780,7 +1796,7 @@
 
   /* ---------- 프레임 수신 & 디코딩 (패널별) ---------- */
   function sizeCanvas(p, w, hgt) {
-    if (p.canvas.width !== w || p.canvas.height !== hgt) { p.canvas.width = w; p.canvas.height = hgt; }
+    if (p.canvas.width !== w || p.canvas.height !== hgt) { p.canvas.width = w; p.canvas.height = hgt; p.rect = null; }
   }
   const currentFrame = (p, gen) => gen === S.frameGen && S.display === 'ready' && !S.ended && !S.reconnecting && panes.get(p.mid) === p;
   async function render(p, buf, gen) {
@@ -1808,9 +1824,8 @@
   function markFrame(p) {
     const firstFrame = !p.gotFrame;
     if (firstFrame) { p.gotFrame = true; p.el.classList.remove('waiting'); }
-    if (!S.gotFrame) { S.gotFrame = true; quick.sync(); stage.classList.remove('waiting'); if (!S.reconnecting && !S.ended && S.display === 'ready') card(null); }
-    if (firstFrame) { renderMoveButton(); quick.sync(); }
-    if (S.info?.activeDesktop === 'winlogon' && !$('#c-fps').classList.contains('uac') && canInput()) renderChip();
+    if (!S.gotFrame) { S.gotFrame = true; stage.classList.remove('waiting'); if (!S.reconnecting && !S.ended && S.display === 'ready') card(null); }
+    if (firstFrame) { renderMoveButton(); renderChip(); }
     const now = performance.now();
     S.ft[S.fti] = now; S.fti = (S.fti + 1) % FT_N;
     S.lastFrameAt = now;
@@ -1822,25 +1837,26 @@
     : buf && buf.buffer instanceof ArrayBuffer ? buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength)
       : Array.isArray(buf) ? new Uint8Array(buf).buffer : null);
 
-  // A frame-ready signal corresponds to one entry in the native per-monitor FIFO.
-  // Count signals during decode so a burst of dependent deltas drains in order.
-  async function pullFrame(p, backup = false) {
+  // A single notification can cover a full native FIFO (head plus three deltas).
+  async function pullFrame(p) {
     if (!p || !currentFrame(p, S.frameGen)) return;
-    if (p.pulling) { p.pendingPull = Math.min(4, p.pendingPull + 1); return; }
+    if (p.pulling) { p.pendingPull = 1; return; }
     p.pulling = true;
     try {
-      let reads = 0;
-      do {
-        const gen = S.frameGen;
+      const gen = S.frameGen;
+      for (let reads = 0; reads < 4 && currentFrame(p, gen); ++reads) {
+        p.pendingPull = 0;
         const ab = toArrayBuffer(await ipc.pollViewerFrame(sessionId, p.mid));
         p.lastRead = performance.now();
-        if (ab?.byteLength) await render(p, ab, gen);
+        if (!ab?.byteLength) {
+          p.pendingPull = 0;
+          p.failures = 0;
+          break;
+        }
+        await render(p, ab, gen);
         p.failures = 0;
-        // A startup/recovery poll can find a full queue before listeners attached.
-        const drain = backup && ab?.byteLength && ++reads < 4;
-        if (!p.pendingPull && !drain) break;
-        if (p.pendingPull) --p.pendingPull;
-      } while (currentFrame(p, S.frameGen));
+      }
+      if (p.pendingPull) setTimeout(() => { if (p.pendingPull && !p.pulling) pullFrame(p); }, 0);
     } catch (e) {
       if (panes.get(p.mid) !== p || detaching || !targetIds().includes(p.mid)) return;
       p.failures += 1;
@@ -1855,7 +1871,7 @@
     for (const p of panes.values()) {
       if (!currentFrame(p, S.frameGen) || p.pulling || now - p.lastRead < 200) continue;
       stats.backupPulls++;
-      pullFrame(p, true);
+      pullFrame(p);
     }
     setTimeout(frameWatchdog, 250);
   }
@@ -1897,9 +1913,9 @@
     return { left: r.left + (r.width - w) / 2, top: r.top + (r.height - hh) / 2, width: w, height: hh };
   }
   function norm(e, p) {
-    const r = contentRect(p);
+    const r = p.rect ??= contentRect(p);
     const x = (e.clientX - r.left) / r.width, y = (e.clientY - r.top) / r.height;
-    return { x: Math.min(1, Math.max(0, x)), y: Math.min(1, Math.max(0, y)), inside: x >= 0 && x <= 1 && y >= 0 && y <= 1, mid: p.mid };
+    return { px: e.clientX, py: e.clientY, x: Math.min(1, Math.max(0, x)), y: Math.min(1, Math.max(0, y)), inside: x >= 0 && x <= 1 && y >= 0 && y <= 1, mid: p.mid };
   }
   function mergeMotion(last, pane, point, follow) {
     if (!last || last.pane !== pane || last.follow?.kind !== follow?.kind) return false;
@@ -1908,11 +1924,13 @@
       stats.movesMerged++;
       return true;
     }
-    if (follow.kind !== 'mouseWheel' || last.point.x !== point.x || last.point.y !== point.y) return false;
+    if (follow.kind !== 'mouseWheel' || !pane || last.point.mid !== point.mid ||
+        Math.abs(last.point.px - point.px) > 1 || Math.abs(last.point.py - point.py) > 1) return false;
     const { deltaX: dx, deltaY: dy } = last.follow;
     if (Math.sign(dx) !== Math.sign(follow.deltaX) || Math.sign(dy) !== Math.sign(follow.deltaY)) return false;
     const x = dx + follow.deltaX, y = dy + follow.deltaY;
     if (x < -32768 || x > 32767 || y < -32768 || y > 32767) return false;
+    last.point = point;
     last.follow.deltaX = x;
     last.follow.deltaY = y;
     stats.wheelsMerged++;
@@ -2015,8 +2033,7 @@
     }, { passive: false });
   }
 
-  // Wait for the next physical key or pointer action before forwarding a modifier.
-  const HOLDABLE = /^(?:Shift|Alt|Control|Meta)(?:Left|Right)$/;
+  // Only modifiers participating in current local bindings need deferred delivery.
   const isShift = (code) => code === 'ShiftLeft' || code === 'ShiftRight';
   const K = { held: new Set(), swallow: new Set() };
   const modifiers = new Set(['Shift', 'Control', 'Alt', 'Meta']);
@@ -2089,13 +2106,13 @@
     if (S.pop || !onDesktop) return;
     if (!canInput() || !activePane()?.gotFrame) return;
     e.preventDefault();
-    const asModifier = HOLDABLE.test(code);
+    const asModifier = quick.holdsModifier(code);
     if (asModifier && Array.from(S.pressed).every(isShift) && !S.pressed.has(code)) {
       K.held.add(code);
       return;
     }
     const k = TD.scancodes.fromCode(code);
-    if (!isShift(code) && (k || e.key?.length === 1)) flushHeld(e);
+    if (k || e.key?.length === 1) flushHeld(e);
     if (k) {
       // Some WebView2 / IME paths deliver Shift only as a flag on the next key.
       const temporaryShift = e.shiftKey && !/^(Shift|Control|Alt|Meta)(Left|Right)$/.test(code)
@@ -2365,7 +2382,7 @@
     if (!refreshing && !refreshPending && !pendingWinIds && !detaching) rememberLayout();
     // A saved pin or an explicit user action is the only reason to start expanded.
     focusCanvas();
-    for (const p of panes.values()) pullFrame(p, true);
+    for (const p of panes.values()) pullFrame(p);
     setTimeout(frameWatchdog, 250);
   }
   /* QA 진단용 읽기 전용 상태 */

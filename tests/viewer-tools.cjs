@@ -70,6 +70,7 @@ async function setup(context, peer, lang = 'ko') {
     window.addEventListener('keydown', e => {
       if (e.code === 'Home' && e.ctrlKey && e.altKey) { e.preventDefault(); setOpen(!state.open); }
     });
+    setOpen(true);
     tools.connect(peer);
   }, peer);
   return page;
@@ -119,7 +120,7 @@ async function shot(page, name) {
 async function interactions(context) {
   const page = await setup(context, 'Studio-A');
   assert.equal(await page.evaluate(() => tools.pinned()), false);
-  assert.equal(await page.evaluate(() => tools.nearTop()), true);
+  assert.equal((await rect(page, '#tb')).top, 8);
   const before = await rect(page, '#b-custom');
   await page.evaluate(() => {
     TD.$('#c-ms').textContent = '9999ms';
@@ -135,8 +136,8 @@ async function interactions(context) {
   for (const [x, y] of [[0, 200], [1279, 799]]) {
     await drag(page, '#chip', x, y);
     assert.equal(await page.evaluate(() => state.open), true);
-    assert.equal(await page.evaluate(() => tools.nearTop()), false);
     const body = await rect(page, '#tb');
+    assert.ok(body.top > 8);
     if (x === 0) assert.equal(body.left, 0);
     else assert.equal(body.right, 1280);
     for (let i = 0; i < 20; i++) {
@@ -201,7 +202,7 @@ async function interactions(context) {
   await page.close();
 
   const other = await setup(context, 'Studio-B');
-  assert.deepEqual(await other.evaluate(() => [tools.pinned(), tools.nearTop(), TD.$('#perf-panel').hidden]), [false, true, true]);
+  assert.deepEqual(await other.evaluate(() => [tools.pinned(), TD.$('#tb').getBoundingClientRect().top, TD.$('#perf-panel').hidden]), [false, 8, true]);
   await other.close();
   const reload = await setup(context, 'Studio-A');
   assert.deepEqual(await rect(reload, '#perf-panel'), detached);
@@ -212,7 +213,7 @@ async function interactions(context) {
   await reload.click('#b-custom');
   await reload.click('#custom-perf');
   await reload.click('#custom-reset-position');
-  assert.equal(await reload.evaluate(() => tools.nearTop()), true);
+  assert.equal((await rect(reload, '#tb')).top, 8);
   assert.equal(await reload.isVisible('#perf-panel'), true);
   assert.equal(await reload.evaluate(() => tools.pinned()), true);
   await reload.click('#custom-perf');

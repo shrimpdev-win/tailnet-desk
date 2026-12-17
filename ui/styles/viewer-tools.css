@@ -162,7 +162,8 @@ body.viewer { --vt-alpha: .68; }
 #perf-panel .perf-values, #perf-panel #perf-close {
   border-radius: 12px;
   background: var(--mat-float);
-  backdrop-filter: var(--blur);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
   box-shadow: 0 0 0 .5px var(--edge-c), var(--specular), var(--sh-2);
 }
 #perf-panel .perf-values {

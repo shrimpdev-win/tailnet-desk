@@ -74,25 +74,41 @@
     return out;
   }
 
-  function bgraToRgba(src) {
-    const out = new Uint8ClampedArray(src.length);
-    for (let i = 0; i < src.length; i += 4) {
-      out[i] = src[i + 2];
-      out[i + 1] = src[i + 1];
-      out[i + 2] = src[i];
-      out[i + 3] = 255;
+  // Inflated buffers are private. Raw payloads can be shared by several rects.
+  const littleEndian = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+  function bgraToRgbaInPlace(bytes) {
+    if (littleEndian && !(bytes.byteOffset & 3)) {
+      const words = new Uint32Array(bytes.buffer, bytes.byteOffset, bytes.length / 4);
+      for (let i = 0; i < words.length; ++i) {
+        const v = words[i];
+        words[i] = 0xff000000 | (v & 0xff00) | ((v & 255) << 16) | ((v >>> 16) & 255);
+      }
+    } else {
+      for (let i = 0; i < bytes.length; i += 4) {
+        const b = bytes[i];
+        bytes[i] = bytes[i + 2];
+        bytes[i + 2] = b;
+        bytes[i + 3] = 255;
+      }
     }
-    return out;
+    return new Uint8ClampedArray(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   }
 
-  /** Dirty-Rect(codec 1/2) → [{x,y,width,height,rgba}] — 전부 디코드 성공 후에만 반환(원자적 적용). */
+  function bgraToRgba(src) {
+    return bgraToRgbaInPlace(new Uint8Array(src));
+  }
+
   async function decodeRects(f) {
     const out = [];
-    for (const r of f.rects) {
+    const decode = async r => {
       const slice = f.payload.subarray(r.dataOffset, r.dataOffset + r.dataLen);
-      const expected = r.width * r.height * 4;
-      const bgra = f.codec === CODEC.ZLIB ? await inflate(slice, expected) : slice;
-      out.push({ x: r.x, y: r.y, width: r.width, height: r.height, rgba: bgraToRgba(bgra) });
+      const rgba = f.codec === CODEC.ZLIB
+        ? bgraToRgbaInPlace(await inflate(slice, r.width * r.height * 4)) : bgraToRgba(slice);
+      return { x: r.x, y: r.y, width: r.width, height: r.height, rgba };
+    };
+    // Bound outstanding streams even for older peers with many small tiles.
+    for (let i = 0; i < f.rects.length; i += 16) {
+      out.push(...await Promise.all(f.rects.slice(i, i + 16).map(decode)));
     }
     return out;
   }

@@ -76,38 +76,45 @@
       const saved = positions[kind];
       const left = saved ? saved.x * w : kind === 'bar' ? Math.round(w / 2) : Math.max(0, w - edge);
       const top = saved ? saved.y * h : Math.min(h, kind === 'bar' ? edge : tb.offsetHeight + 2 * edge);
-      return { w, h, left, top };
+      return { w, h, left, top, box };
     }
     function px(style, name, value) {
       const property = '--vt-' + name, val = value + 'px';
       if (style.getPropertyValue(property) !== val) style.setProperty(property, val);
     }
+    let placementFrame = 0;
     function place() {
-      const { left, top } = travel('bar');
+      if (placementFrame) cancelAnimationFrame(placementFrame);
+      placementFrame = 0;
+      // Measure all surfaces before changing any position or style.
+      const { left, top, box } = travel('bar');
       const thumb = travel('bar', handle);
-      cueX = thumb.left + handle.offsetWidth / 2;
-      cueY = thumb.top + handle.offsetHeight / 2;
-      const { height } = tb.getBoundingClientRect();
+      cueX = thumb.left + thumb.box.width / 2;
+      cueY = thumb.top + thumb.box.height / 2;
+      const p = detached && travel('perf');
+      const closeLeft = p && p.w - p.left < close.offsetWidth + 4;
+      const pop = $('.pop:not([hidden])', ov);
+      if (pop?.id !== 'cpop') editingCenter = null;
+      let center, w;
+      if (pop) {
+        const button = $('[aria-controls="' + pop.id + '"]:not([hidden])', tb) || $('#b-custom');
+        const r = button.getBoundingClientRect();
+        center = left + (r.left - box.left) + r.width / 2;
+        // Keep the visibility column stable as buttons appear or disappear.
+        if (pop.id === 'cpop') editingCenter ??= center;
+        w = pop.getBoundingClientRect().width;
+      }
       px(barStyle, 'left', left);
       px(barStyle, 'top', top);
       px(barStyle, 'handle', thumb.left - left);
       px(barStyle, 'handle-y', thumb.top - top);
-      if (detached) {
-        const p = travel('perf');
+      if (p) {
         px(perfStyle, 'left', p.left);
         px(perfStyle, 'top', p.top);
-        panel.classList.toggle('close-left', p.w - p.left < close.offsetWidth + 4);
+        panel.classList.toggle('close-left', closeLeft);
       }
-      const pop = $('.pop:not([hidden])', ov);
-      if (pop?.id !== 'cpop') editingCenter = null;
       if (!pop) return;
-      const button = $('[aria-controls="' + pop.id + '"]:not([hidden])', tb) || $('#b-custom');
-      const r = button.getBoundingClientRect();
-      // Keep the visibility column under the pointer as toolbar buttons appear or disappear.
-      const center = r.left + r.width / 2;
-      if (pop.id === 'cpop') editingCenter ??= center;
-      const w = pop.getBoundingClientRect().width;
-      const above = top - edge - 6, below = innerHeight - top - height - edge - 6;
+      const above = top - edge - 6, below = innerHeight - top - box.height - edge - 6;
       ov.classList.toggle('above', above > below);
       px(barStyle, 'pop-x', clamp((editingCenter ?? center) - w / 2, edge, innerWidth - w - edge) - left);
       px(barStyle, 'pop-height', Math.max(48, above, below));
@@ -117,7 +124,7 @@
       const x = origin.w ? clamp((origin.left + dx) / origin.w, 0, 1) : 0;
       const y = origin.h ? clamp((origin.top + dy) / origin.h, 0, 1) : 0;
       positions[kind] = { x, y };
-      place();
+      if (drag && !placementFrame) placementFrame = requestAnimationFrame(place);
     }
     function start(target, kind, e) {
       if (kind === 'perf') e.stopPropagation();

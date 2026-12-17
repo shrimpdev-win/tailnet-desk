@@ -218,6 +218,13 @@
       Math.abs(e.clientY - innerHeight / 2) <= 54 && canReveal());
     const note = (message, tone = 'warn') => TD.toast(t(message), tone, { key: 'actions' });
     const moveShortcut = () => pretty(config?.moveWindow.localShortcut);
+    function boundModifiers(cfg) {
+      const keys = cfg?.viewerShortcuts || defaultViewer;
+      const bindings = viewerCommands.map(id => keys[id]);
+      if (cfg) bindings.push(cfg.moveWindow.localShortcut, ...cfg.actions.map(a => a.localShortcut));
+      return new Set(bindings.filter(Boolean).flatMap(key => key.split('+')).filter(key => modifierNames.includes(key)));
+    }
+    let heldModifiers = boundModifiers();
     const reason = local => (local ? moveBlock() : t(blocked())) || (loading || saving || running ? t('처리 중…') : '');
     function expand(open, keep = false) {
       clearTimeout(grace);
@@ -333,6 +340,7 @@
       // A matching snapshot must keep the action references held by the existing buttons.
       if (JSON.stringify(next) === JSON.stringify(config)) { sync(); return; }
       config = next;
+      heldModifiers = boundModifiers(config);
       if (next.mode !== 'hidden') previous = next.mode;
       onMoveShortcut(moveShortcut());
       disarm(); draw(); editor?.changed();
@@ -351,6 +359,7 @@
         loading = false;
         disarm();
         config = null;
+        heldModifiers = boundModifiers();
         expand(false);
         onMoveShortcut('');
         dock.hidden = true;
@@ -849,6 +858,7 @@
         await load();
       },
       reload: load, sync, toggle, openPalette, moveShortcut,
+      holdsModifier: code => heldModifiers.has(modifierCode.get(code)),
       relabel: draw,
       viewerKey: id => pretty((config?.viewerShortcuts || defaultViewer)[id]),
       command(e) {

@@ -298,6 +298,14 @@ async function heldModifiers(browser) {
     MetaLeft: [91, true], MetaRight: [92, true],
   };
   const take = () => p.evaluate(() => events.splice(0).map(e => [e.scancode * (e.pressed ? 1 : -1), e.extended]));
+  await p.focus('.pane.active canvas');
+  // An unbound modifier must reach the host before another key or its own keyup.
+  await p.keyboard.down('MetaLeft');
+  assert.deepEqual(await take(), [[91, true]]);
+  await p.keyboard.up('MetaLeft');
+  assert.deepEqual(await take(), [[-91, true]]);
+  await p.keyboard.press('ShiftRight+Control+Alt+1');
+  assert.deepEqual(await take(), [], 'Shift first in a default monitor shortcut');
   for (const [chord, trigger, cases] of [
     ['Control+F5', 'F5', [['ControlLeft'], ['ControlRight']]],
     ['Alt+F5', 'F5', [['AltLeft'], ['AltRight']]],

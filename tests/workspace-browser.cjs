@@ -494,6 +494,49 @@ async function limits(ctx) {
   console.log('Limits: detach, rejoin, five destinations, four streams, local and cross-window replacement order passed.');
 }
 
+async function delivery(ctx) {
+  const p = await viewer(ctx);
+  await p.waitForFunction(() => TD.viewerState().canInput);
+  const motion = await p.evaluate(async () => {
+    const canvas = TD.$('canvas.rc'), measure = canvas.getBoundingClientRect.bind(canvas);
+    let reads = 0;
+    canvas.getBoundingClientRect = () => { ++reads; return measure(); };
+    const move = () => canvas.dispatchEvent(new PointerEvent('pointermove', { clientX: 500, clientY: 320 }));
+    move();
+    reads = 0;
+    move(); move();
+    const cached = reads;
+    window.dispatchEvent(new Event('resize'));
+    move();
+    const wheel = (x, y) => canvas.dispatchEvent(new WheelEvent('wheel', { clientX: x, clientY: 320, deltaY: y }));
+    const old = TD.viewerStats.wheelsMerged;
+    wheel(500, 10); wheel(501, 20); wheel(502, 10); wheel(502, -10); wheel(508, -10);
+    return [cached, reads, TD.viewerStats.wheelsMerged - old];
+  });
+  assert.deepEqual(motion, [0, 1, 2]);
+  const frames = await p.evaluate(async () => {
+    const signal = () => TD.mock.simulateFrameReady(1);
+    TD.mock.waitFrame = true;
+    await new Promise(resolve => requestAnimationFrame(resolve));
+    const buffer = new ArrayBuffer(62), view = new DataView(buffer);
+    for (const k of [8, 12, 16, 30, 42, 46]) view.setUint32(k, 1);
+    view.setUint8(28, 1); view.setUint8(29, 1); view.setUint32(54, 4);
+    let reads = 0;
+    const drawn = TD.viewerStats.framesDrawn;
+    TD.ipc.pollViewerFrame = async () => ++reads <= 4 ? buffer : new ArrayBuffer(0);
+    const nextTask = () => new Promise(resolve => setTimeout(resolve, 0));
+    signal();
+    await nextTask();
+    const drained = [reads, TD.viewerStats.framesDrawn - drawn];
+    signal(); signal(); signal(); signal();
+    await nextTask();
+    return [...drained, reads];
+  });
+  assert.deepEqual(frames, [4, 4, 5]);
+  await p.close();
+  console.log('Delivery: cached coordinates, wheel direction and drift, four queued frames and stale signals passed.');
+}
+
 async function interruptions(ctx) {
   const p = await viewer(ctx);
   await p.evaluate(() => {
@@ -857,7 +900,7 @@ async function matrix(ctx) {
 async function run() {
   const browser = await launch();
   try {
-    const scenarios = [moving, foreground, guard, splitEditor, arrange, tools, limits, interruptions, reconciliation, delays, editor, launchLayouts, fallback, matrix];
+    const scenarios = [moving, foreground, guard, splitEditor, arrange, tools, limits, delivery, interruptions, reconciliation, delays, editor, launchLayouts, fallback, matrix];
     assert(!process.env.TND_CASE || scenarios.some(s => s.name === process.env.TND_CASE), 'Unknown TND_CASE');
     for (const scenario of scenarios) {
       if (process.env.TND_CASE && scenario.name !== process.env.TND_CASE) continue;
