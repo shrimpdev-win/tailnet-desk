@@ -1,4 +1,5 @@
-//! Physical screen coordinates throughout, including negative virtual desktop origins.
+//! Map the visible frame in screen coordinates and its restore bounds in
+//! WINDOWPLACEMENT workspace coordinates, including negative desktop origins.
 use super::{Result, WindowMoveError::*};
 use tailnet_desk_protocol::MonitorInfo;
 use windows::Win32::{
@@ -9,7 +10,10 @@ use windows::Win32::{
     },
     UI::{
         HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
-        WindowsAndMessaging::{GetWindowRect, IsZoomed, MONITORINFOF_PRIMARY},
+        WindowsAndMessaging::{
+            GetWindowPlacement, GetWindowRect, IsIconic, MONITORINFOF_PRIMARY, SW_SHOWMAXIMIZED,
+            SW_SHOWNORMAL, WINDOWPLACEMENT,
+        },
     },
 };
 
@@ -17,6 +21,7 @@ use windows::Win32::{
 pub(super) struct Screen {
     monitor: HMONITOR,
     work: RECT,
+    origin: POINT,
     dpi: u32,
 }
 
@@ -106,7 +111,33 @@ impl Screen {
         {
             return Err(Unavailable);
         }
-        Ok(Self { monitor, work, dpi })
+        let origin = POINT {
+            x: bounds.left,
+            y: bounds.top,
+        };
+        Ok(Self {
+            monitor,
+            work,
+            origin,
+            dpi,
+        })
+    }
+
+    // Candidate excludes child and tool windows. Windows stores the restore
+    // position of these top-level frames relative to the work area. A top/left
+    // taskbar displaces the work area, but not the saved workspace rectangle.
+    fn workspace(self) -> Result<Self> {
+        let (width, height) = size(self.work)?;
+        let POINT { x, y } = self.origin;
+        Ok(Self {
+            work: RECT {
+                left: x,
+                top: y,
+                right: x.checked_add(width).ok_or(Unavailable)?,
+                bottom: y.checked_add(height).ok_or(Unavailable)?,
+            },
+            ..self
+        })
     }
 
     pub(super) fn contains(self, hwnd: HWND) -> bool {
@@ -117,7 +148,7 @@ impl Screen {
     pub(super) fn fits(self, placement: Placement) -> bool {
         let r = placement.rect;
         let w = self.work;
-        if placement.maximized {
+        if placement.restore.is_some() {
             // A maximized frame can extend beyond the visible area by its resize border.
             r.left <= w.left && r.top <= w.top && r.right >= w.right && r.bottom >= w.bottom
         } else {
@@ -126,27 +157,61 @@ impl Screen {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Placement {
+    /// Current frame in physical screen coordinates.
     pub(super) rect: RECT,
-    pub(super) maximized: bool,
+    /// Maximized frames have an independent saved normal position.
+    pub(super) restore: Option<RECT>,
 }
 
 impl Placement {
     pub(super) fn read(hwnd: HWND) -> Result<Self> {
         let mut rect = RECT::default();
-        // SAFETY: A per-monitor-aware thread receives physical screen coordinates.
-        let maximized = unsafe {
+        let mut saved = WINDOWPLACEMENT {
+            length: size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: Both queries use a per-monitor-aware thread and live buffers.
+        unsafe {
             GetWindowRect(hwnd, &mut rect).map_err(|_| Changed)?;
-            IsZoomed(hwnd).as_bool()
+            GetWindowPlacement(hwnd, &mut saved).map_err(|_| Changed)?;
+            if IsIconic(hwnd).as_bool() {
+                return Err(Changed);
+            }
+        }
+        let restore = if saved.showCmd == SW_SHOWMAXIMIZED.0 as u32 {
+            size(saved.rcNormalPosition)?;
+            Some(saved.rcNormalPosition)
+        } else if saved.showCmd == SW_SHOWNORMAL.0 as u32 {
+            None
+        } else {
+            return Err(Changed);
         };
         size(rect)?;
-        Ok(Self { rect, maximized })
+        Ok(Self { rect, restore })
+    }
+
+    pub(super) fn mapped(self, from: Screen, to: Screen) -> Result<Self> {
+        let restore = self
+            .restore
+            .map(|rect| {
+                Self {
+                    rect,
+                    restore: None,
+                }
+                .map_frame(from.workspace()?, to.workspace()?)
+            })
+            .transpose()?;
+        Ok(Self {
+            rect: self.map_frame(from, to)?,
+            restore,
+        })
     }
 
     /// Use the remaining travel on each axis to keep an edge-aligned window at that
     /// edge. Maximized windows can have invisible resize borders outside the work area.
-    pub(super) fn mapped(self, from: Screen, to: Screen) -> Result<RECT> {
+    fn map_frame(self, from: Screen, to: Screen) -> Result<RECT> {
         let (width, height) = size(self.rect)?;
         let (sw, sh) = size(from.work)?;
         let (dw, dh) = size(to.work)?;
@@ -163,7 +228,7 @@ impl Placement {
             let free = i64::from(src - length);
             let space = i64::from(dst);
             let start = i64::from(dest);
-            let (a, b) = if self.maximized {
+            let (a, b) = if self.restore.is_some() {
                 let before = scaled((-offset).clamp(0, 64));
                 let after = scaled((offset - free).clamp(0, 64));
                 (start - before, start + space + after)
@@ -269,6 +334,10 @@ mod tests {
     fn screen(work: RECT, dpi: u32) -> Screen {
         Screen {
             monitor: HMONITOR::default(),
+            origin: POINT {
+                x: work.left,
+                y: work.top,
+            },
             work,
             dpi,
         }
@@ -344,20 +413,40 @@ mod tests {
         let destination = screen(rect(-2500, -180, 0, 1260), 144);
         let p = Placement {
             rect: rect(1120, 40, 1920, 540),
-            maximized: false,
+            restore: None,
         };
         assert_eq!(
-            p.mapped(source, destination).unwrap(),
+            p.mapped(source, destination).unwrap().rect,
             rect(-1200, -180, 0, 570)
         );
         let p = Placement {
             rect: rect(-300, -210, 300, 250),
-            maximized: false,
+            restore: None,
         };
         assert_eq!(
-            p.mapped(source, destination).unwrap(),
+            p.mapped(source, destination).unwrap().rect,
             rect(-2500, -180, -1600, 510)
         );
+    }
+
+    #[test]
+    fn maximized_restore_uses_workspaces_and_survives_a_round_trip() {
+        let source = Screen {
+            origin: POINT { x: 0, y: 0 },
+            ..screen(rect(30, 40, 1950, 1120), 96)
+        };
+        let destination = Screen {
+            origin: POINT { x: -2600, y: -200 },
+            ..screen(rect(-2540, -160, 20, 1270), 144)
+        };
+        let original = Placement {
+            rect: rect(22, 32, 1958, 1128),
+            restore: Some(rect(1120, 580, 1920, 1080)),
+        };
+        let moved = original.mapped(source, destination).unwrap();
+        assert_eq!(moved.rect, rect(-2552, -172, 32, 1282));
+        assert_eq!(moved.restore, Some(rect(-1240, 480, -40, 1230)));
+        assert_eq!(moved.mapped(destination, source).unwrap(), original);
     }
 
     #[test]
@@ -366,12 +455,15 @@ mod tests {
         let destination = screen(rect(100, 1080, 1380, 1820), 144);
         let mut p = Placement {
             rect: rect(-8, -8, 1928, 1048),
-            maximized: false,
+            restore: None,
         };
-        assert_eq!(p.mapped(source, destination).unwrap(), destination.work);
-        p.maximized = true;
         assert_eq!(
-            p.mapped(source, destination).unwrap(),
+            p.mapped(source, destination).unwrap().rect,
+            destination.work
+        );
+        p.restore = Some(rect(10, 10, 800, 550));
+        assert_eq!(
+            p.mapped(source, destination).unwrap().rect,
             rect(88, 1068, 1392, 1832)
         );
     }
@@ -390,12 +482,9 @@ mod tests {
                 ] {
                     let p = Placement {
                         rect,
-                        maximized: false,
+                        restore: None,
                     };
-                    let mapped = Placement {
-                        rect: p.mapped(from, to).unwrap(),
-                        ..p
-                    };
+                    let mapped = p.mapped(from, to).unwrap();
                     assert!(to.fits(mapped));
                     assert!(size(mapped.rect).is_ok());
                 }
@@ -416,7 +505,7 @@ mod tests {
         let dest = screen(rect(i32::MIN, 0, 0, 1), 96);
         let p = Placement {
             rect: rect(-8, -8, 1608, 908),
-            maximized: true,
+            restore: Some(rect(0, 0, 300, 200)),
         };
         assert_eq!(p.mapped(source, dest), Err(Unavailable));
     }

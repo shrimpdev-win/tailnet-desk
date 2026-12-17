@@ -134,7 +134,13 @@ impl Candidate {
     }
 
     pub(super) fn check(&self, require_foreground: bool) -> Result<()> {
-        self.poll(false, require_foreground)?;
+        self.validate(false, require_foreground)
+    }
+
+    // WinEvent can deliver our own location change after GetWindowRect has
+    // already observed the new frame. Keep destruction and manual moves fatal.
+    pub(super) fn validate(&self, moving: bool, require_foreground: bool) -> Result<()> {
+        self.poll(moving, require_foreground)?;
         self.owner.check()?;
         let hwnd = self.hwnd;
         let mut class = [0u16; 256];
@@ -187,16 +193,19 @@ impl Candidate {
                 return Err(Unavailable);
             }
         }
-        self.before_write(require_foreground)
+        self.before_write(moving, require_foreground)
     }
 
-    pub(super) fn before_write(&self, require_foreground: bool) -> Result<()> {
+    pub(super) fn before_write(&self, moving: bool, require_foreground: bool) -> Result<()> {
         // Both a responsiveness probe and monitor resolution can take time. Repeat
         // the privacy, lifetime and foreground checks after either operation.
         unprotected(self.hwnd)?;
-        self.poll(false, require_foreground)
+        self.poll(moving, require_foreground)
     }
 }
+
+#[cfg(test)]
+mod desktop;
 
 #[cfg(test)]
 mod tests {
@@ -273,7 +282,7 @@ mod tests {
         );
         let watch = Watch::new(hwnd, identity.pid, identity.tid).unwrap();
         let before = Placement::read(hwnd).unwrap();
-        assert_eq!(before.maximized, maximized);
+        assert_eq!(before.restore.is_some(), maximized);
         let screens = connected_screens();
         let location = Location::capture(&screens, hwnd).unwrap();
         let source = location.screen;
@@ -284,7 +293,7 @@ mod tests {
             if dest == source && screens.len() > 1 {
                 continue;
             }
-            let mut target = before.mapped(source, dest).unwrap();
+            let mut target = before.mapped(source, dest).unwrap().rect;
             if dest == source && !maximized {
                 target.left += 35;
                 target.right += 35;
@@ -292,7 +301,7 @@ mod tests {
             position(hwnd, target).unwrap();
             let actual = Placement::read(hwnd).unwrap();
             assert_eq!(actual.rect, target);
-            assert_eq!(actual.maximized, maximized);
+            assert_eq!(actual.restore.is_some(), maximized);
             assert!(dest.contains(hwnd));
             assert!(dest.fits(actual));
             assert_eq!(
@@ -307,7 +316,7 @@ mod tests {
             }
             position(hwnd, before.rect).unwrap();
             assert_eq!(Placement::read(hwnd).unwrap().rect, before.rect);
-            assert_eq!(Placement::read(hwnd).unwrap().maximized, maximized);
+            assert_eq!(Placement::read(hwnd).unwrap().restore.is_some(), maximized);
             assert!(source.contains(hwnd));
             assert_eq!(
                 Location::capture(&screens, hwnd).unwrap().display.id,
