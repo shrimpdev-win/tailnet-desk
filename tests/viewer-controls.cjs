@@ -234,8 +234,9 @@ async function fileDrop(browser) {
   const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'td-drop-'));
   const fixture = path.join(dir, '전송 확인.txt');
   fs.writeFileSync(fixture, 'TailnetDesk drag-and-drop test');
-  const drag = (type, x, y) => client.send('Input.dispatchDragEvent',
-    { type, x, y, data: { items: [], files: [fixture], dragOperationsMask: 1 } });
+  const drag = (type, x, y, files = [fixture]) => client.send('Input.dispatchDragEvent',
+    { type, x, y, data: { items: [], files, dragOperationsMask: 1 } });
+  const series = ['하나.txt', '둘.txt', '셋.txt'].map(name => path.join(dir, name));
   try {
     await p.click('#b-file');
     await p.waitForSelector('#fcard');
@@ -290,14 +291,38 @@ async function fileDrop(browser) {
     await anchored();
     assert.equal(await p.evaluate(() => calls.filter(c => c === 'send_file_to_peer').length), 2);
     assert.equal(await p.locator('#tb').evaluate(el => el.inert), true);
+    // A slow first file must not defer claiming the second until another drop.
+    for (const file of series) fs.writeFileSync(file, 'TailnetDesk consecutive drop');
+    await p.evaluate(() => {
+      const original = TD.ipc.sendFileToPeer;
+      const paused = new Promise(resolve => { window.resumeFirst = resolve; });
+      window.submittedFiles = [];
+      TD.ipc.sendFileToPeer = async (session, file) => {
+        submittedFiles.push(file);
+        if (submittedFiles.length === 1) await paused;
+        return original(session, file);
+      };
+    });
+    for (const batch of [series.slice(0, 2), series.slice(2)]) {
+      await drag('dragEnter', 700, 300, batch);
+      await drag('dragOver', 152, 544, batch);
+      await drag('drop', 152, 544, batch);
+    }
+    assert.deepEqual(await p.evaluate(() => submittedFiles), ['하나.txt', '둘.txt', '셋.txt']);
+    await p.evaluate(() => resumeFirst());
+    await p.waitForFunction(() => TD.$$('#sent-list .frow.done').length === 5);
+    assert.equal(await p.isVisible('#sent-panel'), true);
+    assert.equal(await p.evaluate(() => calls.filter(c => c === 'send_file_to_peer').length), 5);
+    await anchored();
     await p.click('#bd-hide');
     await p.waitForSelector('#fcard', { state: 'hidden' });
   } finally {
     await p.context().close();
+    for (const file of series) if (fs.existsSync(file)) fs.unlinkSync(file);
     fs.unlinkSync(fixture);
     fs.rmdirSync(dir);
   }
-  console.log('File drop: browser file, blur and focus, cancel, sent tab, progress, persistent bottom left and exactly one send per drop passed.');
+  console.log('File drop: blur and focus, cancel, progress, persistent bottom left, consecutive drops and exactly one send per file passed.');
 }
 
 async function surfaces(browser) {

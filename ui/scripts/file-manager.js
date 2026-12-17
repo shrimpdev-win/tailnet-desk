@@ -216,11 +216,12 @@
       if (paths.length > 8) { TD.toast(t('한 번에 최대 8개 파일까지 보낼 수 있습니다 · 다시 고르세요'), 'warn'); return; }
       if (fcard.hidden) open();
       else if (isInbox()) switchTab(false, fcard.contains(document.activeElement));
-      for (const file of paths) {
-        if (!canFile()) break;
+      // Claim all paths promptly. The host limits concurrent file jobs.
+      await Promise.all(paths.map(async file => {
+        if (!canFile()) return;
         try { update(await ipc.sendFileToPeer(sessionId, file)); }
         catch (e) { fail(e); }
-      }
+      }));
     }
     function fail(e) {
       TD.toast(t('파일 보내기 실패') + ' · ' + ipc.errText(e), 'err', { key: 'file-fail' });

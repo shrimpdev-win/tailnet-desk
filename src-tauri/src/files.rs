@@ -84,7 +84,7 @@ struct Pending {
 struct Registry {
     active: HashMap<String, Pending>,
     send_slots: HashMap<String, Weak<Semaphore>>,
-    drops: HashMap<String, (Instant, Vec<PathBuf>)>,
+    drops: HashMap<String, Vec<(Instant, PathBuf)>>,
     history: TransferHistory,
     candidate: Option<picker::Candidate>,
 }
@@ -140,31 +140,30 @@ impl Transfers {
 
     fn consume_drop(&self, label: &str, path: &str) -> Option<PathBuf> {
         let mut registry = self.0.lock().ok()?;
-        let (when, paths) = registry.drops.get_mut(label)?;
-        if when.elapsed() > DROP_TTL {
-            paths.clear();
-            return None;
-        }
+        let paths = registry.drops.get_mut(label)?;
+        paths.retain(|(when, _)| when.elapsed() < DROP_TTL);
         let index = paths
             .iter()
-            .position(|p| p.as_os_str() == std::ffi::OsStr::new(path))?;
-        Some(paths.swap_remove(index))
+            .position(|(_, p)| p.as_os_str() == std::ffi::OsStr::new(path))?;
+        Some(paths.remove(index).1)
     }
 }
 
 // Native drops confer one-shot permission. Never trust a JS-supplied path by itself.
 pub(crate) fn record_drop(state: &AppState, label: &str, paths: &[PathBuf]) {
+    if paths.is_empty() || paths.len() > MAX_ACTIVE {
+        return;
+    }
     if let Ok(mut registry) = state.transfers.0.lock() {
-        registry
-            .drops
-            .retain(|_, (when, _)| when.elapsed() < DROP_TTL);
-        registry.drops.insert(
-            label.to_owned(),
-            (
-                Instant::now(),
-                paths.iter().take(MAX_ACTIVE).cloned().collect(),
-            ),
-        );
+        // Overlapping drops must neither discard nor renew the earlier grants.
+        let now = Instant::now();
+        registry.drops.retain(|_, pending| {
+            pending.retain(|(when, _)| now.duration_since(*when) < DROP_TTL);
+            !pending.is_empty()
+        });
+        let pending = registry.drops.entry(label.to_owned()).or_default();
+        pending.extend(paths.iter().cloned().map(|path| (now, path)));
+        pending.drain(..pending.len().saturating_sub(MAX_ACTIVE));
     }
 }
 
@@ -1651,6 +1650,37 @@ mod tests {
             .unwrap()
             .claim("host-session", "secret")
             .is_err());
+    }
+
+    #[test]
+    fn overlapping_drops_keep_one_shot_permissions_with_independent_expiry() {
+        let state = AppState::default();
+        let label = "viewer-a-w0";
+        let take = |name| state.transfers.consume_drop(label, name);
+        record_drop(&state, label, &["a".into(), "b".into()]);
+        assert!(take("a").is_some());
+        record_drop(&state, label, &["c".into()]);
+        for file in ["b", "c"] {
+            assert!(take(file).is_some());
+            assert!(take(file).is_none());
+        }
+        record_drop(&state, label, &["old".into()]);
+        {
+            let mut registry = state.transfers.0.lock().unwrap();
+            registry.drops.get_mut(label).unwrap()[0].0 -= DROP_TTL;
+        }
+        record_drop(&state, label, &["new".into()]);
+        assert!(take("old").is_none());
+        assert!(take("new").is_some());
+        record_drop(&state, label, &vec!["over".into(); MAX_ACTIVE + 1]);
+        assert!(take("over").is_none());
+        for _ in 0..=MAX_ACTIVE {
+            record_drop(&state, label, &["repeat".into()]);
+        }
+        assert_eq!(
+            state.transfers.0.lock().unwrap().drops[label].len(),
+            MAX_ACTIVE
+        );
     }
 
     #[test]
