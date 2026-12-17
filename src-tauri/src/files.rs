@@ -1,6 +1,7 @@
 //! Session-bound control messages, with a separate pinned TLS stream per file.
 mod disk;
 mod history;
+pub(crate) mod inbox;
 mod picker;
 
 use crate::{
@@ -1370,7 +1371,7 @@ mod tests {
         assert!(!selection.matches(&reconnected, 5));
     }
 
-    fn sender() -> (AppState, mpsc::Receiver<WireMessage>) {
+    pub(super) fn sender() -> (AppState, mpsc::Receiver<WireMessage>) {
         let state = AppState::default();
         let (tx, rx) = mpsc::channel(MAX_ACTIVE);
         let mut session = Session::new(

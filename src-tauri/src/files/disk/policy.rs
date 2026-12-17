@@ -1,6 +1,6 @@
 //! Destination policy is stricter than the source-file policy. Check the raw
 //! spelling before Path normalizes it, then verify the handles actually opened.
-use super::{lock_tree, File, OpenOptions, OpenOptionsExt, Path, PathBuf, Write, R};
+use super::{lock_existing_tree, File, OpenOptions, OpenOptionsExt, Path, PathBuf, Write, R};
 use std::{fs, io::ErrorKind, os::windows::io::AsRawHandle};
 use tailnet_desk_protocol::sanitize_transfer_filename;
 use windows::{
@@ -41,6 +41,16 @@ fn spelling(path: &Path) -> R<&str> {
         return Err(INVALID.into());
     }
     Ok(raw)
+}
+
+fn fixed_drive(path: &Path) -> R<&str> {
+    let raw = spelling(path)?;
+    let drive = [u16::from(raw.as_bytes()[0]), 58, 92, 0];
+    // SAFETY: GetDriveTypeW expects a terminated root including its trailing slash.
+    if unsafe { GetDriveTypeW(PCWSTR(drive.as_ptr())) } != DRIVE_FIXED {
+        return Err(INVALID.into());
+    }
+    Ok(&raw[..3])
 }
 
 fn final_path(file: &File) -> R<PathBuf> {
@@ -145,6 +155,22 @@ fn check_protected(path: &Path, actual: &Path, locks: &[File]) -> R<()> {
     Ok(())
 }
 
+// A redirected Windows Downloads folder can be a drive itself. Pin that
+// volume solely as the parent of the dedicated service inbox. Never return
+// a Root for the drive, or allow it as a user-selected destination.
+pub(super) fn pin_service_drive(target: &Path) -> R<File> {
+    let drive = Path::new(fixed_drive(target)?);
+    if target != drive.join("TailnetDesk") {
+        return Err(INVALID.into());
+    }
+    let volume = super::lock_directory(drive)?;
+    if folded(&final_path(&volume)?) != folded(drive) {
+        return Err(INVALID.into());
+    }
+    check_protected(target, target, std::slice::from_ref(&volume))?;
+    Ok(volume)
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub(in crate::files) struct Root {
     pub path: PathBuf,
@@ -153,21 +179,22 @@ pub(in crate::files) struct Root {
 
 impl Root {
     pub(super) fn open(path: &Path) -> R<(Self, Vec<File>)> {
-        let raw = spelling(path)?;
-        let drive = [u16::from(raw.as_bytes()[0]), 58, 92, 0];
-        // SAFETY: GetDriveTypeW expects a terminated root including its trailing slash.
-        if unsafe { GetDriveTypeW(PCWSTR(drive.as_ptr())) } != DRIVE_FIXED {
-            return Err(INVALID.into());
-        }
-        let locks = lock_tree(path).map_err(|_| UNAVAILABLE)?;
+        Self::if_present(path)?.ok_or_else(|| UNAVAILABLE.into())
+    }
+
+    pub(super) fn if_present(path: &Path) -> R<Option<(Self, Vec<File>)>> {
+        let drive = fixed_drive(path)?;
+        let Some(locks) = lock_existing_tree(path).map_err(|_| UNAVAILABLE)? else {
+            return Ok(None);
+        };
         let volume = locks.first().ok_or(UNAVAILABLE)?;
         let root = locks.last().ok_or(UNAVAILABLE)?;
-        if folded(&final_path(volume)?) != folded(Path::new(&raw[..3])) {
+        if folded(&final_path(volume)?) != folded(Path::new(drive)) {
             return Err(INVALID.into());
         }
         let actual = final_path(root)?;
         let normalized = spelling(&actual)?;
-        if !normalized[..3].eq_ignore_ascii_case(&raw[..3]) {
+        if !normalized[..3].eq_ignore_ascii_case(drive) {
             return Err(INVALID.into());
         }
         check_protected(path, &actual, &locks)?;
@@ -175,13 +202,13 @@ impl Root {
         if id.VolumeSerialNumber != identity(volume)?.VolumeSerialNumber {
             return Err(INVALID.into());
         }
-        Ok((
+        Ok(Some((
             Self {
                 path: path.to_owned(),
                 id,
             },
             locks,
-        ))
+        )))
     }
 
     pub(super) fn recheck(&self) -> R<Vec<File>> {
