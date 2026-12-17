@@ -235,8 +235,8 @@
         note('빠른 액션을 불러오지 못했습니다', 'err');
       }
     }
-    async function save(next) {
-      if (loading || saving || !config) return false;
+    async function save(next, expected = config) {
+      if (loading || saving || !config || expected !== config) return false;
       let checked;
       try { checked = normalize(next); }
       catch (e) { note(e.message); return false; }
@@ -244,7 +244,7 @@
       const seq = sequence;
       sync();
       try {
-        const saved = await ipc.saveQuickActions(peer, checked);
+        const saved = await ipc.saveQuickActions(peer, checked, expected);
         if (seq === sequence) adopt(normalize(saved));
         return true;
       } catch {
@@ -488,6 +488,7 @@
         const picker = h('div', { class: 'qa-icons', attrs: { role: 'group', 'aria-label': t('아이콘') } },
           icons.map(([key, label]) => ib(key, t(label), () => {
             imageJob++; reading = false;
+            syncSave();
             fileButton.disabled = false;
             a.icon = key;
             delete a.iconPng;
@@ -623,7 +624,7 @@
         const invalid = ordered(draft).findIndex(a => !text(a.label, 64));
         if (invalid !== -1) { select(invalid); $('#qa-name').focus(); error('이름을 1~64자로 입력하세요'); return; }
         busy = true; syncSave();
-        const ok = await save(draft);
+        const ok = await save(draft, original);
         busy = false;
         if (ok) dialog.close();
         else if (original !== config) editor.changed();

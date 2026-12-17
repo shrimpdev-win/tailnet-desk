@@ -56,7 +56,11 @@
       sec('호스트 보안 · VDD', HOST.map(row)),
     ];
   }
-  function viewerKeys() { return keys(VIEWER_KEYS.concat([['', '로컬 단축키는 원격 PC로 보내지 않습니다.']])); }
+  function viewerKeys(moveShortcut) {
+    const lines = VIEWER_KEYS.slice();
+    if (moveShortcut) lines.splice(2, 0, [moveShortcut, '창 옮기기']);
+    return keys(lines.concat([['', '로컬 단축키는 원격 PC로 보내지 않습니다.']]));
+  }
 
   /* 런처: 오른쪽 360px 글래스 시트 (Esc · ×) */
   let sheet = null;

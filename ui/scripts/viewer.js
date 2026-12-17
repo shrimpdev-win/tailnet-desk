@@ -40,13 +40,12 @@
   const FIRST_PEEK_MS = 1500;
   const IDLE_MS = 1200; // 새 프레임이 없으면 "대기"
   const FT_N = 64; // FPS 링 버퍼
-  const LAST_LAYOUT_KEY = 'td.lastLayout';
   const RECONNECT_KEY = 'td.reconnect';
   const S = {
     info: null, winIds: [], activeMid: midParam != null && /^\d+$/.test(midParam) ? Number(midParam) : null, openIds: [],
     scale: 'fit', ended: false, reconnecting: false, gotFrame: false,
     ft: new Float64Array(FT_N), fti: 0, lastFrameAt: 0, path: null, latency: null,
-    inputGen: 0, pressed: new Set(), buttons: new Set(), pop: null,
+    inputGen: 0, pressed: new Set(), buttons: new Map(), pop: null,
     move: { last: 0, timer: null, queued: null },
     hidden: TD.DEFAULT_HIDDEN, clipSync: true, clipBusy: false, clipLast: null, cardSpec: null, keyAsked: 0,
     clickOnly: false, clickOnlyBusy: false,
@@ -104,6 +103,7 @@
   const CLICK_KEY = 'td.toolbarClickOnly';
   let clickRevision = 0;
   function applyClickOnly(enabled) {
+    if (enabled !== S.clickOnly) OV.inside = OV.block = false;
     S.clickOnly = enabled;
     ov.classList.toggle('click-only', enabled);
     if (enabled) {
@@ -141,6 +141,7 @@
     ov.classList.toggle('snap', !!snap);
     ov.classList.toggle('idle', !open);
     tb.inert = !open;
+    toolbarTools.refresh();
     if (!open) {
       if (S.pop) setPop(null);
       OV.kb = false;
@@ -149,32 +150,31 @@
     }
   }
   function ovEnter() { clearTimeout(OV.t); OV.t = null; OV.leaveAt = 0; if (!OV.open) setOv(true); }
-  function ovLeave() { if (S.clickOnly || !OV.open || OV.t) return; OV.leaveAt = performance.now(); OV.t = setTimeout(ovTry, RETRACT_MS); }
+  function ovLeave() { if (S.clickOnly || toolbarTools.pinned() || !OV.open || OV.t) return; OV.leaveAt = performance.now(); OV.t = setTimeout(ovTry, RETRACT_MS); }
   const ovHeld = () => !!S.pop || !!ov.querySelector(':focus-visible') || (OV.kb && ov.contains(document.activeElement)) || TD.dialogOpen();
   function ovTry() {
     OV.t = null;
-    if (S.clickOnly || OV.inside || ovHeld()) { OV.leaveAt = 0; return; } // 해제되는 순간(팝오버 닫힘 · 포커스 이탈)에 다시 검사
+    if (S.clickOnly || toolbarTools.pinned() || toolbarTools.dragging() || OV.inside || ovHeld()) { OV.leaveAt = 0; return; }
     setOv(false);
   }
   function ovRecheck() { if (OV.open && !OV.inside) ovLeave(); }
   function ovSnapClose() { clearTimeout(OV.peek); clearTimeout(OV.t); OV.t = null; OV.leaveAt = 0; if (OV.open) setOv(false, true); }
   function toggleToolbar(keyboard) {
-    if (OV.open) { ovSnapClose(); return; }
+    if (OV.open) { OV.block = true; ovSnapClose(); return; }
     OV.kb = keyboard;
     ovEnter();
     if (keyboard) tb.querySelector('.ib:not([hidden])')?.focus();
   }
   // 이동은 "영역 안↔밖 전환" 순간만 처리 — 원격 화면에서 계속 움직여도 타이머를 연장하지 않음
   document.addEventListener('pointermove', (e) => {
-    if (S.clickOnly || paneDrag) return;
-    const inside = e.clientY < 48 || ov.contains(e.target);
+    if (S.clickOnly || paneDrag || drag || toolbarTools.dragging() || picker.active() || TD.monitorMenu.active()) return;
+    const inside = (toolbarTools.nearTop() && e.clientY < 48) || ov.contains(e.target);
+    if (!inside) OV.block = false;
     if (inside === OV.inside) return;
     OV.inside = inside;
-    if (inside) { if (!OV.block) ovEnter(); } else { OV.block = false; ovLeave(); }
+    if (inside) { if (!OV.block) ovEnter(); } else ovLeave();
   }, { passive: true });
   document.documentElement.addEventListener('pointerleave', () => { OV.inside = false; OV.block = false; ovLeave(); });
-  handle.addEventListener('pointerdown', e => e.preventDefault());
-  handle.addEventListener('click', e => toggleToolbar(e.detail === 0));
   ov.addEventListener('pointerdown', () => clearTimeout(OV.peek), true);
   ov.addEventListener('focusout', () => setTimeout(() => { if (!ov.contains(document.activeElement)) { OV.kb = false; ovRecheck(); } }, 0));
   ov.addEventListener('keydown', (e) => {
@@ -182,7 +182,7 @@
       e.preventDefault(); e.stopPropagation();
       if (!S.clickOnly && S.pop) { const back = $(POPS[S.pop][0]); setPop(null); back.focus(); } else ovSnapClose();
     } else if ((e.key === 'ArrowRight' || e.key === 'ArrowLeft') && tb.contains(document.activeElement)) {
-      const items = Array.from(tb.querySelectorAll('.ib, .chip, .mseg button')).filter((x) => x.offsetParent !== null);
+      const items = Array.from(tb.querySelectorAll('.ib, .chip, .mseg button')).filter((x) => !x.disabled && x.offsetParent !== null);
       const i = items.indexOf(document.activeElement);
       if (i < 0) return;
       e.preventDefault();
@@ -198,7 +198,7 @@
       $(btn).setAttribute('aria-expanded', String(kind === k));
       $(box).hidden = kind !== k;
     }
-    if (!kind) { ovRecheck(); return; }
+    if (!kind) { toolbarTools.refresh(); ovRecheck(); return; }
     if (kind === 'q') renderPop();
     else if (kind === 'help') renderHelp();
     else if (kind === 'clip') renderClip();
@@ -207,6 +207,7 @@
     else if (kind === 'popout') renderPopout();
     else if (kind === 'vdd') renderVdd();
     ovEnter();
+    toolbarTools.refresh();
     const first = $(POPS[kind][1]).querySelector('[aria-checked="true"], button:not(:disabled)');
     if (first && OV.kb) first.focus();
   }
@@ -214,7 +215,7 @@
   $('#b-help').addEventListener('click', togglePop('help'));
   $('#b-q').addEventListener('click', togglePop('q'));
   $('#b-custom').addEventListener('click', togglePop('custom'));
-  function renderHelp() { hpop.replaceChildren(h('strong', { class: 'gp-t', text: t('단축키') }), TD.guide.viewerKeys()); }
+  function renderHelp() { hpop.replaceChildren(h('strong', { class: 'gp-t', text: t('단축키') }), TD.guide.viewerKeys(quick.moveShortcut())); }
   function renderPop() {
     const i = S.info; if (!i || S.pop !== 'q') return;
     const focused = pop.contains(document.activeElement) ? document.activeElement.dataset.v : null;
@@ -302,6 +303,7 @@
     const defaults = S.hidden.length === TD.DEFAULT_HIDDEN.length && TD.DEFAULT_HIDDEN.every(id => S.hidden.includes(id));
     if (defaults && document.activeElement === reset) clickSwitch.focus({ preventScroll: true });
     reset.disabled = defaults;
+    toolbarTools.settings(cpop);
   }
   cpop.addEventListener('keydown', (e) => {
     if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
@@ -404,23 +406,23 @@
   const mons = () => (S.info && S.info.monitors) || [];
   const monById = (id) => mons().find((m) => m.id === id);
   function monNumber(m) {
-    const group = mons().filter((x) => !!x.isVirtual === !!m.isVirtual);
-    return m.isVirtual && group.length === 1 ? null : group.findIndex((x) => x.id === m.id) + 1;
+    return mons().findIndex(x => x.id === m.id) + 1;
   }
   function monLabel(m) {
     if (!m) return '?';
     const n = monNumber(m);
-    return m.isVirtual ? (n ? 'VDD ' + n : 'VDD') : String(n);
+    return m.isVirtual ? 'VDD ' + n : String(n);
   }
   function monName(m) {
     if (!m) return '';
     const n = monNumber(m);
-    return n == null ? t('가상 모니터') : t(m.isVirtual ? '가상 모니터 {n}' : '모니터 {n}', { n });
+    return t(m.isVirtual ? '가상 모니터 {n}' : '모니터 {n}', { n });
   }
   const multiWin = () => !!(S.info && Array.isArray(S.info.capabilities) && S.info.capabilities.includes('multiMonitorStream'));
   const inWin = (id) => S.winIds.includes(id);
   let winGen = 0, pendingWinIds = null, detaching = false, monitorTail = Promise.resolve();
   let refreshing = false, refreshPending = false;
+  let awaitingSnapshot = true, recoverySelection = null, snapshotFailures = 0;
   const targetIds = () => pendingWinIds || S.winIds;
   const elsewhere = (id) => !inWin(id) && !targetIds().includes(id) && S.openIds.includes(id);
   const isSplit = () => S.winIds.length > 1;
@@ -431,15 +433,19 @@
     let cv = el.querySelector('canvas');
     if (!cv) { cv = h('canvas', { class: 'rc', attrs: { width: '1280', height: '720', tabindex: '-1', 'aria-roledescription': t('원격 데스크톱') } }); el.append(cv); }
     const tag = h('button', { class: 'ptag', type: 'button' });
-    el.append(tag);
+    const more = h('button', { class: 'ptag-more', type: 'button', attrs: { 'aria-haspopup': 'menu', 'aria-expanded': 'false' } }, [TD.icon('more', true)]);
+    const badge = h('div', { class: 'pane-badge' }, [tag, more]);
+    el.append(badge);
     el.dataset.mon = String(mid);
     el.classList.add('waiting');
-    const pane = { mid, el, canvas: cv, ctx: cv.getContext('2d', { alpha: false }), tag, h264: null, gotFrame: false, pulling: false, pendingPull: false, failures: 0 };
+    const pane = { mid, el, canvas: cv, ctx: cv.getContext('2d', { alpha: false }), tag, more, badge, h264: null, gotFrame: false, pulling: false, pendingPull: false, failures: 0 };
     bindPane(pane);
     bindPaneTag(pane);
     return pane;
   }
   function layoutPanes(ids) {
+    TD.monitorMenu.close(false);
+    orderRevision++;
     cancelPaneDrag();
     finishDrag();
     const want = Array.from(new Set(ids)).filter(id => monById(id)).slice(0, 4);
@@ -470,11 +476,14 @@
       const on = p.mid === S.activeMid;
       p.el.classList.toggle('active', on);
       const label = m ? monLabel(m) + ' · ' + m.width + '×' + m.height : '';
-      const tip = t('드래그해 다른 화면과 위치 바꾸기 · 더블클릭으로 주 영역과 교체');
+      const tip = isSplit() ? t('드래그해 순서 변경 · 더블클릭으로 주 영역과 교체') : t('모니터 메뉴');
+      p.badge.hidden = mons().length < 2;
+      p.more.dataset.tip = t('모니터 메뉴');
+      p.more.setAttribute('aria-label', monName(m) + ' · ' + p.more.dataset.tip);
       p.tag.dataset.tip = tip;
       p.tag.setAttribute('aria-label', label + ' · ' + tip);
       p.tag.setAttribute('aria-pressed', String(on));
-      p.tag.replaceChildren(TD.icon('grip', true), h('span', { class: 'ptag-dot' }), h('span', { class: 'ell', text: label }));
+      p.tag.replaceChildren(TD.icon(isSplit() ? 'grip' : 'monitor', true), h('span', { class: 'ptag-dot' }), h('span', { class: 'ell', text: label }));
       p.canvas.tabIndex = on ? 0 : -1;
       p.canvas.setAttribute('aria-label', n > 1 ? t('원격 화면 · {mon}', { mon: monName(m) }) + (on ? ' · ' + t('키보드 입력 대상') : '') : t('원격 화면'));
       p.canvas.setAttribute('aria-roledescription', t('원격 데스크톱'));
@@ -483,24 +492,29 @@
   function setActive(mid) {
     if (!panes.has(mid) || S.activeMid === mid) return;
     S.activeMid = mid;
-    renderPanes(); renderSeg(); setTitle();
+    renderPanes(); renderSeg(); renderMoveButton(); setTitle();
   }
   const ghost = $('#pane-drag-ghost');
   let paneDrag = null;
-  function swapPaneSlots(fromMid, toMid) {
-    const a = S.winIds.indexOf(fromMid), b = S.winIds.indexOf(toMid);
-    if (a < 0 || b < 0 || a === b || pendingWinIds || detaching || drag || S.ended) return;
-    // S.winIds is the slot order. Keep every canvas, decoder and divider intact.
-    const first = panes.get(S.winIds[Math.min(a, b)]).el;
-    const second = panes.get(S.winIds[Math.max(a, b)]).el;
-    const after = second.nextSibling;
-    panesEl.insertBefore(second, first);
-    panesEl.insertBefore(first, after);
-    [S.winIds[a], S.winIds[b]] = [toMid, fromMid];
-    saveSplit(); rememberLayout();
-    if (S.activeMid === fromMid) { renderPanes(); renderSeg(); setTitle(); }
-    else setActive(fromMid);
+  let orderRevision = 0;
+  function reorder(ids, active, offerUndo = true) {
+    if (pendingWinIds || detaching || drag || S.ended || S.reconnecting || ids.length !== S.winIds.length ||
+        !S.winIds.every(id => ids.includes(id)) || ids.every((id, i) => S.winIds[i] === id)) return;
+    const old = S.winIds, wasActive = S.activeMid, revision = ++orderRevision;
+    // Move existing nodes. No new streams, canvases or divider handles.
+    const end = panesEl.querySelector('.split-sash');
+    for (const id of ids) panesEl.insertBefore(panes.get(id).el, end);
+    S.winIds = ids;
+    TD.layout.place(S.info.peerId, mons(), ids);
+    S.activeMid = active;
+    saveSplit(); rememberLayout(); renderPanes(); renderSeg(); setTitle();
     focusCanvas();
+    if (offerUndo) TD.toast(t('화면 순서를 변경했습니다'), 'ok', { key: 'reorder', action: {
+      label: t('실행 취소'), run: () => { if (revision === orderRevision) reorder(old, wasActive, false); },
+    } });
+  }
+  function swapPaneSlots(from, to, edge = 'swap') {
+    reorder(TD.layout.rearrange(S.winIds, from, to, edge), from);
   }
   function cancelPaneDrag() {
     const d = paneDrag;
@@ -509,6 +523,7 @@
     d.source.el.classList.remove('drag-source');
     d.target?.classList.remove('drop-target');
     d.target?.removeAttribute('data-drop');
+    d.target?.removeAttribute('data-edge');
     ghost.hidden = true;
     ghost.replaceChildren();
     const tag = d.source.tag;
@@ -530,14 +545,42 @@
     ghost.style.setProperty('--drag-y', e.clientY + 'px');
     const hit = document.elementFromPoint(e.clientX, e.clientY)?.closest('.pane');
     const target = hit && hit !== d.source.el && hit.parentElement === panesEl ? hit : null;
-    if (d.target === target) return;
+    const edge = target && TD.layout.zone(target.getBoundingClientRect(), e.clientX, e.clientY);
+    if (d.target === target && d.edge === edge) return;
     d.target?.classList.remove('drop-target');
     d.target?.removeAttribute('data-drop');
+    d.target?.removeAttribute('data-edge');
+    d.edge = edge;
     d.target = target;
     if (target) {
-      target.dataset.drop = t('여기에 놓아 위치 바꾸기');
+      target.dataset.edge = edge;
+      target.dataset.drop = t(edge === 'swap' ? '서로 교환' : edge === 'left' || edge === 'top' ? '앞에 넣기' : '뒤에 넣기');
       target.classList.add('drop-target');
     }
+  }
+  function openPaneMenu(p) {
+    if (S.buttons.size || paneDrag || drag || pendingWinIds || detaching || S.ended || S.reconnecting) return;
+    setPop(null);
+    releaseAll();
+    const id = p.mid, i = S.winIds.indexOf(id), menu = [];
+    const add = (key, icon, label, run, reason = '') => menu.push({ id: key, icon, label, run, disabled: !!reason, reason });
+    add('move', 'window', t('창 옮기기'), () => showWindowMove(id), moveBlock(id));
+    const reason = !multiWin() ? t('이 PC는 모니터별 창 미지원') :
+      !isSplit() && (!freeMonitors().length || S.openIds.length >= 4) ? t('이 창에 남겨 둘 화면이 없습니다') : '';
+    add('detach', 'popout', t('새 창으로 분리'), () => detachMonitor(id), reason);
+    const others = mons().filter(m => elsewhere(m.id));
+    if (multiWin() && others.length) {
+      add('join', 'split', t('다시 합치기'), () => {
+        if (others.length === 1) joinMonitor(id, others[0].id);
+        else chooseScreen(t('합칠 창을 선택하세요'), others, anchor => joinMonitor(id, anchor));
+      });
+    }
+    if (isSplit()) {
+      if (i) add('main', 'switch', t('주 영역과 교환'), () => swapPaneSlots(id, S.winIds[0]));
+      if (i) add('before', 'arrow-up', t('한 칸 앞으로'), () => swapPaneSlots(id, S.winIds[i - 1]));
+      if (i < S.winIds.length - 1) add('after', 'arrow-down', t('한 칸 뒤로'), () => swapPaneSlots(id, S.winIds[i + 1]));
+    }
+    TD.monitorMenu.open(p.more, monName(monById(id)), menu, e => K.swallow.add(resolveCode(e)));
   }
   function bindPaneTag(p) {
     const tag = p.tag;
@@ -554,9 +597,9 @@
     tag.addEventListener('pointerup', e => {
       if (paneDrag?.id !== e.pointerId || paneDrag.source !== p) return;
       movePaneDrag(e);
-      const { target, moving } = paneDrag;
+      const { target, moving, edge } = paneDrag;
       cancelPaneDrag();
-      if (target) swapPaneSlots(p.mid, Number(target.dataset.mon));
+      if (target) swapPaneSlots(p.mid, Number(target.dataset.mon), edge);
       else if (!moving) { setActive(p.mid); focusCanvas(); }
     });
     for (const event of ['pointercancel', 'lostpointercapture']) tag.addEventListener(event, e => {
@@ -567,13 +610,21 @@
       if (isSplit()) swapPaneSlots(p.mid, S.winIds[0]);
     });
     tag.addEventListener('click', e => {
-      if (!e.detail) { setActive(p.mid); focusCanvas(); }
+      if (!isSplit()) openPaneMenu(p);
+      else if (!e.detail) { setActive(p.mid); focusCanvas(); }
     });
+    p.badge.addEventListener('contextmenu', e => { e.preventDefault(); e.stopPropagation(); openPaneMenu(p); });
+    p.badge.addEventListener('keydown', e => {
+      if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
+        e.preventDefault(); e.stopPropagation(); openPaneMenu(p);
+      }
+    });
+    p.more.addEventListener('click', () => openPaneMenu(p));
   }
   window.addEventListener('blur', cancelPaneDrag);
   // Handle Escape before a tooltip or a focused separator consumes it.
   window.addEventListener('keydown', e => {
-    if (e.key !== 'Escape' || TD.dialogOpen()) return;
+    if (e.key !== 'Escape' || TD.dialogOpen() || TD.monitorMenu.active() || picker.active() || toolbarTools.dragging()) return;
     if (paneDrag) cancelPaneDrag();
     else if (S.clickOnly && OV.open && !drag && !fcard.contains(e.target) && !$('#qa-dock').contains(e.target)) ovSnapClose();
     else return;
@@ -584,9 +635,7 @@
   }, true);
   function rememberLayout() {
     if (!S.info || !S.winIds.length || S.ended || S.reconnecting) return;
-    const ids = Array.from(new Set([...S.winIds, ...S.openIds])).filter(id => monById(id)).slice(0, 4);
-    const mode = ids.length > S.winIds.length ? 'allWindows' : isSplit() ? 'split' : 'primary';
-    TD.savePeerSetting(LAST_LAYOUT_KEY, S.info.peerId, { mode, ids });
+    TD.layout.remember(S.info.peerId, mons(), S.winIds, S.openIds);
   }
 
   /* ---------- 모니터: 1·2·3·VDD 세그먼트 · 스플릿 · 새 창 분리 ---------- */
@@ -615,8 +664,8 @@
     bs.setAttribute('aria-pressed', String(split));
     if (ms.length < 2) setDisabled(bs, true, t('모니터가 1개'), '');
     else if (!multiWin()) setDisabled(bs, true, t('이 PC는 여러 모니터 동시 보기 미지원'), '');
-    else setDisabled(bs, false, '', t('스플릿 배치'));
-    bs.setAttribute('aria-label', t('스플릿 배치'));
+    else setDisabled(bs, false, '', t('배치 변경'));
+    bs.setAttribute('aria-label', t('배치 변경'));
     if (S.pop === 'split') {
       if (ms.length < 2 || !multiWin()) setPop(null);
       else renderSplit();
@@ -675,7 +724,7 @@
       rows.push(h('div', { class: 'pp-row' }, [
         h('span', { text: monLabel(m) + ' · ' + m.width + '×' + m.height }),
         h('button', { class: 'btn sm danger', type: 'button', text: t('제거'), disabled: !canRemoveVdd(m.id),
-          data: { v: 'remove-' + m.id }, attrs: { 'aria-label': t('가상 모니터 #{id} 제거', { id: m.id }) }, on: { click: () => removeVdd(m.id) } }),
+          data: { v: 'remove-' + m.id }, attrs: { 'aria-label': t('가상 모니터 #{id} 제거', { id: monNumber(m) }) }, on: { click: () => removeVdd(m.id) } }),
       ]));
     }
     updateChoices($('#vdd-pop'), rows);
@@ -718,7 +767,7 @@
     return task.finally(() => {
       if (pendingWinIds !== goal) return;
       pendingWinIds = null;
-      renderSeg();
+      renderSeg(); renderMoveButton(); quick.sync();
       if (refreshPending) refreshWindowSet();
     });
   }
@@ -727,7 +776,7 @@
     const before = S.winIds.slice();
     await releaseAll();
     try {
-      const applied = await ipc.setWindowMonitors(sessionId, ids);
+      const applied = await ipc.setWindowMonitors(sessionId, ids, before);
       if (S.ended) return false;
       const actual = Array.isArray(applied) && applied.length ? applied : ids;
       layoutPanes([...ids.filter(id => actual.includes(id)), ...actual]);
@@ -736,7 +785,7 @@
       if (ids.length === 1 && /not found|unknown command/i.test(ipc.rawErr(e))) {
         if (!(await control({ kind: 'selectMonitor', monitorId: ids[0] }))) return false;
         layoutPanes(ids);
-      } else { TD.toast(ipc.errText(e), 'err', { key: 'monitors' }); return false; }
+      } else { refreshPending = true; TD.toast(ipc.errText(e), 'err', { key: 'monitors' }); return false; }
     }
     S.openIds = Array.from(new Set(S.openIds.filter(id => !before.includes(id)).concat(S.winIds)));
     renderToolbar(); setTitle();
@@ -748,18 +797,21 @@
     if (elsewhere(id) || detaching) return;
     if (ids.includes(id)) {
       if (ids.length > 1) await setMonitors(ids.filter(x => x !== id));
-    } else if (ids.length < 4 && await setMonitors([...ids, id]) && activate && targetIds().includes(id)) {
+    } else if (ids.length + S.openIds.filter(elsewhere).length >= 4) {
+      replaceScreen(id);
+    } else if (await setMonitors(splitOrder([...ids, id])) && activate && targetIds().includes(id)) {
       setActive(id);
     }
   }
   async function pickMonitor(id) {
     if (!S.info || S.ended || detaching) return;
-    if (isSplit()) return toggleMonitor(id, true);
-    if (id === targetIds()[0]) return;
     if (elsewhere(id)) {
       try { await ipc.openViewerWindow(sessionId, id); } catch (e) { TD.toast(ipc.errText(e), 'err'); }
       return;
     }
+    if (isSplit()) return toggleMonitor(id, true);
+    if (id === targetIds()[0]) return;
+    if (S.openIds.length >= 4) return replaceScreen(id);
     await setMonitors([id]);
   }
   /* Ctrl+Alt+Shift+1~4: 스플릿이면 그 패널을 키보드 대상으로(없으면 추가), 아니면 전환 */
@@ -775,7 +827,7 @@
     pickMonitor(ms[(i + 1) % ms.length].id);
   }
   function guardDisabled(btn, fn) { return () => { if (btn.getAttribute('aria-disabled') === 'true') { TD.toast(btn.dataset.tip, 'warn', { key: 'disabled' }); return; } fn(); }; }
-  const SPLIT_KEY = 'td.splitLayout';
+  const { SPLIT_KEY } = TD.layout;
   const layouts = {
     2: [
       ['cols-2', '좌 / 우', '1:1', { x: 50 }],
@@ -787,12 +839,15 @@
       ['hero-left-3', '좌 1 / 우 2단', '1 / (1/1)', { x: 60, y: 50 }],
       ['hero-right-3', '좌 2단 / 우 1', '(1/1) / 1', { x: 40, y: 50 }],
       ['hero-top-3', '상 1 / 하 2열', '1 / 2', { y: 60, x: 50 }],
+        ['film-3', '아래 필름 띠', '3:1', { y: 75, x: 50 }],
       ['cols-3', '가로 3열', '1:1:1', { x1: 100 / 3, x2: 200 / 3 }],
       ['grid-2x2', '2×2 격자', '2 × 2', { x: 50, y: 50 }],
     ],
     4: [
       ['grid-2x2', '2×2 격자', '2 × 2', { x: 50, y: 50 }],
       ['hero-left-4', '좌 1 / 우 3단', '1 / (1/1/1)', { x: 60, y1: 100 / 3, y2: 200 / 3 }],
+        ['hero-right-4', '좌 3단 / 우 1', '(1/1/1) / 1', { x: 40, y1: 100 / 3, y2: 200 / 3 }],
+        ['film-4', '아래 필름 띠', '3:1', { y: 75, x1: 100 / 3, x2: 200 / 3 }],
       ['hero-top-4', '상 1 / 하 3열', '1 / 3', { y: 60, x1: 100 / 3, x2: 200 / 3 }],
       ['cols-4', '가로 4열', '1:1:1:1', { x1: 25, x2: 50, x3: 75 }],
     ],
@@ -801,18 +856,19 @@
   const axes = axis => Object.keys(template[3]).filter(k => k[0] === axis);
   function saveSplit() {
     if (!isSplit() || !template) return;
-    TD.savePeerSetting(SPLIT_KEY, S.info.peerId, { template: template[0], ratios, ids: S.winIds });
+    const current = { template: template[0], ratios, ...TD.layout.snapshot(mons(), S.winIds) };
+    const bySize = TD.peerSetting(SPLIT_KEY, S.info.peerId)?.bySize;
+    TD.savePeerSetting(SPLIT_KEY, S.info.peerId, { ...current, bySize: { ...bySize, [S.winIds.length]: current } });
   }
   function savedSplit() {
-    const pref = TD.peerSetting(SPLIT_KEY, S.info.peerId);
+    const saved = TD.peerSetting(SPLIT_KEY, S.info.peerId);
+    const pref = saved?.bySize?.[S.winIds.length] || saved;
     if (!Array.isArray(pref?.ids) || !layouts[pref.ids.length] ||
         new Set(pref.ids).size !== pref.ids.length || !pref.ids.every(Number.isInteger)) return null;
     return pref;
   }
   function splitOrder(ids) {
-    const saved = savedSplit();
-    if (saved && saved.ids.length === ids.length && saved.ids.every(id => ids.includes(id))) return saved.ids;
-    return ids;
+    return TD.layout.order(S.info.peerId, mons()).filter(id => ids.includes(id));
   }
   // A boundary sits at the centre of the four-pixel track. Reserve the
   // adjoining half-tracks and leave equal space if the viewport is tiny.
@@ -841,7 +897,10 @@
         const v = ratios[k] = clampBoundary(k, ratios[k]);
         if (Math.abs(template[3][k] - v) < 0.0001) panesEl.style.removeProperty('--split-' + k);
         else panesEl.style.setProperty('--split-' + k, v + '%');
-        panesEl.querySelector('[data-axis="' + k + '"]').setAttribute('aria-valuenow', String(Math.round(v)));
+        const handle = panesEl.querySelector('[data-axis="' + k + '"]');
+        handle.setAttribute('aria-valuemin', String(Math.round(clampBoundary(k, 0))));
+        handle.setAttribute('aria-valuemax', String(Math.round(clampBoundary(k, 100))));
+        handle.setAttribute('aria-valuenow', String(Math.round(v)));
       }
     }
     if (!panesEl.style.length) panesEl.removeAttribute('style');
@@ -937,7 +996,7 @@
     const box = $('#split-pop');
     const choices = (layouts[S.winIds.length] || []).map(option => {
       const [id, label, hint] = option;
-      const preview = h('span', { class: 'split-mini', data: { layout: id }, attrs: { 'aria-hidden': 'true' } },
+      const preview = h('span', { class: 'split-mini', data: { layout: id, count: S.winIds.length }, attrs: { 'aria-hidden': 'true' } },
         S.winIds.map(() => h('span')));
       const title = t(label);
       return h('button', { class: 'split-choice', type: 'button', data: { v: id },
@@ -949,7 +1008,7 @@
       const ids = targetIds(), on = ids.includes(m.id), away = elsewhere(m.id);
       const name = monName(m) + (away ? ' · ' + t('다른 창에 열림') : '');
       return h('button', { class: 'split-slot', type: 'button', data: { v: 'monitor-' + m.id },
-        disabled: detaching || away || (on ? ids.length === 1 : ids.length >= 4),
+        disabled: detaching || away || (on && ids.length === 1),
         attrs: { 'aria-pressed': String(on), 'aria-label': name, 'data-tip': name },
         on: { click: () => toggleMonitor(m.id) } },
       [TD.icon(away ? 'popout' : on ? 'check' : 'plus'), monLabel(m)]);
@@ -957,16 +1016,22 @@
     const rotate = h('button', { class: 'btn ghost sm', type: 'button', data: { v: 'rotate' },
       disabled: !isSplit() || !!pendingWinIds || detaching, on: { click: () => {
         const ids = S.winIds.slice(1).concat(S.winIds[0]);
-        layoutPanes(ids); rememberLayout(); renderSeg(); setTitle();
+        reorder(ids, S.activeMid);
       } } }, [TD.icon('sync'), t('순서 순환')]);
     const controls = [
+      h('button', { class: 'btn ghost sm', type: 'button', data: { v: 'layout-reset' }, text: t('배치 초기화'),
+        on: { click: () => {
+          TD.layout.reset(S.info.peerId, mons());
+          orderRevision++;
+          layoutPanes(splitOrder(S.winIds)); rememberLayout(); renderSeg(); setTitle();
+        } } }),
       h('button', { class: 'btn ghost sm', type: 'button', data: { v: 'reset' }, text: t('비율 초기화'),
         on: { click: () => { installLayout(template); renderSplit(); } } }),
       h('button', { class: 'btn sm', type: 'button', data: { v: 'end' }, text: t('스플릿 끝내기'),
         on: { click: async () => { if (await setMonitors([S.activeMid])) { setPop(null); focusCanvas(); } } } }),
     ];
     updateChoices(box, [
-      h('div', { class: 'split-heading' }, [h('strong', { text: t('스플릿 배치') }),
+      h('div', { class: 'split-heading' }, [h('strong', { text: t('배치 변경') }),
         TD.ib('close', t('닫기'), () => { setPop(null); focusCanvas(); })]),
       h('div', { class: 'split-options' }, choices),
       h('div', { class: 'split-line' }, [h('span', { text: t('스플릿에 넣을 모니터') }), h('div', { class: 'split-slots' }, slots)]),
@@ -977,7 +1042,7 @@
   $('#b-split').addEventListener('click', guardDisabled($('#b-split'), async () => {
     if (S.pop === 'split') { setPop(null); return; }
     if (!isSplit()) {
-      const ids = [S.activeMid, ...freeMonitors().map(m => m.id)].filter(id => monById(id)).slice(0, 4);
+      const ids = [S.activeMid, ...splitOrder(freeMonitors().map(m => m.id))].filter(id => monById(id)).slice(0, 4 - S.openIds.filter(elsewhere).length);
       if (ids.length > 1 && !await setMonitors(splitOrder(ids))) return;
     }
     setPop('split');
@@ -1007,21 +1072,81 @@
       for (const m of monitors) rows.push(monitorChoice(m.id,
         monName(m) + ' · ' + m.width + '×' + m.height, t(action), () => run(m.id)));
     }
-    if (isSplit()) group('현재 창', S.winIds.map(monById).filter(Boolean), '새 창으로 분리', detachMonitor);
-    group('열리지 않은 모니터', free, '새 창으로 분리', mid => openSeparate([mid]));
+    const space = Math.max(0, 4 - S.openIds.length);
+    if (isSplit() || (space && free.length)) group('현재 창', S.winIds.map(monById).filter(Boolean), '새 창으로 분리', detachMonitor);
+    group('열리지 않은 모니터', free, space ? '새 창으로 분리' : '화면 교체', mid => space ? openSeparate([mid]) : replaceScreen(mid));
     group('다른 창에 열림', mons().filter(m => elsewhere(m.id)), '창으로 이동', async mid => {
       setPop(null);
       try { await ipc.openViewerWindow(sessionId, mid); }
       catch (e) { TD.toast(ipc.errText(e), 'err'); }
     });
-    if (free.length > 1) rows.push(h('div', { class: 'monitor-section' }, [
+    const detached = mons().filter(m => elsewhere(m.id));
+    if (detached.length) {
+      rows.push(monitorHeader(t('다시 합치기'), true));
+      for (const m of detached) rows.push(monitorChoice('join-' + m.id, monName(m), t('이 창으로 가져오기'), () => joinMonitor(m.id, S.activeMid)));
+    }
+    if (free.length > 1 && free.length <= space) rows.push(h('div', { class: 'monitor-section' }, [
       h('button', { type: 'button', class: 'btn', data: { v: 'all' }, text: t('남은 모니터 모두 따로 열기'),
         on: { click: () => openSeparate(free.map(m => m.id)) } }),
     ]));
     updateChoices($('#popout-pop'), rows);
   }
+  function chooseScreen(title, choices, run) {
+    if (TD.dialogOpen() || !choices.length) return;
+    setPop(null);
+    releaseAll();
+    const version = moveVersion();
+    const body = h('div', { class: 'dlg-b monitor-choices' }, choices.map(m =>
+      monitorChoice(m.id, monName(m), m.width + '×' + m.height, () => {
+        dialog.close();
+          if (version === moveVersion() && !S.ended && !S.reconnecting && S.openIds.includes(m.id)) run(m.id);
+      })));
+    const dialog = TD.dialog({ title, body, size: 'sm' });
+  }
+  function replaceScreen(mid) {
+    chooseScreen(t('교체할 화면을 선택하세요'), mons().filter(m => S.openIds.includes(m.id)), source =>
+      transferScreen({ kind: 'replace', source, replacement: mid }));
+  }
+  function joinMonitor(source, anchor) {
+    return transferScreen({ kind: 'join', source, anchor });
+  }
+  async function transferScreen(transfer) {
+    if (pendingWinIds || detaching || S.ended || S.reconnecting) return;
+    setPop(null);
+    detaching = true;
+    invalidateWindowRead();
+    renderSeg();
+    try {
+      await releaseAll();
+      const open = await ipc.invoke('set_window_monitors', { sessionId, monitorIds: S.winIds, transfer });
+      if (S.ended) return;
+      if (Array.isArray(open)) S.openIds = open;
+      if (transfer.kind === 'separate') {
+        layoutPanes([transfer.replacement]);
+        rememberLayout();
+        } else if (transfer.kind === 'replace') {
+          TD.layout.replace(S.info.peerId, mons(), transfer.source, transfer.replacement);
+          if (inWin(transfer.source)) {
+            const ids = S.winIds.map(id => id === transfer.source ? transfer.replacement : id);
+            if (S.activeMid === transfer.source) S.activeMid = transfer.replacement;
+            layoutPanes(ids);
+          }
+        rememberLayout();
+      }
+    } catch (e) { TD.toast(ipc.errText(e), 'err', { key: 'monitors' }); }
+    finally {
+      detaching = false;
+      renderToolbar(); setTitle();
+      await refreshWindowSet();
+    }
+  }
   async function detachMonitor(mid) {
-    if (pendingWinIds || detaching || !isSplit() || !inWin(mid) || S.ended || S.reconnecting) return;
+    if (pendingWinIds || detaching || !inWin(mid) || S.ended || S.reconnecting) return;
+    if (!isSplit()) {
+      const replacement = splitOrder(freeMonitors().map(m => m.id))[0];
+      if (replacement != null && S.openIds.length < 4) return transferScreen({ kind: 'separate', source: mid, replacement });
+      return;
+    }
     setPop(null);
     detaching = true;
     invalidateWindowRead();
@@ -1074,6 +1199,8 @@
     ? '보안 화면에서는 파일과 클립보드 전송이 일시 중지됩니다' : fallback);
   function renderToolbar() {
     const i = S.info; if (!i) return;
+    picker.check();
+    renderMoveButton();
     const caps = Array.isArray(i.capabilities) ? i.capabilities : [];
     const sas = caps.includes('desktopState') || caps.includes('sendSas');
     setDisabled($('#b-sas'), i.viewOnly || !sas, !sas ? t('Ctrl+Alt+Del · 이 PC 미지원') : t('Ctrl+Alt+Del · 보기 전용'), 'Ctrl+Alt+Del');
@@ -1202,13 +1329,22 @@
     if (next.state === 'reconnecting') {
       const first = !S.reconnecting;
       S.reconnecting = true;
-      if (first) { invalidateInput(); setPop(null); cancelPaneDrag(); renderToolbar(); }
+      if (first) {
+        recoverySelection = TD.layout.snapshot(mons(), [S.activeMid]);
+        invalidateInput(); invalidateWindowRead(); setPop(null); cancelPaneDrag();
+        S.frameGen++;
+        S.gotFrame = false;
+        for (const p of panes.values()) clearPane(p);
+        stage.classList.add('waiting');
+        renderToolbar();
+      }
       const n = next.reconnectAttempt || 1, max = next.reconnectMax || 5;
       card(() => ({ title: t('연결이 잠시 끊어졌습니다'), sub: t('재연결 중 ({n}/{max})…', { n, max }), spin: true, dim: true, cls: 'reconnect', actions: [discBtn] }));
       renderChip();
     } else if (next.state === 'connected') {
       if (!S.reconnecting) return;
       S.reconnecting = false;
+      refreshWindowSet();
       renderToolbar(); syncTransfers();
       quick.reload();
       // Clear any already delivered presses before accepting input on the recovered connection.
@@ -1222,13 +1358,61 @@
     }
   }
 
-  const canInput = () => S.info && !S.info.viewOnly && !S.ended && !S.reconnecting && S.controllable && !S.uipi && S.gotFrame && S.display === 'ready';
+  const canInput = () => S.info && !S.info.viewOnly && !S.ended && !S.reconnecting && !awaitingSnapshot && !recoverySelection && S.controllable &&
+    !S.uipi && S.gotFrame && S.display === 'ready' && !pendingWinIds && !detaching;
   function actionBlock() {
     if (S.info?.viewOnly) return '보기 전용';
-    if (S.info?.activeDesktop !== 'default' || !canInput()) return '지금은 빠른 액션을 실행할 수 없습니다';
+    if (S.info?.activeDesktop !== 'default' || !canInput() || !activePane()?.gotFrame) return '지금은 빠른 액션을 실행할 수 없습니다';
     return S.info.capabilities?.includes('quickActionChord') ? '' : '이 PC는 빠른 액션을 지원하지 않습니다';
   }
+  function moveBlock(id = S.activeMid) {
+    if (S.info?.viewOnly) return t('보기 전용');
+    if (mons().length < 2) return t('옮길 다른 모니터가 없습니다');
+    if (!S.info?.capabilities?.includes('moveWindow')) return t('이 PC는 창 옮기기를 지원하지 않습니다');
+    if (S.info.activeDesktop !== 'default' || !canInput() || !panes.get(id)?.gotFrame) return t('지금은 창을 옮길 권한이 없습니다');
+    if (S.buttons.size || paneDrag || drag || toolbarTools.dragging() || detaching || pendingWinIds) return t('진행 중인 조작을 먼저 마치세요');
+    return '';
+  }
+  const moveVersion = () => JSON.stringify([S.frameGen, S.epoch, S.info?.peerId, mons(), S.info?.viewOnly, S.reconnecting, S.ended]);
+  const picker = TD.windowMove.create({
+    screens: mons, label: monName, rect: id => panes.get(id)?.el.getBoundingClientRect(), block: moveBlock, version: moveVersion,
+    focus: focusCanvas, show: monitorKey, swallow: e => K.swallow.add(resolveCode(e)),
+    beforeOpen() {
+      setPop(null);
+      TD.monitorMenu.close(false);
+      TD.tooltip.hide();
+      dropHeld();
+      clearTimeout(S.move.timer);
+      S.move.timer = null; S.move.queued = null;
+      for (const key of S.pressed) { K.swallow.add(key); sendKey(key, false); }
+      S.pressed.clear();
+    },
+    request(operation) {
+      const generation = moveVersion();
+      return queueInput(() => generation === moveVersion() &&
+        (operation.kind !== 'inspect' || picker.active()) && ipc.invoke('window_move', { sessionId, operation }));
+    },
+  });
+  function showWindowMove(id = S.activeMid) { return picker.open(id); }
+  function renderMoveButton(shortcut = quick.moveShortcut?.()) {
+    const reason = moveBlock();
+    const tip = t('창 옮기기') + (shortcut ? ' · ' + shortcut : '');
+    setDisabled($('#b-move'), !!reason, reason, tip);
+    $('#b-move').setAttribute('aria-label', tip);
+  }
+  $('#b-move').addEventListener('click', () => showWindowMove());
+  const toolbarTools = TD.viewerTools.create({
+    toggle: toggleToolbar, open: () => OV.open, reveal: ovEnter, closePop: () => setPop(null), focus: focusCanvas,
+    canDrag: () => !S.buttons.size && !paneDrag && !drag && !picker.active() && !TD.monitorMenu.active() && !TD.dialogOpen(),
+    prepare() {
+      clearTimeout(OV.peek); clearTimeout(OV.t); OV.t = null; OV.leaveAt = 0;
+      TD.tooltip.hide(); dropHeld();
+      if (S.pressed.size) releaseAll();
+    },
+  });
   const quick = TD.quick.create({
+    peerName: peerTitle, moveBlock: () => moveBlock(), moveWindow: () => showWindowMove(),
+    onMoveShortcut: display => { renderMoveButton(display || ''); if (S.pop === 'help') renderHelp(); },
     blocked: actionBlock, focusCanvas, closeTop: () => setPop(null),
     run(id, current) {
       // The host requires a clean key state. Preserve physically held Shift around the chord.
@@ -1304,6 +1488,8 @@
     else if (boundary || S.info?.viewOnly) S.controllable = true;
     S.desktop = desktop;
     if (!boundary) {
+      picker.check();
+      renderMoveButton();
       if (wasControllable && !S.controllable) releaseAll();
       if (next !== 'ready') applyDisplay();
       renderVddBtns(); renderChip();
@@ -1336,7 +1522,7 @@
     const mine = Array.isArray(info.windowMonitors) ? info.windowMonitors : [];
     if (mine.length && (mine.length !== S.winIds.length || mine.some((x) => !S.winIds.includes(x)))) layoutPanes(splitOrder(mine));
     else if (!mons().length) layoutPanes([]);
-    setDisplay(info.displayState || (mons().length ? 'ready' : 'waitingDisplay'), { uipi: !!info.uipiBlocked, epoch: info.epoch });
+    setDisplay(info.displayState || (mons().length ? 'ready' : 'waitingDisplay'), { uipi: !!info.uipiBlocked, epoch: info.epoch, controllable: info.controllable });
     renderToolbar(); setTitle();
     if (announce && S.display === 'waitingDisplay') TD.toast(t('아직 원격 PC에 모니터가 없습니다'), 'warn', { key: 'recheck' });
   }
@@ -1344,6 +1530,7 @@
   /* ---------- #14 파일 전송 카드: 불투명 카드 · 방향 · 이름 · 크기 · 진행 · [폴더 열기] [경로 복사] ---------- */
   const F = { list: [], byId: new Map(), hideT: 0, fadeT: 0, hover: false, manual: false };
   const fcard = $('#fcard'), drop = $('#drop');
+  const acceptsDrops = () => !TD.dialogOpen() && !picker.active() && !TD.monitorMenu.active();
   const canFile = () => S.info && !S.ended && !S.reconnecting && !S.info.viewOnly && canTransfer() && Array.isArray(S.info.capabilities) && S.info.capabilities.includes('fileTransfer');
   const activeState = (st) => st === 'transferring' || st === 'queued' || st === 'hashing' || st === 'offered';
   function sendBlock() {
@@ -1494,19 +1681,21 @@
   fcard.addEventListener('focusout', () => setTimeout(() => { if (!fcard.contains(document.activeElement)) scheduleHide(); }, 0));
   fcard.addEventListener('keydown', (e) => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); hideCard(true); } });
   function forget(id) { F.byId.delete(id); F.list = F.list.filter((r) => r.id !== id); if (!F.list.length && !F.manual) hideCard(true); else renderCard(); }
-  const showDrop = (on) => { drop.hidden = !on; drop.classList.toggle('deny', on && !canFile()); };
+  const showDrop = (on) => { drop.hidden = !on || !acceptsDrops(); drop.classList.toggle('deny', on && !canFile()); };
   // 미리보기(브라우저): DOM 드래그 — 실제 Tauri 는 tauri://drag-* (로컬 경로 제공)로 처리
   let dragDepth = 0;
   const hasFiles = (e) => !!(e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files'));
   window.addEventListener('dragenter', (e) => { if (!hasFiles(e)) return; e.preventDefault(); dragDepth += 1; showDrop(true); });
-  window.addEventListener('dragover', (e) => { if (!hasFiles(e)) return; e.preventDefault(); e.dataTransfer.dropEffect = canFile() ? 'copy' : 'none'; });
+  window.addEventListener('dragover', (e) => { if (!hasFiles(e)) return; e.preventDefault(); e.dataTransfer.dropEffect = acceptsDrops() && canFile() ? 'copy' : 'none'; });
   window.addEventListener('dragleave', (e) => { if (!hasFiles(e)) return; dragDepth = Math.max(0, dragDepth - 1); if (!dragDepth) showDrop(false); });
   window.addEventListener('drop', (e) => {
     if (!hasFiles(e)) return;
     e.preventDefault(); dragDepth = 0; showDrop(false);
+    if (!acceptsDrops()) return;
     sendFiles(Array.from(e.dataTransfer.files || []).map((f) => f.path || f.name));
   });
   ipc.onDragDrop((ev) => {
+    if (!acceptsDrops()) { showDrop(false); return; }
     if (ev.type === 'enter' || ev.type === 'over') showDrop(true);
     else if (ev.type === 'leave') showDrop(false);
     else if (ev.type === 'drop') { showDrop(false); sendFiles(Array.isArray(ev.paths) ? ev.paths : []); }
@@ -1557,7 +1746,7 @@
   function sizeCanvas(p, w, hgt) {
     if (p.canvas.width !== w || p.canvas.height !== hgt) { p.canvas.width = w; p.canvas.height = hgt; }
   }
-  const currentFrame = (p, gen) => gen === S.frameGen && S.display === 'ready' && !S.ended && panes.get(p.mid) === p;
+  const currentFrame = (p, gen) => gen === S.frameGen && S.display === 'ready' && !S.ended && !S.reconnecting && panes.get(p.mid) === p;
   async function render(p, buf, gen) {
     if (!currentFrame(p, gen)) return;
     const f = TD.frame.parseFrame(buf);
@@ -1581,8 +1770,10 @@
     markFrame(p);
   }
   function markFrame(p) {
-    if (!p.gotFrame) { p.gotFrame = true; p.el.classList.remove('waiting'); }
+    const firstFrame = !p.gotFrame;
+    if (firstFrame) { p.gotFrame = true; p.el.classList.remove('waiting'); }
     if (!S.gotFrame) { S.gotFrame = true; quick.sync(); stage.classList.remove('waiting'); if (!S.reconnecting && !S.ended && S.display === 'ready') card(null); }
+    if (firstFrame) { renderMoveButton(); quick.sync(); }
     if (S.info?.activeDesktop === 'winlogon' && !$('#c-fps').classList.contains('uac') && canInput()) renderChip();
     const now = performance.now();
     S.ft[S.fti] = now; S.fti = (S.fti + 1) % FT_N;
@@ -1607,7 +1798,7 @@
         const ab = toArrayBuffer(await ipc.pollViewerFrame(sessionId, p.mid));
         if (ab && ab.byteLength) await render(p, ab, gen);
         p.failures = 0;
-      } while (p.pendingPull && !S.ended && panes.get(p.mid) === p);
+      } while (p.pendingPull && !S.ended && !S.reconnecting && panes.get(p.mid) === p);
     } catch (e) {
       if (panes.get(p.mid) !== p || detaching || !targetIds().includes(p.mid)) return;
       p.failures += 1;
@@ -1661,19 +1852,33 @@
     const x = (e.clientX - r.left) / r.width, y = (e.clientY - r.top) / r.height;
     return { x: Math.min(1, Math.max(0, x)), y: Math.min(1, Math.max(0, y)), inside: x >= 0 && x <= 1 && y >= 0 && y <= 1, mid: p.mid };
   }
-  function sendMove(n) {
+  function sendMove(n, follow, press) {
     S.move.last = performance.now();
     S.move.queued = null;
     stats.movesSent += 1;
     stats.lastMove = { monitorId: n.mid, normX: n.x, normY: n.y };
-    send({ kind: 'mouseMove', monitorId: n.mid, normX: n.x, normY: n.y });
+    const generation = S.inputGen, pane = panes.get(n.mid);
+    const current = () => generation === S.inputGen && canInput() && pane?.gotFrame && panes.get(n.mid) === pane;
+    return queueInput(async () => {
+      if (!current()) return;
+      const moved = await ipc.sendSessionInput(sessionId, { kind: 'mouseMove', monitorId: n.mid, normX: n.x, normY: n.y });
+      // A panel can disappear while the IPC call is pending. Never press or
+      // scroll at the previous cursor location when the target was rejected.
+      if (!moved || !follow || !current()) return;
+      const sent = await ipc.sendSessionInput(sessionId, follow);
+      if (press) press.sent = !!sent;
+    }).catch(e => {
+      if (!S.ended) console.warn('input', TD.i18n.code(ipc.rawErr(e)) || 'error');
+      if (press && generation === S.inputGen) releaseAll();
+    });
   }
   const BTN = ['left', 'middle', 'right', 'x1', 'x2'];
   function bindPane(p) {
     const cv = p.canvas;
     cv.addEventListener('pointermove', (e) => {
-      if (!canInput() || paneDrag || (e.buttons && !S.buttons.size)) return;
+      if (!canInput() || paneDrag || !acceptsDrops() || (e.buttons && !S.buttons.size)) return;
       const n = norm(e, p);
+      if (n.inside) picker.point(p.mid, e);
       if ((!n.inside || !p.gotFrame) && !S.buttons.size) return;
       const since = performance.now() - S.move.last;
       if (since >= MOVE_INTERVAL_MS) { clearTimeout(S.move.timer); S.move.timer = null; sendMove(n); return; }
@@ -1681,38 +1886,55 @@
       if (!S.move.timer) S.move.timer = setTimeout(() => { S.move.timer = null; if (S.move.queued && canInput()) sendMove(S.move.queued); }, Math.ceil(MOVE_INTERVAL_MS - since));
     });
     cv.addEventListener('pointerdown', (e) => {
-      if (paneDrag) return;
+      if (paneDrag || !acceptsDrops()) return;
+      if (S.pop) { e.preventDefault(); setPop(null); focusCanvas(); return; }
+      if (pendingWinIds || detaching) return;
       // 원격 화면 클릭 = 툴바 · 팝오버 0ms 즉시 수축 (상단에서 클릭했다면 영역을 벗어날 때까지 재개방 안 함)
-      if (!TD.dialogOpen()) { ovSnapClose(); OV.inside = e.clientY < 48; OV.block = OV.inside; }
+      if (!TD.dialogOpen()) {
+        if (!toolbarTools.pinned()) ovSnapClose();
+        OV.inside = toolbarTools.nearTop() && e.clientY < 48; OV.block = OV.inside;
+      }
       setActive(p.mid);
       focusCanvas();
       const n = norm(e, p);
       if (!n.inside || !p.gotFrame) return;
+      picker.point(p.mid, e);
       flushHeld();
       if (!canInput()) { if (S.info && S.info.viewOnly) TD.toast(t('보기 전용 모드입니다'), 'warn', { key: 'view-only' }); return; }
       const b = BTN[e.button]; if (!b) return;
       e.preventDefault();
       cv.setPointerCapture(e.pointerId);
       clearTimeout(S.move.timer); S.move.timer = null;
-      sendMove(n);
-      S.buttons.add(b);
-      send({ kind: 'mouseButton', button: b, pressed: true });
+      const press = { pointerId: e.pointerId, sent: false };
+      S.buttons.set(b, press);
+      sendMove(n, { kind: 'mouseButton', button: b, pressed: true }, press);
     });
     cv.addEventListener('pointerup', (e) => {
       const b = BTN[e.button];
-      if (!b || !S.buttons.has(b)) return;
+      const press = S.buttons.get(b);
+      if (!press || press.pointerId !== e.pointerId) return;
       if (S.move.queued) { clearTimeout(S.move.timer); S.move.timer = null; sendMove(S.move.queued); }
       S.buttons.delete(b);
-      send({ kind: 'mouseButton', button: b, pressed: false });
+      queueInput(() => press.sent && ipc.sendSessionInput(sessionId, { kind: 'mouseButton', button: b, pressed: false }))
+        .catch(() => releaseAll());
+    });
+    for (const name of ['pointercancel', 'lostpointercapture']) cv.addEventListener(name, e => {
+      if ([...S.buttons.values()].some(press => press.pointerId === e.pointerId)) releaseAll();
     });
     cv.addEventListener('contextmenu', (e) => e.preventDefault());
     cv.addEventListener('wheel', (e) => {
-      if (!canInput() || paneDrag) return;
+      if (!canInput() || paneDrag || S.pop || !acceptsDrops() || !p.gotFrame) return;
       e.preventDefault();
+      const n = norm(e, p);
+      if (!n.inside) return;
       const unit = e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? 800 : 1;
       const clamp = (v) => Math.max(-32768, Math.min(32767, Math.round(v)));
       const dy = clamp(-e.deltaY * unit * 1.2), dx = clamp(e.deltaX * unit * 1.2);
-      if (dx || dy) send({ kind: 'mouseWheel', deltaX: dx, deltaY: dy });
+      if (dx || dy) {
+        flushHeld();
+        clearTimeout(S.move.timer); S.move.timer = null;
+        sendMove(n, { kind: 'mouseWheel', deltaX: dx, deltaY: dy });
+      }
     }, { passive: false });
   }
 
@@ -1732,7 +1954,7 @@
   }
   function flushHeld() {
     const held = K.held; K.held = [];
-    if (!canInput()) return;
+    if (!canInput() || !activePane()?.gotFrame) return;
     for (const code of held) { S.pressed.add(code); sendKey(code, true); }
   }
   function dropHeld() { for (const code of K.held) K.swallow.add(code); K.held = []; }
@@ -1753,7 +1975,8 @@
   const typingTarget = (el) => el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable);
   const isCanvas = (el) => !!(el && el.classList && el.classList.contains('rc'));
   window.addEventListener('keydown', (e) => {
-    if (paneDrag || drag) return;
+    if (e.defaultPrevented) { K.swallow.add(resolveCode(e)); return; }
+    if (paneDrag || drag || toolbarTools.dragging() || picker.active() || TD.monitorMenu.active()) return;
     if (document.activeElement?.classList.contains('split-sash') && !(e.ctrlKey && e.altKey && e.code === 'Home')) return;
     if (TD.dialogOpen() || (typingTarget(document.activeElement) && !document.activeElement.matches('.cbox'))) return;
     const code = resolveCode(e);
@@ -1763,15 +1986,22 @@
       e.preventDefault();
       dropHeld();
       K.swallow.add(code);
+      if (e.repeat) return;
       stats.localShortcuts += 1;
       act();
       return;
     }
     const ae = document.activeElement;
     if (S.pop || (ae && !isCanvas(ae) && ae !== document.body)) return;
-    if (!canInput()) return;
+    if (!canInput() || !activePane()?.gotFrame) return;
     e.preventDefault();
-    if (HOLDABLE.has(code) && Array.from(S.pressed).every(isShift) && !K.held.includes(code)) { K.held.push(code); return; }
+    const plainAltRight = code === 'AltRight' && e.key === 'Alt' && !e.isComposing && !e.getModifierState?.('AltGraph');
+    const localShift = isShift(code) && !e.isComposing && !e.getModifierState?.('AltGraph') &&
+      K.held.some(k => HOLDABLE.has(k) || k === 'AltRight');
+    if ((HOLDABLE.has(code) || plainAltRight || localShift) && Array.from(S.pressed).every(isShift) && !K.held.includes(code)) {
+      K.held.push(code);
+      return;
+    }
     const k = TD.scancodes.fromCode(code);
     if (!isShift(code)) flushHeld();
     if (k) {
@@ -1793,8 +2023,8 @@
     let code = resolveCode(e);
     if (e.key === 'Shift' && !S.pressed.has(code)) {
       // Release the sole tracked side if the keyup lost its location.
-      if (S.pressed.has('ShiftRight')) code = 'ShiftRight';
-      else if (S.pressed.has('ShiftLeft')) code = 'ShiftLeft';
+      if (S.pressed.has('ShiftRight') || K.held.includes('ShiftRight')) code = 'ShiftRight';
+      else if (S.pressed.has('ShiftLeft') || K.held.includes('ShiftLeft')) code = 'ShiftLeft';
     }
     if (K.swallow.delete(code) && !S.pressed.has(code)) { e.preventDefault(); return; }
     if (K.held.includes(code)) flushHeld();
@@ -1843,7 +2073,7 @@
     if (S.pop === 'help') renderHelp();
     if (S.pop === 'custom') renderCustom();
     if (!fcard.hidden) renderCard();
-    renderFlistBtn(); syncSnapBtn(); renderVddBtns();
+    renderFlistBtn(); syncSnapBtn(); renderVddBtns(); toolbarTools.refresh();
   }
   TD.i18n.onChange(relabel);
 
@@ -1871,20 +2101,57 @@
     refreshPending = false;
     try {
       const info = await ipc.getSessionInfo(sessionId, null);
-      if (!info || gen !== winGen || S.ended || (Number.isFinite(info.epoch) && info.epoch < S.epoch)) return;
-      if (Array.isArray(info.monitors)) S.info = Object.assign({}, S.info, { monitors: info.monitors, managedVirtualIds: info.managedVirtualIds || S.info.managedVirtualIds });
+      if (gen !== winGen || S.ended) return;
+      if (!info || info.state === 'disconnected') { ended(lostSpec); return; }
+      if (info.state === 'reconnecting') { onSessionState(info); return; }
+      if (S.reconnecting && info.state === 'connected') S.epoch = 0;
+      if (Number.isFinite(info.epoch) && info.epoch < S.epoch) {
+        if (awaitingSnapshot || recoverySelection) {
+          if (++snapshotFailures < 3) refreshPending = true;
+          else ended(lostSpec);
+        }
+        return;
+      }
+      // A desktop, permission or session event can precede the last listener.
+      // Apply the complete per-window snapshot before enabling input.
+      snapshotFailures = 0;
+      const controlLost = !S.info.viewOnly && info.viewOnly;
+      S.info = Object.assign({}, S.info, info, { activeMonitorId: S.activeMid });
+      if (controlLost) releaseAll();
       if (Array.isArray(info.openMonitorIds)) S.openIds = info.openMonitorIds.slice();
       const mine = Array.isArray(info.windowMonitors) ? info.windowMonitors : [];
-      if (mine.length && (mine.length !== S.winIds.length || mine.some(id => !inWin(id)))) {
-        layoutPanes([...S.winIds.filter(id => mine.includes(id)), ...mine]);
+      const ordered = splitOrder(mine);
+      const recovering = !!recoverySelection;
+      if (recovering && ordered.length) {
+        const [restored] = TD.layout.restore(mons(), recoverySelection);
+        S.activeMid = ordered.includes(restored) ? restored : ordered[0];
+      }
+      recoverySelection = null;
+      awaitingSnapshot = false;
+      if (ordered.length && (recovering || ordered.length !== S.winIds.length || ordered.some((id, i) => id !== S.winIds[i]))) {
+        layoutPanes(ordered);
+        rememberLayout();
       } else if (!mons().length && S.winIds.length) layoutPanes([]);
-      renderToolbar(); setTitle();
-    } catch (e) { /* Retry on the next event. */ }
+      S.info.activeMonitorId = S.activeMid;
+      setDisplay(info.displayState || (mons().length ? 'ready' : 'waitingDisplay'), { uipi: !!info.uipiBlocked, epoch: info.epoch, controllable: info.controllable });
+      applyMode(); renderPanes(); renderToolbar(); renderChip(); setTitle();
+      if (S.reconnecting) onSessionState(info);
+    } catch (e) {
+      if (gen === winGen && !S.ended && (awaitingSnapshot || recoverySelection)) {
+        if (++snapshotFailures < 3) refreshPending = true;
+        else ended(lostSpec);
+      }
+    }
     finally {
       refreshing = false;
       if (refreshPending && !pendingWinIds && !detaching) refreshWindowSet();
     }
   }
+  // Another viewer may have replaced a tile in this window. The event can
+  // arrive before or after the native ownership update.
+  window.addEventListener('storage', event => {
+    if (event.key === TD.layout.ORDER_KEY && S.info && !S.ended && !S.reconnecting) refreshWindowSet();
+  });
   async function start() {
     stage.classList.add('waiting');
     waitCard();
@@ -1899,12 +2166,17 @@
     });
     if (!sessionId) { ended(() => ({ title: t('세션 정보가 없습니다'), actions: [closeBtn] })); return; }
     let info = null;
-    try { info = await ipc.getSessionInfo(sessionId, S.activeMid); } catch (e) { info = null; }
+    try { info = await ipc.getSessionInfo(sessionId, S.activeMid); }
+    catch (e) {
+      // Ownership can change after the native window URL was created.
+      try { info = await ipc.getSessionInfo(sessionId, null); } catch (_) { info = null; }
+    }
     if (!info || info.state === 'disconnected') { ended(() => ({ title: t('세션을 찾을 수 없습니다'), actions: [closeBtn] })); return; }
     adopt(info);
+    toolbarTools.connect(info.peerId);
     quick.connect(info.peerId).catch(() => TD.toast(t('빠른 액션을 불러오지 못했습니다'), 'err'));
     drawCard();
-    setDisplay(info.displayState || (mons().length ? 'ready' : 'waitingDisplay'), { uipi: !!info.uipiBlocked, epoch: Number.isFinite(info.epoch) ? info.epoch : undefined });
+    setDisplay(info.displayState || (mons().length ? 'ready' : 'waitingDisplay'), { uipi: !!info.uipiBlocked, epoch: info.epoch, controllable: info.controllable });
     setTitle();
     applyMode(); renderChip(); renderToolbar();
     if (info.state === 'reconnecting') onSessionState(info);
@@ -1918,6 +2190,8 @@
     await ipc.listen(ipc.EVENTS.sessionState, (next) => {
       if (!next || next.sessionId !== sessionId) return;
       // 이 창의 모니터는 이 창이 정함(다른 창의 선택으로 덮어쓰지 않음) · 목록 자체의 변화(추가 · 제거 · 0개)는 즉시 반영
+      // The restored connection starts its own display epoch sequence.
+      if (S.reconnecting && next.state === 'connected') S.epoch = 0;
       if (Number.isFinite(next.epoch) && next.epoch < S.epoch) return;
       const before = JSON.stringify(mons().map((m) => m.id));
       const connected = next.state === 'connected';
@@ -1933,7 +2207,7 @@
       if (!S.ended) onSessionState(next);
     });
     await ipc.listen(ipc.EVENTS.desktopState, (d) => {
-      if (!d || d.sessionId !== sessionId || S.ended || (Number.isFinite(d.epoch) && d.epoch < S.epoch)) return;
+      if (!d || d.sessionId !== sessionId || S.ended || S.reconnecting || (Number.isFinite(d.epoch) && d.epoch < S.epoch)) return;
       if (S.info && d.desktop) S.info.activeDesktop = d.desktop;
       setDisplay(d.displayState, { controllable: d.controllable, uipi: !!d.uipiBlocked, epoch: Number.isFinite(d.epoch) ? d.epoch : undefined });
       if (d.displayState === 'ready' && !mons().length) refreshInfo(false);
@@ -1970,10 +2244,15 @@
     await ipc.listen(ipc.EVENTS.serviceAlert, (a) => { if (a && a.message) TD.toast(ipc.errText(a.message), a.level === 'error' ? 'err' : 'warn'); });
     pingLoop(); setInterval(pingLoop, 5000);
     syncTransfers();
-    rememberLayout();
+    // The initial read and event registration are not atomic.
+    await refreshWindowSet();
+    if (S.ended) return;
+    if (!refreshing && !refreshPending && !pendingWinIds && !detaching) rememberLayout();
     // 첫 표시: 툴바를 잠깐 보여 준 뒤 접음(수축 측정에서 제외)
     setOv(true);
-    OV.peek = setTimeout(() => { if (S.clickOnly || (!OV.inside && !ovHeld())) setOv(false); }, FIRST_PEEK_MS);
+    OV.peek = setTimeout(() => {
+      if (!toolbarTools.pinned() && !toolbarTools.dragging() && (S.clickOnly || (!OV.inside && !ovHeld()))) setOv(false);
+    }, FIRST_PEEK_MS);
     focusCanvas();
     for (const p of panes.values()) pullFrame(p);
     requestAnimationFrame(rafLoop);

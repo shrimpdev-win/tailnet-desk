@@ -215,11 +215,18 @@
   }
   function makeSession(sessionId, p, viewOnly) {
     const mons = (PEER_MONS[p.peerId] || ['m1', 'm2']).map((k) => Object.assign({}, MON[k]));
-    if (P.get('monitors') === '2') mons.splice(2);
-    if (P.get('monitors') === '4' && mons.length === 3) mons.push({ ...MON.m1, id: 4, originX: 6400, isPrimary: false });
+    const count = P.get('monitors');
+    if (/^[0-9]$/.test(count) && mons.length) {
+      mons.splice(Number(count));
+      while (mons.length < Number(count)) {
+        const last = mons.at(-1);
+        mons.push({ ...MON.m1, id: mons.length + 1, originX: last.originX + last.width, isPrimary: false });
+      }
+    }
     const capabilities = ['dirtyRectBgra', 'dirtyRectZlib', 'clipboardText', 'multiMonitor', 'multiMonitorStream', 'fileTransfer'].concat(P.get('sas') === '1' ? ['sendSas'] : []);
     if (P.get('desktopState') !== '0') capabilities.push('desktopState');
     if (P.get('actions') !== '0') capabilities.push('quickActionChord');
+    if (P.get('windowMove') !== '0' && capabilities.includes('desktopState')) capabilities.push('moveWindow');
     if (supportsRemember) capabilities.push('rememberDevice');
     const reason = P.get('remotevdd') || 'notInstalled';
     const remote = reason === '1' && !viewOnly;
@@ -525,14 +532,44 @@
   function dropScreens(id) { for (const k of Array.from(screens.keys())) if (k.startsWith(id + ':')) screens.delete(k); lastInput.delete(id); }
 
   /* ---------- 커맨드 ---------- */
+  const selections = new Map();
   const handlers = {
+    async window_move({ sessionId, operation }) {
+      const { sourceId, destinationId, token, kind } = operation;
+      const info = getSession(sessionId), owner = myLabel(sessionId);
+      if (!owner || info?.state !== 'connected' || info.viewOnly || info.activeDesktop !== 'default' ||
+          info.displayState !== 'ready' || info.uipiBlocked || !info.capabilities.includes('moveWindow')) return { code: 'forbidden' };
+      if (kind !== 'undo' && !winsOf(sessionId)[owner]?.includes(sourceId)) return { code: 'wrongMonitor' };
+      const key = crypto.randomUUID().replaceAll('-', '');
+      const valid = id => info.monitors.some(m => m.id === id);
+      if (!valid(sourceId)) return { code: 'unavailable' };
+      if (kind === 'inspect') {
+        selections.set(key, { sessionId, sourceId, owner, epoch: info.epoch, at: Date.now() });
+        return { code: 'ready', token: key, title: 'TailnetDesk · Notes' };
+      }
+      const selection = selections.get(token);
+      if (!selection || selection.sessionId !== sessionId || selection.owner !== owner || selection.sourceId !== sourceId ||
+          selection.epoch !== info.epoch || Date.now() - selection.at >= 30000) return { code: 'changed' };
+      selections.delete(token);
+      if (kind === 'move' && !selection.moved && valid(destinationId) && destinationId !== sourceId) {
+        selections.set(key, { ...selection, moved: true, at: Date.now() });
+        TD.mock.windowMoves.push({ sourceId, destinationId });
+        return { code: 'moved', token: key };
+      }
+      if (kind === 'undo' && selection.moved) {
+        TD.mock.windowMoves.push({ undo: sourceId });
+        return { code: 'undone' };
+      }
+      return { code: 'unavailable' };
+    },
     async get_quick_actions({ peerId }) {
       const json = readActions(peerId);
       snapshots.set(peerId, json);
       return TD.parseJSON(json);
     },
-    async save_quick_actions({ peerId, config }) {
-      checkedActions(peerId);
+    async save_quick_actions({ peerId, config, expected }) {
+      const current = TD.quick.normalize(checkedActions(peerId));
+      if (JSON.stringify(current) !== JSON.stringify(expected)) throw 'Quick actions changed';
       const saved = TD.quick.normalize(config);
       const json = JSON.stringify(saved);
       localStorage.setItem(ACTION_KEY + peerId, json);
@@ -666,7 +703,7 @@
         if (P.get('fpfail') === '1') throw 'Fingerprint discovery failed: tls identity error: deadline has elapsed';
         stage('fingerprint'); await wait(120);
         stage('handshaking'); await wait(120);
-        if (P.get('pinRequired') === '1' && request.mode === 'hostApprovalPopup') throw '[td:auth.pinRequired] PIN required';
+        if (P.get('pinRequired') === '1' && request.mode !== 'unattendedPin') throw '[td:auth.pinRequired] PIN required';
         if (request.mode === 'hostApprovalPopup') stage('approvalSent', { timeoutSecs: 30 });
         else stage(request.mode === 'rememberedDevice' ? 'rememberVerifying' : 'pinVerifying');
         await wait(QA_CONNECT || (request.mode === 'hostApprovalPopup' ? 1240 : 440));
@@ -689,12 +726,12 @@
       stage('opening');
       const info = makeSession('sess-' + Math.random().toString(36).slice(2, 10), p, request.viewOnly);
       if (reuse) info.rememberViewOnly = saved.viewOnly;
-      if (!reuse && allowRemoteRemember && !p.screenLocked) {
+      else if (request.mode === 'hostApprovalPopup' && request.viewOnly) info.rememberViewOnly = true;
+      if (!reuse && allowRemoteRemember && !p.screenLocked && P.get('pinRequired') !== '1') {
         offers.set(info.sessionId, {
           id: 'saved-' + p.peerId, peerId: p.peerId, peerName: p.hostName,
           viewOnly: !!request.viewOnly, expiresAtUnix: nowSeconds() + 86400,
         });
-        if (request.mode === 'hostApprovalPopup' && request.viewOnly) info.rememberViewOnly = true;
       }
       saveSession(info);
       emit('tailnet://session-state', info);
@@ -806,7 +843,7 @@
       saveReg(sessionId, r);
       return true;
     },
-    async open_viewer_window({ sessionId, monitorId, monitorIds }) {
+    async open_viewer_window({ sessionId, monitorId, monitorIds, replacement }) {
       const info = getSession(sessionId); if (!info) throw 'Session ended';
       const valid = (m) => Number.isInteger(m) && info.monitors.some((x) => x.id === m);
       const r = regOf(readWins(), sessionId);
@@ -824,7 +861,9 @@
         else {
           const mid = valid(monitorId) ? monitorId : (unionOf(r)[0] != null ? unionOf(r)[0] : info.monitors[0].id);
           const own = ownerOf(r, mid);
-          if (own && own === myLabel(sessionId) && valid(monitorId) && r.wins[own].length > 1) {
+          if (own && own === myLabel(sessionId) && r.wins[own].length === 1 && valid(replacement) && !ownerOf(r, replacement)) {
+            r.wins[own] = [replacement];
+          } else if (own && own === myLabel(sessionId) && valid(monitorId) && r.wins[own].length > 1) {
             r.wins[own] = r.wins[own].filter(id => id !== mid);
           } else if (own) return focusOld(own, { monitorId: mid });
           ids = [mid];
@@ -835,7 +874,7 @@
       r.seq = (r.seq || 0) + 1;
       const label = 'w' + r.seq;
       r.wins[label] = ids;
-      const pass = ['lang', 'nomon', 'remotevdd'].filter((k) => P.get(k)).map((k) => '&' + k + '=' + encodeURIComponent(P.get(k))).join('');
+      const pass = ['lang', 'nomon', 'remotevdd', 'monitors', 'windowMove'].filter((k) => P.get(k)).map((k) => '&' + k + '=' + encodeURIComponent(P.get(k))).join('');
       const url = 'viewer.html?mock=1&sessionId=' + encodeURIComponent(sessionId) + '&win=' + label + (ids.length ? '&monitorId=' + ids[0] : '') + '&peer=' + encodeURIComponent(info.peerId) + pass;
       const name = winName(sessionId, label);
       if (pre && !pre.closed) { pre.name = name; pre.location.href = url; pre.focus(); }
@@ -844,12 +883,41 @@
       TD.mock.lastOpen = { sessionId, monitorId: ids.length ? ids[0] : null, monitorIds: ids, label, created: true };
       return true;
     },
-    async set_window_monitors({ sessionId, monitorIds }) {
+    async set_window_monitors({ sessionId, monitorIds, transfer, expected }) {
       const info = getSession(sessionId); if (!info || info.state !== 'connected') throw 'Session ended';
       const me = myLabel(sessionId); if (!me) throw 'Wrong viewer';
       const ids = Array.from(new Set(monitorIds || []));
       if (!ids.length || ids.length > 4 || !ids.every((m) => info.monitors.some((x) => x.id === m))) throw 'Invalid or unsupported monitor selection';
       const r = regOf(readWins(), sessionId);
+      if (transfer) {
+        const { source, replacement, anchor, kind } = transfer;
+        const from = ownerOf(r, source), to = ownerOf(r, anchor);
+        if (!from || ids.length !== r.wins[me].length || !ids.every(id => r.wins[me].includes(id))) throw 'Window set changed';
+        if (kind === 'join' && to && from !== to && (from === me || to === me)) {
+          r.wins[from] = r.wins[from].filter(id => id !== source);
+          r.wins[to].push(source);
+          const close = !r.wins[from].length;
+          if (close) delete r.wins[from];
+          saveReg(sessionId, r);
+          if (close) {
+            if (from === me) window.close();
+            else closeNamed(winName(sessionId, from));
+          }
+          return unionOf(r);
+        }
+        if (!info.monitors.some(m => m.id === replacement) || ownerOf(r, replacement)) throw 'Window set changed';
+        if (kind === 'separate' && from === me && ids.length === 1) {
+          await handlers.open_viewer_window({ sessionId, monitorId: source, replacement });
+          return openIds(sessionId);
+        }
+        if (kind === 'replace') {
+          r.wins[from] = r.wins[from].map(id => id === source ? replacement : id);
+          saveReg(sessionId, r);
+          return unionOf(r);
+        }
+        throw 'Window set changed';
+      }
+      if (expected && (expected.length !== r.wins[me].length || !r.wins[me].every(id => expected.includes(id)))) throw 'Window set changed';
       const other = unionOf(r).filter(mid => !r.wins[me].includes(mid));
       if (ids.length !== monitorIds.length || ids.length + other.length > 4 || ids.some(mid => other.includes(mid))) {
         throw 'Invalid or unsupported monitor selection';
@@ -1074,7 +1142,7 @@
   }
 
   TD.mock = {
-    invoke, listen, runs: [], scenario, simulateApproval, simulateReconnect, pendingWindow: null, downloadsOpened: 0, lastOpen: null,
+    invoke, listen, runs: [], windowMoves: [], scenario, simulateApproval, simulateReconnect, pendingWindow: null, downloadsOpened: 0, lastOpen: null,
     folderOpened: [], pathCopied: [], _label: null,
     get clipboardSync() { return Object.fromEntries(Object.entries(readSessions()).map(([id, info]) => [id, info.clipboardAutoSync])); },
     vddResult: null, waitFrame: P.get('waitFrame') === '1', keyRequests: 0, sasRequests: 0,

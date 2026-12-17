@@ -17,7 +17,7 @@
     { value: 'allWindows', label: '모니터별 창', tip: '모니터를 최대 4대까지 각각 새 창으로 엽니다' },
     { value: 'last', label: '마지막', tip: '이 PC에서 마지막으로 쓴 배치' },
   ];
-  const LAST_LAYOUT_KEY = 'td.lastLayout';
+  const LAST_LAYOUT_KEY = TD.layout.LAST_KEY;
   const RECONNECT_KEY = 'td.reconnect';
   const MAX_VIEWER_PCS = 4; // 다중 PC 동시 발신 최대 4대
   const APPROVAL_MS = 30000;
@@ -76,6 +76,7 @@
     if (!p.online) return st('', null, '');
     if (p.screenLocked) return st('lock', 'lock', t('잠금'), t('잠금 · 로그인 화면') + (p.unattendedReady ? ' · ' + t('무인 PIN 연결 가능') : ''));
     const remembered = savedFor(p);
+    if (needsAuthentication(remembered)) return st('key', 'key', t('다시 인증'), t(TD.i18n.CODES['auth.rememberExpired']));
     if (remembered) return st('key', 'key', t('기억됨'), TD.deviceScope(remembered.viewOnly) + ' · ' + TD.deviceTime(remembered.expiresAtUnix));
     if (p.unattendedReady) return st('key', 'key', t('무인'), t('무인 PIN으로 바로 연결 가능'));
     return st('', null, '');
@@ -378,7 +379,7 @@
     const mode = typeof saved === 'string' ? saved : saved?.mode;
     if (!['primary', 'split', 'allWindows'].includes(mode)) return null;
     const ids = Array.isArray(saved.ids) ? [...new Set(saved.ids.filter(Number.isInteger))] : [];
-    return { mode, ids };
+    return { mode, ids, screens: saved.screens };
   }
   function presetOf(p) { const v = (prefs().peerConnectPresets || {})[p.peerId]; return PRESETS.some((x) => x.value === v) ? v : 'primary'; }
   async function savePreset(p, v) {
@@ -395,14 +396,8 @@
   /* 연결 뒤 배치 적용: 기본 = 주 모니터 1창 · 스플릿 = 최대 4개 1창 · 모니터별 창 = 모니터마다 창 · 마지막 = 이 PC 의 마지막 배치 */
   /* 반환: 실제로 연 창 수 (0 이면 예외 · 부분 성공은 성공으로 · 모니터 0개면 대기 창 하나) */
   async function openLayout(info, preset, peerId, alive) {
-    const mons = (info.monitors || []).slice().sort((a, b) => (b.isPrimary - a.isPrimary) || (a.originX - b.originX));
     const last = preset === 'last' ? readLastLayout(peerId) : null;
-    let kind = last?.mode || preset;
-    const available = mons.map(m => m.id);
-    const restored = last?.ids.filter(id => available.includes(id)) || [];
-    const ids = (restored.length ? restored : available).slice(0, 4);
-    if (last?.ids.length && !restored.length) kind = 'primary';
-    if (ids.length < 2 && kind !== 'primary') kind = 'primary';
+    const { kind, ids } = TD.layout.initial(peerId, info.monitors || [], preset, last);
     if (kind === 'split') { await ipc.openViewerWindow(info.sessionId, null, ids); return 1; }
     if (kind === 'allWindows') {
       let n = 0, last = null;
@@ -419,6 +414,10 @@
   }
 
   /* ---------- 연결 대화상자: 승인 요청 우선 · [무인 PIN으로 연결] 스위치가 PIN 입력을 펼침 · [화면 배치] 한 줄 ---------- */
+  // A failed proof must not be automatically retried every time the user
+  // reopens this dialog. Bind the warning to this record, not all future grants.
+  const rejectedAccess = new Map();
+  const needsAuthentication = item => !!item && rejectedAccess.get(item.peerId) === item.expiresAtUnix;
   function savedFor(p) {
     return S.app?.deviceAccess?.remembered?.find((item) => item.peerId === p.peerId && item.expiresAtUnix * 1000 > Date.now());
   }
@@ -470,6 +469,7 @@
     }
     const expires = await ipc.rememberDevice(info.sessionId, true);
     if (expires) {
+      rejectedAccess.delete(info.peerId);
       TD.toast(t('접속을 기억했습니다.') + ' · ' + TD.deviceTime(expires), 'ok');
       refreshDeviceAccess();
     }
@@ -478,6 +478,7 @@
     if (!pinRequired && TD.dialogOpen()) return;
     if (row(p.peerId).phase !== 'live' && liveRows().length >= MAX_VIEWER_PCS) { TD.toast(t('동시에 최대 {n}대까지 연결할 수 있습니다', { n: MAX_VIEWER_PCS }), 'warn'); return; }
     const saved = savedFor(p);
+    if (needsAuthentication(saved)) reauthenticate = true;
     const needsControl = saved?.viewOnly && !viewOnly;
     let useSaved = !!saved && !pinRequired && !reauthenticate && !needsControl && !p.screenLocked;
     let usePin = pinRequired || !!p.unattendedReady;
@@ -499,6 +500,7 @@
     const forget = async () => {
       try {
         await ipc.forgetDevice(saved.id);
+        rejectedAccess.delete(p.peerId);
         ++accessRevision;
         S.app.deviceAccess.remembered = S.app.deviceAccess.remembered.filter(other => other.id !== saved.id);
         useSaved = false;
@@ -592,6 +594,8 @@
       // 지문 불일치는 백엔드 전용 코드만 (취소 · 탐색 실패 · 저장 오류를 불일치로 덮지 않음)
       const raw = ipc.rawErr(e);
       if (mode === 'rememberedDevice' && TD.i18n.code(raw) === 'auth.rememberExpired') {
+        const rejected = savedFor(p);
+        if (rejected) rejectedAccess.set(p.peerId, rejected.expiresAtUnix);
         Object.assign(r, { phase: 'idle', stage: null, error: null });
         renderList();
         if (!savedFor(p)) TD.toast(ipc.errText(e), 'warn', { key: 'remember-expired' });
@@ -612,7 +616,11 @@
     }
     if (mode !== 'rememberedDevice') {
       try { await offerRemember(info, alive); }
-      catch (e) { TD.toast(ipc.errText(e), 'warn', { key: 'remember-failed' }); }
+      catch (e) {
+        const previous = savedFor(p);
+        if (previous) rejectedAccess.set(p.peerId, previous.expiresAtUnix);
+        TD.toast(ipc.errText(e), 'warn', { key: 'remember-failed' });
+      }
       if (!alive()) { ipc.disconnectSession(info.sessionId).catch(() => {}); return; }
     }
     let opened = 0, openErr = null;
@@ -993,7 +1001,7 @@
     else if (e.key === '/' && !TD.dialogOpen() && !typing) { e.preventDefault(); q.focus(); }
     else if (e.key === 'Escape' && !TD.dialogOpen() && !e.defaultPrevented) { if (cancelLatest()) e.preventDefault(); }
   });
-  TD.settings.init({ getApp: () => S.app, onChange: () => { renderSelf(); renderNotice(); renderList(); } });
+  TD.settings.init({ getApp: () => S.app, needsAuthentication, onChange: () => { renderSelf(); renderNotice(); renderList(); } });
   initWindowControls();
   TD.i18n.onChange(() => { renderAll(); labelMax(); if (rxBox) rxBox.setAttribute('aria-label', t('받는 파일')); });
 

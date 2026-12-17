@@ -173,7 +173,8 @@
     const rows = (app.deviceAccess?.remembered || []).filter(item => item.expiresAtUnix * 1000 > Date.now()).map((item) => {
       const key = 'forget-' + item.id;
       const name = TD.safeDisplay(item.peerName || item.peerId);
-      const detail = TD.deviceScope(item.viewOnly) + ' · ' + TD.deviceTime(item.expiresAtUnix);
+      const detail = ctx.needsAuthentication?.(item) ? t(TD.i18n.CODES['auth.rememberExpired'])
+        : TD.deviceScope(item.viewOnly) + ' · ' + TD.deviceTime(item.expiresAtUnix);
       return kv(name, name, actBtn(key, t('기억 삭제'), () => act(key, async () => {
         await ipc.forgetDevice(item.id);
         app.deviceAccess.remembered = app.deviceAccess.remembered.filter(other => other.id !== item.id);

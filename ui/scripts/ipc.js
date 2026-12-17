@@ -19,7 +19,7 @@
     'send_file_to_peer', 'cancel_file_transfer', 'open_downloads_folder',
     'trust_peer_fingerprint', 'revoke_peer_fingerprint',
     // v0.3 (§10)
-    'clipboard_push', 'clipboard_pull', 'set_clipboard_sync', 'set_window_monitors', 'update_viewer_toolbar',
+    'clipboard_push', 'clipboard_pull', 'set_clipboard_sync', 'set_window_monitors', 'window_move', 'update_viewer_toolbar',
     'open_transfer_folder', 'copy_transfer_path',
     // v0.4 (§11)
     'cancel_connect', 'get_pending_approvals', 'install_virtual_display', 'add_virtual_monitor', 'remove_virtual_monitor',
@@ -146,13 +146,13 @@
     // monitorId 는 Option<u32>: 생략(null)이면 백엔드가 대표/유일 창으로 추론 (0 도 유효한 ID)
     // monitorIds(1~4개)를 주면 스플릿 창 (§10.5) — 창 레이블 viewer-<sessionId>-w<n>
     openViewerWindow: (sessionId, monitorId, monitorIds) => invoke('open_viewer_window', { sessionId, monitorId: monId(monitorId), monitorIds: Array.isArray(monitorIds) && monitorIds.length ? monitorIds.map(monId).filter((x) => x != null) : null }),
-    setWindowMonitors: (sessionId, monitorIds) => invoke('set_window_monitors', { sessionId, monitorIds: monitorIds.map(monId).filter((x) => x != null) }),
+    setWindowMonitors: (sessionId, monitorIds, expected) => invoke('set_window_monitors', { sessionId, monitorIds: monitorIds.map(monId).filter((x) => x != null), expected }),
     closeViewerWindow: (sessionId, monitorId) => invoke('close_viewer_window', { sessionId, monitorId: monId(monitorId) }),
     getSessionInfo: (sessionId, monitorId) => invoke('get_session_info', { sessionId, monitorId: monId(monitorId) }),
     pollViewerFrame: (sessionId, monitorId) => invoke('poll_viewer_frame', { sessionId, monitorId: monId(monitorId) }),
     setSessionMonitors: (sessionId, monitorIds) => invoke('set_session_monitors', { sessionId, monitorIds }),
     getQuickActions: (peerId) => invoke('get_quick_actions', { peerId }),
-    saveQuickActions: (peerId, config) => invoke('save_quick_actions', { peerId, config }),
+    saveQuickActions: (peerId, config, expected) => invoke('save_quick_actions', { peerId, config, expected }),
     runQuickAction: (sessionId, actionId) => invoke('run_quick_action', { sessionId, actionId }),
     sendFileToPeer: (sessionId, localPath) => invoke('send_file_to_peer', { sessionId, localPath }),
     cancelFileTransfer: (transferId) => invoke('cancel_file_transfer', { transferId }),

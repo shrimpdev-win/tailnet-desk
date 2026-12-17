@@ -1,0 +1,66 @@
+/* Keep every actionable control inside the source pane, even next to a sash. */
+.move-back { position: fixed; inset: 0; z-index: 2600; background: rgba(9,13,23,.10); }
+.move-panel {
+  container-type: inline-size;
+  position: fixed;
+  padding: 10px;
+  color: var(--fg);
+  background: var(--mat-sheet);
+  border-radius: 17px;
+  border: 1px solid var(--edge-c);
+  box-shadow: var(--sh-2);
+  backdrop-filter: var(--blur);
+  overflow: auto;
+  overscroll-behavior: contain;
+  outline: none;
+  font-size: 13px;
+}
+.move-head { display: flex; align-items: center; gap: 8px; padding-left: 6px; margin-bottom: 6px; }
+.move-head strong { flex: 1; min-width: 0; }
+.move-size { width: 84px; text-align: right; font-size: 11px; font-variant-numeric: tabular-nums; color: var(--fg2); }
+.move-head .ib { flex: none; width: 26px; height: 26px; }
+.move-panel small { display: block; margin: 9px 5px 2px; color: var(--fg2); font-size: 11.5px; }
+.move-map { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(80px,100%), 1fr)); gap: 5px; }
+.move-map.geographic { position: relative; display: block; }
+.geographic .move-screen { position: absolute; }
+.move-screen {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  min-width: 0;
+  min-height: 46px;
+  padding: 4px;
+  gap: 2px;
+  color: var(--fg);
+  border-radius: 9px;
+  background: color-mix(in srgb, currentColor 6%, transparent);
+  border: 1px solid var(--edge-c);
+  cursor: pointer;
+  touch-action: none;
+}
+.move-screen b { font: 650 17px/1.1 var(--font); font-variant-numeric: tabular-nums; }
+.move-screen span { max-width: 100%; font-size: 11px; line-height: 1.2; }
+.move-screen[aria-current="true"] { border-style: dashed; border-color: var(--fg2); cursor: grab; }
+.move-screen:is(.chosen, :focus-visible) {
+  outline: 2px solid var(--fg);
+  outline-offset: -2px;
+  background: color-mix(in srgb, var(--fg) 13%, transparent);
+}
+.move-panel[aria-busy="true"] .move-screen { opacity: .6; cursor: progress; }
+.carrying { cursor: grabbing; }
+@container (width < 335px) {
+  .move-size { display: none; }
+  .move-map:not(.geographic):has(> .move-screen:nth-child(4):last-child) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@container (width < 218px) {
+  .move-map { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .move-screen { min-height: 40px; }
+  .move-head { padding: 0; gap: 4px; }
+  .move-head > .ico { display: none; }
+  .move-panel small { font-size: 11px; }
+}
+@media (max-width: 420px) {
+  .viewer .toast:has(.btn + .btn) { flex-wrap: wrap; gap: 5px; justify-content: center; }
+  .viewer .toast:has(.btn + .btn) .toast-message { width: calc(100% - 28px); }
+}

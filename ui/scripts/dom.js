@@ -111,6 +111,8 @@
     const key = kind + '|' + (o.key || msg);
     const full = o.ms || (kind === 'err' ? 9000 : 4000);
     const same = liveToasts.get(key);
+    // A new undo action must never invoke an earlier operation's callback.
+    if (same && (o.action || o.actions)) same.api.close();
     if (same && same.el.isConnected) {
       same.count += 1;
       same.pill.textContent = '×' + same.count;
@@ -124,11 +126,13 @@
     let left = full, at = 0, timer = 0, paused = false;
     const remove = () => { clearTimeout(timer); t.remove(); if (liveToasts.get(key) === rec) liveToasts.delete(key); };
     const run = () => { at = performance.now(); clearTimeout(timer); timer = setTimeout(remove, left); };
-    const action = o.action ? h('button', { class: 'btn ghost sm', type: 'button', text: o.action.label, on: { click: () => { remove(); o.action.run(); } } }) : null;
+    const actions = (o.actions || (o.action ? [o.action] : [])).map(action =>
+      h('button', { class: 'btn ghost sm', type: 'button', text: action.label,
+        on: { click: () => { remove(); action.run(); } } }));
     const msgEl = h('span', { class: 'toast-message', text: msg });
     const pill = h('span', { class: 'toast-n', hidden: true, attrs: { 'aria-hidden': 'true' } });
     const t = h('div', { class: 'toast ' + kind, attrs: { role: kind === 'err' ? 'alert' : 'status' } }, [
-      icon(glyph), msgEl, pill, action, ib('close', T('알림 닫기'), remove, { tip: T('닫기') }),
+      icon(glyph), msgEl, pill, ...actions, ib('close', T('알림 닫기'), remove, { tip: T('닫기') }),
     ]);
     // 실제로 포인터를 움직여 올렸을 때만 멈춤 (가만히 있던 커서 아래에 새 알림이 떠도 멈추지 않음)
     t.addEventListener('pointermove', (e) => {

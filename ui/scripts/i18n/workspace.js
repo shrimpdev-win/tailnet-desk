@@ -1,0 +1,51 @@
+/* Shared viewer terminology in Korean, English, Simplified Chinese and Japanese. */
+(() => {
+  'use strict';
+  const lines = [
+    ['창 옮기기', 'Move window', '移动窗口', 'ウィンドウを移動'],
+    ['모니터 메뉴', 'Monitor menu', '显示器菜单', 'モニターメニュー'],
+    ['드래그해 순서 변경 · 더블클릭으로 주 영역과 교체', 'Drag to reorder · Double-click to swap with the main pane', '拖动以排序 · 双击与主区域交换', 'ドラッグで並べ替え · ダブルクリックでメイン領域と交換'],
+    ['화면 순서를 변경했습니다', 'Screen order changed', '已更改屏幕顺序', '画面の順序を変更しました'],
+    ['실행 취소', 'Undo', '撤销', '元に戻す'],
+    ['서로 교환', 'Swap', '交换', '入れ替え'],
+    ['앞에 넣기', 'Insert before', '插入到前面', '前に挿入'],
+    ['뒤에 넣기', 'Insert after', '插入到后面', '後ろに挿入'],
+    ['이 창에 남겨 둘 화면이 없습니다', 'No other screen can stay in this window', '此窗口中没有可保留的其他屏幕', 'このウィンドウに残せる他の画面がありません'],
+    ['다시 합치기', 'Rejoin', '重新合并', '再結合'],
+    ['합칠 창을 선택하세요', 'Choose a window to join', '选择要合并到的窗口', '結合先のウィンドウを選択'],
+    ['주 영역과 교환', 'Swap with main pane', '与主区域交换', 'メイン領域と入れ替え'],
+    ['한 칸 앞으로', 'Move earlier', '向前移一格', '1つ前へ'],
+    ['한 칸 뒤로', 'Move later', '向后移一格', '1つ後ろへ'],
+    ['배치 변경', 'Change layout', '更改布局', 'レイアウトを変更'],
+    ['아래 필름 띠', 'Bottom strip', '底部横条', '下部ストリップ'],
+    ['좌 3단 / 우 1', 'Three on left', '左三右一', '左3段・右1'],
+    ['배치 초기화', 'Reset layout', '重置布局', '配置をリセット'],
+    ['화면 교체', 'Replace screen', '替换屏幕', '画面を入れ替え'],
+    ['이 창으로 가져오기', 'Bring here', '移到此窗口', 'ここに移す'],
+    ['교체할 화면을 선택하세요', 'Which screen should be replaced?', '选择要替换的屏幕', '入れ替える画面を選択'],
+    ['이 화면에서 옮길 창을 먼저 선택하세요', 'Select a window on this screen first', '请先在此屏幕上选中要移动的窗口', '先にこの画面で移動するウィンドウを選んでください'],
+    ['보호된 창은 옮길 수 없습니다', 'Protected windows cannot be moved', '无法移动受保护的窗口', '保護されたウィンドウは移動できません'],
+    ['창이나 화면이 변경됐습니다. 다시 선택하세요', 'The window or display changed. Select again.', '窗口或屏幕已变化，请重新选择', 'ウィンドウまたは画面が変わりました。選び直してください'],
+    ['시간이 지났습니다. 창을 다시 선택하세요', 'Selection expired. Select the window again.', '选择已过期，请重新选择窗口', '時間切れです。ウィンドウを選び直してください'],
+    ['화면을 사용할 수 없습니다. 모니터 연결을 확인하세요', 'Display unavailable. Check the monitor connection.', '屏幕不可用，请检查显示器连接', '画面を使用できません。モニターの接続を確認してください'],
+    ['지금은 창을 옮길 권한이 없습니다', 'You cannot move windows right now', '当前没有移动窗口的权限', '現在ウィンドウを移動する権限がありません'],
+    ['이전 요청의 결과를 확인하고 있습니다', 'Checking the previous request', '正在确认上一次请求的结果', '前のリクエストの結果を確認しています'],
+    ['이동 결과를 확인하지 못했습니다. 창 위치를 확인하세요', 'Move unconfirmed. Check the window position.', '无法确认移动结果，请检查窗口位置', '移動結果が不明です。ウィンドウの位置を確認してください'],
+    ['창을 옮기지 못했습니다. 창 상태를 확인하세요', 'Could not move the window. Check its state.', '无法移动窗口，请检查窗口状态', '移動できませんでした。ウィンドウの状態を確認してください'],
+    ['창을 원래 위치로 되돌렸습니다', 'Window restored to its original position', '窗口已恢复到原位置', 'ウィンドウを元の位置に戻しました'],
+    ['{n}번 모니터로 이동했습니다', 'Moved to monitor {n}', '已移到显示器 {n}', 'モニター{n}に移動しました'],
+    ['{n}번 보기', 'View {n}', '查看 {n}', '{n} を表示'],
+    ['활성 창 확인 중', 'Checking active window', '正在确认活动窗口', 'アクティブなウィンドウを確認中'],
+    ['번호 또는 방향키와 Enter로 이동 · Esc로 취소', 'Number or arrows + Enter to move · Esc to cancel', '按数字键或方向键和 Enter 移动 · Esc 取消', '数字キーまたは矢印キーと Enter で移動 · Esc でキャンセル'],
+    ['가상', 'Virtual', '虚拟', '仮想'],
+    ['물리', 'Physical', '物理', '物理'],
+    ['현재', 'Here', '当前', '現在'],
+    ['활성 창', 'Active window', '活动窗口', 'アクティブなウィンドウ'],
+    ['옮길 다른 모니터가 없습니다', 'No other monitor is connected', '没有其他可用的显示器', '移動先のモニターがありません'],
+    ['이 PC는 창 옮기기를 지원하지 않습니다', 'This PC does not support moving windows', '此电脑不支持移动窗口', 'このPCはウィンドウの移動に対応していません'],
+    ['진행 중인 조작을 먼저 마치세요', 'Finish your current action first', '请先完成当前操作', '先に現在の操作を完了してください'],
+  ];
+  for (const [i, lang] of ['en', 'zh', 'ja'].entries()) {
+    TD.i18n.add(lang, Object.fromEntries(lines.map(row => [row[0], row[i + 1]])));
+  }
+})();

@@ -12,18 +12,29 @@
     <script src="scripts/i18n/en.js"></script>
     <script src="scripts/i18n/zh.js"></script>
     <script src="scripts/i18n/ja.js"></script>
+    <script src="scripts/i18n/workspace.js"></script>
+    <script src="scripts/i18n/actions.js"></script>
+    <script src="scripts/i18n/tools.js"></script>
     <link rel="stylesheet" href="styles/tokens.css">
     <link rel="stylesheet" href="styles/base.css">
     <link rel="stylesheet" href="styles/icons.css">
     <link rel="stylesheet" href="styles/viewer.css">
+    <link rel="stylesheet" href="styles/window-move.css">
+    <link rel="stylesheet" href="styles/quick-actions.css">
+    <link rel="stylesheet" href="styles/viewer-tools.css">
     <script defer src="scripts/dom.js"></script>
+    <script defer src="scripts/workspace-layout.js"></script>
     <script defer src="scripts/tooltip.js"></script>
+    <script defer src="scripts/monitor-menu.js"></script>
+    <script defer src="scripts/window-move.js"></script>
     <script defer src="scripts/mock.js"></script>
     <script defer src="scripts/ipc.js"></script>
     <script defer src="scripts/scancodes.js"></script>
     <script defer src="scripts/frame-decoder.js"></script>
     <script defer src="scripts/help-content.js"></script>
+    <script defer src="scripts/action-icons.js"></script>
     <script defer src="scripts/quick-actions.js"></script>
+    <script defer src="scripts/viewer-tools.js"></script>
     <script defer src="scripts/viewer.js"></script>
   </head>
   <body class="viewer">
@@ -44,6 +55,7 @@
         <button id="b-vadd" class="ib" type="button" aria-label="원격 PC에 가상 모니터 추가" data-tip="가상 모니터" aria-haspopup="dialog" aria-expanded="false" aria-controls="vdd-pop" data-i18n-attr="aria-label data-tip" hidden><span class="ico i-plus" aria-hidden="true"></span></button>
         <button id="b-split" class="ib" type="button" data-item="split" aria-haspopup="dialog" aria-expanded="false" aria-controls="split-pop" aria-label="스플릿 보기" data-tip="스플릿 보기" aria-pressed="false" data-i18n-attr="aria-label data-tip"><span class="ico i-split" aria-hidden="true"></span></button>
         <button id="b-pop" class="ib" type="button" aria-controls="popout-pop" aria-expanded="false" data-item="popout" aria-label="새 창으로 분리" data-tip="새 창으로 분리" data-i18n-attr="aria-label data-tip"><span class="ico i-popout" aria-hidden="true"></span></button>
+        <button id="b-move" class="ib" type="button" aria-haspopup="dialog" aria-label="창 옮기기" data-tip="창 옮기기" data-i18n-attr="aria-label data-tip"><span class="ico i-window" aria-hidden="true"></span></button>
         <span class="tsep" aria-hidden="true"></span>
         <button id="b-q" class="ib" type="button" data-item="quality" aria-label="화질 / FPS" data-tip="화질" aria-haspopup="true" aria-expanded="false" aria-controls="pop" data-i18n-attr="aria-label data-tip"><span class="ico i-quality" aria-hidden="true"></span></button>
         <button id="b-scale" class="ib" type="button" data-item="scale" hidden aria-label="배율 전환 (맞춤 / 1:1)" data-tip="창에 맞춤" aria-pressed="false" data-i18n-attr="aria-label"><span class="ico i-scale-fit" aria-hidden="true"></span></button>
@@ -60,7 +72,7 @@
         <button id="b-custom" class="ib" type="button" aria-label="툴바 편집" data-tip="툴바 편집" aria-haspopup="true" aria-expanded="false" aria-controls="cpop" data-i18n-attr="aria-label data-tip"><span class="ico i-sliders" aria-hidden="true"></span></button>
         <button id="b-disc" class="ib danger" type="button" aria-label="연결 끊기" data-tip="연결 끊기" data-i18n-attr="aria-label data-tip"><span class="ico i-disconnect" aria-hidden="true"></span></button>
       </div>
-      <div id="split-pop" class="pop panel-pop split-pop" role="dialog" aria-label="스플릿 배치" data-i18n-attr="aria-label" hidden></div>
+      <div id="split-pop" class="pop panel-pop split-pop" role="dialog" aria-label="배치 변경" data-i18n-attr="aria-label" hidden></div>
       <div id="popout-pop" class="pop panel-pop monitor-pop" role="dialog" aria-label="새 창으로 분리" data-i18n-attr="aria-label" hidden></div>
       <div id="vdd-pop" class="pop panel-pop monitor-pop" role="dialog" aria-label="가상 모니터" data-i18n-attr="aria-label" hidden></div>
       <div id="pop" class="pop" role="group" hidden>
