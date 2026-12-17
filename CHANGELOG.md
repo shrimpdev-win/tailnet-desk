@@ -2,8 +2,10 @@
 
 ## Unreleased
 
-- Move an active app between remote monitors with **Ctrl+Alt+G**, the toolbar, a monitor badge menu or a quick action. Follow the window or undo the move from the result message.
+- Move an active app between remote monitors with **F8**, the toolbar, a monitor badge menu or a quick action. Follow the window or undo the move from the result message.
 - Insert and swap panels, detach and rejoin screens, and restore layouts by matching the host's display configuration. Move or pin the toolbar and detach the performance readout.
+- Run commands from **Customize toolbar**, control visibility with the eye icons and reopen a hidden dock from the toolbar. Viewer title bars follow the app theme. The edge controls fade away when idle.
+- Use **File manager** to send files and check this PC’s received files even with no prior transfers in the session.
 - Customize the built-in move command and select local icons per host. Existing custom action slots remain available.
 - Optionally remember approved devices for up to 24 hours. Control the permission on the host and forget saved access on the viewer.
 
