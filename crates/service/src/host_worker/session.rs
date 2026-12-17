@@ -449,6 +449,20 @@ pub(crate) struct TransitionPlan {
     pub(crate) messages: Vec<WireMessage>,
 }
 
+impl TransitionPlan {
+    async fn prepare_input(
+        &self,
+        input: &InputActor,
+        snapshot: &watch::Sender<Arc<SessionSnapshot>>,
+    ) {
+        if self.held {
+            snapshot.send_replace(Arc::new(self.next.clone()));
+        }
+        // SetEpoch releases held keys and retires stale jobs in one actor turn.
+        input.set_epoch(self.next.epoch).await;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn plan_desktop_transition(
     old: &SessionSnapshot,
@@ -1314,12 +1328,7 @@ async fn run_desktop_supervisor(
                 policy.clone()
             },
         );
-        if plan.held {
-            snapshot.send_replace(Arc::new(plan.next.clone()));
-            let _ = input.release_all().await;
-        } else {
-            input.set_epoch(plan.next.epoch).await;
-        }
+        plan.prepare_input(&input, &snapshot).await;
 
         for msg in plan.messages {
             if matches!(msg, WireMessage::StateBarrier { .. }) {
@@ -2500,6 +2509,42 @@ mod tests {
         ));
         for message in plan.messages {
             assert!(encode_wire_message(&message).is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn held_transition_rejects_input_from_the_previous_epoch() {
+        for desktop in [
+            DesktopKind::ScreenSaver,
+            DesktopKind::Unknown,
+            DesktopKind::Winlogon,
+        ] {
+            let input = InputActor::spawn(false);
+            let old = Arc::new(SessionSnapshot::initial(sample_monitors(), false));
+            let bounds = VirtualDesktopBounds::from_monitors(&old.monitors).unwrap();
+            let (snapshot, current) = watch::channel(old.clone());
+            let plan = plan_desktop_transition(
+                &old,
+                desktop,
+                false,
+                sample_monitors(),
+                None,
+                false,
+                false,
+                true,
+                true,
+            )
+            .unwrap();
+            assert!(plan.held);
+            plan.prepare_input(&input, &snapshot).await;
+            assert_eq!(current.borrow().epoch, plan.next.epoch);
+
+            // Submit a delayed job without generating a native key or pointer event.
+            assert_eq!(
+                input.inject(InputEvent::ReleaseAllKeys, &old, bounds).await,
+                Err("Input layout changed".into()),
+                "{desktop:?}"
+            );
         }
     }
 
