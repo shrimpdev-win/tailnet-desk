@@ -8,7 +8,16 @@ use crate::{
 };
 use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
-use std::{fmt::Write, fs, path::Path, sync::Mutex, time::Duration};
+use std::{
+    collections::BTreeMap,
+    fmt::Write,
+    fs,
+    io::{ErrorKind, Read},
+    os::windows::fs::{MetadataExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+    sync::Mutex,
+    time::Duration,
+};
 use tailnet_desk_protocol::{
     AuthMode, DesktopKind, DeviceAccess, ServiceIpcRequest, WireMessage, DEVICE_GRANT_TTL_SECS,
     EXT_REMEMBER_DEVICE,
@@ -17,12 +26,23 @@ use tailnet_desk_service::{device_digest, DeviceChangeGuard, HostStore};
 use tailnet_desk_tailnet::{TailnetStatus, VerifiedPeer};
 use tauri::{AppHandle, State, WebviewWindow};
 use tokio::{sync::oneshot, time::timeout};
+use windows::{
+    core::HSTRING,
+    Win32::Storage::FileSystem::{
+        MoveFileExW, DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_GENERIC_READ, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    },
+};
 use zeroize::{Zeroize, Zeroizing};
 
 pub(crate) const REAUTHENTICATE: &str =
     "[td:auth.rememberExpired] Device access unavailable. Authenticate again.";
 const UNAVAILABLE: &str = "[td:auth.rememberUnavailable] Device access unavailable";
-static VIEWER_STORE: Mutex<()> = Mutex::new(());
+const CLOCK_SKEW_SECS: u64 = 60;
+const MAX_CREDENTIAL_BYTES: u64 = 8192;
+// One pending grant per pin. Forgetting cancels a pending write even if the host
+// accepts it later. Never hold this lock while waiting for a network response.
+static VIEWER_STORE: Mutex<BTreeMap<PathBuf, PathBuf>> = Mutex::new(BTreeMap::new());
 
 #[derive(Default, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -135,6 +155,44 @@ fn reasonable_expiry(now: u64, until: u64) -> bool {
     until > now && until - now <= DEVICE_GRANT_TTL_SECS
 }
 
+// Only tolerate skew when receiving a fresh offer. The host must echo its
+// original deadline. Consent, reconnects and disk reads cannot refresh it.
+fn offer_deadline(now: u64, host_until: u64) -> Option<u64> {
+    let limit = now.checked_add(DEVICE_GRANT_TTL_SECS)?;
+    (host_until > now && host_until <= limit.saturating_add(CLOCK_SKEW_SECS))
+        .then_some(host_until.min(limit))
+}
+
+fn read_record(path: &Path, replacing: bool) -> R<Option<Vec<u8>>> {
+    // Check delete access up front so a locked destination fails before the
+    // host receives a replacement digest. Never follow a reparse point.
+    let mut options = fs::OpenOptions::new();
+    options
+        .access_mode(FILE_GENERIC_READ.0 | if replacing { DELETE.0 } else { 0 })
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(UNAVAILABLE.into()),
+    };
+    let meta = file.metadata().map_err(|_| UNAVAILABLE)?;
+    if !meta.is_file()
+        || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+        || (replacing && meta.permissions().readonly())
+        || meta.len() > MAX_CREDENTIAL_BYTES
+    {
+        return Err(UNAVAILABLE.into());
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_CREDENTIAL_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| UNAVAILABLE)?;
+    if bytes.len() as u64 > MAX_CREDENTIAL_BYTES {
+        return Err(UNAVAILABLE.into());
+    }
+    Ok(Some(bytes))
+}
+
 impl Credential {
     fn generate(offer: ViewerOffer) -> R<Self> {
         let mut bytes = Zeroizing::new([0u8; 32]);
@@ -155,12 +213,7 @@ impl Credential {
 
     fn load(pin: &Path, host_key: &str, viewer_key: &str, now: u64) -> Option<Self> {
         let _gate = VIEWER_STORE.lock().ok()?;
-        let path = pin.with_extension("remember");
-        let metadata = fs::symlink_metadata(&path).ok()?;
-        if !metadata.is_file() || metadata.len() > 8192 {
-            return None;
-        }
-        let mut cipher = fs::read(path).ok()?;
+        let mut cipher = read_record(&pin.with_extension("remember"), false).ok()??;
         let plain = storage::protect(&mut cipher, false).ok()?;
         let value: Self = serde_json::from_slice(&plain).ok()?;
         (value.host_key == host_key
@@ -172,17 +225,96 @@ impl Credential {
             .then_some(value)
     }
 
-    fn save(&self, dir: &Path, now: u64) -> R<()> {
-        let _gate = VIEWER_STORE.lock().map_err(|_| UNAVAILABLE)?;
-        let pin = dir.join(format!("peer-{}.sha256", self.host_key));
+    fn prepare(&self, dir: &Path, host_until: u64, now: u64) -> R<PreparedCredential> {
         if !reasonable_expiry(now, self.expires_at_unix)
-            || fs::read_to_string(&pin).map_err(|_| UNAVAILABLE)? != self.fingerprint
+            || host_until < self.expires_at_unix
+            || host_until - self.expires_at_unix > CLOCK_SKEW_SECS
         {
             return Err(UNAVAILABLE.into());
         }
         let mut plain = Zeroizing::new(serde_json::to_vec(self).map_err(|_| UNAVAILABLE)?);
         let cipher = storage::protect(&mut plain, true).map_err(|_| UNAVAILABLE)?;
-        storage::save(&pin.with_extension("remember"), &cipher).map_err(|_| UNAVAILABLE.into())
+        let pin = dir.join(format!("peer-{}.sha256", self.host_key));
+        let mut store = VIEWER_STORE.lock().map_err(|_| UNAVAILABLE)?;
+        if store.contains_key(&pin)
+            || fs::read_to_string(&pin).map_err(|_| UNAVAILABLE)? != self.fingerprint
+        {
+            return Err(UNAVAILABLE.into());
+        }
+        let previous = read_record(&pin.with_extension("remember"), true)?;
+        let pending = pin.with_extension(format!("{:032x}.pending", rand::random::<u128>()));
+        // save() flushes the ciphertext and performs a same-directory rename.
+        // The prior record remains the only active one until the host confirms.
+        storage::save(&pending, &cipher).map_err(|_| UNAVAILABLE)?;
+        store.insert(pin.clone(), pending.clone());
+        drop(store);
+        let prepared = PreparedCredential {
+            pin,
+            pending,
+            previous,
+            cipher,
+            fingerprint: self.fingerprint.clone(),
+            expires_at_unix: self.expires_at_unix,
+            host_until,
+            view_only: self.view_only,
+        };
+        let mut disk = read_record(&prepared.pending, true)?.ok_or(UNAVAILABLE)?;
+        if disk != *prepared.cipher
+            || storage::protect(&mut disk, false).map_err(|_| UNAVAILABLE)? != plain
+        {
+            return Err(UNAVAILABLE.into());
+        }
+        Ok(prepared)
+    }
+}
+
+struct PreparedCredential {
+    pin: PathBuf,
+    pending: PathBuf,
+    previous: Option<Vec<u8>>,
+    cipher: Zeroizing<Vec<u8>>,
+    fingerprint: String,
+    expires_at_unix: u64,
+    host_until: u64,
+    view_only: bool,
+}
+
+impl PreparedCredential {
+    fn commit(self, accepted: Option<u64>, now: u64) -> R<u64> {
+        let store = VIEWER_STORE.lock().map_err(|_| UNAVAILABLE)?;
+        let path = self.pin.with_extension("remember");
+        if accepted != Some(self.host_until)
+            || !reasonable_expiry(now, self.expires_at_unix)
+            || store.get(&self.pin) != Some(&self.pending)
+            || fs::read_to_string(&self.pin).map_err(|_| UNAVAILABLE)? != self.fingerprint
+            || read_record(&path, true)? != self.previous
+            || read_record(&self.pending, true)?.as_deref() != Some(self.cipher.as_slice())
+        {
+            return Err(UNAVAILABLE.into());
+        }
+        // SAFETY: Both paths are owned, same-directory files. The previous
+        // ciphertext stays intact if the atomic replacement fails.
+        unsafe {
+            MoveFileExW(
+                &HSTRING::from(self.pending.as_os_str()),
+                &HSTRING::from(path.as_os_str()),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        }
+        .map_err(|_| UNAVAILABLE)?;
+        Ok(self.expires_at_unix)
+    }
+}
+
+impl Drop for PreparedCredential {
+    fn drop(&mut self) {
+        if let Ok(mut store) = VIEWER_STORE.lock() {
+            if store.get(&self.pin) == Some(&self.pending) {
+                store.remove(&self.pin);
+            }
+        }
+        // On success the pending path has already been renamed.
+        let _ = fs::remove_file(&self.pending);
     }
 }
 
@@ -213,7 +345,8 @@ fn saved_devices(dir: &Path, status: &TailnetStatus, now: u64) -> Vec<SavedDevic
 }
 
 pub(crate) fn remove_for_pin(pin: &Path) -> R<bool> {
-    let _gate = VIEWER_STORE.lock().map_err(|_| UNAVAILABLE)?;
+    let mut store = VIEWER_STORE.lock().map_err(|_| UNAVAILABLE)?;
+    store.remove(pin);
     match fs::remove_file(pin.with_extension("remember")) {
         Ok(()) => Ok(true),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -250,6 +383,7 @@ pub(crate) fn proof(
 }
 
 struct ViewerOffer {
+    host_until: u64,
     host_key: String,
     viewer_key: String,
     fingerprint: String,
@@ -271,17 +405,22 @@ impl ViewerAccess {
         peer: &VerifiedPeer,
         local_id: Option<&str>,
         fingerprint: &str,
-        expires_at_unix: u64,
+        host_until: u64,
         view_only: bool,
     ) {
         let Some(local) = local_id else { return };
-        if !matches!(mode, AuthMode::UnattendedPin | AuthMode::HostApprovalPopup)
-            || !now_unix().is_ok_and(|now| reasonable_expiry(now, expires_at_unix))
-        {
+        if !matches!(mode, AuthMode::UnattendedPin | AuthMode::HostApprovalPopup) {
             return;
         }
+        let Some(expires_at_unix) = now_unix()
+            .ok()
+            .and_then(|now| offer_deadline(now, host_until))
+        else {
+            return;
+        };
         self.view_only |= mode == AuthMode::HostApprovalPopup && view_only;
         self.offer = Some(ViewerOffer {
+            host_until,
             host_key: storage::key(&peer.tailnet_name, &peer.peer_id),
             viewer_key: storage::key(&peer.tailnet_name, local),
             fingerprint: fingerprint.to_owned(),
@@ -344,7 +483,7 @@ pub(crate) async fn remember_device(
     remember: bool,
 ) -> Result<Option<u64>, String> {
     main_only(&window)?;
-    let (credential, receiver, sender) = {
+    let (offer, sender) = {
         let mut inner = state.lock()?;
         let session = inner.viewers.get_mut(&session_id).ok_or(UNAVAILABLE)?;
         let offer = session.remember.offer.take();
@@ -354,38 +493,59 @@ pub(crate) async fn remember_device(
         let offer = offer
             .filter(|o| eligible(session) && o.view_only == session.info.view_only)
             .ok_or(UNAVAILABLE)?;
+        (offer, session.sender.clone().ok_or(UNAVAILABLE)?)
+    };
+    // DPAPI and disk operations must finish before the host can replace a
+    // grant. Do not hold the session lock while doing blocking I/O.
+    let (prepared, digest) = crate::transport::blocking(move || {
+        let dir = storage::directory(&app).map_err(|_| UNAVAILABLE)?;
+        let host_until = offer.host_until;
         let credential = Credential::generate(offer)?;
-        let digest = device_digest(&credential.proof);
+        let prepared = credential.prepare(&dir, host_until, now_unix()?)?;
+        Ok((prepared, device_digest(&credential.proof)))
+    })
+    .await?;
+    let current = |session: &Session| {
+        eligible(session)
+            && session
+                .sender
+                .as_ref()
+                .is_some_and(|tx| tx.same_channel(&sender))
+    };
+    let receiver = {
+        let mut inner = state.lock()?;
+        let session = inner.viewers.get_mut(&session_id).ok_or(UNAVAILABLE)?;
+        if !current(session)
+            || session.info.view_only != prepared.view_only
+            || !reasonable_expiry(now_unix()?, prepared.expires_at_unix)
+            || VIEWER_STORE
+                .lock()
+                .map_err(|_| UNAVAILABLE)?
+                .get(&prepared.pin)
+                != Some(&prepared.pending)
+        {
+            return Err(UNAVAILABLE.into());
+        }
         let (reply, receiver) = oneshot::channel();
-        let sender = session.sender.clone().ok_or(UNAVAILABLE)?;
         sender
             .try_send(WireMessage::RememberDevice { digest })
             .map_err(|_| UNAVAILABLE)?;
         session.remember.reply = Some(reply);
-        (credential, receiver, sender)
+        receiver
     };
     let accepted = timeout(Duration::from_secs(4), receiver)
         .await
         .map_err(|_| UNAVAILABLE)?
         .map_err(|_| UNAVAILABLE)?;
-    if accepted != Some(credential.expires_at_unix) {
-        return Err(UNAVAILABLE.into());
-    }
     {
         let mut inner = state.lock()?;
         let session = inner.viewers.get_mut(&session_id).ok_or(UNAVAILABLE)?;
-        if !eligible(session)
-            || !session
-                .sender
-                .as_ref()
-                .is_some_and(|tx| tx.same_channel(&sender))
-        {
+        if accepted != Some(prepared.host_until) || !current(session) {
             return Err(UNAVAILABLE.into());
         }
-        session.remember.view_only = credential.view_only;
+        session.remember.view_only |= prepared.view_only;
     }
-    credential.save(&storage::directory(&app)?, now_unix()?)?;
-    Ok(accepted)
+    crate::transport::blocking(move || prepared.commit(accepted, now_unix()?).map(Some)).await
 }
 
 #[cfg(test)]
@@ -430,17 +590,182 @@ mod tests {
         }
     }
 
+    struct TestStore {
+        dir: PathBuf,
+        pin: PathBuf,
+        record: PathBuf,
+        now: u64,
+        end: u64,
+    }
+
+    impl TestStore {
+        fn new() -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("tnd-remember-ui-{:032x}", rand::random::<u128>()));
+            fs::create_dir(&dir).unwrap();
+            let pin = storage::pin_path(&dir, &test_peer());
+            fs::write(&pin, "e".repeat(64)).unwrap();
+            let record = pin.with_extension("remember");
+            let now = now_unix().unwrap();
+            Self {
+                dir,
+                pin,
+                record,
+                now,
+                end: now + DEVICE_GRANT_TTL_SECS,
+            }
+        }
+
+        fn credential(&self) -> Credential {
+            let peer = test_peer();
+            Credential::generate(ViewerOffer {
+                host_key: storage::key(&peer.tailnet_name, &peer.peer_id),
+                viewer_key: storage::key(&peer.tailnet_name, "viewer"),
+                fingerprint: "e".repeat(64),
+                view_only: true,
+                expires_at_unix: self.end,
+                host_until: self.end,
+            })
+            .unwrap()
+        }
+
+        fn stage(&self) -> R<PreparedCredential> {
+            self.credential().prepare(&self.dir, self.end, self.now)
+        }
+
+        fn publish(&self) -> Vec<u8> {
+            self.stage()
+                .unwrap()
+                .commit(Some(self.end), self.now)
+                .unwrap();
+            fs::read(&self.record).unwrap()
+        }
+    }
+
+    impl Drop for TestStore {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn small_clock_skew_never_extends_either_deadline() {
+        let store = TestStore::new();
+        let now = store.now;
+        let end = store.end;
+        assert_eq!(offer_deadline(now, now), None);
+        assert_eq!(offer_deadline(now, now - 1), None);
+        assert_eq!(offer_deadline(now, end - 5), Some(end - 5));
+        assert_eq!(offer_deadline(now, end), Some(end));
+        assert_eq!(offer_deadline(now, end + 5), Some(end));
+        assert_eq!(offer_deadline(now, end + CLOCK_SKEW_SECS), Some(end));
+        assert_eq!(offer_deadline(now, end + CLOCK_SKEW_SECS + 1), None);
+        assert_eq!(offer_deadline(u64::MAX - 1, u64::MAX), None);
+        let host_until = end + 5;
+        let value = store.credential();
+        let stage = || value.prepare(&store.dir, host_until, now + 20).unwrap();
+        assert!(stage().commit(Some(end), now + 21).is_err());
+        assert!(!store.record.exists());
+        assert_eq!(stage().commit(Some(host_until), now + 21).unwrap(), end);
+        assert_eq!(
+            saved_devices(&store.dir, &test_status(), end - 1)[0].expires_at_unix,
+            end
+        );
+        assert!(saved_devices(&store.dir, &test_status(), end).is_empty());
+        assert!(value.prepare(&store.dir, host_until, end).is_err());
+    }
+
+    #[test]
+    fn destination_must_be_replaceable_before_sending_a_digest() {
+        let store = TestStore::new();
+        fs::create_dir(&store.record).unwrap();
+        assert!(store.stage().is_err());
+        fs::remove_dir(&store.record).unwrap();
+        let original = store.publish();
+        let locked = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&store.record)
+            .unwrap();
+        assert!(store.stage().is_err());
+        drop(locked);
+        fs::write(&store.pin, "f".repeat(64)).unwrap();
+        assert!(store.stage().is_err());
+        assert_eq!(fs::read(&store.record).unwrap(), original);
+        assert_eq!(fs::read_dir(&store.dir).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn only_confirmed_grants_replace_previous_ciphertext() {
+        let store = TestStore::new();
+        let original = store.publish();
+        let value = store.credential();
+        let staged = value.prepare(&store.dir, store.end, store.now).unwrap();
+        let pending_path = staged.pending.clone();
+        let disk = fs::read(&pending_path).unwrap();
+        assert!(!String::from_utf8_lossy(&disk).contains(&value.proof));
+        assert_eq!(fs::read(&store.record).unwrap(), original);
+        assert!(store.stage().is_err());
+        drop(staged); // Dropped network response or timeout.
+        assert!(!pending_path.exists());
+        for (accepted, now) in [
+            (None, store.now),
+            (Some(store.end - 1), store.now),
+            (Some(store.end), store.end),
+        ] {
+            let staged = store.stage().unwrap();
+            let path = staged.pending.clone();
+            assert!(staged.commit(accepted, now).is_err());
+            assert!(!path.exists());
+            assert_eq!(fs::read(&store.record).unwrap(), original);
+        }
+        let replacement = store.publish();
+        assert_ne!(original, replacement);
+        assert_eq!(fs::read_dir(&store.dir).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn stale_or_corrupted_staging_does_not_resurrect_forgotten_access() {
+        let store = TestStore::new();
+        let original = store.publish();
+        let staged = store.stage().unwrap();
+        fs::write(&staged.pending, b"modified").unwrap();
+        assert!(staged.commit(Some(store.end), store.now).is_err());
+        assert_eq!(fs::read(&store.record).unwrap(), original);
+
+        let staged = store.stage().unwrap();
+        fs::write(&store.pin, "f".repeat(64)).unwrap();
+        assert!(staged.commit(Some(store.end), store.now).is_err());
+        assert_eq!(fs::read(&store.record).unwrap(), original);
+        fs::write(&store.pin, "e".repeat(64)).unwrap();
+
+        let staged = store.stage().unwrap();
+        fs::write(&store.record, b"newer").unwrap();
+        assert!(staged.commit(Some(store.end), store.now).is_err());
+        assert_eq!(fs::read(&store.record).unwrap(), b"newer");
+
+        let staged = store.stage().unwrap();
+        assert!(remove_for_pin(&store.pin).unwrap());
+        assert!(staged.commit(Some(store.end), store.now).is_err());
+        assert!(!store.record.exists());
+
+        let staged = store.stage().unwrap();
+        assert!(!remove_for_pin(&store.pin).unwrap());
+        let next = store.stage().unwrap();
+        assert!(staged.commit(Some(store.end), store.now).is_err());
+        assert!(!store.record.exists());
+        assert!(next.commit(Some(store.end), store.now).is_ok());
+    }
+
     #[test]
     fn protected_store_reloads_without_granting_other_devices_or_control() {
-        let dir =
-            std::env::temp_dir().join(format!("tnd-remember-ui-{:032x}", rand::random::<u128>()));
-        fs::create_dir(&dir).unwrap();
+        let store = TestStore::new();
+        let dir = store.dir.clone();
+        let pin = store.pin.clone();
         let peer = test_peer();
-        let pin = storage::pin_path(&dir, &peer);
         let fp = "e".repeat(64);
-        fs::write(&pin, &fp).unwrap();
-        let now = now_unix().unwrap();
-        let end = now + DEVICE_GRANT_TTL_SECS;
+        let now = store.now;
+        let end = store.end;
         let mut session = ViewerAccess::default();
         session.set_offer(
             AuthMode::HostApprovalPopup,
@@ -454,7 +779,10 @@ mod tests {
         let value = Credential::generate(session.offer.take().unwrap()).unwrap();
         assert_eq!(value.proof.len(), 64);
         assert!(!pin.with_extension("remember").exists());
-        value.save(&dir, now).unwrap();
+        let prepared = value.prepare(&dir, end, now).unwrap();
+        assert!(!pin.with_extension("remember").exists());
+        assert!(prepared.pending.exists());
+        assert_eq!(prepared.commit(Some(end), now).unwrap(), end);
         let saved = fs::read(pin.with_extension("remember")).unwrap();
         assert!(!String::from_utf8_lossy(&saved).contains(&value.proof));
         let mut status = test_status();
@@ -489,7 +817,6 @@ mod tests {
         assert!(!remove_for_pin(&pin).unwrap());
         assert!(pin.exists());
         assert!(proof(&pin, &peer, Some("viewer"), &fp, true, now).is_err());
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -505,7 +832,7 @@ mod tests {
             (
                 AuthMode::UnattendedPin,
                 Some("viewer"),
-                now + DEVICE_GRANT_TTL_SECS + 20,
+                now + DEVICE_GRANT_TTL_SECS + CLOCK_SKEW_SECS + 20,
                 false,
             ),
             (AuthMode::UnattendedPin, Some("viewer"), now + 60, true),
