@@ -781,6 +781,10 @@ pub fn poll_viewer_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    mod webview;
+
     fn session() -> Session {
         use tailnet_desk_protocol::{DesktopKind, MonitorInfo, QualityProfile};
         let info = SessionInfoDto {

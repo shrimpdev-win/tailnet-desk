@@ -52,6 +52,12 @@ For an isolated Windows check on an interactive desktop with two or more display
 cargo test --workspace --locked isolated_hidden_frame_placement_and_protection -- --ignored --nocapture
 ```
 
+To exercise the shipped viewer in a hidden WebView2 window, run the test below on an interactive Windows desktop. It uses a temporary profile, real Tauri IPC and a synthetic session. It checks monitor ownership, denied moves and a desktop state transition. It does not start a host, access saved credentials or send remote input.
+
+```powershell
+cargo test -p tailnet-desk --lib --locked -j 2 isolated_viewer_webview_uses_native_snapshots -- --ignored --nocapture --test-threads=1
+```
+
 ### Check on two authorized Windows PCs
 
 1. Exercise both the ordinary host and the Windows service. With a test document active on monitor 1, use **Ctrl+Alt+G** to move it to a hidden monitor. Confirm that the viewer stays on monitor 1 and the video subscription set is unchanged. Test **View**, **Undo**, a detached viewer and mixed scaling.
