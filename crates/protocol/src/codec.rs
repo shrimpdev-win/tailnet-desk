@@ -207,6 +207,22 @@ fn valid_request_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
+fn valid_mode_code(code: &Option<String>) -> bool {
+    code.as_deref().is_none_or(|s| {
+        matches!(
+            s,
+            "viewOnly"
+                | "secureDesktop"
+                | "privacyPaused"
+                | "unknownMonitor"
+                | "unsupportedMode"
+                | "pendingConfirm"
+                | "confirmTimeout"
+                | "applyFailed"
+        )
+    })
+}
+
 fn layout_ids(ids: &[u32], max: usize, monitors: &[MonitorInfo]) -> bool {
     ids.len() <= max
         && ids
@@ -228,6 +244,12 @@ fn validate_message(msg: &WireMessage) -> Result<(), ProtocolError> {
             ..
         } => {
             valid_extensions(extensions, 8)
+                && !extensions.iter().any(|v| {
+                    matches!(
+                        v.as_str(),
+                        EXT_DISPLAY_MODE | EXT_HOST_CURTAIN | EXT_HOST_PRIVACY_PAUSE
+                    )
+                })
                 && valid_extensions(extra_extensions, 16)
                 && !extra_extensions.iter().any(|v| extensions.contains(v))
         }
@@ -312,7 +334,76 @@ fn validate_message(msg: &WireMessage) -> Result<(), ProtocolError> {
         }
         WireMessage::WindowMove { request } => request.valid(),
         WireMessage::WindowMoveResult { result } => result.valid(),
-        WireMessage::AddVirtualMonitor {
+        WireMessage::ListDisplayModes { request_id, .. }
+        | WireMessage::ConfirmDisplayMode { request_id, .. }
+        | WireMessage::RevertDisplayMode { request_id, .. }
+        | WireMessage::SetHostCurtain { request_id, .. } => valid_request_id(request_id),
+        WireMessage::DisplayModes {
+            request_id,
+            current,
+            original,
+            modes,
+            code,
+            ..
+        } => {
+            valid_request_id(request_id)
+                && modes.len() <= MAX_DISPLAY_MODES
+                && modes
+                    .iter()
+                    .chain(current)
+                    .chain(original)
+                    .all(DisplayModeOption::is_valid)
+                && valid_mode_code(code)
+        }
+        WireMessage::DisplayModeResult {
+            request_id,
+            current,
+            pending_confirm,
+            confirm_secs,
+            ok,
+            reverted,
+            code,
+            ..
+        } => {
+            valid_request_id(request_id)
+                && current.iter().all(DisplayModeOption::is_valid)
+                && valid_mode_code(code)
+                && if *pending_confirm {
+                    *ok && !reverted && *confirm_secs == DISPLAY_MODE_CONFIRM_SECS
+                } else {
+                    *confirm_secs == 0
+                }
+        }
+        WireMessage::HostCurtainState {
+            request_id,
+            active,
+            allowed,
+            reason,
+        } => {
+            request_id.as_deref().is_none_or(valid_request_id)
+                && (!active || *allowed)
+                && reason.as_deref().is_none_or(|s| {
+                    matches!(
+                        s,
+                        "disabledByHost"
+                            | "viewOnly"
+                            | "secureDesktop"
+                            | "privacyPaused"
+                            | "unsupportedOs"
+                            | "localEscape"
+                            | "applyFailed"
+                    )
+                })
+        }
+        WireMessage::HostPrivacyState { .. } => true,
+        WireMessage::SetDisplayMode {
+            request_id,
+            width,
+            height,
+            refresh_hz,
+            ..
+        }
+        | WireMessage::AddVirtualMonitor {
             request_id,
             width,
             height,
@@ -320,9 +411,12 @@ fn validate_message(msg: &WireMessage) -> Result<(), ProtocolError> {
             ..
         } => {
             valid_request_id(request_id)
-                && (640..=7680).contains(width)
-                && (480..=4320).contains(height)
-                && (24..=240).contains(refresh_hz)
+                && DisplayModeOption {
+                    width: *width,
+                    height: *height,
+                    refresh_hz: *refresh_hz,
+                }
+                .is_valid()
         }
         WireMessage::RemoveVirtualMonitor { request_id, .. } => valid_request_id(request_id),
         WireMessage::VirtualDisplayResult {

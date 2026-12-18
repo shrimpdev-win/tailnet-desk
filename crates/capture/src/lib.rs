@@ -1,6 +1,8 @@
 //! Desktop Duplication capture and lossless BGRA tile transport.
 mod codec;
+mod curtain;
 mod display;
+mod display_mode;
 mod dxgi;
 mod gdi;
 mod mf_h264;
@@ -11,7 +13,11 @@ mod vdd_install;
 pub use vdd_control::probe_display_inventory;
 
 pub use codec::{decode_dirty_rect_frame, DirtyRectEncoder};
+pub use curtain::{CurtainDismissal, CurtainError, HostPrivacyCurtain};
 pub use display::detect_virtual_display;
+pub use display_mode::{
+    apply_display_mode, list_display_modes, DisplayModeError, DisplayModeSession, SavedDisplayMode,
+};
 pub use dxgi::DxgiFrameSource;
 pub use gdi::{release_thread_desktop, sync_thread_to_input_desktop};
 pub use mf_h264::{AdaptiveEncoder, MfH264Encoder};

@@ -300,8 +300,8 @@ pub(super) struct GdiCapture {
     allow_secure_desktop: bool,
 }
 
-fn gdi_rop(allow_secure_desktop: bool) -> ROP_CODE {
-    if allow_secure_desktop {
+fn gdi_rop(desktop: DesktopKind) -> ROP_CODE {
+    if desktop == DesktopKind::Winlogon {
         ROP_CODE(SRCCOPY.0 | CAPTUREBLT.0)
     } else {
         SRCCOPY
@@ -398,7 +398,7 @@ impl GdiCapture {
                 screen.0,
                 m.origin_x,
                 m.origin_y,
-                gdi_rop(self.allow_secure_desktop),
+                gdi_rop(self.desktop),
             )?;
         }
         let cursor = if capture_cursor {
@@ -822,8 +822,11 @@ mod tests {
 
     #[test]
     fn secure_desktop_gdi_uses_captureblt_and_winlogon_throttle() {
-        assert_eq!(gdi_rop(false), SRCCOPY);
-        assert_eq!(gdi_rop(true), ROP_CODE(0x00CC0020 | 0x40000000));
+        assert_eq!(gdi_rop(DesktopKind::Default), SRCCOPY);
+        assert_eq!(
+            gdi_rop(DesktopKind::Winlogon),
+            ROP_CODE(0x00CC0020 | 0x40000000)
+        );
         assert_eq!(
             gdi_min_interval(DesktopKind::Winlogon),
             Duration::from_millis(55)
