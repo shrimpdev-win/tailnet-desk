@@ -642,9 +642,27 @@ fn stale_sequence_discards_partial_frame_and_allows_clean_restart() {
 
 #[test]
 fn incremental_video_growth_accepts_large_tables_and_payloads() {
+    // 241 × 17 tiles fill the canvas with exactly 4097 rectangles.
+    const COLS: u32 = 241;
+    const ROWS: u32 = 17;
     let mut frame = video(7);
-    frame.rects.resize(4097, frame.rects[0]);
-    frame.payload.resize(1024 * 1024 + 1, 42);
+    let tile = frame.rects[0];
+    frame.width = COLS * tile.width;
+    frame.height = ROWS * tile.height;
+    frame.rects = (0..COLS * ROWS)
+        .map(|i| DirtyRect {
+            x: (i % COLS) * tile.width,
+            y: (i / COLS) * tile.height,
+            data_offset: i * tile.data_len,
+            ..tile
+        })
+        .collect();
+    frame
+        .payload
+        .resize(frame.rects.len() * tile.data_len as usize, 42);
+    assert_eq!(frame.rects.len(), 4097);
+    assert!(frame.payload.len() > 1024 * 1024);
+
     let mut multi = MultiMonitorChunkAssembler::default();
     let mut decoded = None;
     for chunk in split_encoded_frame_chunks_tagged(&frame, 4096).unwrap() {

@@ -450,6 +450,15 @@ pub fn decode_pre_auth_wire_message(bytes: &[u8]) -> Result<(WireMessage, usize)
 // rect count (u32), six big-endian u32s per rect, then the remaining bytes.
 pub(super) const VIDEO_HEADER: usize = 34;
 pub(super) const RECT_SIZE: usize = 24;
+const MAX_VIDEO_RECTS: usize = 1 << 16;
+const MAX_VIDEO_DIM: u32 = 16_384;
+
+fn bgra_bytes(width: u32, height: u32) -> Result<usize, ProtocolError> {
+    (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| ProtocolError::Serialization("video size overflow".into()))
+}
 
 pub(super) fn check_rect(
     rect: &DirtyRect,
@@ -457,7 +466,9 @@ pub(super) fn check_rect(
     height: u32,
     data_len: usize,
 ) -> Result<(), ProtocolError> {
-    if rect.x.checked_add(rect.width).is_none_or(|v| v > width)
+    if rect.width == 0
+        || rect.height == 0
+        || rect.x.checked_add(rect.width).is_none_or(|v| v > width)
         || rect.y.checked_add(rect.height).is_none_or(|v| v > height)
         || rect
             .data_offset
@@ -484,7 +495,12 @@ pub fn encode_video_payload(frame: &EncodedFrame) -> Result<Vec<u8>, ProtocolErr
 
 fn encode_video(frame: &EncodedFrame, max: usize, prefix: usize) -> Result<Vec<u8>, ProtocolError> {
     let len = video_len(frame, max)?;
-    let mut out = Vec::with_capacity(prefix + len);
+    let total = prefix
+        .checked_add(len)
+        .ok_or_else(|| ProtocolError::Serialization("video size overflow".into()))?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(total)
+        .map_err(|_| ProtocolError::Serialization("video allocation failed".into()))?;
     out.resize(prefix, 0);
     put_video_metadata(&mut out, frame)?;
     out.extend_from_slice(&frame.payload);
@@ -551,6 +567,7 @@ pub(super) struct VideoDecoder {
     used: usize,
     count: usize,
     data_len: usize,
+    decoded_bytes: usize,
     frame: Option<EncodedFrame>,
 }
 
@@ -589,6 +606,7 @@ impl VideoDecoder {
             used: 0,
             count: 0,
             data_len: 0,
+            decoded_bytes: 0,
             frame: None,
         })
     }
@@ -618,6 +636,13 @@ impl VideoDecoder {
             self.used = 0;
             let mut field = &self.scratch[..size];
             if let Some(frame) = &mut self.frame {
+                // Partial chunks use only scratch space. Reject oversized tables
+                // before reserving even the first complete rectangle.
+                if self.count > MAX_VIDEO_RECTS {
+                    return Err(ProtocolError::Serialization(
+                        "too many video rectangles".into(),
+                    ));
+                }
                 let r = DirtyRect {
                     x: field.get_u32(),
                     y: field.get_u32(),
@@ -627,6 +652,18 @@ impl VideoDecoder {
                     data_len: field.get_u32(),
                 };
                 check_rect(&r, frame.width, frame.height, self.data_len)?;
+                if frame.codec != VideoCodec::H264AnnexB {
+                    let budget = bgra_bytes(frame.width, frame.height)?;
+                    self.decoded_bytes = self
+                        .decoded_bytes
+                        .checked_add(bgra_bytes(r.width, r.height)?)
+                        .filter(|&bytes| bytes <= budget)
+                        .ok_or_else(|| {
+                            ProtocolError::Serialization(
+                                "decoded rectangles exceed canvas budget".into(),
+                            )
+                        })?;
+                }
                 reserve_received(&mut frame.rects, 1, self.count)?;
                 frame.rects.push(r);
             } else {
@@ -656,6 +693,11 @@ fn parse_header(
     let monitor_id = input.get_u32();
     let width = input.get_u32();
     let height = input.get_u32();
+    if !(1..=MAX_VIDEO_DIM).contains(&width) || !(1..=MAX_VIDEO_DIM).contains(&height) {
+        return Err(ProtocolError::Serialization(
+            "invalid video dimensions".into(),
+        ));
+    }
     let timestamp_ms = input.get_u64();
     let codec = match input.get_u8() {
         1 => VideoCodec::DirtyRectBgraRaw,
@@ -688,4 +730,124 @@ fn parse_header(
         count,
         data_len,
     ))
+}
+
+#[cfg(test)]
+mod video_tests {
+    use super::*;
+
+    fn pixel() -> EncodedFrame {
+        EncodedFrame {
+            sequence: 1,
+            monitor_id: 2,
+            width: 1,
+            height: 1,
+            timestamp_ms: 3,
+            codec: VideoCodec::DirtyRectBgraRaw,
+            is_keyframe: true,
+            rects: vec![DirtyRect {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+                data_offset: 0,
+                data_len: 4,
+            }],
+            payload: vec![4, 5, 6, 7],
+        }
+    }
+
+    #[test]
+    fn v1_video_bytes_and_fallible_allocation() {
+        let frame = pixel();
+        let payload = [
+            0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 3, 1,
+            1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 4,
+            4, 5, 6, 7,
+        ];
+        assert_eq!(encode_video_payload(&frame).unwrap(), payload);
+        let wire = encode_encoded_frame(&frame).unwrap();
+        assert_eq!(&wire[..12], b"TNDK\x00\x01\x02\x00\x00\x00\x00\x3e");
+        assert_eq!(&wire[12..], payload);
+        assert!(encode_video(&frame, 62, usize::MAX).is_err());
+        assert!(matches!(
+            encode_video(&frame, 62, isize::MAX as usize),
+            Err(ProtocolError::Serialization(s)) if s == "video allocation failed"
+        ));
+    }
+
+    #[test]
+    fn rectangle_count_is_capped_before_table_allocation() {
+        let mut frame = pixel();
+        frame.width = 256;
+        frame.height = 257;
+        frame.rects.resize(MAX_VIDEO_RECTS, frame.rects[0]);
+        let bytes = encode_video_payload(&frame).unwrap();
+        assert_eq!(decode_video_payload(&bytes).unwrap(), frame);
+        frame.rects.push(frame.rects[0]);
+        let bytes = encode_video_payload(&frame).unwrap();
+        let mut decoder = VideoDecoder::new(bytes.len()).unwrap();
+        assert!(decoder.append(&bytes[..VIDEO_HEADER + RECT_SIZE]).is_err());
+        assert_eq!(decoder.capacities(), (0, 0));
+    }
+
+    #[test]
+    fn shared_tile_data_counts_once_per_decoded_rectangle_across_chunks() {
+        for codec in [VideoCodec::DirtyRectBgraRaw, VideoCodec::DirtyRectBgraZlib] {
+            let mut frame = pixel();
+            frame.codec = codec;
+            frame.width = 2;
+            frame.rects.push(frame.rects[0]);
+            let mut bytes = encode_video_payload(&frame).unwrap();
+            assert_eq!(decode_video_payload(&bytes).unwrap(), frame);
+            bytes[15] = 1;
+            let mut decoder = VideoDecoder::new(bytes.len()).unwrap();
+            let split = VIDEO_HEADER + RECT_SIZE + 1;
+            decoder.append(&bytes[..split]).unwrap();
+            assert!(decoder.append(&bytes[split..]).is_err());
+            assert_eq!(decoder.capacities().1, 0);
+        }
+    }
+
+    #[test]
+    fn full_screen_4k_and_compressed_8k_fit_one_canvas() {
+        // The protocol treats compressed data as opaque. Only the decoded
+        // rectangle size, not its wire length, should consume the canvas.
+        for (width, height) in [(3840, 2160), (7680, 4320)] {
+            let mut frame = pixel();
+            frame.codec = VideoCodec::DirtyRectBgraZlib;
+            frame.width = width;
+            frame.height = height;
+            frame.rects[0].width = width;
+            frame.rects[0].height = height;
+            let bytes = encode_video_payload(&frame).unwrap();
+            assert_eq!(decode_video_payload(&bytes).unwrap(), frame);
+            frame.rects.push(frame.rects[0]);
+            assert!(decode_video_payload(&encode_video_payload(&frame).unwrap()).is_err());
+        }
+    }
+
+    #[test]
+    fn invalid_dimensions_and_overflowing_ranges_are_rejected() {
+        let mut frame = pixel();
+        frame.width = MAX_VIDEO_DIM;
+        frame.height = MAX_VIDEO_DIM;
+        let bytes = encode_video_payload(&frame).unwrap();
+        assert_eq!(decode_video_payload(&bytes).unwrap(), frame);
+        for (offset, value) in [
+            (12, 0),
+            (16, 0),
+            (12, MAX_VIDEO_DIM + 1),
+            (16, MAX_VIDEO_DIM + 1),
+            (34, u32::MAX),
+            (38, u32::MAX),
+            (42, 0),
+            (46, 0),
+            (50, u32::MAX),
+        ] {
+            let mut bad = bytes.clone();
+            bad[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
+            assert!(decode_video_payload(&bad).is_err());
+        }
+    }
 }
