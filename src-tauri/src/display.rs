@@ -54,7 +54,18 @@ pub struct HostCurtainStateDto {
 pub(crate) enum Expected {
     List(u32),
     Mode(u32),
+    Confirm(u32),
+    Revert(u32),
     Curtain,
+}
+
+impl Expected {
+    fn reply_kind(self) -> Self {
+        match self {
+            Self::Confirm(mid) | Self::Revert(mid) => Self::Mode(mid),
+            other => other,
+        }
+    }
 }
 
 pub(crate) enum Reply {
@@ -80,7 +91,10 @@ fn authorize(inner: &Inner, label: &str, id: &str, expected: Expected) -> R<()> 
     let s = inner.viewer(id)?;
     let feature = match expected {
         Expected::Curtain => EXT_HOST_CURTAIN,
-        Expected::List(mid) | Expected::Mode(mid) => {
+        Expected::List(mid)
+        | Expected::Mode(mid)
+        | Expected::Confirm(mid)
+        | Expected::Revert(mid) => {
             if !owned.contains(&mid) {
                 return Err("Wrong monitor owner".into());
             }
@@ -93,12 +107,13 @@ fn authorize(inner: &Inner, label: &str, id: &str, expected: Expected) -> R<()> 
     }
     let family = match expected {
         Expected::Curtain => "curtain",
-        Expected::List(_) | Expected::Mode(_) => "display",
+        _ => "display",
     };
     if s.info.privacy_paused {
         return Err("[td:privacy.paused] Host paused screen sharing".into());
     }
-    if s.desktop_held.get() || s.info.active_desktop != DesktopKind::Default {
+    let resolving = matches!(expected, Expected::Confirm(_) | Expected::Revert(_));
+    if s.info.active_desktop != DesktopKind::Default || (s.desktop_held.get() && !resolving) {
         return Err(format!("[td:{family}.secureDesktop] Secure desktop active"));
     }
     if s.info.view_only && !matches!(expected, Expected::List(_)) {
@@ -128,7 +143,7 @@ async fn remote(
             return Err("Display request busy".into());
         }
         s.send(message)?;
-        s.display_requests.insert(key, (expected, tx));
+        s.display_requests.insert(key, (expected.reply_kind(), tx));
     }
     tokio::time::timeout(Duration::from_secs(10), rx)
         .await
@@ -211,7 +226,7 @@ pub async fn confirm_remote_display_mode(
         &window,
         &session_id,
         request_id,
-        Expected::Mode(monitor_id),
+        Expected::Confirm(monitor_id),
         message,
     )
     .await?
@@ -238,7 +253,7 @@ pub async fn revert_remote_display_mode(
         &window,
         &session_id,
         request_id,
-        Expected::Mode(monitor_id),
+        Expected::Revert(monitor_id),
         message,
     )
     .await?
@@ -663,7 +678,13 @@ fn viewer_requests_require_owner_capability_and_live_desktop() {
         .info
         .capabilities
         .extend(crate::transport::extra_extensions());
-    for kind in [Expected::Mode(0), Expected::List(0), Expected::Curtain] {
+    for kind in [
+        Expected::Mode(0),
+        Expected::Confirm(0),
+        Expected::Revert(0),
+        Expected::List(0),
+        Expected::Curtain,
+    ] {
         assert!(check(&inner, "owner", kind));
         assert!(!check(&inner, "main", kind));
         assert!(!check(&inner, "other", kind));
@@ -680,6 +701,37 @@ fn viewer_requests_require_owner_capability_and_live_desktop() {
     );
     inner.session("viewer").unwrap().info.view_only = false;
     inner.session("viewer").unwrap().desktop_held.set(true);
+    assert!(!check(&inner, "owner", Expected::List(0)));
+    for kind in [Expected::Confirm(0), Expected::Revert(0)] {
+        assert!(check(&inner, "owner", kind));
+        assert!(kind.reply_kind() == Expected::Mode(0));
+        for desktop in [
+            DesktopKind::Winlogon,
+            DesktopKind::ScreenSaver,
+            DesktopKind::Unknown,
+        ] {
+            inner.session("viewer").unwrap().info.active_desktop = desktop;
+            assert_eq!(
+                authorize(&inner, "owner", "viewer", kind),
+                Err("[td:display.secureDesktop] Secure desktop active".into())
+            );
+        }
+        let info = &mut inner.session("viewer").unwrap().info;
+        info.active_desktop = DesktopKind::Default;
+        info.view_only = true;
+        assert_eq!(
+            authorize(&inner, "owner", "viewer", kind),
+            Err("[td:display.viewOnly] Session is view-only".into())
+        );
+        let info = &mut inner.session("viewer").unwrap().info;
+        info.view_only = false;
+        info.privacy_paused = true;
+        assert_eq!(
+            authorize(&inner, "owner", "viewer", kind),
+            Err("[td:privacy.paused] Host paused screen sharing".into())
+        );
+        inner.session("viewer").unwrap().info.privacy_paused = false;
+    }
     assert_eq!(
         authorize(&inner, "owner", "viewer", Expected::Mode(0)),
         Err("[td:display.secureDesktop] Secure desktop active".into())

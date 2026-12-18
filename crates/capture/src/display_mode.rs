@@ -144,14 +144,22 @@ fn sorted_modes(
         .filter(|m| eligible(m, &current))
         .map(|m| m.option())
         .collect();
-    modes.push(current.option());
-    modes.sort_unstable_by_key(|m| Reverse((m.width * m.height, m.width, m.refresh_hz)));
-    modes.dedup();
+    let current = current.option();
+    modes.push(current.clone());
+    modes.sort_unstable_by_key(|m| {
+        (
+            Reverse((m.width * m.height, m.width)),
+            m != &current,
+            m.refresh_hz < 60,
+            m.refresh_hz.abs_diff(60),
+        )
+    });
+    modes.dedup_by_key(|m| (m.width, m.height));
     if modes.len() > MAX_DISPLAY_MODES {
-        let keep_current = !modes[..MAX_DISPLAY_MODES].contains(&current.option());
+        let keep_current = !modes[..MAX_DISPLAY_MODES].contains(&current);
         modes.truncate(MAX_DISPLAY_MODES);
         if keep_current {
-            modes[MAX_DISPLAY_MODES - 1] = current.option();
+            modes[MAX_DISPLAY_MODES - 1] = current;
         }
     }
     modes
@@ -211,6 +219,9 @@ pub fn apply_display_mode(
 }
 
 trait Backend: Send {
+    fn list(&self, name: &str) -> Result<(DisplayModeOption, Vec<DisplayModeOption>)> {
+        list_display_modes(name)
+    }
     fn apply(&self, name: &str, target: &DisplayModeOption) -> Result<SavedDisplayMode>;
     fn restore(&self, name: &str, mode: &SavedDisplayMode) -> Result<()>;
     fn restore_on_exit(&self, name: &str, mode: &SavedDisplayMode) -> Result<()> {
@@ -335,6 +346,19 @@ impl Default for DisplayModeSession {
 impl DisplayModeSession {
     pub fn new() -> Self {
         Self::with_backend(Win32, Duration::from_secs(DISPLAY_MODE_CONFIRM_SECS.into()))
+    }
+
+    /// Exercise the real confirmation and rollback paths without touching a physical display.
+    #[doc(hidden)]
+    pub fn mock() -> Self {
+        Self::with_backend(
+            Fake::default(),
+            Duration::from_secs(DISPLAY_MODE_CONFIRM_SECS.into()),
+        )
+    }
+
+    pub fn list(&self, name: &str) -> Result<(DisplayModeOption, Vec<DisplayModeOption>)> {
+        self.lock().backend.list(name)
     }
 
     fn with_backend(backend: impl Backend + 'static, timeout: Duration) -> Self {
@@ -514,27 +538,56 @@ impl Drop for DisplayModeSession {
     }
 }
 
+#[derive(Clone, Default)]
+struct Fake(Arc<Mutex<HashMap<String, DisplayModeOption>>>);
+
+impl Fake {
+    fn get(&self, name: &str) -> DisplayModeOption {
+        self.0
+            .lock()
+            .unwrap()
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| mode(1920))
+    }
+}
+
+impl Backend for Fake {
+    fn list(&self, name: &str) -> Result<(DisplayModeOption, Vec<DisplayModeOption>)> {
+        let current = self.get(name);
+        Ok((current.clone(), vec![current]))
+    }
+    fn apply(&self, name: &str, target: &DisplayModeOption) -> Result<SavedDisplayMode> {
+        let old = self.0.lock().unwrap().insert(name.into(), target.clone());
+        Ok(saved(old.unwrap_or_else(|| mode(1920))))
+    }
+    fn restore(&self, name: &str, m: &SavedDisplayMode) -> Result<()> {
+        self.0.lock().unwrap().insert(name.into(), m.option());
+        Ok(())
+    }
+}
+
+fn mode(width: u32) -> DisplayModeOption {
+    DisplayModeOption {
+        width,
+        height: 720,
+        refresh_hz: 60,
+    }
+}
+
+fn saved(m: DisplayModeOption) -> SavedDisplayMode {
+    SavedDisplayMode(DEVMODEW {
+        dmPelsWidth: m.width,
+        dmPelsHeight: m.height,
+        dmBitsPerPel: 32,
+        dmDisplayFrequency: m.refresh_hz,
+        ..Default::default()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn mode(width: u32) -> DisplayModeOption {
-        DisplayModeOption {
-            width,
-            height: 720,
-            refresh_hz: 60,
-        }
-    }
-
-    fn saved(m: DisplayModeOption) -> SavedDisplayMode {
-        SavedDisplayMode(DEVMODEW {
-            dmPelsWidth: m.width,
-            dmPelsHeight: m.height,
-            dmBitsPerPel: 32,
-            dmDisplayFrequency: m.refresh_hz,
-            ..Default::default()
-        })
-    }
 
     #[test]
     fn filter_sort_deduplicate_and_reserve_the_current_slot() {
@@ -559,33 +612,46 @@ mod tests {
                 saved(mode(1280)),
                 saved(portrait.clone()),
                 saved(mode(1280)),
-                saved(high.clone()),
+                saved(high),
             ]
             .into_iter(),
         );
-        assert_eq!(list, [high, mode(1280), portrait, current.option()]);
+        assert_eq!(list, [mode(1280), portrait, current.option()]);
         let capped = sorted_modes(current, (1000..1150).map(|w| saved(mode(w))));
         assert_eq!(capped.len(), MAX_DISPLAY_MODES);
         assert_eq!(capped[0], mode(1149));
         assert_eq!(capped.last(), Some(&mode(800)));
     }
 
-    #[derive(Clone, Default)]
-    struct Fake(Arc<Mutex<HashMap<String, DisplayModeOption>>>);
-    impl Fake {
-        fn get(&self, name: &str) -> DisplayModeOption {
-            self.0.lock().unwrap()[name].clone()
-        }
-    }
-    impl Backend for Fake {
-        fn apply(&self, name: &str, target: &DisplayModeOption) -> Result<SavedDisplayMode> {
-            let old = self.0.lock().unwrap().insert(name.into(), target.clone());
-            Ok(saved(old.unwrap_or(mode(1920))))
-        }
-        fn restore(&self, name: &str, m: &SavedDisplayMode) -> Result<()> {
-            self.0.lock().unwrap().insert(name.into(), m.option());
-            Ok(())
-        }
+    #[test]
+    fn one_rate_per_size_preserves_current_then_prefers_sixty_or_next_higher() {
+        let at = |width, refresh_hz| DisplayModeOption {
+            refresh_hz,
+            ..mode(width)
+        };
+        let current = at(1920, 144);
+        let candidates = [
+            (1920, &[60, 120][..]),
+            (1600, &[300, 240, 120, 59, 60, 30, 24]),
+            (1440, &[24, 59, 120, 240, 300]),
+            (1360, &[120, 75, 59]),
+            (1280, &[30, 50, 59, 24]),
+            (1024, &[24, 50, 30]),
+        ];
+        let all = candidates
+            .into_iter()
+            .flat_map(|(width, rates)| rates.iter().map(move |&hz| saved(at(width, hz))));
+        assert_eq!(
+            sorted_modes(saved(current.clone()), all),
+            [
+                current,
+                at(1600, 60),
+                at(1440, 120),
+                at(1360, 75),
+                at(1280, 59),
+                at(1024, 50)
+            ]
+        );
     }
 
     #[test]

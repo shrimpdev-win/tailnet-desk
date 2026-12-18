@@ -6,6 +6,41 @@ use tailnet_desk_protocol::{
     split_encoded_frame_chunks, EncodedFrame, FrameChunkAssembler, VideoCodec, MAX_ASSEMBLED_BYTES,
 };
 
+#[test]
+fn hidden_peers_are_bounded_ordered_and_reversible() {
+    let mut prefs = UiPreferencesDto::default();
+    assert!(prefs.hidden_peer_ids.is_empty());
+    let max = "é".repeat(64);
+    prefs.hidden_peer_ids = vec![
+        "  second  ".into(),
+        "".into(),
+        " \t ".into(),
+        "first".into(),
+        "second".into(),
+        "bad\0id".into(),
+        "bad\x7fid".into(),
+        "x\ny".into(),
+        "x".repeat(129),
+        format!("{max}x"),
+        max.clone(),
+    ];
+    prefs.validate().unwrap();
+    assert_eq!(prefs.hidden_peer_ids, ["second", "first", max.as_str()]);
+    prefs.set_peer_hidden(" first ".into(), true);
+    prefs.set_peer_hidden(" second ".into(), false);
+    prefs.set_peer_hidden("second".into(), true);
+    prefs.set_peer_hidden("bad\tid".into(), true);
+    assert_eq!(prefs.hidden_peer_ids, ["first", max.as_str(), "second"]);
+    prefs.hidden_peer_ids = (0..300)
+        .flat_map(|i| [format!(" {i} "), i.to_string()])
+        .collect();
+    prefs.validate().unwrap();
+    assert_eq!(prefs.hidden_peer_ids.len(), MAX_HIDDEN_PEERS);
+    assert_eq!(prefs.hidden_peer_ids.last().unwrap(), "255");
+    prefs.set_peer_hidden("overflow".into(), true);
+    assert_eq!(prefs.hidden_peer_ids.len(), 256);
+}
+
 fn status() -> TailnetStatus {
     TailnetStatus {
         installed: true,
@@ -552,6 +587,7 @@ fn legacy_prefs_preserve_user_choices_and_validate_v03_values() {
     assert!(prefs.clipboard_auto_sync && prefs.share_clipboard_to_viewer);
     assert!(prefs.allow_uac_control);
     assert!(prefs.hidden_toolbar_items.is_empty() && prefs.peer_connect_presets.is_empty());
+    assert!(prefs.hidden_peer_ids.is_empty());
     prefs.hidden_toolbar_items = [
         "sas",
         "split",

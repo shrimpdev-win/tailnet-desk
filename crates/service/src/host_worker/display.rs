@@ -7,9 +7,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, Mutex,
 };
-use tailnet_desk_capture::{
-    list_display_modes, CurtainDismissal, DisplayModeSession, HostPrivacyCurtain,
-};
+use tailnet_desk_capture::{CurtainDismissal, DisplayModeSession, HostPrivacyCurtain};
 use tailnet_desk_protocol::{
     DesktopKind, DisplayModeOption, MonitorInfo, WireMessage, DISPLAY_MODE_CONFIRM_SECS,
     EXT_DESKTOP_STATE, EXT_HOST_PRIVACY_PAUSE,
@@ -102,6 +100,11 @@ impl Default for DisplayControls {
 }
 
 impl DisplayControls {
+    #[cfg(test)]
+    pub(super) fn mock_modes(&mut self) {
+        self.modes = Arc::new(Mutex::new(Some(DisplayModeSession::mock())));
+    }
+
     pub(super) fn active(&self) -> bool {
         self.curtain.is_active()
     }
@@ -272,22 +275,28 @@ impl SessionShared {
         &self,
         command: WireMessage,
         current: &SessionSnapshot,
-        held: bool,
+        live_desktop: DesktopKind,
+        generation: u64,
         refresh: &CaptureRefresh,
         responses: &mpsc::Sender<WireMessage>,
     ) -> WireMessage {
         use WireMessage::*;
-        let view_only = self.is_view_only();
+        let (active_desktop, view_only) = self.display_access();
         let mut session = self.temporary_vdd.lock().unwrap_or_else(|p| p.into_inner());
-        let held =
-            held || session.closed || self.scope_held() || current.desktop != DesktopKind::Default;
+        // A layout ACK pauses input even on Default, including after a successful mode change.
+        let desktop_blocked = session.closed
+            || self.ended.load(Ordering::Acquire)
+            || self.scope_held()
+            || active_desktop != DesktopKind::Default
+            || current.desktop != DesktopKind::Default
+            || live_desktop != DesktopKind::Default;
         let display = &mut session.display;
-        let denied = if self.privacy.paused() {
+        let denied = if !self.privacy.permits(generation) {
             Some("privacyPaused")
-        } else if view_only {
-            Some("viewOnly")
-        } else if held {
+        } else if desktop_blocked {
             Some("secureDesktop")
+        } else if view_only && !matches!(command, ListDisplayModes { .. }) {
+            Some("viewOnly")
         } else {
             None
         };
@@ -329,7 +338,7 @@ impl SessionShared {
         drop(session);
         let mode_guard = modes.lock().unwrap_or_else(|p| p.into_inner());
         let modes = mode_guard.as_ref();
-        let denied = if self.privacy.paused() {
+        let denied = if !self.privacy.permits(generation) {
             Some("privacyPaused")
         } else if self.ended.load(Ordering::Acquire) || self.scope_held() || modes.is_none() {
             Some("secureDesktop")
@@ -338,12 +347,10 @@ impl SessionShared {
         };
         let original = || name.and_then(|n| modes?.original(n));
         if matches!(command, ListDisplayModes { .. }) {
-            let result = match (denied, name) {
-                (Some("privacyPaused"), _) => Err("privacyPaused".into()),
-                (Some("secureDesktop"), _) => Err("secureDesktop".into()),
-                _ if held => Err("secureDesktop".into()),
-                (_, None) => Err("unknownMonitor".into()),
-                (_, Some(name)) => list_display_modes(name).map_err(|e| e.to_string()),
+            let result = match (denied, name, modes) {
+                (Some(reason), _, _) => Err(reason.into()),
+                (_, Some(name), Some(modes)) => modes.list(name).map_err(|e| e.to_string()),
+                _ => Err("unknownMonitor".into()),
             };
             let (current, options, code) = match result {
                 Ok((now, options)) => (Some(now), options, None),

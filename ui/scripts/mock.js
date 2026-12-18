@@ -13,7 +13,9 @@
  *          &remotevdd=1 (원격 가상 화면 허용) &vdd=none|ready|restart|enum &pickdir=cancel &dirfail=1 &pickcancel=1
  * - v1.1.0: 원격 해상도(목록 · 적용 · 15초 확정 · 되돌리기 · 원본 복원) · 호스트 화면 가리기 · 클라이언트 화면 가리기(호스트 일시 중지) ·
  *   수신 세션(isHost) 끊기/가리기. &confirmMs=ms (확정 대기 단축 · QA) &displayMode=0 (해상도 미지원 호스트) &modefail=1
- *   &hostCurtain=1|0 (원격 호스트의 가리기 허용 — 생략하면 이 PC 의 설정을 따라감) &curtain=legacy|unsupported &privacyfail=1 */
+ *   &hostCurtain=1|0 (원격 호스트의 가리기 허용 — 생략하면 이 PC 의 설정을 따라감) &curtain=legacy|unsupported &privacyfail=1
+ * - v1.1.0 polish: 해상도 목록은 크기당 1개(현재 크기는 현재 모드, 그 외는 60Hz) · &rawmodes=1 (주사율별로 중복된 구버전 호스트 목록) ·
+ *   TD.mock.confirmFail = '<code>' (유지/되돌리기를 일시 거절 · 미확정 변경은 그대로) · 런처 PC 숨기기(hiddenPeerIds · set_peer_hidden · set_hidden_peers). */
 (function () {
   'use strict';
   if (typeof window.__TAURI_INTERNALS__?.invoke === 'function') return;
@@ -137,7 +139,22 @@
     toolbarClickOnly: false, fileReceiveDir: null, peerAliases: {}, magneticSnap: true, autoCreateVddOnHeadless: false, allowRemoteVddControl: false, cleanupTempVddOnDisconnect: false, autoStartWithWindows: false, allowUacControl: true,
     // v1.1.0: 호스트 화면 가리기는 opt-in
     allowHostCurtain: false,
+    // v1.1.0 polish: 런처 목록에서 숨긴 PC
+    hiddenPeerIds: [],
   };
+  /* state.rs 와 같은 정규화: 트림 · 빈 값/128바이트 초과/제어 문자 제외 · 순서를 지킨 중복 제거 · 최대 256개 */
+  const MAX_HIDDEN_PEERS = 256;
+  function normHidden(list) {
+    const out = [];
+    for (const raw of Array.isArray(list) ? list : []) {
+      if (out.length >= MAX_HIDDEN_PEERS) break;
+      if (typeof raw !== 'string') continue;
+      const id = raw.trim();
+      if (!id || new TextEncoder().encode(id).length > 128 || /[\u0000-\u001f\u007f-\u009f]/.test(id) || out.includes(id)) continue;
+      out.push(id);
+    }
+    return out;
+  }
   /* §11.4 별칭: 트림 1..=48자 · 제어문자 금지 */
   const aliasOk = (v) => typeof v === 'string' && v.trim().length >= 1 && v.trim().length <= 48 && !/[\u0000-\u001f\u007f]/.test(v);
   /* state.rs 와 같은 규칙: 모든 신규 필드는 기본값 보정 · 허용값 검증 (구버전 저장값도 읽힘) */
@@ -166,6 +183,7 @@
       cleanupTempVddOnDisconnect: !!o.cleanupTempVddOnDisconnect,
       allowUacControl: o.allowUacControl !== false,
       allowHostCurtain: o.allowHostCurtain === true,
+      hiddenPeerIds: normHidden(o.hiddenPeerIds),
     };
   }
   function loadPrefs() {
@@ -1171,6 +1189,22 @@
       if (Object.keys(map).length > 64) throw '[td:alias.limit] Too many aliases';
       return savePrefs(Object.assign({}, state.prefs, { peerAliases: map }));
     },
+    /* v1.1.0 polish: 런처 목록에서 PC 숨기기 — 갱신된 UiPreferences 반환 (정규화는 normPrefs) */
+    async set_peer_hidden({ peerId, hidden }) {
+      if (P.has('sessionId')) throw 'Launcher required';
+      if (P.get('preffail') === '1') throw '[td:prefs.failed] Settings could not be saved';
+      const id = typeof peerId === 'string' ? peerId.trim() : '';
+      const cur = state.prefs.hiddenPeerIds;
+      TD.mock.hiddenCalls.push({ cmd: 'set_peer_hidden', peerId, hidden: !!hidden });
+      return savePrefs(Object.assign({}, state.prefs, { hiddenPeerIds: !hidden ? cur.filter((x) => x !== id) : cur.includes(id) ? cur : cur.concat(id) }));
+    },
+    async set_hidden_peers({ peerIds }) {
+      if (P.has('sessionId')) throw 'Launcher required';
+      if (P.get('preffail') === '1') throw '[td:prefs.failed] Settings could not be saved';
+      if (!Array.isArray(peerIds)) throw 'Invalid peer';
+      TD.mock.hiddenCalls.push({ cmd: 'set_hidden_peers', peerIds: peerIds.slice() });
+      return savePrefs(Object.assign({}, state.prefs, { hiddenPeerIds: peerIds }));
+    },
     async set_magnetic_snap({ enabled }) { return savePrefs(Object.assign({}, state.prefs, { magneticSnap: !!enabled })); },
     async set_toolbar_click_only({ enabled }) {
       if (P.get('preffail') === '1') throw '[td:prefs.failed] Settings could not be saved';
@@ -1215,6 +1249,7 @@
       // 절대 경로(fileReceiveDir)는 set_file_receive_dir(60초 1회성 후보 검증)로만 바뀜 — 일반 저장은 무시
       return savePrefs(Object.assign({}, state.prefs, prefs || {}, {
         toolbarClickOnly: state.prefs.toolbarClickOnly, magneticSnap: state.prefs.magneticSnap, fileReceiveDir: state.prefs.fileReceiveDir, autoStartWithWindows: state.prefs.autoStartWithWindows, allowUacControl: state.prefs.allowUacControl, allowHostCurtain: state.prefs.allowHostCurtain,
+        hiddenPeerIds: state.prefs.hiddenPeerIds, // 숨긴 PC 는 set_peer_hidden · set_hidden_peers 로만 바뀜
       }));
     },
     /* ---------- v0.3 (§10) ---------- */
@@ -1360,6 +1395,8 @@
       const info = liveViewer(sessionId);
       const st = modeState(info, monitorId), pending = pendingModes.get(sessionId);
       if (!st) return modeResult(info, { requestId, monitorId, ok: false, code: 'unknownMonitor' }, st);
+      // 일시 거절(QA): 호스트는 아무것도 바꾸지 않았고 15초 타이머도 계속 감
+      if (TD.mock.confirmFail) return modeResult(info, { requestId, monitorId, ok: false, code: TD.mock.confirmFail }, st);
       if (!pending || pending.requestId !== requestId || pending.monitorId !== monitorId) return modeResult(info, { requestId, monitorId, ok: false, reverted: true, code: 'confirmTimeout' }, st);
       clearTimeout(pending.timer);
       pendingModes.delete(sessionId);
@@ -1370,6 +1407,7 @@
       const st = modeState(info, monitorId), pending = pendingModes.get(sessionId);
       const block = modeBlock(info) || (!st ? 'unknownMonitor' : null);
       if (block) return modeResult(info, { requestId, monitorId, ok: false, code: block }, st);
+      if (TD.mock.confirmFail && !restoreOriginal) return modeResult(info, { requestId, monitorId, ok: false, code: TD.mock.confirmFail }, st);
       if (restoreOriginal) {
         if (pending && pending.monitorId === monitorId) { clearTimeout(pending.timer); pendingModes.delete(sessionId); }
         if (st.original) { st.current = st.original; st.original = null; applyMode(info, monitorId); }
@@ -1425,16 +1463,19 @@
     }
     return info.modeState[monitorId];
   }
-  // 흔한 Windows 모드표 — 물리 해상도 이하만, 면적 → 가로 → 주사율 내림차순, 현재 모드 포함, 최대 64개 (계약 §3 Feature 1)
+  // 흔한 Windows 모드표 — 물리 해상도 이하만, 면적 → 가로 내림차순, 최대 64개 (계약 §3 Feature 1)
+  // 크기마다 1개: 현재 크기는 현재 모드 그대로, 그 외는 60Hz (display_mode.rs sorted_modes 와 같은 규칙)
+  // &rawmodes=1 은 주사율별로 중복된 구버전 호스트 목록 — 뷰어가 스스로 크기별로 합치는지 확인용
+  const RAW_MODES = P.get('rawmodes') === '1';
   const MODE_TABLE = [[3840, 2160], [2560, 1600], [2560, 1440], [2560, 1080], [1920, 1200], [1920, 1080], [1680, 1050], [1600, 1200], [1600, 900], [1440, 900], [1366, 768], [1280, 1024], [1280, 800], [1280, 720], [1024, 768], [800, 600], [640, 480]];
   function modeList(st) {
     const out = new Map();
-    const add = (width, height, refreshHz) => out.set(width + 'x' + height + '@' + refreshHz, { width, height, refreshHz });
+    const add = (width, height, refreshHz) => out.set(width + 'x' + height + (RAW_MODES ? '@' + refreshHz : ''), { width, height, refreshHz });
     for (const [w, hh] of [[st.native.width, st.native.height]].concat(MODE_TABLE)) {
       if (w > st.native.width || hh > st.native.height) continue;
-      if (st.native.refreshHz > 60 && w >= 1920) add(w, hh, st.native.refreshHz);
+      if (RAW_MODES && (st.native.refreshHz > 60 || w >= 1280)) add(w, hh, Math.max(144, st.native.refreshHz));
       add(w, hh, 60);
-      if (w === 1024) add(w, hh, 75);
+      if (RAW_MODES && w <= 1280) add(w, hh, 75);
     }
     add(st.current.width, st.current.height, st.current.refreshHz);
     return Array.from(out.values())
@@ -1533,6 +1574,7 @@
     cancels: [], pendingQueries: 0, picks: 0, vddAdds: [],
     // v1.1.0
     hostDisconnects: 0, modeLists: 0, modeSets: [], modeFail: false, curtainSets: [], curtainFail: null, confirmMs: CONFIRM_MS,
+    confirmFail: null, hiddenCalls: [],
     simulateFrameReady(monitorId) { emit('tailnet://frame-ready', { sessionId: P.get('sessionId'), monitorId }); },
     /* §11.2: 승인 요청을 이벤트 없이 만료/취소 (respond_approval → false 확인용) */
     expireApproval(requestId) { state.approvals = requestId ? state.approvals.filter((r) => r.requestId !== requestId) : []; },

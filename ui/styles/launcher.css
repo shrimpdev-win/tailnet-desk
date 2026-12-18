@@ -1669,3 +1669,94 @@ body.launcher:has(.dlg.connect, .dlg.approval) .toasts > .toast:not(:last-child)
     animation: none;
   }
 }
+
+/* ---------- 숨긴 PC: 바닥 줄(#hidden-bar) · 펼친 흐린 행(.prow.is-hidden) · 모두 숨김 안내 ----------
+ * 숨긴 PC 가 없으면 #hidden-bar 는 hidden 이라 목록은 이전과 1px 도 다르지 않습니다. */
+.hidden-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px 4px;
+  min-width: 0;
+  min-height: 32px;
+  padding: 3px 14px 3px 9px; /* 버튼 안쪽 여백 9px 을 더해 글자가 이름 열(18px)에 맞음 */
+  box-shadow: inset 0 1px 0 var(--row-div);
+}
+.hidden-bar .btn {
+  max-width: 100%;
+  height: auto;
+  min-height: 24px;
+  padding-block: 4px;
+  color: var(--fg2);
+  font-weight: 400;
+  line-height: 1.3;
+  text-align: left;
+  white-space: normal;
+}
+.hidden-bar .btn:is(:hover, :focus-visible) {
+  color: var(--fg);
+}
+/* 바닥 줄이 보이는 동안 토스트([실행 취소])가 그 위를 덮지 않게 한 줄 올림 (#notice 규칙보다 약한 명시도) */
+body:has(:where(#hidden-bar):not([hidden])) .toasts {
+  bottom: 44px;
+}
+.plist .hidden-cap {
+  display: flex;
+  align-items: center;
+  height: 28px;
+  padding: 0 14px 0 18px;
+  border-bottom: 1px solid var(--row-div);
+  color: var(--fg3);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+.prow.is-hidden > :is(.cell-name, .pip, .path) {
+  opacity: 0.6;
+}
+.prow.is-hidden .pname strong {
+  color: var(--fg2);
+  font-weight: 500;
+}
+/* 상태 칸이 없는 행: [다시 표시]가 상태 · 동작 두 열을 함께 씀 → 좁은 창 · 긴 번역에서도 넘치지 않음 */
+.prow.is-hidden .acts {
+  grid-column: span 2;
+  min-width: 0;
+}
+.prow.is-hidden .acts .btn {
+  color: var(--fg2);
+}
+.prow.is-hidden .acts .btn:is(:hover, :focus-visible) {
+  color: var(--fg);
+}
+/* 모든 PC 를 숨겼을 때: 목록 자리 한가운데에 되돌릴 길 두 가지 */
+.plist:has(> .hidden-empty) {
+  display: flex;
+  flex-direction: column;
+}
+.hidden-empty {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  min-width: 0;
+  padding: 24px;
+  text-align: center;
+}
+.hidden-empty-acts {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  max-width: 100%;
+}
+@media (max-width: 719px) {
+  .hidden-bar {
+    padding: 3px 10px 3px 3px;
+  }
+  .plist .hidden-cap {
+    padding: 0 10px 0 12px;
+  }
+}

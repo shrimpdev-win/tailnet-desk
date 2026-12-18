@@ -5,9 +5,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, Mutex,
 };
-use tailnet_desk_capture::{
-    list_display_modes, CurtainDismissal, DisplayModeSession, HostPrivacyCurtain,
-};
+use tailnet_desk_capture::{CurtainDismissal, DisplayModeSession, HostPrivacyCurtain};
 use tailnet_desk_protocol::{
     DesktopKind, DisplayModeOption, MonitorInfo, WireMessage, DISPLAY_MODE_CONFIRM_SECS,
     EXT_DESKTOP_STATE, EXT_HOST_PRIVACY_PAUSE,
@@ -370,7 +368,7 @@ pub(super) fn publish_curtain(app: &AppHandle, id: &str, message: &mut WireMessa
 pub(super) struct Operation {
     pub current: Arc<SessionSnapshot>,
     pub generation: u64,
-    pub held: bool,
+    pub live_default: bool,
     pub refresh: Arc<AtomicBool>,
     pub responses: mpsc::Sender<WireMessage>,
 }
@@ -382,10 +380,25 @@ impl Operation {
         id: &str,
         command: WireMessage,
     ) -> R<WireMessage> {
+        self.execute_on(
+            state,
+            id,
+            command,
+            query_active_input_desktop().unwrap_or(DesktopKind::Unknown),
+        )
+    }
+
+    fn execute_on(
+        self,
+        state: &AppState,
+        id: &str,
+        command: WireMessage,
+        live_desktop: DesktopKind,
+    ) -> R<WireMessage> {
         use WireMessage::*;
         let Self {
             current,
-            held,
+            live_default,
             refresh,
             responses,
             generation,
@@ -403,17 +416,18 @@ impl Operation {
             .ok_or("Session ended")?;
         let display = &mut s.host_display;
         let privacy = display.privacy.clone();
-        let held = held
-            || s.desktop_held.get()
-            || current.epoch != s.display_epoch
+        // Layout ACKs can still be pending on Default while a mode needs confirmation.
+        let desktop_blocked = !live_default
+            || responses.is_closed()
+            || s.info.active_desktop != DesktopKind::Default
             || current.desktop != DesktopKind::Default
-            || query_active_input_desktop().ok() != Some(DesktopKind::Default);
+            || live_desktop != DesktopKind::Default;
         let denied = if !privacy.permits(generation) {
             Some("privacyPaused")
-        } else if s.info.view_only {
-            Some("viewOnly")
-        } else if held {
+        } else if desktop_blocked {
             Some("secureDesktop")
+        } else if s.info.view_only && !matches!(command, ListDisplayModes { .. }) {
+            Some("viewOnly")
         } else {
             None
         };
@@ -469,12 +483,10 @@ impl Operation {
         };
         let original = || name.and_then(|n| modes?.original(n));
         if matches!(command, ListDisplayModes { .. }) {
-            let result = match (denied, name) {
-                (Some("privacyPaused"), _) => Err("privacyPaused".into()),
-                (Some("secureDesktop"), _) => Err("secureDesktop".into()),
-                _ if held => Err("secureDesktop".into()),
-                (_, None) => Err("unknownMonitor".into()),
-                (_, Some(name)) => list_display_modes(name).map_err(|e| e.to_string()),
+            let result = match (denied, name, modes) {
+                (Some(reason), _, _) => Err(reason.into()),
+                (_, Some(name), Some(modes)) => modes.list(name).map_err(|e| e.to_string()),
+                _ => Err("unknownMonitor".into()),
             };
             let (current, options, code) = match result {
                 Ok((now, options)) => (Some(now), options, None),
@@ -644,6 +656,151 @@ mod tests {
     }
 
     #[test]
+    fn mode_changes_survive_default_layout_barriers_but_not_desktop_loss() {
+        use WireMessage::*;
+        let state = AppState::default();
+        let mut s = crate::transport::test_session();
+        let (responses, _rx) = mpsc::channel(2);
+        s.sender = Some(responses.clone());
+        s.set_curtain_permission(true);
+        *s.host_display.modes.lock().unwrap() = Some(DisplayModeSession::mock());
+        let current = Arc::new(SessionSnapshot::initial(&s.info));
+        let monitor_id = current.monitors[0].id;
+        state.lock().unwrap().incoming = Some(s);
+        let refresh = Arc::new(AtomicBool::new(false));
+        let run = |cmd| {
+            Operation {
+                current: current.clone(),
+                generation: 0,
+                live_default: true,
+                refresh: refresh.clone(),
+                responses: responses.clone(),
+            }
+            .execute_on(&state, "viewer", cmd, DesktopKind::Default)
+            .unwrap()
+        };
+        let transition = |epoch, desktop| {
+            let mut inner = state.lock().unwrap();
+            let s = inner.incoming.as_mut().unwrap();
+            s.display_epoch = epoch;
+            s.info.active_desktop = desktop;
+            s.desktop_held.set(true);
+        };
+        let list = ListDisplayModes {
+            request_id: "list".into(),
+            monitor_id,
+        };
+        let set = SetDisplayMode {
+            request_id: "r".into(),
+            monitor_id,
+            width: 1280,
+            height: 720,
+            refresh_hz: 60,
+        };
+        let confirm = ConfirmDisplayMode {
+            request_id: "r".into(),
+            monitor_id,
+        };
+        let revert = RevertDisplayMode {
+            request_id: "r".into(),
+            monitor_id,
+            restore_original: false,
+        };
+        let curtain = SetHostCurtain {
+            request_id: "c".into(),
+            enabled: false,
+        };
+        assert!(matches!(
+            run(set.clone()),
+            DisplayModeResult {
+                ok: true,
+                pending_confirm: true,
+                ..
+            }
+        ));
+        assert!(refresh.swap(false, Ordering::AcqRel));
+        transition(1, DesktopKind::Default);
+        assert!(state
+            .lock()
+            .unwrap()
+            .incoming
+            .as_ref()
+            .unwrap()
+            .desktop_held
+            .get());
+        assert!(matches!(
+            run(confirm.clone()),
+            DisplayModeResult {
+                ok: true,
+                pending_confirm: false,
+                ..
+            }
+        ));
+        assert!(
+            matches!(run(list.clone()), DisplayModes { ok: true, current: Some(mode), .. } if mode.width == 1280)
+        );
+        assert!(matches!(
+            run(curtain.clone()),
+            HostCurtainState { reason: None, .. }
+        ));
+        state
+            .lock()
+            .unwrap()
+            .incoming
+            .as_mut()
+            .unwrap()
+            .info
+            .view_only = true;
+        assert!(matches!(run(list.clone()), DisplayModes { ok: true, .. }));
+        state
+            .lock()
+            .unwrap()
+            .incoming
+            .as_mut()
+            .unwrap()
+            .info
+            .view_only = false;
+        let next = SetDisplayMode {
+            request_id: "r".into(),
+            monitor_id,
+            width: 1440,
+            height: 720,
+            refresh_hz: 60,
+        };
+        assert!(matches!(
+            run(next),
+            DisplayModeResult {
+                ok: true,
+                pending_confirm: true,
+                ..
+            }
+        ));
+        transition(2, DesktopKind::Default);
+        assert!(
+            matches!(run(revert.clone()), DisplayModeResult { ok: true, reverted: true, current: Some(mode), .. } if mode.width == 1280)
+        );
+        let assert_blocked = || {
+            for cmd in [&list, &set, &confirm, &revert, &curtain] {
+                assert!(matches!(run(cmd.clone()),
+                    DisplayModes { ok: false, code: Some(c), .. }
+                    | DisplayModeResult { ok: false, code: Some(c), .. }
+                    | HostCurtainState { reason: Some(c), .. } if c == "secureDesktop"));
+            }
+        };
+        for desktop in [
+            DesktopKind::Winlogon,
+            DesktopKind::ScreenSaver,
+            DesktopKind::Unknown,
+        ] {
+            transition(3, desktop);
+            assert_blocked();
+        }
+        transition(4, DesktopKind::Default);
+        drop(_rx);
+        assert_blocked();
+    }
+
+    #[test]
     fn mode_and_curtain_denials_do_not_touch_the_driver() {
         use WireMessage::*;
         let state = AppState::default();
@@ -653,7 +810,7 @@ mod tests {
         s.set_curtain_permission(true);
         let current = Arc::new(SessionSnapshot::initial(&s.info));
         state.lock().unwrap().incoming = Some(s);
-        for (view, held, paused, code) in [
+        for (view, blocked, paused, code) in [
             (true, false, false, "viewOnly"),
             (false, true, false, "secureDesktop"),
             (false, false, true, "privacyPaused"),
@@ -668,11 +825,11 @@ mod tests {
                 Operation {
                     current: current.clone(),
                     generation: 0,
-                    held,
+                    live_default: !blocked,
                     refresh: Arc::default(),
                     responses: responses.clone(),
                 }
-                .execute(&state, "viewer", command)
+                .execute_on(&state, "viewer", command, DesktopKind::Default)
                 .unwrap()
             };
             for message in [
