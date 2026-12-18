@@ -188,6 +188,7 @@ mod tests {
             state: "done",
             saved_name: Some("report (1).txt".into()),
             error: None,
+            diag: None,
         }
     }
 

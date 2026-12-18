@@ -469,12 +469,16 @@ pub enum WireMessage {
         accepted: bool,
         reason: Option<String>,
         saved_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        diag: Option<String>,
     },
     FileComplete {
         transfer_id: String,
         ok: bool,
         saved_path_label: Option<String>,
         reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        diag: Option<String>,
     },
     FileCancel {
         transfer_id: String,
@@ -640,6 +644,8 @@ pub enum ServiceIpcResponse {
         version: String,
         #[serde(default)]
         allow_uac_control: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        build_sha: Option<String>,
     },
     HostSnapshot {
         enabled: bool,

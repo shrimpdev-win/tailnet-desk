@@ -492,6 +492,7 @@ mod tests {
                     sas_policy_enabled: false,
                     version: "0.6.0".into(),
                     allow_uac_control: false,
+                    build_sha: None,
                 },
                 Request::GetHostSnapshot => response(false, &[]),
                 _ => Response::Ack {

@@ -1,10 +1,14 @@
 //! Common checks for console file access and the shell picker. Diagnostics never
 //! include account names, SIDs, paths, raw handles or platform error strings.
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::{
+    cell::{Cell, RefCell},
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    time::{SystemTime, UNIX_EPOCH},
+};
 use windows::{
     core::{Error, HSTRING, PWSTR},
     Win32::{
-        Foundation::{LocalFree, BOOL, HANDLE, HLOCAL, LUID},
+        Foundation::{LocalFree, BOOL, ERROR_NO_TOKEN, HANDLE, HLOCAL, LUID},
         Security::{
             Authorization::ConvertSidToStringSidW, CheckTokenMembership, CreateWellKnownSid,
             DuplicateToken, GetTokenInformation, IsWellKnownSid, LookupPrivilegeValueW,
@@ -13,9 +17,13 @@ use windows::{
             TokenSessionId, TokenType, TokenUIAccess, TokenUser, WinBuiltinAdministratorsSid,
             WinHighLabelSid, WinLowLabelSid, WinMediumLabelSid, WinMediumPlusLabelSid,
             WinUntrustedLabelSid, PSID, SE_CHANGE_NOTIFY_NAME, TOKEN_ELEVATION_TYPE,
-            TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_PRIVILEGES, TOKEN_USER,
+            TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_PRIVILEGES, TOKEN_QUERY,
+            TOKEN_USER,
         },
-        System::Diagnostics::Debug::OutputDebugStringW,
+        System::{
+            Diagnostics::Debug::OutputDebugStringW,
+            Threading::{GetCurrentThread, OpenThreadToken},
+        },
     },
 };
 
@@ -35,6 +43,82 @@ pub(crate) struct Check {
     elevated: Option<bool>,
     kind: Option<i32>,
     member: Option<bool>,
+    last_diag: Cell<Option<(&'static str, u32)>>,
+    pending_diag: RefCell<Vec<String>>,
+}
+
+pub(crate) fn win32_code(error: Option<&Error>) -> u32 {
+    let hr = error.map_or(0, |e| e.code().0 as u32);
+    if hr >> 16 == 0x8007 {
+        hr & 0xffff
+    } else {
+        hr
+    }
+}
+
+fn is_thread_impersonating() -> bool {
+    let mut raw = HANDLE::default();
+    // SAFETY: OpenAsSelf=true checks for a thread token using the process
+    // identity for access evaluation without touching impersonation state.
+    match unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, true, &mut raw) } {
+        Ok(()) => {
+            // SAFETY: raw is an owned handle returned by OpenThreadToken.
+            drop(unsafe { OwnedHandle::from_raw_handle(raw.0) });
+            true
+        }
+        Err(error) => error.code() != ERROR_NO_TOKEN.to_hresult(),
+    }
+}
+
+pub(crate) fn format_diag_line(
+    source: &'static str,
+    stage: &'static str,
+    session: u32,
+    win32: u32,
+    elevated: i32,
+    kind: i32,
+    member: i32,
+) -> String {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let build = crate::BUILD_SHA;
+    format!(
+        "ts={ts} build={build} source={source} stage={stage} session={session} win32={win32} elevated={elevated} kind={kind} member={member}\n"
+    )
+}
+
+pub(crate) fn record_file_diag(stage: &'static str, win32: u32) -> Option<String> {
+    let session = crate::current_session().unwrap_or(u32::MAX);
+    tracing::warn!(
+        source = "files",
+        stage,
+        session,
+        win32,
+        "Console file operation failed"
+    );
+    let debug = HSTRING::from(format!(
+        "TailnetDesk files source=files stage={stage} session={session} win32={win32}\n"
+    ));
+    // SAFETY: The terminated UTF-16 string remains live through this call.
+    unsafe { OutputDebugStringW(&debug) };
+    if !is_thread_impersonating() {
+        let line = format_diag_line("files", stage, session, win32, -1, -1, -1);
+        crate::store::append_diag_line(&line);
+    }
+    tailnet_desk_protocol::transfer_reason::sanitize_diag(Some(&format!("{stage}:{win32}")))
+}
+
+impl Drop for Check {
+    fn drop(&mut self) {
+        let lines = self.pending_diag.get_mut();
+        if lines.is_empty() || is_thread_impersonating() {
+            return;
+        }
+        for line in lines.drain(..) {
+            crate::store::append_diag_line(&line);
+        }
+    }
 }
 
 impl Check {
@@ -45,18 +129,25 @@ impl Check {
             elevated: None,
             kind: None,
             member: None,
+            last_diag: Cell::new(None),
+            pending_diag: RefCell::new(Vec::new()),
         }
+    }
+
+    pub(crate) fn last_diag(&self) -> Option<String> {
+        let (stage, win32) = self.last_diag.get()?;
+        tailnet_desk_protocol::transfer_reason::sanitize_diag(Some(&format!("{stage}:{win32}")))
     }
 
     pub(crate) fn warn(&self, stage: &'static str, error: Option<&Error>) -> &'static str {
         // A zero code indicates a failed invariant. Preserve non-Win32 HRESULTs.
-        let hr = error.map_or(0, |e| e.code().0 as u32);
-        let win32 = if hr >> 16 == 0x8007 { hr & 0xffff } else { hr };
+        let win32 = win32_code(error);
         let session = self.session;
         let source = self.source;
         let elevated = self.elevated.map_or(-1, i32::from);
         let kind = self.kind.unwrap_or(-1);
         let member = self.member.map_or(-1, i32::from);
+        self.last_diag.set(Some((stage, win32)));
         tracing::warn!(
             source,
             stage,
@@ -74,6 +165,15 @@ impl Check {
         ));
         // SAFETY: The terminated UTF-16 string remains live through this call.
         unsafe { OutputDebugStringW(&message) };
+        let line = format_diag_line(source, stage, session, win32, elevated, kind, member);
+        if is_thread_impersonating() {
+            let mut pending = self.pending_diag.borrow_mut();
+            if pending.len() < 8 {
+                pending.push(line);
+            }
+        } else {
+            crate::store::append_diag_line(&line);
+        }
         DENIED
     }
 
@@ -119,24 +219,25 @@ impl Check {
         let mut member = BOOL::default();
         // SAFETY: CheckTokenMembership requires an impersonation handle. Never
         // assume the original user's privileges to inspect group membership.
-        // None is used only while impersonating an already verified candidate.
+        // None is used only while impersonating an already verified candidate;
+        // OpenThreadToken(..., OpenAsSelf = true) performs the token-object
+        // access check using the process identity (SYSTEM) while returning the
+        // thread's impersonation token handle so CheckTokenMembership evaluates
+        // the impersonated user's effective group membership.
         unsafe {
-            let copy = if let Some(handle) = handle {
+            let owned = if let Some(handle) = handle {
                 let mut raw = HANDLE::default();
                 DuplicateToken(handle, SecurityIdentification, &mut raw)
                     .map_err(|e| self.warn("copy_for_membership", Some(&e)))?;
-                Some(OwnedHandle::from_raw_handle(raw.0))
+                OwnedHandle::from_raw_handle(raw.0)
             } else {
-                None
+                let mut raw = HANDLE::default();
+                OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, true, &mut raw)
+                    .map_err(|e| self.warn("thread_token", Some(&e)))?;
+                OwnedHandle::from_raw_handle(raw.0)
             };
-            CheckTokenMembership(
-                copy.as_ref()
-                    .map(|h| HANDLE(h.as_raw_handle()))
-                    .unwrap_or_default(),
-                sid,
-                &mut member,
-            )
-            .map_err(|e| self.warn("admin_membership", Some(&e)))?;
+            CheckTokenMembership(HANDLE(owned.as_raw_handle()), sid, &mut member)
+                .map_err(|e| self.warn("admin_membership", Some(&e)))?;
         }
         self.member = Some(member.as_bool());
         Ok(member.as_bool())

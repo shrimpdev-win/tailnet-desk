@@ -3,7 +3,7 @@
 use super::super::session::write_wire_message;
 use super::{
     check_handle_not_reparse, random_hex_128, read_packet, validate_local_path, FileActor,
-    STREAM_IDLE,
+    FileError, STREAM_IDLE,
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -63,7 +63,9 @@ impl Access {
     // Never suspend an async task while the thread is impersonating a user.
     fn run<T>(&self, work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
         match self {
-            Self::Console(actor) => actor.with_context(work),
+            Self::Console(actor) => actor
+                .with_context(|| work().map_err(FileError::from))
+                .map_err(|e| e.reason),
             Self::Local => work(),
         }
     }
@@ -156,7 +158,7 @@ fn allowed_source(attributes: u32, size: u64) -> bool {
 }
 
 fn open_source(path: &Path) -> Result<(File, String, u64), String> {
-    validate_local_path(path)?;
+    validate_local_path(path).map_err(|e| e.reason)?;
     let Some(Component::Prefix(prefix)) = path.components().next() else {
         return Err(NO_FILE.into());
     };
@@ -185,7 +187,7 @@ fn open_source(path: &Path) -> Result<(File, String, u64), String> {
             .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
             .open(parent)
             .map_err(|_| NO_FILE)?;
-        check_handle_not_reparse(&dir)?;
+        check_handle_not_reparse(&dir).map_err(|e| e.reason)?;
         if !dir.metadata().map_err(|_| NO_FILE)?.is_dir() {
             return Err(NO_FILE.into());
         }
@@ -198,7 +200,7 @@ fn open_source(path: &Path) -> Result<(File, String, u64), String> {
         .share_mode(FILE_SHARE_READ.0)
         .open(path)
         .map_err(|_| NO_FILE)?;
-    let info = check_handle_not_reparse(&file)?;
+    let info = check_handle_not_reparse(&file).map_err(|e| e.reason)?;
     let meta = file.metadata().map_err(|_| NO_FILE)?;
     // SAFETY: The borrowed handle is live for the duration of the query.
     if unsafe { GetFileType(HANDLE(file.as_raw_handle())) } != FILE_TYPE_DISK
@@ -439,6 +441,7 @@ mod tests {
                 accepted,
                 reason: None,
                 saved_name: None,
+                diag: None,
             },
         )
         .await

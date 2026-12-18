@@ -316,6 +316,7 @@ fn ipc_requests_and_responses() {
         sas_policy_enabled: true,
         allow_uac_control: false,
         version: "v".into(),
+        build_sha: Some("a095299".into()),
     });
     ipc(ServiceIpcResponse::DesktopState {
         active_session_id: 1,

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{Read, Write},
+    io::{Read, Seek, SeekFrom, Write},
     net::Ipv4Addr,
     os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
     path::{Path, PathBuf},
@@ -63,6 +63,10 @@ const ALLOW_UAC_VALUE: PCWSTR = w!("AllowUacControl");
 const HOST_KEY_FILE: &str = "host_key.dpapi";
 const PIN_FILE: &str = "pin.json";
 const CONFIG_FILE: &str = "host_config.json";
+const DIAG_LOG_FILE: &str = "diag.log";
+const MAX_DIAG_LOG_BYTES: u64 = 64 * 1024;
+const KEEP_DIAG_LOG_BYTES: usize = 32 * 1024;
+static DIAG_LOG_LOCK: Mutex<()> = Mutex::new(());
 
 pub fn default_host_options() -> ServiceHostOptions {
     ServiceHostOptions {
@@ -224,6 +228,82 @@ pub fn program_data_storage_dir() -> Result<PathBuf, ServiceError> {
         return Err(ServiceError::Win32("empty ProgramData path".into()));
     }
     Ok(PathBuf::from(base).join("TailnetDesk"))
+}
+
+/// Append one strictly bounded, non-PII diagnostic line to `%ProgramData%\TailnetDesk\diag.log`.
+/// Only writes when running as `SYSTEM` and the directory already exists with a trusted owner.
+/// All I/O errors are ignored so diagnostics never disrupt service operations.
+pub(crate) fn append_diag_line(line: &str) {
+    if !super::is_running_as_system() {
+        return;
+    }
+    if let Ok(dir) = program_data_storage_dir() {
+        let _ = append_diag_line_in(&dir, true, line);
+    }
+}
+
+pub(crate) fn append_diag_line_in(
+    dir: &Path,
+    require_system_owner: bool,
+    line: &str,
+) -> Result<(), ServiceError> {
+    if line.is_empty() || line.len() > 2048 || !line.ends_with('\n') {
+        return Err(ServiceError::Win32("invalid diag line".into()));
+    }
+    let _guard = DIAG_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(parent) = dir.parent() {
+        reject_reparse_point(parent)?;
+    }
+    reject_reparse_point(dir)?;
+    // Pin the existing storage directory without creating it or mutating its ACL.
+    let dir_handle = OpenOptions::new()
+        .access_mode(FILE_LIST_DIRECTORY.0 | READ_CONTROL.0 | FILE_READ_ATTRIBUTES.0)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(dir)
+        .map_err(io_error)?;
+    verify_handle(&dir_handle, true)?;
+    if require_system_owner {
+        verify_owner(&dir_handle)?;
+    }
+    let path = dir.join(DIAG_LOG_FILE);
+    reject_reparse_point(&path)?;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(&path)
+        .map_err(io_error)?;
+    verify_handle(&file, false)?;
+    if require_system_owner {
+        verify_owner(&file)?;
+    }
+    let len = file.metadata().map_err(io_error)?.len();
+    let incoming = line.as_bytes();
+    if len.saturating_add(incoming.len() as u64) > MAX_DIAG_LOG_BYTES {
+        let keep_from = len.saturating_sub(KEEP_DIAG_LOG_BYTES as u64);
+        file.seek(SeekFrom::Start(keep_from)).map_err(io_error)?;
+        let mut buf = Vec::with_capacity(KEEP_DIAG_LOG_BYTES);
+        (&file)
+            .take(KEEP_DIAG_LOG_BYTES as u64)
+            .read_to_end(&mut buf)
+            .map_err(io_error)?;
+        let tail = buf
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(&[][..], |idx| &buf[idx + 1..]);
+        file.seek(SeekFrom::Start(0)).map_err(io_error)?;
+        file.write_all(tail).map_err(io_error)?;
+        file.write_all(incoming).map_err(io_error)?;
+        file.set_len((tail.len() + incoming.len()) as u64)
+            .map_err(io_error)?;
+    } else {
+        file.seek(SeekFrom::End(0)).map_err(io_error)?;
+        file.write_all(incoming).map_err(io_error)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn reject_reparse_point(path: &Path) -> Result<(), ServiceError> {
@@ -1164,5 +1244,38 @@ mod tests {
             let _ = fs::remove_dir(&link);
         }
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn diag_log_is_bounded_preserves_recent_lines_and_rejects_missing_or_linked_files() {
+        let (dir, store) = temp_store("diag");
+        let sample = "ts=1 build=abc1234 source=console stage=admin_membership session=1 win32=5 elevated=0 kind=3 member=-1\n";
+        // Non-existent directory must not be created by diag logging.
+        assert!(append_diag_line_in(&dir, false, sample).is_err());
+        assert!(!dir.exists());
+
+        store.ensure_dir().unwrap();
+        // Write > 64 KiB across numbered lines to trigger bounded tail-truncation.
+        for i in 0..900u32 {
+            let line = format!(
+                "ts={i} build=abc1234 source=console stage=admin_membership session=1 win32=5 elevated=0 kind=3 member=-1\n"
+            );
+            append_diag_line_in(&dir, false, &line).unwrap();
+        }
+        let log_path = dir.join(DIAG_LOG_FILE);
+        let content = fs::read_to_string(&log_path).unwrap();
+        assert!(content.len() as u64 <= MAX_DIAG_LOG_BYTES);
+        assert!(content.ends_with("ts=899 build=abc1234 source=console stage=admin_membership session=1 win32=5 elevated=0 kind=3 member=-1\n"));
+        assert!(content.lines().all(|l| l.starts_with("ts=")));
+
+        // Hardlinked diag.log must be rejected.
+        let outside = dir.join("decoy.txt");
+        fs::write(&outside, b"keep").unwrap();
+        fs::remove_file(&log_path).unwrap();
+        fs::hard_link(&outside, &log_path).unwrap();
+        assert!(append_diag_line_in(&dir, false, sample).is_err());
+        assert_eq!(fs::read(&outside).unwrap(), b"keep");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

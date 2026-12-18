@@ -60,6 +60,8 @@ pub(crate) struct FileTransferDto {
     state: &'static str,
     saved_name: Option<String>,
     error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    diag: Option<String>,
 }
 
 fn random_hex() -> String {
@@ -73,7 +75,7 @@ fn interactive() -> bool {
 enum Reply {
     Accepted,
     Complete(Option<String>),
-    Failed(&'static str),
+    Failed(&'static str, Option<String>),
     Attached(Box<TailnetTlsStream>),
 }
 
@@ -479,6 +481,7 @@ impl Job {
             bytes_per_sec: 0,
             saved_name: None,
             error: None,
+            diag: None,
         };
         registry.active.insert(
             dto.transfer_id.clone(),
@@ -585,15 +588,18 @@ impl Job {
             Ok(saved) => {
                 self.dto.saved_name = saved.clone();
                 self.dto.state = "done";
+                self.dto.diag = None;
                 receive.then_some(WireMessage::FileComplete {
                     transfer_id,
                     ok: true,
                     saved_path_label: saved,
                     reason: None,
+                    diag: None,
                 })
             }
             Err(e) if cancelled || e == "Cancelled" => {
                 self.dto.state = "cancelled";
+                self.dto.diag = None;
                 Some(WireMessage::FileCancel {
                     transfer_id,
                     reason: e,
@@ -610,6 +616,7 @@ impl Job {
                             accepted: false,
                             reason: Some(reason.into()),
                             saved_name: None,
+                            diag: None,
                         }
                     } else {
                         WireMessage::FileComplete {
@@ -617,6 +624,7 @@ impl Job {
                             ok: false,
                             saved_path_label: None,
                             reason: Some(reason.into()),
+                            diag: None,
                         }
                     }
                 } else {
@@ -831,7 +839,10 @@ async fn send(job: &mut Job, mut source: tokio::fs::File, target: SendPermit) ->
     job.offer_sent = true;
     match job.reply().await? {
         Reply::Accepted => {}
-        Reply::Failed(reason) => return Err(reason.into()),
+        Reply::Failed(reason, diag) => {
+            job.dto.diag = diag;
+            return Err(reason.into());
+        }
         _ => return Err("Invalid file transfer response".into()),
     }
     let mut stream = attach_stream(job, target, token).await?;
@@ -861,7 +872,10 @@ async fn send(job: &mut Job, mut source: tokio::fs::File, target: SendPermit) ->
         .map_err(|_| "File connection closed")?;
     match job.reply().await? {
         Reply::Complete(name) => Ok(name),
-        Reply::Failed(reason) => Err(reason.into()),
+        Reply::Failed(reason, diag) => {
+            job.dto.diag = diag;
+            Err(reason.into())
+        }
         _ => Err("Invalid file transfer response".into()),
     }
 }
@@ -951,6 +965,7 @@ async fn receive(job: &mut Job, source: Incoming) -> R<Option<String>> {
             accepted: true,
             reason: None,
             saved_name: Some(saved.clone()),
+            diag: None,
         };
         let requested = connected.is_some();
         let mut stream = if let Some(mut stream) = connected {
@@ -1077,6 +1092,7 @@ pub(crate) fn handle(app: &AppHandle, id: &str, msg: WireMessage) -> R<()> {
                         accepted: false,
                         reason: Some(transfer_reason::from_local(&error, false).into()),
                         saved_name: None,
+                        diag: None,
                     });
                 }
             }
@@ -1086,12 +1102,16 @@ pub(crate) fn handle(app: &AppHandle, id: &str, msg: WireMessage) -> R<()> {
             transfer_id,
             accepted,
             reason,
+            diag,
             ..
         } => {
             let reply = if accepted {
                 Reply::Accepted
             } else {
-                Reply::Failed(transfer_reason::from_wire(reason.as_deref(), false))
+                Reply::Failed(
+                    transfer_reason::from_wire(reason.as_deref(), false),
+                    transfer_reason::sanitize_diag(diag.as_deref()),
+                )
             };
             (transfer_id, Some(reply))
         }
@@ -1100,12 +1120,16 @@ pub(crate) fn handle(app: &AppHandle, id: &str, msg: WireMessage) -> R<()> {
             ok,
             saved_path_label,
             reason,
+            diag,
         } => {
             let reply = if ok {
                 let name = saved_path_label.and_then(|name| sanitize_transfer_filename(&name).ok());
                 Reply::Complete(name)
             } else {
-                Reply::Failed(transfer_reason::from_wire(reason.as_deref(), true))
+                Reply::Failed(
+                    transfer_reason::from_wire(reason.as_deref(), true),
+                    transfer_reason::sanitize_diag(diag.as_deref()),
+                )
             };
             (transfer_id, Some(reply))
         }
@@ -1465,6 +1489,7 @@ mod tests {
                 state: "transferring",
                 saved_name: None,
                 error: None,
+                diag: None,
             },
             token: Some(Zeroizing::new("secret".into())),
             replies: mpsc::channel(2).0,
@@ -2000,5 +2025,17 @@ mod tests {
         state.transfers.stop_session("a");
         assert!(state.transfers.consume_drop("viewer-a-w1", file).is_none());
         assert!(state.transfers.consume_drop("viewer-b-w0", file).is_some());
+    }
+
+    #[test]
+    fn file_transfer_dto_omits_empty_diag_and_preserves_sanitized_code() {
+        let mut entry = pending();
+        let json_none = serde_json::to_string(&entry.dto).unwrap();
+        assert!(!json_none.contains("diag"));
+        entry.dto.diag = transfer_reason::sanitize_diag(Some("admin_membership:5"));
+        let json_some = serde_json::to_string(&entry.dto).unwrap();
+        assert!(json_some.contains(r#""diag":"admin_membership:5""#));
+        entry.dto.diag = transfer_reason::sanitize_diag(Some(r"C:\Users\secret:5"));
+        assert!(entry.dto.diag.is_none());
     }
 }

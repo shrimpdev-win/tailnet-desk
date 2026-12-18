@@ -434,6 +434,7 @@ fn read_service_status(app: AppHandle) -> ServiceStatusSnapshot {
         active_desktop,
         sas_policy_enabled,
         version,
+        build_sha,
         ..
     }) = ServiceIpcClient::default_pipe().request(&ServiceIpcRequest::GetStatus)
     {
@@ -444,6 +445,7 @@ fn read_service_status(app: AppHandle) -> ServiceStatusSnapshot {
             sas_policy_enabled,
             pipe_name: PIPE_NAME.into(),
             version,
+            build_sha,
         };
     }
     let _ = app.emit(
