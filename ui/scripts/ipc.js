@@ -49,7 +49,8 @@
     desktopState: 'tailnet://desktop-state',
   });
   const EVENT_NAMES = new Set(Object.values(EVENTS));
-  const WINDOW_EVENTS = new Set([EVENTS.fileProgress, EVENTS.fileTransferUpdated, EVENTS.frameReady]);
+  // Rust emits these once per window (emit_to). An Any listener would also receive every other window's copy.
+  const WINDOW_EVENTS = new Set([EVENTS.fileProgress, EVENTS.fileTransferUpdated, EVENTS.frameReady, EVENTS.sessionState, EVENTS.desktopState]);
 
   function invoke(cmd, args) {
     if (!COMMANDS.includes(cmd)) return Promise.reject(new Error('unknown command: ' + cmd));

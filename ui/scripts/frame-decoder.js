@@ -34,6 +34,7 @@
     const payloadStart = HEADER + rc * RECT;
     if (payloadStart > buf.byteLength) throw new Error('frame: truncated rect table');
     const payloadLen = buf.byteLength - payloadStart;
+    let area = 0;
     for (let i = 0; i < rc; i++) {
       const b = HEADER + i * RECT;
       const r = { x: dv.getUint32(b), y: dv.getUint32(b + 4), width: dv.getUint32(b + 8), height: dv.getUint32(b + 12), dataOffset: dv.getUint32(b + 16), dataLen: dv.getUint32(b + 20) };
@@ -41,6 +42,9 @@
         if (!r.width || !r.height || r.x + r.width > f.width || r.y + r.height > f.height) throw new Error('frame: rect exceeds canvas');
         if (r.dataOffset + r.dataLen > payloadLen) throw new Error('frame: rect payload out of range');
         if (f.codec === CODEC.RAW && r.dataLen !== r.width * r.height * 4) throw new Error('frame: raw rect length mismatch');
+        // Overlapping tiles would otherwise inflate far more than one screen (compression bomb).
+        area += r.width * r.height;
+        if (area > f.width * f.height) throw new Error('frame: rect area exceeds canvas');
       }
       f.rects.push(r);
     }
@@ -138,6 +142,12 @@
   // One native FIFO (MAX_QUEUED_FRAMES in state.rs) can arrive in a burst.
   const MAX_DECODE_QUEUE = 9;
   const HW_FALLBACK_ERRORS = 2;
+  // Repeated decoder failures wait 200ms, 400ms, ... 5s. Sustained output clears the history.
+  const BACKOFF_MIN_MS = 200;
+  const BACKOFF_MAX_MS = 5000;
+  const HEALTHY_OUTPUTS = 30;
+  const HEALTHY_MS = 5000;
+  const clock = () => root.performance.now();
 
   function h264CodecFor(width, height) {
     const mbs = Math.ceil((width || 0) / 16) * Math.ceil((height || 0) / 16);
@@ -158,6 +168,32 @@
       this.accelIndex = 0;
       this.activeAccel = null;
       this.consecutiveErrors = 0;
+      this.errorStreak = 0;
+      this.backoffLevel = 0;
+      this.holdUntil = 0;
+      this.lastErrorAt = 0;
+      this.goodOutputs = 0;
+    }
+    /** True while the backoff after repeated errors is still running. */
+    held() { return clock() < this.holdUntil; }
+    /** Records one decoder failure and returns how long recovery has to wait.
+     *  The first failure and a switch to the next decoder preference retry at once. */
+    penalize() {
+      this.waitKey = true;
+      this.errorStreak += 1;
+      this.goodOutputs = 0;
+      this.lastErrorAt = clock();
+      this.consecutiveErrors += 1;
+      let switched = false;
+      if (this.consecutiveErrors >= HW_FALLBACK_ERRORS && this.accelIndex < H264_ACCEL.length - 1) {
+        this.accelIndex += 1;
+        this.consecutiveErrors = 0;
+        switched = true;
+      }
+      const delay = switched || this.errorStreak === 1 ? 0
+        : Math.min(BACKOFF_MAX_MS, BACKOFF_MIN_MS * 2 ** this.backoffLevel++);
+      this.holdUntil = this.lastErrorAt + delay;
+      return delay;
     }
     static supported() { return typeof root.VideoDecoder === 'function'; }
     static codecFor(width, height) { return h264CodecFor(width, height); }
@@ -175,18 +211,19 @@
             output: (frame) => {
               if (this.decoder !== dec) { frame.close(); return; }
               this.consecutiveErrors = 0;
+              if (this.errorStreak && (++this.goodOutputs >= HEALTHY_OUTPUTS || clock() - this.holdUntil >= HEALTHY_MS)) {
+                this.errorStreak = this.backoffLevel = this.holdUntil = 0;
+              }
               try { this.draw(frame); } finally { frame.close(); }
             },
             error: (e) => {
               if (this.decoder !== dec) return;
-              this.waitKey = true;
-              this.consecutiveErrors += 1;
-              if (this.consecutiveErrors >= HW_FALLBACK_ERRORS && this.accelIndex < H264_ACCEL.length - 1) {
-                this.accelIndex += 1;
-                this.consecutiveErrors = 0;
-              }
+              const delay = this.penalize();
               this.close();
-              if (this.onError) this.onError(e);
+              // The callback asks for a keyframe, so it waits out the same delay.
+              if (!this.onError) return;
+              if (delay) root.setTimeout(() => this.onError(e), delay);
+              else this.onError(e);
             },
           });
           dec.configure({ codec, codedWidth: width, codedHeight: height, hardwareAcceleration, optimizeForLatency: true });
@@ -211,6 +248,10 @@
         this.waitKey = true;
         return false;
       }
+      if (this.held()) {
+        this.waitKey = true;
+        return false;
+      }
       this.ensure(f.width, f.height);
       if (this.waitKey && !f.isKeyframe) return false;
       if (this.decoder.decodeQueueSize >= MAX_DECODE_QUEUE) {
@@ -231,12 +272,7 @@
           data: f.payload,
         }));
       } catch (e) {
-        this.waitKey = true;
-        this.consecutiveErrors += 1;
-        if (this.consecutiveErrors >= HW_FALLBACK_ERRORS && this.accelIndex < H264_ACCEL.length - 1) {
-          this.accelIndex += 1;
-          this.consecutiveErrors = 0;
-        }
+        this.penalize();
         this.close();
         throw e;
       }

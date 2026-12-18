@@ -913,7 +913,7 @@ async function fileManagerRegressions(browser) {
     const { listen, EVENTS } = TD.ipc;
     const run = async () => {
       window.__eventTargets = [];
-      for (const name of ['frameReady', 'fileProgress', 'fileTransferUpdated', 'peersUpdated']) {
+      for (const name of ['frameReady', 'fileProgress', 'fileTransferUpdated', 'sessionState', 'desktopState', 'peersUpdated']) {
         const off = await listen(EVENTS[name], () => {});
         await off();
       }
@@ -931,6 +931,8 @@ async function fileManagerRegressions(browser) {
     ['tailnet://frame-ready', onlyViewer],
     ['tailnet://file-progress', onlyViewer],
     ['tailnet://file-transfer-updated', onlyViewer],
+    ['tailnet://session-state', onlyViewer],
+    ['tailnet://desktop-state', onlyViewer],
     ['tailnet://peers-updated', { kind: 'Any' }],
   ]);
   await ctx2.close();
