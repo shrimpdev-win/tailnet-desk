@@ -609,6 +609,11 @@ impl SessionShared {
             .view_only
     }
 
+    pub(super) fn display_access(&self) -> (DesktopKind, bool) {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        (inner.active_desktop, inner.view_only)
+    }
+
     pub(super) fn set_view_only(&self, view_only: bool) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.view_only != view_only {
@@ -1745,11 +1750,12 @@ async fn read_session_controls(
                 let tx = responses.clone();
                 let generation = owner.privacy.generation();
                 let reply = tokio::task::spawn_blocking(move || {
-                    let held = held
-                        || !owner.privacy.permits(generation)
-                        || owner.is_held()
-                        || owner.display_epoch() != layout.epoch;
-                    owner.display_command(cmd, &layout, held, &wake, &tx)
+                    let live = if live_desktop == DesktopKind::Default {
+                        query_active_input_desktop().unwrap_or(DesktopKind::Unknown)
+                    } else {
+                        live_desktop
+                    };
+                    owner.display_command(cmd, &layout, live, generation, &wake, &tx)
                 })
                 .await
                 .map_err(|_| "Display worker stopped")?;
@@ -1757,7 +1763,14 @@ async fn read_session_controls(
                 continue;
             }
             cmd @ WireMessage::SetHostCurtain { .. } if shared.has_ext(super::EXT_HOST_CURTAIN) => {
-                let reply = shared.display_command(cmd, &current, held, &refresh, &responses);
+                let reply = shared.display_command(
+                    cmd,
+                    &current,
+                    live_desktop,
+                    shared.privacy.generation(),
+                    &refresh,
+                    &responses,
+                );
                 responses.send(reply).await.map_err(|_| "Session ended")?;
                 continue;
             }
@@ -2884,16 +2897,166 @@ mod tests {
     }
 
     #[test]
+    fn mode_changes_survive_default_layout_barriers_but_not_desktop_loss() {
+        use WireMessage::*;
+        let (shared, dir) = clipboard_fixture();
+        let layout = SessionSnapshot::initial(sample_monitors(), false);
+        let monitor_id = layout.monitors[0].id;
+        let wake = super::super::video::CaptureRefresh::for_test();
+        let (tx, _rx) = mpsc::channel(2);
+        {
+            let mut session = shared.temporary_vdd.lock().unwrap();
+            session.display.mock_modes();
+            session.display.set_allowed(true);
+        }
+        let run = |cmd| shared.display_command(cmd, &layout, DesktopKind::Default, 0, &wake, &tx);
+        let transition = |epoch, desktop| {
+            shared.apply_transition(
+                epoch,
+                desktop,
+                false,
+                false,
+                true,
+                VddPermissions::default(),
+            )
+        };
+        let list = ListDisplayModes {
+            request_id: "list".into(),
+            monitor_id,
+        };
+        let set = SetDisplayMode {
+            request_id: "r".into(),
+            monitor_id,
+            width: 1280,
+            height: 720,
+            refresh_hz: 60,
+        };
+        let confirm = ConfirmDisplayMode {
+            request_id: "r".into(),
+            monitor_id,
+        };
+        let revert = RevertDisplayMode {
+            request_id: "r".into(),
+            monitor_id,
+            restore_original: false,
+        };
+        let curtain = SetHostCurtain {
+            request_id: "c".into(),
+            enabled: false,
+        };
+        assert!(matches!(
+            run(set.clone()),
+            DisplayModeResult {
+                ok: true,
+                pending_confirm: true,
+                ..
+            }
+        ));
+        transition(1, DesktopKind::Default);
+        assert!(shared.is_held());
+        assert!(matches!(
+            run(confirm.clone()),
+            DisplayModeResult {
+                ok: true,
+                pending_confirm: false,
+                ..
+            }
+        ));
+        assert!(
+            matches!(run(list.clone()), DisplayModes { ok: true, current: Some(mode), .. } if mode.width == 1280)
+        );
+        assert!(matches!(
+            run(curtain.clone()),
+            HostCurtainState { reason: None, .. }
+        ));
+        shared.set_view_only(true);
+        assert!(matches!(run(list.clone()), DisplayModes { ok: true, .. }));
+        shared.set_view_only(false);
+        let next = SetDisplayMode {
+            request_id: "r".into(),
+            monitor_id,
+            width: 1440,
+            height: 720,
+            refresh_hz: 60,
+        };
+        assert!(matches!(
+            run(next),
+            DisplayModeResult {
+                ok: true,
+                pending_confirm: true,
+                ..
+            }
+        ));
+        transition(2, DesktopKind::Default);
+        assert!(
+            matches!(run(revert.clone()), DisplayModeResult { ok: true, reverted: true, current: Some(mode), .. } if mode.width == 1280)
+        );
+        let assert_blocked = || {
+            for cmd in [&list, &set, &confirm, &revert, &curtain] {
+                assert!(matches!(run(cmd.clone()),
+                    DisplayModes { ok: false, code: Some(c), .. }
+                    | DisplayModeResult { ok: false, code: Some(c), .. }
+                    | HostCurtainState { reason: Some(c), .. } if c == "secureDesktop"));
+            }
+        };
+        for desktop in [
+            DesktopKind::Winlogon,
+            DesktopKind::ScreenSaver,
+            DesktopKind::Unknown,
+        ] {
+            transition(3, desktop);
+            assert_blocked();
+        }
+        transition(4, DesktopKind::Default);
+        shared.scope_held.store(true, Ordering::Release);
+        assert_blocked();
+        shared.scope_held.store(false, Ordering::Release);
+        shared.temporary_vdd.lock().unwrap().closed = true;
+        assert_blocked();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn display_mode_denials_precede_driver_calls_for_set_and_revert() {
         let (shared, dir) = clipboard_fixture();
         let mut layout = SessionSnapshot::initial(vec![], false);
         let wake = super::super::video::CaptureRefresh::for_test();
-        for (view, held, desktop, paused, reason) in [
-            (false, false, DesktopKind::Default, false, "unknownMonitor"),
-            (true, false, DesktopKind::Default, false, "viewOnly"),
-            (false, true, DesktopKind::Default, false, "secureDesktop"),
-            (false, false, DesktopKind::Winlogon, false, "secureDesktop"),
-            (false, false, DesktopKind::Default, true, "privacyPaused"),
+        for (view, live, desktop, paused, reason) in [
+            (
+                false,
+                DesktopKind::Default,
+                DesktopKind::Default,
+                false,
+                "unknownMonitor",
+            ),
+            (
+                true,
+                DesktopKind::Default,
+                DesktopKind::Default,
+                false,
+                "viewOnly",
+            ),
+            (
+                false,
+                DesktopKind::Winlogon,
+                DesktopKind::Default,
+                false,
+                "secureDesktop",
+            ),
+            (
+                false,
+                DesktopKind::Default,
+                DesktopKind::Winlogon,
+                false,
+                "secureDesktop",
+            ),
+            (
+                false,
+                DesktopKind::Default,
+                DesktopKind::Default,
+                true,
+                "privacyPaused",
+            ),
         ] {
             layout.desktop = desktop;
             shared.privacy.set(paused);
@@ -2916,7 +3079,14 @@ mod tests {
                     monitor_id: 42,
                 },
             ] {
-                let reply = shared.display_command(cmd, &layout, held, &wake, &mpsc::channel(1).0);
+                let reply = shared.display_command(
+                    cmd,
+                    &layout,
+                    live,
+                    shared.privacy.generation(),
+                    &wake,
+                    &mpsc::channel(1).0,
+                );
                 assert!(
                     matches!(reply,WireMessage::DisplayModeResult{code:Some(c),ok:false,pending_confirm:false,confirm_secs:0,..} if c==reason)
                 );

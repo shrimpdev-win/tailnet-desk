@@ -215,6 +215,8 @@ pub fn run() {
             commands::cancel_connect,
             commands::get_pending_approvals,
             commands::set_peer_alias,
+            commands::set_peer_hidden,
+            commands::set_hidden_peers,
             commands::set_magnetic_snap,
             commands::set_toolbar_click_only,
             commands::set_auto_start,

@@ -420,7 +420,7 @@ pub async fn set_allow_host_curtain(
         let mut next = old.clone();
         next.allow_host_curtain = enabled;
         let public = host::bridge::save_curtain(&state, old, next, || {
-            storage::save_preferences(&dir, &prefs)?;
+            storage::save_prefs(&dir, &prefs)?;
             Ok(state.lock()?.commit_preferences(&prefs))
         })?;
         let _ = app.emit("tailnet://ui-preferences-changed", &public);
@@ -731,6 +731,8 @@ fn launcher_preferences(inner: &Inner, mut next: UiPreferencesDto) -> UiPreferen
     next.file_receive_dir
         .clone_from(&inner.prefs.file_receive_dir);
     next.peer_aliases.clone_from(&inner.prefs.peer_aliases);
+    next.hidden_peer_ids
+        .clone_from(&inner.prefs.hidden_peer_ids);
     next.magnetic_snap = inner.prefs.magnetic_snap;
     next.toolbar_click_only = inner.prefs.toolbar_click_only;
     next.auto_start_with_windows = inner.prefs.auto_start_with_windows;
@@ -766,7 +768,7 @@ pub async fn set_allow_uac_control(
         prefs.toolbar_defaults_v2 = true;
         prefs.validate()?;
         if let Ok(dir) = storage::directory(&app) {
-            if let Err(err) = storage::save_preferences(&dir, &prefs) {
+            if let Err(err) = storage::save_prefs(&dir, &prefs) {
                 tracing::warn!(%err, "failed to mirror allow_uac_control in preferences.json");
             }
         }
@@ -852,6 +854,40 @@ pub async fn set_peer_alias(
 }
 
 #[tauri::command]
+pub async fn set_peer_hidden(
+    app: AppHandle,
+    window: WebviewWindow,
+    peer_id: String,
+    hidden: bool,
+) -> R<UiPreferencesDto> {
+    blocking(move || {
+        main_only(&window)?;
+        update_preferences(&app, |prefs| {
+            prefs.set_peer_hidden(peer_id, hidden);
+            Ok(())
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn set_hidden_peers(
+    app: AppHandle,
+    window: WebviewWindow,
+    peer_ids: Vec<String>,
+) -> R<UiPreferencesDto> {
+    blocking(move || {
+        main_only(&window)?;
+        let ids = normalize_hidden_peers(&peer_ids);
+        update_preferences(&app, |prefs| {
+            prefs.hidden_peer_ids = ids;
+            Ok(())
+        })
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn set_magnetic_snap(
     app: AppHandle,
     window: WebviewWindow,
@@ -922,7 +958,7 @@ fn persist_locked(
         (prefs, old, next)
     };
     let public = host::bridge::save_options(state, old, next, || {
-        storage::save_preferences(&dir, &prefs)?;
+        storage::save_prefs(&dir, &prefs)?;
         let mut inner = state.lock()?;
         crate::viewer::magnet::MAGNETIC_SNAP
             .store(prefs.magnetic_snap, std::sync::atomic::Ordering::Release);
@@ -945,7 +981,9 @@ mod tests {
             inner.prefs.toolbar_click_only = enabled;
             inner.prefs.allow_uac_control = !enabled;
             inner.prefs.allow_host_curtain = !enabled;
+            inner.prefs.set_peer_hidden("pc".into(), enabled);
             let merged = launcher_preferences(&inner, stale);
+            assert_eq!(merged.hidden_peer_ids, inner.prefs.hidden_peer_ids);
             assert_eq!(merged.toolbar_click_only, enabled);
             assert_eq!(merged.allow_uac_control, !enabled);
             assert_eq!(merged.allow_host_curtain, !enabled);

@@ -197,6 +197,8 @@ pub struct UiPreferencesDto {
     pub file_receive_dir: Option<String>,
     #[serde(default)]
     pub peer_aliases: HashMap<String, String>,
+    #[serde(default)]
+    pub hidden_peer_ids: Vec<String>,
     #[serde(default = "enabled_by_default")]
     pub magnetic_snap: bool,
     #[serde(default)]
@@ -244,7 +246,33 @@ const TOOLBAR_ITEMS: &[&str] = &[
     "hostCurtain",
 ];
 
+const MAX_HIDDEN_PEERS: usize = 256;
+
+pub(crate) fn normalize_hidden_peers(ids: &[String]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    ids.iter()
+        .map(|id| id.trim())
+        .filter(|id| {
+            !id.is_empty()
+                && id.len() <= 128
+                && !id.bytes().any(|b| b.is_ascii_control())
+                && seen.insert(*id)
+        })
+        .take(MAX_HIDDEN_PEERS)
+        .map(str::to_owned)
+        .collect()
+}
+
 impl UiPreferencesDto {
+    pub(crate) fn set_peer_hidden(&mut self, peer_id: String, hidden: bool) {
+        if hidden {
+            self.hidden_peer_ids.push(peer_id);
+        } else {
+            self.hidden_peer_ids.retain(|id| id != peer_id.trim());
+        }
+        self.hidden_peer_ids = normalize_hidden_peers(&self.hidden_peer_ids);
+    }
+
     pub fn validate(&mut self) -> R<()> {
         if !matches!(self.theme.as_str(), "system" | "light" | "dark") {
             return Err("Invalid theme".into());
@@ -279,6 +307,7 @@ impl UiPreferencesDto {
         let mut seen = std::collections::HashSet::new();
         self.hidden_toolbar_items
             .retain(|item| TOOLBAR_ITEMS.contains(&item.as_str()) && seen.insert(item.clone()));
+        self.hidden_peer_ids = normalize_hidden_peers(&self.hidden_peer_ids);
         Ok(())
     }
 }
@@ -308,6 +337,7 @@ impl Default for UiPreferencesDto {
             peer_connect_presets: HashMap::new(),
             file_receive_dir: None,
             peer_aliases: HashMap::new(),
+            hidden_peer_ids: vec![],
             magnetic_snap: true,
             toolbar_click_only: false,
             auto_start_with_windows: false,

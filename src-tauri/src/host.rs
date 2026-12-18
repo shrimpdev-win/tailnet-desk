@@ -1108,7 +1108,7 @@ async fn read_session_controls(
             let state = cx.app.state::<AppState>().inner().clone();
             let op = privacy::Operation {
                 current: current.clone(),
-                held,
+                live_default: default,
                 generation,
                 refresh: cx.refresh.clone(),
                 responses: cx.responses.clone(),

@@ -68,7 +68,7 @@ pub fn preferences(dir: &Path) -> UiPreferencesDto {
                     prefs.hidden_toolbar_items = UiPreferencesDto::default().hidden_toolbar_items;
                 }
                 prefs.toolbar_defaults_v2 = true;
-                if save_preferences(dir, &prefs).is_err() {
+                if save_prefs(dir, &prefs).is_err() {
                     tracing::warn!("Toolbar migration could not be saved");
                 }
             }
@@ -76,10 +76,12 @@ pub fn preferences(dir: &Path) -> UiPreferencesDto {
         })
         .unwrap_or_default()
 }
-pub fn save_preferences(dir: &Path, prefs: &UiPreferencesDto) -> R<()> {
+pub fn save_prefs(dir: &Path, prefs: &UiPreferencesDto) -> R<()> {
+    let mut prefs = prefs.clone();
+    prefs.hidden_peer_ids = crate::state::normalize_hidden_peers(&prefs.hidden_peer_ids);
     save(
         &dir.join("preferences.json"),
-        &serde_json::to_vec(prefs).map_err(|e| e.to_string())?,
+        &serde_json::to_vec(&prefs).map_err(|e| e.to_string())?,
     )
 }
 
@@ -475,6 +477,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hidden_peers_normalize_on_load_and_on_disk() {
+        let dir = std::env::temp_dir().join(format!("tnd-hidden-{}", rand::random::<u128>()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("preferences.json");
+        let mut prefs = UiPreferencesDto {
+            hidden_peer_ids: vec![" pc2 ".into(), "pc1".into(), "pc2".into(), "bad\0id".into()],
+            ..UiPreferencesDto::default()
+        };
+        fs::write(&path, serde_json::to_vec(&prefs).unwrap()).unwrap();
+        assert_eq!(preferences(&dir).hidden_peer_ids, ["pc2", "pc1"]);
+        save_prefs(&dir, &prefs).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["hiddenPeerIds"], serde_json::json!(["pc2", "pc1"]));
+        assert_eq!(preferences(&dir).hidden_peer_ids, ["pc2", "pc1"]);
+        prefs.hidden_peer_ids.clear();
+        save_prefs(&dir, &prefs).unwrap();
+        assert!(preferences(&dir).hidden_peer_ids.is_empty());
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn toolbar_click_only_round_trips_and_ignores_legacy_file_card() {
         let dir = std::env::temp_dir().join(format!("tnd-click-{}", rand::random::<u128>()));
         fs::create_dir(&dir).unwrap();
@@ -499,7 +523,7 @@ mod tests {
         for enabled in [true, false] {
             prefs.toolbar_click_only = enabled;
             prefs.allow_host_curtain = enabled;
-            save_preferences(&dir, &prefs).unwrap();
+            save_prefs(&dir, &prefs).unwrap();
             let saved: serde_json::Value =
                 serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
             assert_eq!(saved["toolbarClickOnly"], enabled);
@@ -552,7 +576,7 @@ mod tests {
             assert!(disk.toolbar_defaults_v2);
             assert_eq!(disk.hidden_toolbar_items, migrated.hidden_toolbar_items);
             migrated.hidden_toolbar_items.clear();
-            save_preferences(&dir, &migrated).unwrap();
+            save_prefs(&dir, &migrated).unwrap();
             assert!(preferences(&dir).hidden_toolbar_items.is_empty());
         }
         fs::remove_file(path).unwrap();
