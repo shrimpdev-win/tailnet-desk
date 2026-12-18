@@ -31,15 +31,36 @@ pub(super) fn image_len(width: u32, height: u32) -> Result<usize, CaptureError> 
         .ok_or_else(|| invalid("invalid image dimensions"))
 }
 
+// Match the v1 decoder before committing a new tile baseline.
+const MAX_VIDEO_RECTS: usize = 1 << 16;
+const MAX_VIDEO_DIM: u32 = 16_384;
+
 // The v1 binary header is 34 bytes, followed by six u32 fields per rectangle.
-fn check_wire_size(count: usize, bytes: usize, limit: usize) -> Result<(), CaptureError> {
-    if count
-        .saturating_mul(24)
-        .saturating_add(34)
-        .saturating_add(bytes)
-        > limit
-    {
-        return Err(invalid("video frame exceeds protocol payload limit"));
+fn payload_limit(count: usize, limit: usize) -> Result<usize, CaptureError> {
+    if count > MAX_VIDEO_RECTS {
+        return Err(invalid("too many video rectangles"));
+    }
+    count
+        .checked_mul(24)
+        .and_then(|table| table.checked_add(34))
+        .and_then(|metadata| limit.checked_sub(metadata))
+        .ok_or_else(|| invalid("video frame exceeds protocol payload limit"))
+}
+
+fn reserve_block(payload: &mut Vec<u8>, bytes: usize, limit: usize) -> Result<(), CaptureError> {
+    let required = payload
+        .len()
+        .checked_add(bytes)
+        .filter(|&len| len <= limit)
+        .ok_or_else(|| invalid("video frame exceeds protocol payload limit"))?;
+    if required > payload.capacity() {
+        // Bound geometric growth by the remaining wire budget even for small tiles.
+        let target = required
+            .max(payload.capacity().saturating_mul(2))
+            .min(limit);
+        payload
+            .try_reserve_exact(target - payload.len())
+            .map_err(|_| invalid("video allocation failed"))?;
     }
     Ok(())
 }
@@ -99,6 +120,15 @@ pub struct DirtyRectEncoder {
 }
 
 impl DirtyRectEncoder {
+    pub(super) fn discard_baseline(&mut self) {
+        self.previous = None;
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_baseline(&self) -> bool {
+        self.previous.is_some()
+    }
+
     pub fn new(tile_size: u32, use_zlib: bool) -> Self {
         Self {
             tile_size: tile_size.max(1),
@@ -184,8 +214,10 @@ impl DirtyRectEncoder {
     ) -> Result<EncodedFrame, CaptureError> {
         let (width, height, stride) = (frame.width, frame.height, frame.stride as usize);
         let row_bytes = image_len(width, 1)?;
-        if height == 0
-            || stride < row_bytes
+        if width > MAX_VIDEO_DIM || !(1..=MAX_VIDEO_DIM).contains(&height) {
+            return Err(invalid("invalid video dimensions"));
+        }
+        if stride < row_bytes
             || stride
                 .checked_mul(height as usize)
                 .is_none_or(|n| n > frame.bgra.len())
@@ -198,7 +230,8 @@ impl DirtyRectEncoder {
             });
         let mut rects = self.regions(frame, is_keyframe, limit)?;
         let mut payload = Vec::new();
-        let count = rects.len();
+        // All regions are known, so reserve space for the entire table up front.
+        let max_payload = payload_limit(rects.len(), limit)?;
         for rect in &mut rects {
             rect.data_offset = payload.len() as u32;
             if self.use_zlib {
@@ -217,16 +250,21 @@ impl DirtyRectEncoder {
                 let mut compressed = writer
                     .reset(Vec::new())
                     .map_err(|e| invalid(&e.to_string()))?;
+                reserve_block(&mut payload, compressed.len(), max_payload)?;
                 payload.extend_from_slice(&compressed);
                 compressed.clear();
                 *writer.get_mut() = compressed;
                 self.compressor = Some(writer);
             } else {
+                reserve_block(
+                    &mut payload,
+                    image_len(rect.width, rect.height)?,
+                    max_payload,
+                )?;
                 for row in rows(rect, stride) {
                     payload.extend_from_slice(&frame.bgra[row]);
                 }
             }
-            check_wire_size(count, payload.len(), limit)?;
             rect.data_len = (payload.len() - rect.data_offset as usize) as u32;
         }
         Ok(EncodedFrame {
@@ -284,7 +322,10 @@ impl DirtyRectEncoder {
                 }
                 *index = rects.len();
             }
-            check_wire_size(rects.len() + 1, 0, limit)?;
+            payload_limit(rects.len() + 1, limit)?;
+            rects
+                .try_reserve(1)
+                .map_err(|_| invalid("video allocation failed"))?;
             rects.push(span);
             Ok(())
         };
@@ -386,7 +427,9 @@ pub fn decode_dirty_rect_frame(
     if (frame.width, frame.height) != (canvas_width, canvas_height) || canvas_bgra.len() < len {
         return Err(invalid("canvas dimensions do not match frame"));
     }
-    check_wire_size(frame.rects.len(), frame.payload.len(), MAX_ASSEMBLED)?;
+    if frame.payload.len() > payload_limit(frame.rects.len(), MAX_ASSEMBLED)? {
+        return Err(invalid("video frame exceeds protocol payload limit"));
+    }
     let mut inflater = match frame.codec {
         VideoCodec::DirtyRectBgraRaw => None,
         VideoCodec::DirtyRectBgraZlib => Some(Decompress::new(true)),
@@ -514,6 +557,68 @@ mod tests {
         {
             assert_eq!(pixels, &row[..bytes]);
         }
+    }
+
+    #[test]
+    fn tile_budget_includes_the_full_table_and_preserves_the_last_good_frame() {
+        for zlib in [false, true] {
+            let mut encoder = DirtyRectEncoder::new(16, zlib);
+            let initial = image(48, 16, 5);
+            encoder.encode(&initial, false).unwrap();
+            let mut next = initial.clone();
+            next.sequence += 1;
+            let mut seed = 42_u32;
+            for byte in &mut next.bgra {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                *byte = (seed >> 24) as u8;
+            }
+            let expected = encoder.prepare(&next, true, MAX_ASSEMBLED).unwrap();
+            assert_eq!(expected.rects.len(), 3);
+            let exact = 34 + 3 * 24 + expected.payload.len();
+            assert_eq!(encoder.prepare(&next, true, exact).unwrap(), expected);
+            assert!(encoder.prepare(&next, false, exact - 1).is_err());
+            let previous = encoder.previous.as_ref().unwrap();
+            assert_eq!(previous.sequence, initial.sequence);
+            assert_eq!(previous.bgra, initial.bgra);
+            let key = encoder.encode(&next, true).unwrap();
+            assert_eq!(key, expected);
+            verify(&key, &mut vec![0; next.bgra.len()], &next);
+            assert!(encoder.encode(&next, false).unwrap().rects.is_empty());
+        }
+    }
+
+    #[test]
+    fn tile_geometry_limits_preserve_the_last_accepted_baseline() {
+        let mut encoder = DirtyRectEncoder::new(1, false);
+        let initial = image(256, 256, 0);
+        let key = encoder.encode(&initial, false).unwrap();
+        assert_eq!(key.rects.len(), MAX_VIDEO_RECTS);
+        verify(&key, &mut vec![0; initial.bgra.len()], &initial);
+        for oversized in [
+            image(257, 256, 0),
+            image(MAX_VIDEO_DIM + 1, 1, 0),
+            image(1, MAX_VIDEO_DIM + 1, 0),
+        ] {
+            assert!(encoder.encode(&oversized, false).is_err());
+            assert_eq!(encoder.previous.as_ref().unwrap().bgra, initial.bgra);
+        }
+        assert!(encoder.encode(&initial, false).unwrap().rects.is_empty());
+    }
+
+    #[test]
+    fn failed_reservations_do_not_grow_the_payload() {
+        let mut payload = vec![1, 2, 3];
+        let capacity = payload.capacity();
+        for (bytes, limit) in [
+            (2, 4),
+            (usize::MAX, usize::MAX),
+            (isize::MAX as usize, usize::MAX),
+        ] {
+            assert!(reserve_block(&mut payload, bytes, limit).is_err());
+            assert_eq!(payload.capacity(), capacity);
+            assert_eq!(payload, [1, 2, 3]);
+        }
+        assert!(payload_limit(usize::MAX, usize::MAX).is_err());
     }
 
     #[test]

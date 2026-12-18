@@ -10,12 +10,21 @@ use super::{
 use media::Media;
 use std::{
     collections::VecDeque,
-    sync::mpsc::{self, Receiver, Sender, SyncSender},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc::{self, Receiver, Sender, SyncSender},
+        Arc, LazyLock, Mutex,
+    },
     thread,
     time::{Duration, Instant},
 };
 use transform::Transform;
-use windows::Win32::Media::MediaFoundation::{IMFActivate, MFT_FRIENDLY_NAME_Attribute};
+use windows::{
+    core::GUID,
+    Win32::Media::MediaFoundation::{
+        IMFActivate, MFT_FRIENDLY_NAME_Attribute, MFT_TRANSFORM_CLSID_Attribute,
+    },
+};
 
 type Result<T> = std::result::Result<T, CaptureError>;
 fn failure(s: &str) -> CaptureError {
@@ -105,18 +114,49 @@ fn vendor(object: &IMFActivate) -> Option<String> {
 struct Candidate {
     object: IMFActivate,
     hardware: bool,
-    failed: FailedSizes,
+    failed: Arc<Mutex<FailedSizes>>,
 }
 
-fn enumerate(mf: &Media) -> Result<Vec<Candidate>> {
+// Share only failure records across worker generations, never COM objects.
+#[derive(Default)]
+struct HardwareSlot {
+    clsid: Option<GUID>,
+    failed: Arc<Mutex<FailedSizes>>,
+}
+
+type HardwareHistory = Arc<Mutex<Vec<HardwareSlot>>>;
+
+fn enumerate(mf: &Media, history: &HardwareHistory) -> Result<Vec<Candidate>> {
     let mut candidates = Vec::new();
     for hardware in [true, false] {
         match mf.encoders(hardware) {
-            Ok(list) => candidates.extend(list.into_iter().map(|object| Candidate {
-                object,
-                hardware,
-                failed: FailedSizes::default(),
-            })),
+            Ok(list) => {
+                for (index, object) in list.into_iter().enumerate() {
+                    let failed = if hardware {
+                        // SAFETY: Read the activation object's attributes on its MTA.
+                        let clsid = unsafe { object.GetGUID(&MFT_TRANSFORM_CLSID_Attribute) }.ok();
+                        let mut slots = history.lock().unwrap();
+                        if index == slots.len() {
+                            slots.push(HardwareSlot::default());
+                        }
+                        let slot = &mut slots[index];
+                        if slot.clsid != clsid {
+                            *slot = HardwareSlot {
+                                clsid,
+                                ..Default::default()
+                            };
+                        }
+                        slot.failed.clone()
+                    } else {
+                        Default::default()
+                    };
+                    candidates.push(Candidate {
+                        object,
+                        hardware,
+                        failed,
+                    });
+                }
+            }
             Err(e) => tracing::debug!(%e,hardware,"H.264 enumeration failed"),
         }
     }
@@ -126,7 +166,11 @@ fn enumerate(mf: &Media) -> Result<Vec<Candidate>> {
     Ok(candidates)
 }
 
-fn run(rx: Receiver<Request>, ready: Sender<Result<HardwareEncoderInfo>>) {
+fn run(
+    rx: Receiver<Request>,
+    ready: Sender<Result<HardwareEncoderInfo>>,
+    history: HardwareHistory,
+) {
     // Rust drops these locals in reverse order. No MF object or buffer crosses the MTA.
     let mf = match Media::start() {
         Ok(mf) => mf,
@@ -135,7 +179,7 @@ fn run(rx: Receiver<Request>, ready: Sender<Result<HardwareEncoderInfo>>) {
             return;
         }
     };
-    let mut candidates = match enumerate(&mf) {
+    let mut candidates = match enumerate(&mf, &history) {
         Ok(c) => c,
         Err(e) => {
             let _ = ready.send(Err(e));
@@ -169,7 +213,12 @@ fn run(rx: Receiver<Request>, ready: Sender<Result<HardwareEncoderInfo>>) {
             // Keep a working hardware encoder. Software fallback must still
             // revisit earlier hardware candidates once their cooldown expires.
             if (index < current && !(software && candidate.hardware))
-                || candidate.failed.cooling_down(job.format, now)
+                || (candidate.hardware
+                    && candidate
+                        .failed
+                        .lock()
+                        .unwrap()
+                        .cooling_down(job.format, now))
             {
                 continue;
             }
@@ -182,7 +231,11 @@ fn run(rx: Receiver<Request>, ready: Sender<Result<HardwareEncoderInfo>>) {
                     Err(e) => {
                         tracing::debug!(%e,"MFT activation failed");
                         if candidate.hardware {
-                            candidate.failed.remember(job.format, Instant::now());
+                            candidate
+                                .failed
+                                .lock()
+                                .unwrap()
+                                .remember(job.format, Instant::now());
                         }
                         result = Some(Err(e));
                         continue;
@@ -195,7 +248,9 @@ fn run(rx: Receiver<Request>, ready: Sender<Result<HardwareEncoderInfo>>) {
             encoder.update_rates(job.format);
             match encoder.encode(&mf, &job.nv12, job.force) {
                 Ok((payload, idr)) => {
-                    candidate.failed.forget(job.format);
+                    if candidate.hardware {
+                        candidate.failed.lock().unwrap().forget(job.format);
+                    }
                     result = Some(Ok(Picture {
                         payload,
                         idr,
@@ -206,7 +261,11 @@ fn run(rx: Receiver<Request>, ready: Sender<Result<HardwareEncoderInfo>>) {
                 Err(e) => {
                     tracing::debug!(%e,"MFT encoding failed");
                     if candidate.hardware {
-                        candidate.failed.remember(job.format, Instant::now());
+                        candidate
+                            .failed
+                            .lock()
+                            .unwrap()
+                            .remember(job.format, Instant::now());
                     }
                     result = Some(Err(e));
                     active = previous;
@@ -220,16 +279,46 @@ fn run(rx: Receiver<Request>, ready: Sender<Result<HardwareEncoderInfo>>) {
     }
 }
 
+// Include probes and async event readers in the process-wide ceiling.
+const MAX_MF_WORKERS: usize = 16;
+const MAX_ENCODER_WORKERS: usize = 2;
+static LIVE_WORKERS: LazyLock<Arc<AtomicUsize>> = LazyLock::new(Default::default);
+
+struct WorkerPermit(Arc<AtomicUsize>);
+
+impl WorkerPermit {
+    fn acquire(live: &Arc<AtomicUsize>, limit: usize) -> Result<Self> {
+        let mut count = live.load(Ordering::Relaxed);
+        while count < limit {
+            match live.compare_exchange_weak(count, count + 1, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => return Ok(Self(live.clone())),
+                Err(actual) => count = actual,
+            }
+        }
+        Err(failure("Media Foundation worker limit reached"))
+    }
+}
+
+impl Drop for WorkerPermit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 // Dropped after the last request sender. Let the MTA finish releasing its
 // transform and MF runtime before reuse or process exit, but bound driver stalls.
 struct WorkerExit(Option<(thread::JoinHandle<()>, Receiver<()>)>);
 
 impl WorkerExit {
     fn spawn(name: &str, run: impl FnOnce() + Send + 'static) -> Result<Self> {
+        let permit = WorkerPermit::acquire(&LIVE_WORKERS, MAX_MF_WORKERS)?;
         let (tx, rx) = mpsc::channel();
         let worker = thread::Builder::new()
             .name(name.into())
             .spawn(move || {
+                // A detached, stalled worker must continue to occupy its slot.
+                let _permit = permit;
                 run();
                 let _ = tx.send(());
             })
@@ -264,20 +353,53 @@ pub struct MfH264Encoder {
     previous: Option<(u64, u32, u32, u32)>,
     hardware: Option<bool>,
     nv12: Vec<u8>,
+    response_timeout: Duration,
 }
 
-impl MfH264Encoder {
-    pub fn new() -> Result<Self> {
+type WorkerMain =
+    dyn Fn(Receiver<Request>, Sender<Result<HardwareEncoderInfo>>, HardwareHistory) + Send + Sync;
+
+struct WorkerGroup {
+    live: Arc<AtomicUsize>,
+    history: HardwareHistory,
+    run: Arc<WorkerMain>,
+}
+
+impl Default for WorkerGroup {
+    fn default() -> Self {
+        Self {
+            live: Default::default(),
+            history: Default::default(),
+            run: Arc::new(run),
+        }
+    }
+}
+
+impl WorkerGroup {
+    fn start(&self) -> Result<MfH264Encoder> {
+        let permit = WorkerPermit::acquire(&self.live, MAX_ENCODER_WORKERS)?;
+        let run = self.run.clone();
+        let history = self.history.clone();
         let (tx, rx) = mpsc::sync_channel(1);
         let (ready, result) = mpsc::channel();
         // Locals drop in reverse order on initialization failure or timeout.
         // Disconnect the request channel before waiting for the worker.
-        let worker = WorkerExit::spawn("tailnet-mf-h264", move || run(rx, ready))?;
+        let worker = WorkerExit::spawn("tailnet-mf-h264", move || {
+            let _permit = permit;
+            run(rx, ready, history);
+        })?;
         let requests = tx;
         let info = result
             .recv_timeout(Duration::from_secs(4))
-            .map_err(|_| failure("Media Foundation initialization timeout"))??;
-        Ok(Self {
+            .map_err(|e| match e {
+                mpsc::RecvTimeoutError::Timeout => {
+                    failure("Media Foundation initialization timeout")
+                }
+                mpsc::RecvTimeoutError::Disconnected => {
+                    failure("Media Foundation initialization disconnected")
+                }
+            })??;
+        Ok(MfH264Encoder {
             requests,
             _worker: worker,
             info,
@@ -286,7 +408,14 @@ impl MfH264Encoder {
             previous: None,
             hardware: None,
             nv12: Vec::new(),
+            response_timeout: Duration::from_secs(5),
         })
+    }
+}
+
+impl MfH264Encoder {
+    pub fn new() -> Result<Self> {
+        WorkerGroup::default().start()
     }
     /// Enumeration reports candidates. Actual negotiation depends on the frame size and driver load.
     pub fn probe_hardware() -> HardwareEncoderInfo {
@@ -305,6 +434,30 @@ impl MfH264Encoder {
     }
 }
 
+enum EncodeError {
+    Transform(CaptureError),
+    Busy,
+    Disconnected,
+    Timeout,
+}
+
+impl From<CaptureError> for EncodeError {
+    fn from(error: CaptureError) -> Self {
+        Self::Transform(error)
+    }
+}
+
+impl From<EncodeError> for CaptureError {
+    fn from(error: EncodeError) -> Self {
+        match error {
+            EncodeError::Transform(error) => error,
+            EncodeError::Busy => failure("MFT worker busy"),
+            EncodeError::Disconnected => failure("MFT worker disconnected"),
+            EncodeError::Timeout => failure("MFT worker response timeout"),
+        }
+    }
+}
+
 impl VideoEncoder for MfH264Encoder {
     fn codec(&self) -> VideoCodec {
         VideoCodec::H264AnnexB
@@ -314,6 +467,17 @@ impl VideoEncoder for MfH264Encoder {
         self.fps = u32::from(target_fps.clamp(1, 120));
     }
     fn encode(&mut self, frame: &RawFrame, force_keyframe: bool) -> Result<EncodedFrame> {
+        self.encode_picture(frame, force_keyframe)
+            .map_err(Into::into)
+    }
+}
+
+impl MfH264Encoder {
+    fn encode_picture(
+        &mut self,
+        frame: &RawFrame,
+        force_keyframe: bool,
+    ) -> std::result::Result<EncodedFrame, EncodeError> {
         let continuous = self.previous.is_some_and(|(seq, id, w, h)| {
             (seq.wrapping_add(1), id, w, h)
                 == (frame.sequence, frame.monitor_id, frame.width, frame.height)
@@ -343,12 +507,24 @@ impl VideoEncoder for MfH264Encoder {
                 force,
                 response,
             })
-            .map_err(|_| failure("MFT worker stopped or busy"))?;
+            .map_err(|e| match e {
+                mpsc::TrySendError::Full(job) => {
+                    self.nv12 = job.nv12;
+                    EncodeError::Busy
+                }
+                mpsc::TrySendError::Disconnected(_) => EncodeError::Disconnected,
+            })?;
         let (storage, picture) = rx
-            .recv_timeout(Duration::from_secs(5))
-            .map_err(|_| failure("MFT worker did not respond"))?;
+            .recv_timeout(self.response_timeout)
+            .map_err(|e| match e {
+                mpsc::RecvTimeoutError::Timeout => EncodeError::Timeout,
+                mpsc::RecvTimeoutError::Disconnected => EncodeError::Disconnected,
+            })?;
         self.nv12 = storage;
         let picture = picture?;
+        if force && !picture.idr {
+            return Err(failure("MFT did not produce a requested IDR").into());
+        }
         self.hardware = Some(picture.hardware);
         self.previous = Some((frame.sequence, frame.monitor_id, frame.width, frame.height));
         Ok(EncodedFrame {
@@ -368,6 +544,9 @@ impl VideoEncoder for MfH264Encoder {
 /// For peers that negotiated H.264 and dirty rectangles. SharpText always uses lossless tiles.
 pub struct AdaptiveEncoder {
     video: Option<MfH264Encoder>,
+    workers: Option<WorkerGroup>,
+    restart: Option<(Instant, Duration)>,
+    target_fps: u8,
     tiles: DirtyRectEncoder,
     profile: QualityProfile,
     reset: bool,
@@ -385,12 +564,18 @@ impl AdaptiveEncoder {
         Self::with_tiles(64, true)
     }
     pub fn with_tiles(tile_size: u32, use_zlib: bool) -> Self {
-        Self::from_encoder(MfH264Encoder::new(), tile_size, use_zlib)
+        let mut encoder = Self::new_tiles_only(tile_size, use_zlib);
+        encoder.workers = Some(WorkerGroup::default());
+        encoder.start_video();
+        encoder
     }
     /// Start without initializing Media Foundation or reserving an encoder session.
     pub fn new_tiles_only(tile_size: u32, use_zlib: bool) -> Self {
         Self {
             video: None,
+            workers: None,
+            restart: None,
+            target_fps: 30,
             tiles: DirtyRectEncoder::for_stream(tile_size, use_zlib),
             profile: QualityProfile::Auto,
             reset: true,
@@ -398,16 +583,28 @@ impl AdaptiveEncoder {
             retry: None,
         }
     }
-    fn from_encoder(video: Result<MfH264Encoder>, tile_size: u32, use_zlib: bool) -> Self {
-        let (video, fallback) = match video {
-            Ok(encoder) => (Some(encoder), None),
-            Err(e) => (None, Some(e.to_string())),
-        };
-        Self {
-            video,
-            fallback,
-            ..Self::new_tiles_only(tile_size, use_zlib)
+    fn start_video(&mut self) {
+        let Some(workers) = &self.workers else { return };
+        match workers.start() {
+            Ok(mut video) => {
+                video.set_profile(self.profile, self.target_fps);
+                self.video = Some(video);
+                self.reset = true;
+            }
+            Err(error) => self.schedule_restart(error),
         }
+    }
+
+    fn schedule_restart(&mut self, error: CaptureError) {
+        self.video = None;
+        self.retry = None;
+        self.fallback = Some(error.to_string());
+        // A resize must not bypass worker backoff. Only a successful picture
+        // resets the delay, even if initialization itself succeeds.
+        let delay = self.restart.map_or(Duration::from_secs(5), |(_, delay)| {
+            (delay * 2).min(Duration::from_secs(60))
+        });
+        self.restart = Some((Instant::now() + delay, delay));
     }
     pub fn fallback_reason(&self) -> Option<&str> {
         self.fallback.as_deref()
@@ -417,16 +614,25 @@ impl AdaptiveEncoder {
         if self.profile == QualityProfile::SharpText {
             return None;
         }
+        if self.video.is_none()
+            && self
+                .restart
+                .is_some_and(|(until, _)| Instant::now() >= until)
+        {
+            self.start_video();
+        }
         if self.retry.is_some_and(|(w, h, until)| {
             (w, h) == (frame.width, frame.height) && Instant::now() < until
         }) {
             return None;
         }
         let video = self.video.as_mut()?;
-        match video.encode(frame, force || self.reset || self.retry.is_some()) {
+        match video.encode_picture(frame, force || self.reset || self.retry.is_some()) {
             Ok(output) => {
                 self.reset = false;
-                if self.retry.take().is_some() || video.hardware_active() == Some(true) {
+                let restarted = self.restart.take().is_some();
+                if self.retry.take().is_some() || restarted || video.hardware_active() == Some(true)
+                {
                     self.fallback = None;
                 }
                 if video.hardware_active() == Some(false) && self.fallback.is_none() {
@@ -434,16 +640,21 @@ impl AdaptiveEncoder {
                 }
                 Some(output)
             }
+            Err(e @ (EncodeError::Disconnected | EncodeError::Timeout)) => {
+                self.reset |= self.retry.is_none();
+                self.schedule_restart(e.into());
+                None
+            }
             Err(e) => {
-                self.fallback = Some(e.to_string());
+                let delay = match e {
+                    EncodeError::Busy => Duration::from_millis(250),
+                    _ => Duration::from_secs(5),
+                };
+                self.fallback = Some(CaptureError::from(e).to_string());
                 // Keep the worker and its failed hardware cache across a tile fallback.
                 // A size change may be supported immediately by a different MFT.
                 self.reset |= self.retry.is_none();
-                self.retry = Some((
-                    frame.width,
-                    frame.height,
-                    Instant::now() + Duration::from_secs(5),
-                ));
+                self.retry = Some((frame.width, frame.height, Instant::now() + delay));
                 None
             }
         }
@@ -469,6 +680,9 @@ impl AdaptiveEncoder {
         if let Some(encoded) = self.try_video(frame, force_keyframe) {
             let packets = super::codec::split_frame(&encoded, max_wire_bytes, tagged);
             self.reset = packets.is_err();
+            if packets.is_ok() && encoded.is_keyframe {
+                self.tiles.discard_baseline();
+            }
             return packets;
         }
         let chunks = self.tiles.encode_chunks_tagged(
@@ -493,6 +707,7 @@ impl VideoEncoder for AdaptiveEncoder {
     fn set_profile(&mut self, profile: QualityProfile, target_fps: u8) {
         let old = self.codec();
         self.profile = profile;
+        self.target_fps = target_fps;
         self.tiles.set_profile(profile, target_fps);
         if let Some(video) = &mut self.video {
             video.set_profile(profile, target_fps);
@@ -501,6 +716,9 @@ impl VideoEncoder for AdaptiveEncoder {
     }
     fn encode(&mut self, frame: &RawFrame, force_keyframe: bool) -> Result<EncodedFrame> {
         if let Some(encoded) = self.try_video(frame, force_keyframe) {
+            if encoded.is_keyframe {
+                self.tiles.discard_baseline();
+            }
             return Ok(encoded);
         }
         let output = self.tiles.encode(frame, force_keyframe || self.reset)?;
@@ -522,7 +740,9 @@ mod tests {
 
     #[test]
     fn missing_media_pack_and_sharp_text_use_tiles() {
-        let mut encoder = AdaptiveEncoder::from_encoder(Err(failure("no MF")), 64, true);
+        let mut encoder = mock_adaptive(|_, ready, _| {
+            let _ = ready.send(Err(failure("no MF")));
+        });
         let frame = frame();
         let key = encoder.encode(&frame, false).unwrap();
         assert_eq!(key.codec, VideoCodec::DirtyRectBgraZlib);
@@ -531,22 +751,172 @@ mod tests {
         assert!(encoder.encode(&frame, false).unwrap().rects.is_empty());
         encoder.set_profile(QualityProfile::SharpText, 60);
         assert_eq!(encoder.codec(), VideoCodec::DirtyRectBgraZlib);
+        let workers = encoder.workers.as_mut().unwrap();
+        assert_eq!(workers.live.load(Ordering::Relaxed), 0);
+        workers.run = Arc::new(mock_success);
+        encoder.restart.as_mut().unwrap().0 = Instant::now();
+        assert!(encoder.encode(&frame, false).unwrap().rects.is_empty());
+        assert!(encoder.video.is_none());
+        encoder.set_profile(QualityProfile::LowBandwidth, 24);
+        let output = encoder.encode(&frame, false).unwrap();
+        assert!(output.is_keyframe);
+        assert_eq!(output.codec, VideoCodec::H264AnnexB);
+        assert_eq!(encoder.video.as_ref().unwrap().fps, 24);
+        assert_eq!(
+            encoder.video.as_ref().unwrap().profile,
+            QualityProfile::LowBandwidth
+        );
+        assert!(encoder.fallback_reason().is_none());
+    }
+
+    fn mock_adaptive(
+        run: impl Fn(Receiver<Request>, Sender<Result<HardwareEncoderInfo>>, HardwareHistory)
+            + Send
+            + Sync
+            + 'static,
+    ) -> AdaptiveEncoder {
+        let mut encoder = AdaptiveEncoder::new_tiles_only(64, true);
+        encoder.workers = Some(WorkerGroup {
+            run: Arc::new(run),
+            ..WorkerGroup::default()
+        });
+        encoder.start_video();
+        encoder
+    }
+
+    fn mock_info() -> HardwareEncoderInfo {
+        HardwareEncoderInfo {
+            mf_h264_available: true,
+            preferred_vendor: None,
+            fallback_reason: None,
+        }
+    }
+
+    fn mock_success(
+        rx: Receiver<Request>,
+        ready: Sender<Result<HardwareEncoderInfo>>,
+        _: HardwareHistory,
+    ) {
+        ready.send(Ok(mock_info())).unwrap();
+        for job in rx {
+            let picture = Picture {
+                payload: vec![1; 128],
+                idr: job.force,
+                hardware: true,
+            };
+            job.response.send((job.nv12, Ok(picture))).unwrap();
+        }
+    }
+
+    #[test]
+    fn stalled_workers_hold_permits_after_timeout_and_recover_with_idr() {
+        let gate = Arc::new(Mutex::new(()));
+        let hold = gate.lock().unwrap();
+        let blocked = gate.clone();
+        let (late, results) = mpsc::channel();
+        let mut encoder = mock_adaptive(move |rx, ready, _| {
+            ready.send(Ok(mock_info())).unwrap();
+            let job = rx.recv().unwrap();
+            let _guard = blocked.lock().unwrap();
+            let rejected = job.response.send((job.nv12, Err(failure("late")))).is_err();
+            late.send(rejected).unwrap();
+        });
+        let live = encoder.workers.as_ref().unwrap().live.clone();
+        let raw = frame();
+        for i in 1..=MAX_ENCODER_WORKERS {
+            if i > 1 {
+                encoder.start_video();
+            }
+            encoder.video.as_mut().unwrap().response_timeout = Duration::ZERO;
+            assert_eq!(
+                encoder.encode(&raw, false).unwrap().codec,
+                VideoCodec::DirtyRectBgraZlib
+            );
+            assert!(encoder.video.is_none());
+            assert!(encoder.fallback_reason().unwrap().contains("timeout"));
+            assert_eq!(live.load(Ordering::Relaxed), i);
+        }
+        encoder.workers.as_mut().unwrap().run = Arc::new(mock_success);
+        for seconds in [20, 40, 60, 60] {
+            encoder.restart.as_mut().unwrap().0 = Instant::now();
+            assert!(encoder.encode(&raw, false).unwrap().rects.is_empty());
+            assert_eq!(encoder.restart.unwrap().1, Duration::from_secs(seconds));
+            assert!(encoder.fallback_reason().unwrap().contains("worker limit"));
+            assert_eq!(live.load(Ordering::Relaxed), MAX_ENCODER_WORKERS);
+        }
+        drop(hold);
+        for _ in 0..MAX_ENCODER_WORKERS {
+            assert!(results.recv_timeout(Duration::from_secs(5)).unwrap());
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while live.load(Ordering::Relaxed) > 0 {
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        assert!(encoder.encode(&raw, false).unwrap().rects.is_empty());
+        encoder.restart.as_mut().unwrap().0 = Instant::now();
+        let restored = encoder.encode(&raw, false).unwrap();
+        assert_eq!(restored.codec, VideoCodec::H264AnnexB);
+        assert!(restored.is_keyframe && encoder.restart.is_none());
+        assert!(!encoder.tiles.has_baseline());
+        drop(encoder);
+        assert_eq!(live.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn disconnected_reply_restarts_and_discards_tiles_only_after_successful_split() {
+        let mut encoder = mock_adaptive(|rx, ready, _| {
+            ready.send(Ok(mock_info())).unwrap();
+            drop(rx.recv().unwrap());
+        });
+        let raw = frame();
+        assert!(encoder.encode(&raw, false).unwrap().is_keyframe);
+        assert!(encoder.video.is_none() && encoder.tiles.has_baseline());
+        assert!(encoder.fallback_reason().unwrap().contains("disconnected"));
+        let workers = encoder.workers.as_mut().unwrap();
+        assert_eq!(workers.live.load(Ordering::Relaxed), 0);
+        workers.run = Arc::new(mock_success);
+        encoder.restart.as_mut().unwrap().0 = Instant::now();
+        assert!(encoder.encode_chunks_tagged(&raw, false, 32, true).is_err());
+        assert!(encoder.tiles.has_baseline());
+        let packets = encoder
+            .encode_chunks_tagged(&raw, false, 1024, true)
+            .unwrap();
+        let (key, _) = tailnet_desk_protocol::decode_encoded_frame(&packets[0]).unwrap();
+        assert_eq!(key.codec, VideoCodec::H264AnnexB);
+        assert!(key.is_keyframe && !encoder.tiles.has_baseline());
+        encoder.set_profile(QualityProfile::SharpText, 30);
+        assert!(encoder.encode(&raw, false).unwrap().is_keyframe);
+    }
+
+    #[test]
+    fn busy_queue_keeps_the_worker_and_nv12_storage() {
+        let (requests, _rx) = mpsc::sync_channel(0);
+        let mut encoder = with_mock_video(mock_video(requests), false);
+        assert!(encoder.encode(&frame(), false).unwrap().is_keyframe);
+        assert!(encoder.fallback_reason().unwrap().contains("busy"));
+        assert!(!encoder.video.as_ref().unwrap().nv12.is_empty());
+        assert!(encoder.restart.is_none());
+    }
+
+    fn with_mock_video(video: MfH264Encoder, use_zlib: bool) -> AdaptiveEncoder {
+        AdaptiveEncoder {
+            video: Some(video),
+            ..AdaptiveEncoder::new_tiles_only(64, use_zlib)
+        }
     }
 
     fn mock_video(requests: SyncSender<Request>) -> MfH264Encoder {
         MfH264Encoder {
             requests,
             _worker: WorkerExit(None),
-            info: HardwareEncoderInfo {
-                mf_h264_available: true,
-                preferred_vendor: None,
-                fallback_reason: None,
-            },
+            info: mock_info(),
             fps: 30,
             profile: QualityProfile::Auto,
             previous: None,
             hardware: None,
             nv12: Vec::new(),
+            response_timeout: Duration::from_secs(5),
         }
     }
 
@@ -676,7 +1046,7 @@ mod tests {
                 ))
                 .unwrap();
         });
-        let mut encoder = AdaptiveEncoder::from_encoder(Ok(mock_video(requests)), 64, false);
+        let mut encoder = with_mock_video(mock_video(requests), false);
         let mut raw = frame();
         let baseline = encoder.encode(&raw, false).unwrap();
         assert_eq!(baseline.codec, VideoCodec::DirtyRectBgraRaw);
@@ -688,6 +1058,7 @@ mod tests {
         let restored = encoder.encode(&raw, false).unwrap();
         assert_eq!(restored.codec, VideoCodec::H264AnnexB);
         assert!(restored.is_keyframe);
+        assert!(!encoder.tiles.has_baseline());
         assert_eq!(encoder.fallback_reason(), None);
         worker.join().unwrap();
     }
@@ -714,7 +1085,7 @@ mod tests {
             force
         });
         let video = mock_video(requests);
-        let mut encoder = AdaptiveEncoder::from_encoder(Ok(video), 64, true);
+        let mut encoder = with_mock_video(video, true);
         let mut source = MockFrameSource::new(16, 16);
         source.select_monitor(0).unwrap();
         let mut assembler = tailnet_desk_protocol::MultiMonitorChunkAssembler::default();
@@ -747,7 +1118,7 @@ mod tests {
     fn sharp_text_bypasses_video_and_driver_failure_restarts_tile_history() {
         let (requests, rx) = mpsc::sync_channel(1);
         let video = mock_video(requests);
-        let mut encoder = AdaptiveEncoder::from_encoder(Ok(video), 64, false);
+        let mut encoder = with_mock_video(video, false);
         let raw = frame();
         encoder.set_profile(QualityProfile::SharpText, 60);
         assert!(encoder.encode(&raw, false).unwrap().is_keyframe);
