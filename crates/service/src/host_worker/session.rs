@@ -1875,6 +1875,24 @@ async fn read_session_controls(
                         .map_err(|_| "Session ended".to_owned())?;
                 }
             }
+            WireMessage::RevealReceivedFile { transfer_id }
+                if shared.has_ext(tailnet_desk_protocol::EXT_REMOTE_FILE_REVEAL) =>
+            {
+                if held || view_only || current.desktop != DesktopKind::Default {
+                    let _ = responses.try_send(WireMessage::RevealReceivedFileResult {
+                        transfer_id,
+                        ok: false,
+                        reason: Some(tailnet_desk_protocol::transfer_reason::DESKTOP.into()),
+                    });
+                } else {
+                    super::files::handle_reveal_received_file(
+                        transfer_id,
+                        shared.clone(),
+                        current_rx.clone(),
+                        responses.clone(),
+                    );
+                }
+            }
             WireMessage::HostFilePick { transfer_id, token }
                 if shared.has_ext(tailnet_desk_protocol::EXT_HOST_FILE_PICKER) =>
             {

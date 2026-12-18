@@ -1,5 +1,99 @@
 use super::*;
 
+#[test]
+fn reveal_requires_both_parents_and_explicit_offer() {
+    let base = [EXT_DESKTOP_STATE.into(), EXT_FILE_TRANSFER.into()];
+    for offered in [&base[..0], &base[..1], &base[1..], &base[..]] {
+        let mut extra = vec![EXT_REMEMBER_DEVICE.into(), EXT_REMOTE_FILE_REVEAL.into()];
+        restrict_file_extensions(offered, &mut extra);
+        assert_eq!(
+            extra.iter().any(|e| e == EXT_REMOTE_FILE_REVEAL),
+            offered.len() == 2
+        );
+        assert_eq!(extra[0], EXT_REMEMBER_DEVICE);
+        assert!(!extra.iter().any(|e| e == EXT_HOST_FILE_PICKER));
+    }
+}
+
+#[test]
+fn reveal_controls_are_bounded_post_auth_and_redacted() {
+    let check = |msg: WireMessage, valid| {
+        let raw = control(&serde_json::to_string(&msg).unwrap());
+        assert_eq!(decode_wire_message(&raw).is_ok(), valid);
+        assert!(decode_pre_auth_wire_message(&raw).is_err());
+        let encoded = encode_wire_message(&msg);
+        assert_eq!(encoded.is_ok(), valid);
+        if valid {
+            assert_eq!(encoded.unwrap(), raw);
+            assert_eq!(decode_wire_message(&raw).unwrap().0, msg);
+            assert!(!format!("{msg:?}").contains("private"));
+        }
+    };
+    for (id, valid) in [
+        ("private!".to_owned(), true),
+        ("~".repeat(128), true),
+        ("".into(), false),
+        ("a b".into(), false),
+        ("\u{e9}".into(), false),
+        ("x".repeat(129), false),
+    ] {
+        check(
+            WireMessage::RevealReceivedFile {
+                transfer_id: id.clone(),
+            },
+            valid,
+        );
+        check(
+            WireMessage::RevealReceivedFileResult {
+                transfer_id: id,
+                ok: true,
+                reason: None,
+            },
+            valid,
+        );
+    }
+    for (reason, valid) in [
+        ("private reason".into(), true),
+        (" ~".repeat(32), true),
+        ("".into(), false),
+        ("x".repeat(65), false),
+        ("\x7f".into(), false),
+        ("\n".into(), false),
+        ("\u{e9}".into(), false),
+    ] {
+        check(
+            WireMessage::RevealReceivedFileResult {
+                transfer_id: "a".into(),
+                ok: false,
+                reason: Some(reason),
+            },
+            valid,
+        );
+    }
+}
+
+#[test]
+fn reveal_reasons_never_forward_paths_or_arbitrary_text() {
+    use transfer_reason::*;
+    for code in [
+        DESKTOP,
+        USER,
+        BUSY,
+        DESTINATION,
+        UNKNOWN,
+        RATE_LIMITED,
+        OPEN_FAILED,
+    ] {
+        assert_eq!(reveal_from_wire(Some(code)), code);
+        assert_eq!(reveal_from_local(code), code);
+    }
+    assert_eq!(reveal_from_wire(None), OPEN_FAILED);
+    for text in [r"C:\Users\private", "arbitrary OS error", WRITE] {
+        assert_eq!(reveal_from_wire(Some(text)), OPEN_FAILED);
+        assert_eq!(reveal_from_local(text), OPEN_FAILED);
+    }
+}
+
 fn control(json: &str) -> Vec<u8> {
     let mut wire = vec![0; FRAME_HEADER_LEN];
     wire.extend_from_slice(json.as_bytes());
@@ -67,8 +161,10 @@ fn handshake_omits_empty_extensions_and_enforces_limits_in_both_directions() {
         sample["extensions"] = serde_json::json!(["a", "b", "c", "d", "e", "f", "g", "h"]);
         let mut full = (1..16).map(|n| n.to_string()).collect::<Vec<_>>();
         full.push(EXT_FILE_PULL.into());
+        full[0] = EXT_REMOTE_FILE_REVEAL.into();
         for (extra, valid) in [
             (full.clone(), true),
+            (vec![EXT_REMOTE_FILE_REVEAL.into(); 2], false),
             ([full, vec!["17".into()]].concat(), false),
             (vec!["a".into()], false),
             (vec!["x".into(), "x".into()], false),

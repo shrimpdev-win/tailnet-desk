@@ -196,6 +196,10 @@ fn valid_extensions(values: &[String], limit: usize) -> bool {
         })
 }
 
+fn valid_reveal_id(id: &str) -> bool {
+    (1..=128).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_graphic())
+}
+
 fn valid_request_id(id: &str) -> bool {
     (1..=64).contains(&id.len())
         && id
@@ -237,6 +241,17 @@ fn validate_message(msg: &WireMessage) -> Result<(), ProtocolError> {
                             .chars()
                             .any(|c| c.is_control() || matches!(c, '/' | '\\'))
                         && !files[..i].iter().any(|other| other.item_id == file.item_id)
+                })
+        }
+        WireMessage::RevealReceivedFile { transfer_id } => valid_reveal_id(transfer_id),
+        WireMessage::RevealReceivedFileResult {
+            transfer_id,
+            reason,
+            ..
+        } => {
+            valid_reveal_id(transfer_id)
+                && reason.as_deref().is_none_or(|r| {
+                    (1..=64).contains(&r.len()) && r.bytes().all(|b| (0x20..=0x7e).contains(&b))
                 })
         }
         WireMessage::HostFilePick { transfer_id, token } => {

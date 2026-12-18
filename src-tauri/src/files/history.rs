@@ -6,7 +6,7 @@ use tailnet_desk_protocol::sanitize_transfer_filename;
 const HISTORY_LIMIT: usize = 64;
 
 #[derive(Clone)]
-struct Entry {
+pub(super) struct Entry {
     dto: FileTransferDto,
     local_path: Option<PathBuf>,
     root_dir: Option<disk::Root>,
@@ -16,6 +16,20 @@ struct Entry {
 pub(super) struct TransferHistory(VecDeque<Entry>);
 
 impl TransferHistory {
+    pub(super) fn reveal_entry(&self, session: &str, id: &str, host: bool) -> Option<Entry> {
+        self.0
+            .iter()
+            .find(|entry| {
+                let dto = &entry.dto;
+                dto.transfer_id == id
+                    && dto.session_id == session
+                    && dto.state == "done"
+                    && dto.is_host == host
+                    && dto.direction == if host { "receive" } else { "send" }
+            })
+            .cloned()
+    }
+
     pub fn contains(&self, id: &str) -> bool {
         self.0.iter().any(|entry| entry.dto.transfer_id == id)
     }
@@ -88,7 +102,7 @@ fn entry(state: &AppState, label: &str, id: &str) -> R<Entry> {
 }
 
 impl Entry {
-    fn target(&self) -> R<disk::RevealTarget> {
+    pub(super) fn target(&self) -> R<disk::RevealTarget> {
         let path = self
             .local_path
             .as_deref()
@@ -189,6 +203,32 @@ mod tests {
             saved_name: Some("report (1).txt".into()),
             error: None,
             diag: None,
+        }
+    }
+
+    #[test]
+    fn remote_reveal_requires_matching_session_role_direction_and_completion() {
+        for host in [false, true] {
+            for direction in ["send", "receive"] {
+                for state in ["failed", "done"] {
+                    let mut history = TransferHistory::default();
+                    let mut item = dto("id");
+                    item.is_host = host;
+                    item.direction = direction;
+                    item.state = state;
+                    history.push(item, None, None);
+                    assert_eq!(
+                        history.reveal_entry("session-a", "id", true).is_some(),
+                        host && direction == "receive" && state == "done"
+                    );
+                    assert_eq!(
+                        history.reveal_entry("session-a", "id", false).is_some(),
+                        !host && direction == "send" && state == "done"
+                    );
+                    assert!(history.reveal_entry("other", "id", host).is_none());
+                    assert!(history.reveal_entry("session-a", "other", host).is_none());
+                }
+            }
         }
     }
 

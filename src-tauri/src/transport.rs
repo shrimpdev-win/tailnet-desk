@@ -378,6 +378,7 @@ pub(crate) fn extra_extensions() -> Vec<String> {
         EXT_MOVE_WINDOW.into(),
         EXT_MOVE_FOREGROUND_WINDOW.into(),
         EXT_HOST_FILE_PICKER.into(),
+        EXT_REMOTE_FILE_REVEAL.into(),
     ]
 }
 
@@ -395,11 +396,7 @@ pub(crate) fn negotiate(offered: &[String], extra: &[String]) -> Vec<String> {
     let mut extras = extra_extensions();
     extras.retain(|e| extra.contains(e));
     restrict_window_move_extensions(&selected, &mut extras);
-    if !selected.iter().any(|e| e == EXT_FILE_TRANSFER)
-        || !selected.iter().any(|e| e == EXT_DESKTOP_STATE)
-    {
-        extras.retain(|e| e != EXT_HOST_FILE_PICKER);
-    }
+    restrict_file_extensions(&selected, &mut extras);
     selected.extend(extras);
     selected
 }
@@ -1042,6 +1039,7 @@ async fn read_packets(
             msg @ (WireMessage::FileOffer { .. }
             | WireMessage::FileAccept { .. }
             | WireMessage::FileCancel { .. }
+            | WireMessage::RevealReceivedFileResult { .. }
             | WireMessage::FileComplete { .. }) => {
                 if crate::files::handle(app, id, msg).is_err() {
                     tracing::warn!("File transfer response rejected");
@@ -1215,15 +1213,20 @@ mod handshake_tests {
     use super::*;
 
     #[test]
-    fn host_file_picker_requires_file_transfer_and_desktop_state() {
-        let extra = [EXT_HOST_FILE_PICKER.to_owned()];
+    fn picker_and_reveal_require_file_transfer_and_desktop_state() {
+        let extra = [
+            EXT_HOST_FILE_PICKER.to_owned(),
+            EXT_REMOTE_FILE_REVEAL.to_owned(),
+        ];
         for parent in [EXT_FILE_TRANSFER, EXT_DESKTOP_STATE] {
             let only = [parent.to_string()];
             assert_eq!(negotiate(&only, &extra), only);
         }
         let both = [EXT_FILE_TRANSFER.into(), EXT_DESKTOP_STATE.into()];
-        assert!(negotiate(&both, &extra).contains(&extra[0]));
-        assert!(!negotiate(&both, &[]).contains(&extra[0]));
+        for ext in &extra {
+            assert!(negotiate(&both, &extra).contains(ext));
+            assert!(!negotiate(&both, &[]).contains(ext));
+        }
     }
 
     #[test]

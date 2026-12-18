@@ -32,6 +32,8 @@ pub const EXT_QUICK_ACTION_CHORD: &str = "quickActionChord";
 pub const EXT_FILE_TRANSFER: &str = "fileTransfer";
 /// A single explicit host-side picker, with no remote path argument.
 pub const EXT_HOST_FILE_PICKER: &str = "hostFilePicker";
+/// Session-bound host reveal for files received during this session. No path crosses the wire.
+pub const EXT_REMOTE_FILE_REVEAL: &str = "remoteFileReveal";
 /// Legacy wire identifier. Decode older peers' messages without advertising support.
 pub const EXT_FILE_PULL: &str = "filePull";
 pub const MAX_CLIPBOARD_FILES: usize = 32;
@@ -480,6 +482,15 @@ pub enum WireMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         diag: Option<String>,
     },
+    RevealReceivedFile {
+        transfer_id: String,
+    },
+    RevealReceivedFileResult {
+        transfer_id: String,
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
     FileCancel {
         transfer_id: String,
         reason: String,
@@ -824,6 +835,11 @@ impl std::fmt::Debug for WireMessage {
                 .finish_non_exhaustive(),
             Self::FileComplete { ok, .. } => f
                 .debug_struct("FileComplete")
+                .field("ok", ok)
+                .finish_non_exhaustive(),
+            Self::RevealReceivedFile { .. } => f.write_str("RevealReceivedFile(..)"),
+            Self::RevealReceivedFileResult { ok, .. } => f
+                .debug_struct("RevealReceivedFileResult")
                 .field("ok", ok)
                 .finish_non_exhaustive(),
             Self::FileCancel { .. } => f.write_str("FileCancel(..)"),

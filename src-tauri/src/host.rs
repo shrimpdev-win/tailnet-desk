@@ -1121,6 +1121,27 @@ async fn read_session_controls(
                 ctl.try_send(ControlCommand::SetViewOnly { view_only: true })
                     .map_err(|_| "Control busy")?;
             }
+            WireMessage::RevealReceivedFile { transfer_id }
+                if negotiated(info, EXT_REMOTE_FILE_REVEAL) =>
+            {
+                let cx = context.as_ref().ok_or("Missing session")?;
+                if held || elevated || view || !interactive() {
+                    let _ = cx
+                        .responses
+                        .try_send(WireMessage::RevealReceivedFileResult {
+                            transfer_id,
+                            ok: false,
+                            reason: Some(transfer_reason::DESKTOP.into()),
+                        });
+                } else {
+                    crate::files::handle_remote_reveal(
+                        cx.app,
+                        &info.session_id,
+                        transfer_id,
+                        cx.responses.clone(),
+                    );
+                }
+            }
             msg @ WireMessage::HostFilePick { .. } if negotiated(info, EXT_HOST_FILE_PICKER) => {
                 let cx = context.as_ref().ok_or("Missing session")?;
                 if held || elevated || view {

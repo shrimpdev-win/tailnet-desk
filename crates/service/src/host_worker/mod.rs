@@ -59,6 +59,7 @@ const SUPPORTED_EXTRA_EXTENSIONS: &[&str] = &[
     tailnet_desk_protocol::EXT_MOVE_WINDOW,
     tailnet_desk_protocol::EXT_MOVE_FOREGROUND_WINDOW,
     tailnet_desk_protocol::EXT_HOST_FILE_PICKER,
+    tailnet_desk_protocol::EXT_REMOTE_FILE_REVEAL,
 ];
 
 const SUPPORTED_EXTENSIONS: &[&str] = &[
@@ -1274,11 +1275,7 @@ async fn handle_incoming(
         .map(|&ext| ext.to_owned())
         .collect();
     tailnet_desk_protocol::restrict_window_move_extensions(&selected, &mut extra);
-    if !selected.iter().any(|e| e == EXT_FILE_TRANSFER)
-        || !selected.iter().any(|e| e == EXT_DESKTOP_STATE)
-    {
-        extra.retain(|e| e != tailnet_desk_protocol::EXT_HOST_FILE_PICKER);
-    }
+    tailnet_desk_protocol::restrict_file_extensions(&selected, &mut extra);
     let can_resume = selected.iter().any(|e| e == EXT_SESSION_RESUME);
     let resume_offer = state.offer_resume(&peer)?;
     let host_scope = state.host_scope().ok_or("Host disabled")?;
@@ -1943,6 +1940,7 @@ mod tests {
     fn extension_negotiation_requires_desktop_state_and_multi_monitor_for_vdd() {
         assert_eq!(SUPPORTED_EXTENSIONS.len(), 8);
         assert!(SUPPORTED_EXTRA_EXTENSIONS.contains(&EXT_REMEMBER_DEVICE));
+        assert!(SUPPORTED_EXTRA_EXTENSIONS.contains(&tailnet_desk_protocol::EXT_REMOTE_FILE_REVEAL));
         assert!(
             SUPPORTED_EXTRA_EXTENSIONS.contains(&tailnet_desk_protocol::EXT_MOVE_FOREGROUND_WINDOW)
         );

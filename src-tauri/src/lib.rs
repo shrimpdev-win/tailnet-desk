@@ -239,6 +239,7 @@ pub fn run() {
             files::cancel_file_transfer,
             files::open_downloads_folder,
             files::open_transfer_folder,
+            files::reveal_remote_transfer,
             files::copy_transfer_path,
             commands::set_host_firewall,
             commands::get_ui_preferences,
