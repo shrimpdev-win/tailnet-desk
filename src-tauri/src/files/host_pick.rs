@@ -116,7 +116,10 @@ pub(super) async fn request(
     job.offer_sent = true;
     match job.reply().await? {
         Reply::Accepted => {}
-        Reply::Failed(reason) => return Err(reason.into()),
+        Reply::Failed(reason, diag) => {
+            job.dto.diag = diag;
+            return Err(reason.into());
+        }
         _ => return Err("Invalid file transfer response".into()),
     }
     gate.validate(interactive(), Some(&target))?;
@@ -175,6 +178,7 @@ pub(super) fn admit(
                     accepted: false,
                     reason: Some(transfer_reason::from_local(&error, false).into()),
                     saved_name: None,
+                    diag: None,
                 });
             }
             return Ok(());
@@ -192,6 +196,7 @@ pub(super) fn admit(
                     accepted: true,
                     reason: None,
                     saved_name: None,
+                    diag: None,
                 },
             )
             .await?;

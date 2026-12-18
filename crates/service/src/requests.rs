@@ -102,6 +102,7 @@ pub(super) fn dispatch_with_manager(
                 sas_policy_enabled: s.sas_policy_enabled,
                 allow_uac_control: store::check_uac_control_policy(),
                 version: s.version,
+                build_sha: s.build_sha,
             })
         }
         Request::QueryDesktop => Ok(Response::DesktopState {

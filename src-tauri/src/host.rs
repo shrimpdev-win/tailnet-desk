@@ -1131,6 +1131,7 @@ async fn read_session_controls(
                             accepted: false,
                             reason: Some(transfer_reason::DESKTOP.into()),
                             saved_name: None,
+                            diag: None,
                         });
                     }
                 } else {

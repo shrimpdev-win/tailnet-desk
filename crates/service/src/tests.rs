@@ -79,6 +79,8 @@ fn status_and_non_destructive_ops() {
     let snapshot = collect_local_service_snapshot();
     assert_eq!(snapshot.pipe_name, PIPE_NAME);
     assert_eq!(snapshot.version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(snapshot.build_sha.as_deref(), Some(BUILD_SHA));
+    assert!(!BUILD_SHA.is_empty());
     let expected_uac = check_uac_control_policy();
     assert!(matches!(
         ServiceIpcServer::handle_request(Request::GetStatus),

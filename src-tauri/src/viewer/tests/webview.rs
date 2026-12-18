@@ -259,6 +259,7 @@ fn decline_fixture(app: AppHandle, transfer_id: String) -> R<()> {
             accepted: false,
             saved_name: None,
             reason: Some(tailnet_desk_protocol::transfer_reason::DESTINATION.into()),
+            diag: None,
         },
     )
 }

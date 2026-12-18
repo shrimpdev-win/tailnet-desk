@@ -426,12 +426,28 @@ fn extension_control_roundtrips_and_redaction() {
             accepted: true,
             reason: None,
             saved_name: Some("notes.txt".into()),
+            diag: None,
+        },
+        WireMessage::FileAccept {
+            transfer_id: transfer_id.clone(),
+            accepted: false,
+            reason: Some(transfer_reason::USER.into()),
+            saved_name: None,
+            diag: Some("admin_membership:5".into()),
         },
         WireMessage::FileComplete {
             transfer_id: transfer_id.clone(),
             ok: true,
             saved_path_label: None,
             reason: None,
+            diag: None,
+        },
+        WireMessage::FileComplete {
+            transfer_id: transfer_id.clone(),
+            ok: false,
+            saved_path_label: None,
+            reason: Some(transfer_reason::WRITE.into()),
+            diag: Some("write_part:112".into()),
         },
         WireMessage::FileCancel {
             transfer_id,
@@ -700,4 +716,50 @@ fn device_proof_requires_negotiation_and_enrollment_is_post_auth_only() {
         remember_until_unix: Some(100),
     };
     assert!(decode_pre_auth_wire_message(&encode_wire_message(&rejected).unwrap()).is_err());
+}
+
+#[test]
+fn file_transfer_diag_field_is_optional_and_backwards_compatible() {
+    let legacy_accept = r#"{"type":"fileAccept","transferId":"t1","accepted":false,"reason":"File receive user unavailable","savedName":null}"#;
+    let decoded: WireMessage = serde_json::from_str(legacy_accept).unwrap();
+    assert_eq!(
+        decoded,
+        WireMessage::FileAccept {
+            transfer_id: "t1".into(),
+            accepted: false,
+            reason: Some(transfer_reason::USER.into()),
+            saved_name: None,
+            diag: None,
+        }
+    );
+    let reencoded = serde_json::to_string(&decoded).unwrap();
+    assert!(!reencoded.contains("diag"));
+
+    let with_diag = WireMessage::FileAccept {
+        transfer_id: "t1".into(),
+        accepted: false,
+        reason: Some(transfer_reason::USER.into()),
+        saved_name: None,
+        diag: Some("admin_membership:5".into()),
+    };
+    let json = serde_json::to_string(&with_diag).unwrap();
+    assert!(json.contains(r#""diag":"admin_membership:5""#));
+    assert_eq!(
+        serde_json::from_str::<WireMessage>(&json).unwrap(),
+        with_diag
+    );
+
+    let legacy_complete = r#"{"type":"fileComplete","transferId":"t2","ok":false,"savedPathLabel":null,"reason":"Download failed"}"#;
+    let decoded: WireMessage = serde_json::from_str(legacy_complete).unwrap();
+    assert_eq!(
+        decoded,
+        WireMessage::FileComplete {
+            transfer_id: "t2".into(),
+            ok: false,
+            saved_path_label: None,
+            reason: Some(transfer_reason::WRITE.into()),
+            diag: None,
+        }
+    );
+    assert!(!serde_json::to_string(&decoded).unwrap().contains("diag"));
 }

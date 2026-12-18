@@ -44,6 +44,24 @@ pub mod transfer_reason {
         }
     }
 
+    /// Validate a strictly bounded, non-PII diagnostic stage code of the form
+    /// `<stage>:<win32>` (`[a-z_]{1,32}:[0-9]{1,10}`). Never pass arbitrary
+    /// peer text, paths, or OS error strings across the wire or into the UI.
+    pub fn sanitize_diag(raw: Option<&str>) -> Option<String> {
+        let code = raw?;
+        let (stage, num) = code.split_once(':')?;
+        if stage.is_empty()
+            || stage.len() > 32
+            || !stage.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+            || num.is_empty()
+            || num.len() > 10
+            || !num.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        Some(code.to_owned())
+    }
+
     #[test]
     fn remote_errors_are_allowlisted_and_legacy_reasons_are_generic() {
         for code in [BUSY, DESKTOP, USER, DESTINATION, METADATA, VERIFY, WRITE] {
@@ -67,6 +85,41 @@ pub mod transfer_reason {
         );
         assert_eq!(from_local("File transfer is unavailable", false), DESKTOP);
         assert_eq!(from_local("File size or SHA-256 mismatch", true), VERIFY);
+    }
+
+    #[test]
+    fn diagnostic_stage_codes_are_strictly_bounded_and_sanitized() {
+        assert_eq!(
+            sanitize_diag(Some("admin_membership:5")).as_deref(),
+            Some("admin_membership:5")
+        );
+        assert_eq!(sanitize_diag(Some("a:0")).as_deref(), Some("a:0"));
+        let max_valid = format!("{}:{}", "a".repeat(32), "9".repeat(10));
+        assert_eq!(
+            sanitize_diag(Some(&max_valid)).as_deref(),
+            Some(max_valid.as_str())
+        );
+        let stage_too_long = format!("{}:5", "a".repeat(33));
+        let num_too_long = format!("stage:{}", "9".repeat(11));
+        for bad in [
+            "",
+            "admin_membership",
+            ":5",
+            "admin_membership:",
+            "Admin_membership:5",
+            "admin-membership:5",
+            "stage1:5",
+            "admin_membership:5:6",
+            "admin_membership:-5",
+            "admin_membership:0x5",
+            r"C:\Users\alice:5",
+            "admin_membership:5\n",
+            &stage_too_long,
+            &num_too_long,
+        ] {
+            assert_eq!(sanitize_diag(Some(bad)), None, "should reject {bad:?}");
+        }
+        assert_eq!(sanitize_diag(None), None);
     }
 }
 

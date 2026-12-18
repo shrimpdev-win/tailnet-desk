@@ -25,6 +25,7 @@ pub use store::{
 
 pub const SERVICE_NAME: &str = "TailnetDeskSvc";
 pub const SERVICE_DISPLAY_NAME: &str = "TailnetDesk Remote Desktop Service";
+pub const BUILD_SHA: &str = env!("TND_BUILD_SHA");
 
 #[derive(Debug, thiserror::Error)]
 pub enum ServiceError {
@@ -70,6 +71,8 @@ pub struct ServiceStatusSnapshot {
     pub sas_policy_enabled: bool,
     pub pipe_name: String,
     pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_sha: Option<String>,
 }
 
 pub fn collect_local_service_snapshot() -> ServiceStatusSnapshot {
@@ -80,6 +83,7 @@ pub fn collect_local_service_snapshot() -> ServiceStatusSnapshot {
         sas_policy_enabled: check_software_sas_policy().unwrap_or(false),
         pipe_name: PIPE_NAME.to_owned(),
         version: env!("CARGO_PKG_VERSION").to_owned(),
+        build_sha: Some(BUILD_SHA.to_owned()),
     }
 }
 
