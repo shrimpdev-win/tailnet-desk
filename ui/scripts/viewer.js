@@ -327,7 +327,7 @@
     button.setAttribute('aria-disabled', String(S.clickOnlyBusy));
     return [
       h('div', { class: 'cp-mode' }, [
-        h('div', {}, [h('strong', { text: label }), h('p', { id: 'rail-click-desc', text: t('툴바와 빠른 액션에 함께 적용됩니다') })]), button,
+        h('div', {}, [h('strong', { text: label }), h('p', { id: 'rail-click-desc', text: t('툴바 · 빠른 액션 공통') })]), button,
       ]),
       toolbarTools.transparencyControl('rail'),
     ];
@@ -372,9 +372,7 @@
               h('div', {}, [h('strong'), h('p', { id: 'click-only-desc' })]), clickSwitch,
             ]),
           ]),
-          h('div', { class: 'cp-items' }, [
-            h('p', { class: 'pp-note' }), list,
-          ]),
+          h('div', { class: 'cp-items' }, [list]),
         ]),
         h('div', { class: 'pp-f' }, [help, h('button', { class: 'btn ghost sm', type: 'button', on: { click: () => saveHidden(TD.DEFAULT_HIDDEN) } })]),
       );
@@ -384,7 +382,6 @@
     $('.pp-h strong', cpop).textContent = t('툴바 편집');
     $('.cp-mode strong', cpop).textContent = clickLabel;
     $('.cp-list', cpop).setAttribute('aria-label', t('툴바에 표시할 버튼'));
-    $('.pp-note', cpop).textContent = t('항목을 눌러 실행 · 눈 아이콘으로 표시 전환');
     $('.cp-help .ell', cpop).textContent = t('단축키');
     cpop.querySelectorAll('.cp-row').forEach((row, i) => {
       const [id, , , label] = ITEMS[i];

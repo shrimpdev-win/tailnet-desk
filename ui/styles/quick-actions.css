@@ -14,6 +14,7 @@
 #qa-dock[data-side="left"] { left: 0; right: auto; --qa-edge: -1; }
 #qa-dock[data-columns="2"] { --qa-cols: 2; }
 #qa-dock[data-mode="hidden"] { visibility: hidden; }
+/* The rail and its settings use the viewer's shared floating material. */
 #rail, #rail-pop { border-radius: 16px; }
 #rail-tab {
   top: 50%;
@@ -63,15 +64,6 @@
   opacity: 0;
   visibility: hidden;
   transition: translate var(--m-sheet) var(--ease-out), opacity var(--m-enter), visibility 0s var(--m-sheet);
-}
-:root #rail,
-[data-theme="dark"] #rail {
-  background: rgb(17 19 24 / clamp(0.6, calc(var(--vt-alpha, 0.68) + 0.24), 0.96));
-  box-shadow: 0 0 0 1px rgb(255 255 255 / 12%), var(--specular), var(--sh-2);
-}
-[data-theme="light"] #rail {
-  background: rgb(248 250 252 / clamp(0.65, calc(var(--vt-alpha, 0.68) + 0.24), 0.96));
-  box-shadow: 0 0 0 1px rgb(15 23 42 / 14%), var(--specular), var(--sh-2);
 }
 #qa-dock.open #rail {
   translate: 0 0;
@@ -187,7 +179,7 @@
   width: 36px;
   height: 36px;
   border-radius: 9px;
-  background: var(--mat-float);
+  background: var(--bg-surface);
   box-shadow: inset 0 0 0 .5px var(--edge-c);
 }
 .qa-preview-icon .qa-image { width: 28px; height: 28px; }

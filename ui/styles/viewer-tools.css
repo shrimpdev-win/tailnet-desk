@@ -1,5 +1,6 @@
 /* Both the folded handle and the expanded toolbar can reach any viewport edge. */
-body.viewer { --vt-alpha: .68; }
+/* viewer-tools.js writes the shared surface opacity to this rule. */
+body.viewer { --vt-alpha: .84; }
 #ov.tools {
   display: block;
   width: max-content;
@@ -177,12 +178,20 @@ body.viewer { --vt-alpha: .68; }
 }
 .vt-transparency input::-webkit-slider-thumb {
   appearance: none;
-  width: 13px;
-  height: 13px;
-  margin-top: -4.5px;
+  width: 14px;
+  height: 14px;
+  margin-top: -5px;
   border-radius: 50%;
-  background: var(--fg);
-  box-shadow: var(--sh-1);
+  background: var(--primary-bg);
+  box-shadow: 0 0 0 0.5px var(--vt-contour), var(--primary-drop);
+  transition: box-shadow 110ms ease;
+}
+.vt-transparency input:hover::-webkit-slider-thumb {
+  box-shadow: 0 0 0 0.5px var(--vt-contour), 0 0 0 4px var(--fill-hi), var(--primary-drop);
+}
+.vt-transparency input:focus-visible { outline: 2px solid transparent; }
+.vt-transparency input:focus-visible::-webkit-slider-thumb {
+  box-shadow: 0 0 0 2px rgb(var(--vt-surface)), 0 0 0 4px var(--focus);
 }
 .vt-transparency output {
   grid-column: 2;
@@ -212,7 +221,7 @@ body.viewer { --vt-alpha: .68; }
   background: var(--mat-float);
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
-  box-shadow: 0 0 0 .5px var(--edge-c), var(--specular), var(--sh-2);
+  box-shadow: var(--vt-shadow);
 }
 #perf-panel .perf-values {
   display: flex;
@@ -236,7 +245,7 @@ body.viewer { --vt-alpha: .68; }
 }
 #perf-panel.close-left #perf-close { left: auto; right: 100%; }
 #perf-panel:is(:hover,:focus-within,.moving) { z-index: 14; }
-#perf-panel #perf-close:hover { color: var(--fg); box-shadow: inset 0 0 0 1px var(--sel-ring), var(--sh-2); }
+#perf-panel #perf-close:hover { color: var(--fg); box-shadow: inset 0 0 0 1px var(--sel-ring), 0 0 0 1px var(--vt-contour), var(--vt-drop); }
 @media (hover: hover) {
   #perf-panel:not(:hover, :focus-within) #perf-close, #perf-panel.moving #perf-close {
     opacity: 0;

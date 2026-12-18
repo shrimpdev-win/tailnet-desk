@@ -250,9 +250,11 @@
       place();
     }
 
+    // Every floating surface shares this opacity. Half the travel keeps panels legible
+    // over a white page: 0% is solid and the 40% maximum still leaves 80% of the surface.
     function setLevel(value) {
       level = Number.isInteger(value) ? clamp(value, 0, 40) : 32;
-      glassStyle.setProperty('--vt-alpha', String((100 - level) / 100));
+      glassStyle.setProperty('--vt-alpha', String((200 - level) / 200));
       for (const { input, readout } of sliders.values()) {
         input.value = String(level);
         readout.textContent = level + '%';
@@ -299,7 +301,7 @@
         ]);
         $('.cp-mode', cpop).after(options);
       }
-      $('#click-only-desc', cpop).textContent = t('툴바와 빠른 액션에 함께 적용됩니다');
+      $('#click-only-desc', cpop).textContent = t('툴바 · 빠른 액션 공통');
       $('strong', options).textContent = t('성능 정보 분리');
       perfSwitch.setAttribute('aria-label', t('성능 정보 분리'));
       $('span:last-child', reset).textContent = t('툴바와 성능 정보 위치 복원');

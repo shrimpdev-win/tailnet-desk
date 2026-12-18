@@ -30,17 +30,16 @@
       const allowed = canFile();
       send.disabled = !allowed || picking;
       send.setAttribute('aria-busy', String(picking));
+      // The footer note stays empty unless a state needs words the buttons cannot show.
       $('#file-send-hint').textContent = !allowed ? sendBlock()
         : picking ? t('처리 중…')
-        : dragError ? t('드래그 앤 드롭을 초기화하지 못했습니다 · 아래 버튼으로 파일을 보내세요')
-        : t('내 PC 탐색기에서 이 창으로 파일을 끌어 놓거나 아래 버튼을 누르세요');
+        : dragError ? t('드래그 앤 드롭을 사용할 수 없습니다') : '';
       const inbound = items().find(r => r.direction === 'receive' && activeState(r.state));
       const selecting = requesting || inbound?.state === 'selecting';
       request.disabled = !allowed || !canRequest() || selecting || !!inbound;
       request.setAttribute('aria-busy', String(selecting));
       $('#file-receive-hint').textContent = !allowed ? sendBlock() : !canRequest() ? t('상대 PC의 앱을 업데이트하세요')
-        : selecting ? t('원격 PC에서 선택 중…')
-        : t('원격 화면에서는 끌어올 수 없습니다 · 아래 버튼으로 원격 파일을 고르세요');
+        : selecting ? t('원격 PC에서 선택 중…') : '';
       $('#file-refresh').disabled = reading;
       for (const pane of [$('#sent-panel'), $('#received-panel')]) pane.setAttribute('aria-busy', String(reading));
       for (const button of fcard.querySelectorAll('.file-retry')) button.disabled = receiving() ? request.disabled : send.disabled;

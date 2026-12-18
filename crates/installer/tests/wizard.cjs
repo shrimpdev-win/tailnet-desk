@@ -122,6 +122,9 @@ function geometry(scale) {
         assert.equal(await page.textContent('#directory'), directory);
         assert.equal(await page.evaluate(() => getComputedStyle(document.documentElement).backgroundColor),
           colorScheme === 'light' ? 'rgb(247, 248, 250)' : 'rgb(20, 22, 26)');
+        // Same monochrome ink as the app's .btn.primary, so setup and app read as one product.
+        assert.equal(await page.evaluate(() => getComputedStyle(document.querySelector('#primary')).backgroundColor),
+          colorScheme === 'light' ? 'rgb(17, 24, 39)' : 'rgb(245, 245, 247)');
         await page.click('#languages [lang="' + lang + '"]');
         assert.equal(await page.getAttribute('html','lang'), lang === 'zh' ? 'zh-CN' : lang);
         assert.equal(await page.getAttribute('#languages [aria-pressed=true]', 'lang'), lang);

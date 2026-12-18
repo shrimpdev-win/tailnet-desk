@@ -29,7 +29,6 @@ window.TD.i18n.add("en", {
   "눌러서 툴바 열기 (Ctrl+Alt+Home)": "Click to open toolbar (Ctrl+Alt+Home)",
   "드래그해 다른 화면과 위치 바꾸기 · 더블클릭으로 주 영역과 교체": "Drag to swap with another screen · Double-click to swap with the main pane",
   "여기에 놓아 위치 바꾸기": "Drop here to swap screens",
-  "아직 전송한 파일이 없습니다 · 파일을 창에 끌어다 놓거나 상단 파일 보내기 버튼을 누르세요.": "No files sent yet. Drop files into this window or click Send file at the top.",
   "\"시스템\"은 Windows 밝게/어둡게 설정을 따라갑니다.": "\"System\" follows the Windows light/dark setting.",
   "\"시스템\"은 Windows 표시 언어를 따라갑니다.\n바꾸면 열린 모든 창에 바로 적용됩니다.": "\"System\" follows the Windows display language.\nChanges apply immediately to all open windows.",
   "(이름 없음)": "(Unnamed)",
