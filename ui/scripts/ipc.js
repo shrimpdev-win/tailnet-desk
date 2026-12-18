@@ -24,7 +24,7 @@
     // v0.4 (§11)
     'cancel_connect', 'get_pending_approvals', 'install_virtual_display', 'add_virtual_monitor', 'remove_virtual_monitor',
     'pick_file_receive_dir', 'set_file_receive_dir', 'pick_and_send_files', 'request_host_file', 'list_session_transfers', 'viewer_inbox', 'open_viewer_inbox', 'set_peer_alias', 'set_magnetic_snap',
-    'set_auto_start', 'set_toolbar_click_only',
+    'set_auto_start', 'set_toolbar_click_only', 'set_allow_uac_control',
   ]);
   const EVENTS = Object.freeze({
     peersUpdated: 'tailnet://peers-updated',
@@ -221,6 +221,7 @@
     setMagneticSnap: (enabled) => invoke('set_magnetic_snap', { enabled: !!enabled }),
     setToolbarClickOnly: (enabled) => invoke('set_toolbar_click_only', { enabled: !!enabled }),
     setAutoStart: (enabled) => invoke('set_auto_start', { enabled }),
+    setAllowUacControl: (enabled) => invoke('set_allow_uac_control', { enabled: !!enabled }),
   };
 
   /* R-05: WebCodecs H.264 디코드 가능 여부를 1회만 확인(1080p Level 4.0 기준 · HW → SW → no-preference 폴백) */
