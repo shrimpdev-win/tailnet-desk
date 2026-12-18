@@ -663,20 +663,19 @@ impl HostManager {
         initial_options: Option<&ServiceHostOptions>,
         probe: impl FnOnce() -> Result<Option<(String, Ipv4Addr)>, ServiceError>,
     ) -> Response {
-        let mut transition = self.transition.lock().unwrap_or_else(|e| e.into_inner());
-        transition.generation = transition.generation.wrapping_add(1);
-        let generation = transition.generation;
         if !enabled {
+            let Ok(caller) = self.store.write_scope() else {
+                return scope_conflict(None);
+            };
+            let mut transition = self.transition.lock().unwrap_or_else(|e| e.into_inner());
+            transition.generation = transition.generation.wrapping_add(1);
             // Stop the listener even when either data store is busy or read-only.
             let persisted = {
                 let mut cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
                 cfg.enabled = false;
                 // Stopping a host never transfers ownership of its settings.
                 self.store.scoped_config().and_then(|stored| {
-                    let scope = match preserved_options_scope(stored) {
-                        Some(owner) => owner,
-                        None => self.store.write_scope()?,
-                    };
+                    let scope = preserved_options_scope(stored).unwrap_or(caller);
                     persist_with_scope(scope, || self.store.save_config(&cfg))
                 })
             };
@@ -704,10 +703,27 @@ impl HostManager {
                 }
             };
         }
+        let owner = || Ok(preserved_options_scope(self.store.scoped_config()?));
+        self.activate_with(
+            initial_options,
+            probe,
+            || Self::activation_scope(&self.store, owner, SettingsScope::active_console),
+            |next| self.store.save_config(next),
+        )
+    }
+
+    fn activate_with(
+        &self,
+        initial_options: Option<&ServiceHostOptions>,
+        probe: impl FnOnce() -> Result<Option<(String, Ipv4Addr)>, ServiceError>,
+        activation_scope: impl Fn() -> Result<(SettingsScope, bool), Box<Response>>,
+        save: impl FnOnce(&HostConfig) -> Result<(), ServiceError>,
+    ) -> Response {
+        let mut transition = self.transition.lock().unwrap_or_else(|e| e.into_inner());
         // Reject a conflicting principal before changing device state or probing.
         let options_before_probe = {
             let cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
-            if let Err(error) = self.activation_scope() {
+            if let Err(error) = activation_scope() {
                 return *error;
             }
             (!cfg.enabled).then(|| cfg.options.clone())
@@ -718,6 +734,9 @@ impl HostManager {
             return Self::device_error();
         }
         transition.pending_reset = false;
+        // Rejected requests must not supersede a valid probe already in flight.
+        transition.generation = transition.generation.wrapping_add(1);
+        let generation = transition.generation;
         // A stop must not wait on the CLI or be undone by an old probe.
         drop(transition);
         let ready = match probe() {
@@ -745,61 +764,75 @@ impl HostManager {
             }
         }
 
-        {
+        // Serialize persistence and worker updates with SetHostOptions and worker startup.
+        let _guard = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        let live_update = {
             let mut cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
             // An explicit settings edit can complete while the CLI is running.
-            let (scope, same_owner) = match self.activation_scope() {
+            let (scope, takeover) = match activation_scope() {
                 Ok(value) => value,
                 Err(error) => return *error,
             };
+            // Never promote console preferences to machine-wide authority.
             let mut next = cfg.clone();
-            // The owner can edit privacy preferences while the service is
-            // stopped. Apply those on activation only, never across owners
-            // or over a newer edit that completed during the CLI probe.
-            if let Some(options) = initial_options.filter(|_| {
-                same_owner && !cfg.enabled && options_before_probe.as_ref() == Some(&cfg.options)
-            }) {
+            if takeover {
+                next.options = initial_options
+                    .cloned()
+                    .unwrap_or_else(store::default_host_options);
+            } else if let Some(options) = initial_options
+                .filter(|_| !cfg.enabled && options_before_probe.as_ref() == Some(&cfg.options))
+            {
                 next.options = options.clone();
             }
-            next.enabled = enabled;
-            if persist_with_scope(scope, || self.store.save_config(&next)).is_err() {
+            next.enabled = true;
+            if persist_with_scope(scope, || save(&next)).is_err() {
                 return Response::Error {
                     code: ErrorCode::Internal,
                     message: "failed to persist host configuration".into(),
                 };
             }
+            let update = (takeover && cfg.enabled).then(|| next.options.clone());
             *cfg = next;
             self.confirm_enabled.store(false, Ordering::Release);
-        }
+            update
+        };
 
-        drop(transition);
         // The two desktop launch attempts can outlast a request. The supervisor
         // owns startup and reports actual listener readiness through bind_ip.
         self.wake();
+        if let Some(options) = live_update {
+            return self.sync_security(WorkerCommand::UpdateOptions { options }, "host enabled");
+        }
         Response::Ack {
             ok: true,
             detail: "host enabled".into(),
         }
     }
 
-    fn activation_scope(&self) -> Result<(SettingsScope, bool), Box<Response>> {
-        let caller = self.store.write_scope().map_err(|_| scope_conflict(None))?;
-        let stored = self.store.scoped_config().map_err(|_| Response::Error {
+    fn activation_scope(
+        store: &HostStore,
+        read_owner: impl FnOnce() -> Result<Option<SettingsScope>, ServiceError>,
+        active_console: impl FnOnce() -> Option<SettingsScope>,
+    ) -> Result<(SettingsScope, bool), Box<Response>> {
+        let caller = store.write_scope().map_err(|_| scope_conflict(None))?;
+        let preserved = read_owner().map_err(|_| Response::Error {
             code: ErrorCode::Internal,
             message: "failed to read host configuration".into(),
         })?;
-        let preserved = preserved_options_scope(stored);
-        let (scope, _) = resolve_options_write_scope(caller, preserved)
-            .ok_or_else(|| Box::new(scope_conflict(preserved)))?;
-        // An administrator's explicit option edits do not change the console
-        // account allowed to host. Avoid starting a listener that cannot serve.
-        if caller == SettingsScope::Admin
-            && matches!(scope, SettingsScope::Console(_))
-            && SettingsScope::active_console().is_some_and(|active| active != scope)
-        {
-            return Err(Box::new(scope_conflict(preserved)));
+        // Only explicit activation may transfer a console-owned host to Admin.
+        match caller {
+            SettingsScope::Admin => {
+                Ok((caller, matches!(preserved, Some(SettingsScope::Console(_)))))
+            }
+            SettingsScope::LocalUser if preserved.is_none() => Ok((caller, false)),
+            SettingsScope::Console(_)
+                if (preserved.is_none() || preserved == Some(caller))
+                    && active_console() == Some(caller) =>
+            {
+                Ok((caller, false))
+            }
+            _ => Err(Box::new(scope_conflict(preserved))),
         }
-        Ok((scope, scope == caller))
     }
 
     pub fn set_unattended_pin(&self, enabled: bool, pin: Option<&str>) -> Response {
@@ -1030,7 +1063,11 @@ fn persist_with_scope<T>(scope: SettingsScope, save: impl FnOnce() -> T) -> T {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::worker_ipc::{
+        connect_worker_pipe, recv_worker_message, send_worker_message, Envelope,
+    };
     use std::path::PathBuf;
+    use SettingsScope::{Admin, Console};
 
     fn temp_manager(tag: &str) -> (PathBuf, HostManager) {
         let dir =
@@ -1115,17 +1152,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    #[test]
-    fn late_ack_and_negative_security_ack_retire_worker_and_wake_supervisor() {
-        use crate::worker_ipc::{
-            connect_worker_pipe, recv_worker_message, send_worker_message, Envelope,
-        };
+    fn attach_test_worker(manager: &HostManager, wait: Duration) -> File {
         use windows::Win32::System::Threading::CreateEventW;
 
-        let (dir, manager) = temp_manager("delayed");
         let name = worker_pipe_name(&random_nonce_hex().unwrap()).unwrap();
         let pipe = create_worker_pipe(&name, "D:P(A;;GA;;;OW)").unwrap();
-        let wait = Duration::from_secs(3);
         let client = connect_worker_pipe(&name, false, wait).unwrap();
         accept_worker_pipe(
             &pipe,
@@ -1148,6 +1179,159 @@ mod tests {
             consecutive_failures: 1,
             seq: 1,
         });
+        client
+    }
+
+    // Use the real system request scope without applying SYSTEM ACLs to a user's temp dir.
+    fn activate_system(
+        manager: &HostManager,
+        owner: SettingsScope,
+        active: impl Fn() -> Option<SettingsScope>,
+        initial: Option<&ServiceHostOptions>,
+        probe: impl FnOnce(),
+    ) -> Response {
+        let system = HostStore::for_dir(PathBuf::new(), true);
+        let caller = system.write_scope().ok();
+        manager.activate_with(
+            initial,
+            || {
+                probe();
+                Ok(None)
+            },
+            || HostManager::activation_scope(&system, || Ok(Some(owner)), &active),
+            |next| {
+                assert!(Some(system.write_scope()?) == caller);
+                manager.store.save_config(next)
+            },
+        )
+    }
+
+    fn assert_unauthorized(reply: Response) {
+        assert!(matches!(
+            reply,
+            Response::Error {
+                code: ErrorCode::Unauthorized,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn admin_activation_replaces_console_options_and_syncs_live_worker() {
+        let (dir, manager) = temp_manager("takeover");
+        let a = Console([1; 32]);
+        let b = Console([2; 32]);
+        let old = HostConfig {
+            enabled: true,
+            options: ServiceHostOptions {
+                allow_remote_vdd_control: true,
+                ..Default::default()
+            },
+        };
+        manager.store.save_config(&old).unwrap();
+        *manager.config.lock().unwrap() = old;
+        let initial = ServiceHostOptions::default();
+        let wait = Duration::from_secs(3);
+        let client = attach_test_worker(&manager, wait);
+        let stop = &manager.stop_flag;
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let request: Envelope<WorkerCommand> =
+                    recv_worker_message(&client, stop, Some(wait)).unwrap();
+                let seq = request.seq;
+                let expected = WorkerCommand::UpdateOptions {
+                    options: initial.clone(),
+                };
+                assert_eq!(request.body, expected);
+                assert_eq!(manager.store.load_config().unwrap().options, initial);
+                let body = WorkerReply::Ack {
+                    ok: true,
+                    detail: String::new(),
+                };
+                send_worker_message(&client, stop, &Envelope { seq, body }, wait).unwrap();
+            });
+            let result = Admin
+                .with_request(|| activate_system(&manager, a, || Some(b), Some(&initial), || {}));
+            assert!(matches!(result, Response::Ack { ok: true, .. }));
+        });
+        assert!(manager.has_live_worker());
+        assert_eq!(manager.config.lock().unwrap().options, initial);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn admin_activation_without_initial_options_uses_host_defaults() {
+        let (dir, manager) = temp_manager("takeover-defaults");
+        manager.config.lock().unwrap().options = ServiceHostOptions::default();
+        let a = Console([1; 32]);
+        let result = Admin.with_request(|| activate_system(&manager, a, || Some(a), None, || {}));
+        assert!(matches!(result, Response::Ack { ok: true, .. }));
+        assert_eq!(
+            manager.store.load_config().unwrap().options,
+            store::default_host_options()
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn console_activation_requires_ownership_and_a_verified_active_console() {
+        let (dir, manager) = temp_manager("owner");
+        let a = Console([1; 32]);
+        let b = Console([2; 32]);
+        for (owner, active) in [(Admin, Some(a)), (b, Some(a)), (a, Some(b)), (a, None)] {
+            let probe = || panic!("unauthorized probe");
+            assert_unauthorized(
+                a.with_request(|| activate_system(&manager, owner, || active, None, probe)),
+            );
+        }
+        // Losing WTS visibility during the probe must also block persistence.
+        let active = std::cell::Cell::new(Some(a));
+        assert_unauthorized(a.with_request(|| {
+            activate_system(&manager, a, || active.get(), None, || active.set(None))
+        }));
+        assert!(!manager.is_enabled());
+        assert!(manager.store.scoped_config().unwrap().is_none());
+        let result = a.with_request(|| activate_system(&manager, a, || Some(a), None, || {}));
+        assert!(matches!(result, Response::Ack { ok: true, .. }));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rejected_activation_does_not_supersede_admin_probe() {
+        let (dir, manager) = temp_manager("rejected-probe");
+        let a = Console([1; 32]);
+        let active = || Some(a);
+        let rejected = || {
+            activate_system(&manager, Admin, active, None, || {
+                panic!("unauthorized probe")
+            })
+        };
+        let probe = || {
+            assert_unauthorized(std::thread::scope(|s| s.spawn(rejected).join().unwrap()));
+            assert_unauthorized(a.with_request(rejected));
+        };
+        let result = Admin.with_request(|| activate_system(&manager, Admin, active, None, probe));
+        assert!(matches!(result, Response::Ack { ok: true, .. }));
+        assert!(manager.store.load_config().unwrap().enabled);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn missing_principal_cannot_stop_an_enabled_host() {
+        let (dir, mut manager) = temp_manager("missing-stop");
+        manager.config.lock().unwrap().enabled = true;
+        manager.store = HostStore::for_dir(dir.clone(), true);
+        assert_unauthorized(manager.set_host_enabled(false));
+        assert!(manager.is_enabled());
+        assert_eq!(manager.transition.lock().unwrap().generation, 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn late_ack_and_negative_security_ack_retire_worker_and_wake_supervisor() {
+        let (dir, manager) = temp_manager("delayed");
+        let wait = Duration::from_secs(3);
+        let client = attach_test_worker(&manager, wait);
         let stop = &manager.stop_flag;
         std::thread::scope(|scope| {
             scope.spawn(|| {
@@ -1308,6 +1492,7 @@ mod tests {
             restarted.set_host_enabled(true),
             Response::Error { .. }
         ));
+        assert_eq!(restarted.transition.lock().unwrap().generation, 0);
         assert!(!restarted.is_enabled());
         drop(guard);
         assert!(matches!(
