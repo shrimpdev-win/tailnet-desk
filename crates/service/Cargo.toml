@@ -43,6 +43,7 @@ windows = { workspace = true, features = [
     "Win32_System_JobObjects",
     "Win32_System_Environment",
     "Win32_System_EventLog",
+    "Win32_UI_HiDpi",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }

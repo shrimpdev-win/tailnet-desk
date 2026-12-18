@@ -10,7 +10,7 @@ use tailnet_desk_protocol::DesktopKind;
 use windows::{
     core::{Error, Interface},
     Win32::{
-        Foundation::{E_ACCESSDENIED, E_NOINTERFACE, HMODULE, RECT},
+        Foundation::{E_ACCESSDENIED, E_NOINTERFACE, E_NOTIMPL, HMODULE, RECT},
         Graphics::{
             Direct3D::D3D_DRIVER_TYPE_UNKNOWN,
             Direct3D11::*,
@@ -37,6 +37,18 @@ fn required<T>(value: Option<T>) -> Result<T, CaptureError> {
     value.ok_or_else(|| CaptureError::Backend("DXGI returned a null resource".into()))
 }
 
+fn with_legacy_duplication<T>(
+    modern: windows::core::Result<T>,
+    legacy: impl FnOnce() -> windows::core::Result<T>,
+) -> windows::core::Result<T> {
+    match modern {
+        Err(e) if matches!(e.code(), E_NOINTERFACE | E_NOTIMPL | DXGI_ERROR_UNSUPPORTED) => {
+            legacy()
+        }
+        other => other,
+    }
+}
+
 // windows-rs marks these interfaces Send. The immediate context is never shared:
 // all frame acquisition and mapping require exclusive access to the source.
 struct SessionGraphics {
@@ -54,6 +66,9 @@ struct Session {
 
 impl Session {
     fn create(output: &display::Output, allow_secure_desktop: bool) -> Result<Self, CaptureError> {
+        // Enumeration restores its caller's context. Duplication must use the same
+        // physical pixels even in a DPI-unaware host or after switching threads.
+        let _dpi = display::physical_dpi()?;
         let mut device = None;
         let mut context = None;
         let adapter: IDXGIAdapter = output.adapter.cast()?;
@@ -77,14 +92,15 @@ impl Session {
         // SAFETY: Device and output belong to the same adapter and the format slice
         // remains live throughout the call.
         let duplication = unsafe {
-            match output.output.cast::<IDXGIOutput5>() {
-                Ok(modern) => modern.DuplicateOutput1(&device, 0, &[DXGI_FORMAT_B8G8R8A8_UNORM])?,
-                Err(error) if error.code() == E_NOINTERFACE => output
+            let modern = output.output.cast::<IDXGIOutput5>().and_then(|iface| {
+                iface.DuplicateOutput1(&device, 0, &[DXGI_FORMAT_B8G8R8A8_UNORM])
+            });
+            with_legacy_duplication(modern, || {
+                output
                     .output
                     .cast::<IDXGIOutput1>()?
-                    .DuplicateOutput(&device)?,
-                Err(error) => return Err(error.into()),
-            }
+                    .DuplicateOutput(&device)
+            })?
         };
         // SAFETY: The freshly created duplication owns the mode descriptor.
         let rotation = unsafe { duplication.GetDesc() }.Rotation;
@@ -527,7 +543,23 @@ impl OutputCapture {
         } else {
             let session = self.session.as_mut().ok_or(CaptureError::AccessLost)?;
             let wait = self.initial.timeout(timeout_ms);
-            let result = session.acquire(id, next, wait, capture_cursor);
+            // The first acquisition can be pointer-only and take almost no time.
+            // Release it and spend only the remaining first-frame budget on a present.
+            let deadline = (wait > 0 && session.desktop.is_none() && !self.initial.sent)
+                .then(|| Instant::now() + Duration::from_millis(wait.into()));
+            let mut remaining = wait;
+            let result = loop {
+                let result = session.acquire(id, next, remaining, capture_cursor);
+                let Some(deadline) = deadline else {
+                    break result;
+                };
+                remaining = deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis() as u32;
+                if !matches!(result, Ok(None)) || remaining == 0 {
+                    break result;
+                }
+            };
             match result {
                 Ok(None) if session.desktop.is_none() && self.initial.needs_snapshot(wait) => {
                     self.force_snapshot(id, capture_cursor).map(Some)
@@ -729,6 +761,27 @@ impl FrameSource for DxgiFrameSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_duplication_only_retries_missing_or_unsupported_modern_api() {
+        for code in [E_NOINTERFACE, E_NOTIMPL, DXGI_ERROR_UNSUPPORTED] {
+            let result = with_legacy_duplication(Err(Error::from_hresult(code)), || Ok(42));
+            assert_eq!(result.unwrap(), 42);
+        }
+        for code in [
+            E_ACCESSDENIED,
+            DXGI_ERROR_ACCESS_DENIED,
+            DXGI_ERROR_ACCESS_LOST,
+            DXGI_ERROR_MODE_CHANGE_IN_PROGRESS,
+            DXGI_ERROR_SESSION_DISCONNECTED,
+        ] {
+            let result = with_legacy_duplication::<()>(Err(Error::from_hresult(code)), || {
+                panic!("desktop, access and mode errors must propagate")
+            });
+            assert_eq!(result.unwrap_err().code(), code);
+        }
+        assert_eq!(with_legacy_duplication(Ok(1), || panic!()).unwrap(), 1);
+    }
 
     #[test]
     fn unsupported_fallback_retries_only_after_backoff_and_close_cancels_it() {

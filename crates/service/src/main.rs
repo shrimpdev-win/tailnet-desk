@@ -16,6 +16,10 @@ use windows::{
     Win32::{
         Foundation::{ERROR_CALL_NOT_IMPLEMENTED, ERROR_SERVICE_SPECIFIC_ERROR},
         System::{EventLog::*, Services::*},
+        UI::HiDpi::{
+            AreDpiAwarenessContextsEqual, GetThreadDpiAwarenessContext,
+            SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        },
     },
 };
 
@@ -120,6 +124,19 @@ unsafe extern "system" fn service_main(_count: u32, _args: *mut PWSTR) {
     let _ = report(SERVICE_STOPPED, code);
 }
 
+fn enable_physical_coordinates() {
+    let context = DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2;
+    // SAFETY: Called on the initial thread before creating windows or worker threads.
+    // The embedded manifest normally sets the process default before main.
+    unsafe {
+        if !AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(), context).as_bool() {
+            if let Err(error) = SetProcessDpiAwarenessContext(context) {
+                tracing::warn!(code = error.code().0, "process DPI context unavailable");
+            }
+        }
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     secure_dll_search()?;
     match std::env::args().nth(1).as_deref() {
@@ -127,6 +144,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             run_desktop_observer(&std::env::args().nth(2).ok_or("missing observer ID")?)?
         }
         Some("--pick-file") => {
+            enable_physical_coordinates();
             let mut args = std::env::args_os().skip(2);
             let nonce = args.next().ok_or("missing picker ID")?;
             if args.next().is_some() {
@@ -137,6 +155,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             )?;
         }
         Some("--host-worker") => {
+            enable_physical_coordinates();
             run_host_worker(&std::env::args().nth(2).ok_or("missing worker nonce")?)?
         }
         Some("--set-uac-control") => {
