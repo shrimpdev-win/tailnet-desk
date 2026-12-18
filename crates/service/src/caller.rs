@@ -58,6 +58,7 @@ impl Caller {
                     | ServiceIpcRequest::RevokeRememberedDevice { .. }
                     | ServiceIpcRequest::RespondApproval { .. }
                     | ServiceIpcRequest::DisconnectHostSession
+                    | ServiceIpcRequest::SetHostPrivacyPaused { .. }
                     | ServiceIpcRequest::SetHostOptions { .. }
             )
         {
@@ -150,4 +151,47 @@ pub(crate) fn identify(pipe: HANDLE) -> Result<Caller, ServiceError> {
         session,
         admin: admin.as_bool(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn privacy_requires_the_disconnect_principal() {
+        let user = "S-1-5-21-11-22-33-44";
+        let other = "S-1-5-21-11-22-33-99";
+        let security = PipeSecurityConfig {
+            allowed_user_sid: Some(user.into()),
+            ..Default::default()
+        };
+        for (sid, session, admin, allowed) in [
+            (user, 3, false, true),
+            (user, 2, false, false),
+            (other, 3, false, false),
+            (other, 3, true, true),
+            (other, 2, true, false),
+            ("S-1-5-18", 0, false, true),
+        ] {
+            let caller = Caller {
+                sid: sid.into(),
+                session,
+                admin,
+            };
+            let disconnect = caller
+                .authorize(&security, 3, &ServiceIpcRequest::DisconnectHostSession)
+                .ok();
+            for paused in [true, false] {
+                let scope = caller
+                    .authorize(
+                        &security,
+                        3,
+                        &ServiceIpcRequest::SetHostPrivacyPaused { paused },
+                    )
+                    .ok();
+                assert_eq!(scope.is_some(), allowed);
+                assert!(scope == disconnect);
+            }
+        }
+    }
 }

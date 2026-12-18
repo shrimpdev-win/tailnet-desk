@@ -1303,6 +1303,7 @@ pub(super) fn handle_host_pick(
     responses: mpsc::Sender<WireMessage>,
 ) {
     let epoch = snapshot.borrow().epoch;
+    let generation = shared.privacy.generation();
     let allowed = shared.has_ext(tailnet_desk_protocol::EXT_HOST_FILE_PICKER)
         && shared.has_ext(tailnet_desk_protocol::EXT_DESKTOP_STATE)
         && receive_permitted(&shared, &snapshot);
@@ -1340,6 +1341,10 @@ pub(super) fn handle_host_pick(
             return;
         }
     };
+    if !shared.privacy.permits(generation) {
+        shared.cancel_file_transfer(&transfer_id);
+        return;
+    }
     tokio::spawn(async move {
         // The slot and its cancellation channel remain live throughout the dialog and I/O.
         let _slot = slot;
@@ -1413,6 +1418,7 @@ pub(super) fn handle_file_offer(
     } else {
         DesktopKind::Unknown
     };
+    let generation = shared.privacy.generation();
     let validated = validate_file_offer(
         &offer,
         effective_desktop,
@@ -1461,6 +1467,10 @@ pub(super) fn handle_file_offer(
         }
     };
 
+    if !shared.privacy.permits(generation) {
+        shared.cancel_file_transfer(&offer.transfer_id);
+        return;
+    }
     tokio::spawn(async move {
         let RegisteredTransfer {
             slot,

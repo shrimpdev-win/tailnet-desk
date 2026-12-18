@@ -441,6 +441,7 @@ fn active_console_user_may_control_host_rpcs_but_never_sas_or_unauthenticated() 
             remember: true,
         },
         Request::DisconnectHostSession,
+        Request::SetHostPrivacyPaused { paused: true },
         Request::SetHostOptions {
             options: Default::default(),
         },
@@ -483,6 +484,8 @@ fn ipc_debug_hides_pin_and_nested_session_identifier() {
         view_only: true,
         active_desktop: DesktopKind::Winlogon,
         uac_control_active: false,
+        privacy_paused: false,
+        host_curtain_active: false,
     });
     for output in [format!("{request:?}"), format!("{response:#?}")] {
         assert!(output.contains("[REDACTED]"));

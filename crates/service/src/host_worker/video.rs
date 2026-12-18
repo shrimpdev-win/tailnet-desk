@@ -1,9 +1,9 @@
 //! Dedicated capture thread and adaptive video/control wire writer for `--host-worker`.
 use super::{
     clipboard::OutboundClipBatch,
+    display::PrivacyGate,
     session::{
-        is_desktop_controllable, now_unix, write_raw_frame, write_wire_message, SessionShared,
-        SessionSnapshot,
+        is_desktop_controllable, now_unix, write_wire_message, SessionShared, SessionSnapshot,
     },
 };
 use std::{
@@ -38,6 +38,7 @@ pub(super) struct Boundary {
 
 #[derive(Clone)]
 pub(super) struct VideoBridge {
+    pub(super) privacy: Arc<PrivacyGate>,
     pub(super) scope_held: Arc<AtomicBool>,
     pub(super) snapshot: watch::Sender<Arc<SessionSnapshot>>,
     pub(super) layouts: watch::Sender<Vec<MonitorInfo>>,
@@ -66,6 +67,7 @@ pub(super) fn video_channel() -> (CaptureTx, WriterRx) {
 }
 
 struct QueuedSnapshot {
+    generation: u64,
     epoch: u64,
     slot: FrameSlot,
     retired: Arc<AtomicBool>,
@@ -83,6 +85,7 @@ type FrameSlot = Arc<Mutex<Option<PendingFrame>>>;
 
 #[derive(Default)]
 struct FrameQueue {
+    generation: u64,
     epoch: u64,
     pending: Option<FrameSlot>,
     retired: Arc<AtomicBool>,
@@ -120,6 +123,7 @@ impl FrameQueue {
         }
         let slot = Arc::new(Mutex::new(Some(frame)));
         match tx.try_send(QueuedSnapshot {
+            generation: self.generation,
             epoch: self.epoch,
             slot: slot.clone(),
             retired: self.retired.clone(),
@@ -350,7 +354,14 @@ impl CaptureLoop {
         Ok(())
     }
 
-    fn poll(&mut self, id: u32, profile: QualityProfile, fps: u8) -> Result<bool, String> {
+    fn poll(
+        &mut self,
+        id: u32,
+        profile: QualityProfile,
+        fps: u8,
+        privacy: &PrivacyGate,
+        generation: u64,
+    ) -> Result<bool, String> {
         if self.output.frames.capacity() == 0
             && !self.queues.get(&id).is_some_and(|q| q.can_coalesce(id))
         {
@@ -367,6 +378,9 @@ impl CaptureLoop {
             }
             self.retry.remove(&id);
             self.keys.insert(id);
+        }
+        if !privacy.permits(generation) {
+            return Ok(false);
         }
         let started = Instant::now();
         let key = self.keys.contains(&id);
@@ -409,10 +423,14 @@ impl CaptureLoop {
             self.invalidate();
             return Ok(false);
         }
+        if !privacy.permits(generation) {
+            return Ok(false);
+        }
         let queued = self
             .queues
             .entry(id)
             .or_insert_with(|| FrameQueue {
+                generation,
                 epoch: self.epoch,
                 pending: None,
                 retired: Arc::default(),
@@ -448,6 +466,7 @@ pub(super) struct CaptureParams {
 #[derive(Clone)]
 pub(super) struct CaptureRefresh {
     requested: Arc<AtomicBool>,
+    force: Arc<AtomicBool>,
     thread: thread::Thread,
     waker: Arc<OnceLock<pipeline::PacerWaker>>,
 }
@@ -457,9 +476,15 @@ impl CaptureRefresh {
     pub(super) fn for_test() -> Self {
         Self {
             requested: Arc::default(),
+            force: Arc::default(),
             thread: thread::current(),
             waker: Arc::default(),
         }
+    }
+
+    pub(super) fn force_layout(&self) {
+        self.force.store(true, Ordering::Release);
+        self.request();
     }
 
     pub(super) fn request(&self) {
@@ -486,6 +511,8 @@ pub(super) fn spawn_capture_thread(
 ) -> Result<CaptureRefresh, String> {
     let requested = Arc::new(AtomicBool::new(false));
     let refresh = requested.clone();
+    let force_layout = Arc::<AtomicBool>::default();
+    let forced = force_layout.clone();
     let waker = Arc::new(OnceLock::new());
     let capture_waker = waker.clone();
     let handle = thread::Builder::new()
@@ -519,9 +546,29 @@ pub(super) fn spawn_capture_thread(
             let mut force = initial.monitors.is_empty();
             let mut cursor = 0usize;
             let mut deferred = None;
+            let mut generation = bridge.privacy.generation();
 
             while !cap.output.frames.is_closed() {
                 let start = Instant::now();
+                if !bridge.privacy.permits(generation) {
+                    if !held || generation != bridge.privacy.generation() {
+                        cap.invalidate();
+                        generation = bridge.privacy.generation();
+                        held = true;
+                    }
+                    if bridge.privacy.paused() {
+                        // Drain control backpressure without touching the capture backend.
+                        // SetViewOnly(true) remains legal while the viewer is paused.
+                        deferred = None;
+                        while let Ok(cmd) = commands.try_recv() {
+                            if let ControlCommand::SetViewOnly { view_only } = cmd {
+                                cap.source.set_view_only(view_only);
+                            }
+                        }
+                        pacer.wait(Duration::from_millis(50));
+                        continue;
+                    }
+                }
                 let current = bridge.snapshot.borrow().clone();
                 if cap.epoch != current.epoch || cap.allow_uac != current.allow_uac {
                     cap.transition(&current);
@@ -540,10 +587,10 @@ pub(super) fn spawn_capture_thread(
                 } else {
                     if held {
                         held = false;
-                        force = true;
                         next_check = start;
                     }
                     if refresh.swap(false, Ordering::AcqRel) || start >= next_check {
+                        force |= forced.swap(false, Ordering::AcqRel);
                         if cap.refresh(&bridge, params.dynamic, &mut force).is_err() {
                             break;
                         }
@@ -608,13 +655,14 @@ pub(super) fn spawn_capture_thread(
                 let mut produced = false;
                 for offset in 0..outputs {
                     if !cap.ready
+                        || !bridge.privacy.permits(generation)
                         || bridge.scope_held.load(Ordering::Acquire)
                         || bridge.snapshot.borrow().epoch != cap.epoch
                     {
                         break;
                     }
                     let id = cap.active[(cursor + offset) % outputs];
-                    match cap.poll(id, profile, fps) {
+                    match cap.poll(id, profile, fps, &bridge.privacy, generation) {
                         Ok(queued) => produced |= queued,
                         Err(_) => return,
                     }
@@ -631,6 +679,7 @@ pub(super) fn spawn_capture_thread(
         })
         .map_err(|_| "Capture thread unavailable".to_owned())?;
     Ok(CaptureRefresh {
+        force: force_layout,
         requested,
         thread: handle.thread().clone(),
         waker,
@@ -645,6 +694,7 @@ struct Encoders {
 }
 
 struct PacketBatch {
+    generation: u64,
     sample: FrameSample,
     epoch: u64,
     retired: Arc<AtomicBool>,
@@ -700,11 +750,13 @@ impl Encoders {
         source: &mut mpsc::Receiver<QueuedSnapshot>,
         tagged: bool,
         mut state: watch::Receiver<Arc<SessionSnapshot>>,
+        privacy: &Arc<PrivacyGate>,
     ) -> Result<PacketBatch, String> {
         loop {
             let current = state.borrow_and_update().clone();
             self.align(current).await?;
             let QueuedSnapshot {
+                generation,
                 epoch,
                 slot,
                 retired,
@@ -720,25 +772,36 @@ impl Encoders {
                 let current = state.borrow_and_update().clone();
                 self.align(current).await?;
             }
-            if epoch != self.epoch || retired.load(Ordering::Acquire) {
+            if !privacy.permits(generation)
+                || epoch != self.epoch
+                || retired.load(Ordering::Acquire)
+            {
                 continue;
             }
+            let gate = privacy.clone();
             let mut encoders = std::mem::take(self);
             let (next, packets) = tokio::task::spawn_blocking(move || {
-                let packets = encoders.encode(slot, tagged);
+                let packets = gate
+                    .permits(generation)
+                    .then(|| encoders.encode(slot, tagged));
                 (encoders, packets)
             })
             .await
             .map_err(|_| "Encoder task stopped".to_owned())?;
             *self = next;
-            if epoch != state.borrow().epoch || retired.load(Ordering::Acquire) {
+            if !privacy.permits(generation)
+                || epoch != state.borrow().epoch
+                || retired.load(Ordering::Acquire)
+            {
                 continue;
             }
+            let Some(packets) = packets else { continue };
             let (packets, sample) = packets?;
             if packets.is_empty() {
                 return Err("Empty encoded frame".into());
             }
             return Ok(PacketBatch {
+                generation,
                 sample,
                 epoch,
                 retired,
@@ -798,6 +861,46 @@ impl Encoders {
     }
 }
 
+// A suspended write must recheck authority when the socket becomes writable.
+// Never splice a control message into a partially sent wire frame: close that
+// transport and use the normal (still paused) resume path instead.
+async fn write_private_frame(
+    writer: &mut (impl AsyncWrite + Unpin),
+    bytes: &[u8],
+    gate: &PrivacyGate,
+    generation: u64,
+    flush: bool,
+) -> Result<bool, String> {
+    let mut changes = gate.subscribe();
+    let mut offset = 0;
+    timeout(Duration::from_secs(5), async {
+        while offset < bytes.len() {
+            if !gate.permits(generation) {
+                return if offset == 0 {
+                    Ok(false)
+                } else {
+                    Err("Frame send failed".into())
+                };
+            }
+            let len = tokio::select! {
+                biased;
+                _ = changes.changed() => continue,
+                result = writer.write(&bytes[offset..]) => result.map_err(|_| "Frame send failed")?,
+            };
+            if len == 0 {
+                return Err("Frame send failed".into());
+            }
+            offset += len;
+        }
+        if flush {
+            writer.flush().await.map_err(|_| "Frame send failed")?;
+        }
+        Ok(true)
+    })
+    .await
+    .map_err(|_| "Frame timeout".to_owned())?
+}
+
 pub(super) async fn write_session_packets(
     writer: &mut (impl AsyncWrite + Unpin),
     mut input: WriterRx,
@@ -814,7 +917,12 @@ pub(super) async fn write_session_packets(
         let mut encoders = Encoders::default();
         while let Ok(permit) = tx.reserve().await {
             let batch = encoders
-                .next(&mut input.frames, tagged, snapshot.subscribe())
+                .next(
+                    &mut input.frames,
+                    tagged,
+                    snapshot.subscribe(),
+                    &shared.privacy,
+                )
                 .await;
             let failed = batch.is_err();
             permit.send(batch);
@@ -832,9 +940,39 @@ pub(super) async fn write_session_packets(
         let mut announced = 0u64;
 
         let mut pending: Option<PacketBatch> = None;
+        let mut privacy = shared.privacy.subscribe();
+        let mut curtain = shared
+            .temporary_vdd
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .display
+            .connect();
+        let mut announced_generation = 0;
+        if shared.privacy.generation() != 0 {
+            privacy.mark_changed();
+        }
         loop {
             tokio::select! {
                 biased;
+                _ = privacy.changed() => {
+                    announced_generation = *privacy.borrow_and_update();
+                    pending = None;
+                    pending_clip = None;
+                    let cur = snapshot.borrow().clone();
+                    if let Some(message) = shared.privacy_message(&cur) {
+                        write_wire_message(writer, message).await?;
+                        if !shared.privacy.paused() && !shared.has_ext(super::EXT_HOST_PRIVACY_PAUSE)
+                            && is_desktop_controllable(cur.desktop,cur.allow_uac) {
+                            write_wire_message(writer, WireMessage::StateBarrier { epoch: cur.epoch }).await?;
+                        }
+                    }
+                }
+                _ = curtain.changed(), if shared.has_ext(super::EXT_HOST_CURTAIN) => {
+                    let notice = curtain.borrow_and_update().clone();
+                    if let Some(message) = notice {
+                        write_wire_message(writer, message).await?;
+                    }
+                }
                 _ = beat.tick() => {
                     write_wire_message(
                         writer,
@@ -847,7 +985,16 @@ pub(super) async fn write_session_packets(
                 // Re-evaluate the clipboard receive guard after a display ACK.
                 _ = shared.clipboard_ready.notified() => continue,
                 message = responses.recv() => {
-                    let message = message.ok_or_else(|| "Session ended".to_owned())?;
+                    let mut message = message.ok_or_else(|| "Session ended".to_owned())?;
+                    if matches!(message, WireMessage::HostCurtainState { .. }) {
+                        shared.temporary_vdd.lock().unwrap_or_else(|p| p.into_inner())
+                            .display.reconcile(&mut message);
+                    }
+                    // A legacy viewer must never receive a real desktop grant over the shield.
+                    if shared.privacy.paused() && !shared.has_ext(super::EXT_HOST_PRIVACY_PAUSE)
+                        && matches!(message, WireMessage::DesktopStateChanged { .. } | WireMessage::StateBarrier { .. }) {
+                        continue;
+                    }
                     if let WireMessage::DesktopStateChanged { epoch, .. }
                         | WireMessage::MonitorLayoutChanged { epoch, .. }
                         | WireMessage::StateBarrier { epoch } = &message
@@ -893,7 +1040,7 @@ pub(super) async fn write_session_packets(
                     };
                     let desktop = snapshot.borrow().desktop;
                     if let Some(bytes) = batch.next_wire(&shared, desktop) {
-                        write_raw_frame(writer, bytes).await?;
+                        write_private_frame(writer, bytes, &shared.privacy, announced_generation, true).await?;
                     }
                     if batch.has_more() {
                         pending_clip = Some(batch);
@@ -902,7 +1049,7 @@ pub(super) async fn write_session_packets(
                 }
                 _ = std::future::ready(()), if pending.is_some() => {
                     let cur = snapshot.borrow().clone();
-                    if shared.scope_held() || !is_desktop_controllable(cur.desktop, cur.allow_uac)
+                    if !shared.privacy.permits(announced_generation) || shared.scope_held() || !is_desktop_controllable(cur.desktop, cur.allow_uac)
                         || cur.epoch < announced
                         || cur.active_ids.is_empty()
                     {
@@ -910,14 +1057,18 @@ pub(super) async fn write_session_packets(
                         continue;
                     }
                     let batch = pending.as_mut().expect("guarded by pending.is_some()");
+                    if batch.generation != announced_generation {
+                        pending = None;
+                        continue;
+                    }
                     let Some(packet) = batch.next(tagged, cur.epoch) else {
                         pending = None;
                         continue;
                     };
-                    timeout(Duration::from_secs(5), writer.write_all(&packet))
-                        .await
-                        .map_err(|_| "Frame timeout".to_owned())?
-                        .map_err(|_| "Frame send failed".to_owned())?;
+                    if !write_private_frame(writer, &packet, &shared.privacy, batch.generation, false).await? {
+                        pending = None;
+                        continue;
+                    }
                     batch.sample.wire_bytes += packet.len() as u64;
                     if batch.packets.len() == 0 {
                         stats.record(batch.sample);
@@ -1043,6 +1194,99 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn privacy_discards_stale_capture_and_stops_blocked_writes() {
+        use tokio::io::AsyncReadExt;
+        let gate = Arc::<PrivacyGate>::default();
+        let (tx, mut rx) = mpsc::channel(2);
+        let mut q = FrameQueue::default();
+        assert!(q.push(&tx, pending(1, true)).unwrap());
+        gate.set(true);
+        let (state, _) = watch::channel(Arc::new(SessionSnapshot::initial(
+            MockFrameSource::new(16, 16).list_monitors().unwrap(),
+            false,
+        )));
+        let mut encoders = Encoders::default();
+        let (mut out, mut reader) = tokio::io::duplex(1);
+        assert!(!write_private_frame(&mut out, b"x", &gate, 0, false)
+            .await
+            .unwrap());
+        gate.set(false);
+        assert!(!write_private_frame(&mut out, b"x", &gate, 0, false)
+            .await
+            .unwrap());
+        let mut fresh = FrameQueue {
+            generation: gate.generation(),
+            epoch: 0,
+            pending: None,
+            retired: Arc::default(),
+        };
+        fresh.push(&tx, pending(2, true)).unwrap();
+        let batch = encoders
+            .next(&mut rx, true, state.subscribe(), &gate)
+            .await
+            .unwrap();
+        assert_eq!(batch.generation, gate.generation());
+        assert_eq!(encoders.sequences[&0], 1);
+        out.write_all(b"a").await.unwrap();
+        let (sent, ()) = tokio::join!(biased;
+            write_private_frame(&mut out,b"b",&gate,gate.generation(),false),
+            async {gate.set(true);}
+        );
+        assert_eq!(sent, Ok(false));
+        drop(out);
+        let mut received = vec![];
+        reader.read_to_end(&mut received).await.unwrap();
+        assert_eq!(received, b"a");
+    }
+
+    #[tokio::test]
+    async fn paused_reconnect_announces_privacy_before_any_pixels() {
+        use super::super::session::{clipboard_fixture, read_packet};
+        use tailnet_desk_protocol::{
+            decode_wire_message, EXT_DESKTOP_STATE, EXT_HOST_PRIVACY_PAUSE,
+        };
+        let (mut shared, dir) = clipboard_fixture();
+        shared
+            .extensions
+            .extend([EXT_DESKTOP_STATE.into(), EXT_HOST_PRIVACY_PAUSE.into()]);
+        let shared = Arc::new(shared);
+        shared.privacy.set(true);
+        let (tx, rx) = video_channel();
+        let mut q = FrameQueue::default();
+        q.push(&tx.frames, pending(1, true)).unwrap();
+        let (state, _) = watch::channel(Arc::new(SessionSnapshot::initial(
+            MockFrameSource::new(16, 16).list_monitors().unwrap(),
+            false,
+        )));
+        let (_responses, responses) = mpsc::channel(1);
+        let (_clips, clips) = mpsc::channel(1);
+        let (mut out, mut reader) = tokio::io::duplex(4096);
+        let run =
+            write_session_packets(&mut out, rx, responses, shared.clone(), state, true, clips);
+        let check = async {
+            let wire = read_packet(&mut reader, 4096).await.unwrap();
+            assert!(matches!(
+                decode_wire_message(&wire).unwrap().0,
+                WireMessage::HostPrivacyState { paused: true, .. }
+            ));
+            shared.privacy.set(false);
+            loop {
+                let wire = read_packet(&mut reader, 4096).await.unwrap();
+                match decode_wire_message(&wire).unwrap().0 {
+                    WireMessage::Pong { .. } => continue,
+                    WireMessage::HostPrivacyState { paused: false, .. } => break,
+                    _ => panic!("Unexpected data during pause"),
+                }
+            }
+        };
+        tokio::select! {
+            result=run=>panic!("Writer stopped: {result:?}"),
+            result=timeout(Duration::from_secs(2),check)=>result.unwrap(),
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn lookahead_keeps_capture_measurement_and_obeys_epoch_and_retirement() {
         let (tx, mut rx) = mpsc::channel(1);
         let mut q = FrameQueue::default();
@@ -1053,7 +1297,7 @@ mod tests {
         let mut encoders = Encoders::default();
         assert!(q.push(&tx, pending(1, true)).unwrap());
         let mut batch = encoders
-            .next(&mut rx, true, state.subscribe())
+            .next(&mut rx, true, state.subscribe(), &Arc::default())
             .await
             .unwrap();
         assert_eq!(batch.sample.capture_us, 8);

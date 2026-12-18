@@ -524,7 +524,6 @@ struct SessionMutable {
     display_epoch: u64,
     desktop_held: bool,
     uac_control_active: bool,
-    clipboard_epoch: u64,
     vdd_permissions: VddPermissions,
 }
 
@@ -534,6 +533,8 @@ pub(super) struct SessionShared {
     pub(super) extensions: Vec<String>,
     worker_state: Arc<WorkerState>,
     pub(super) scope_held: Arc<AtomicBool>,
+    pub(super) privacy: Arc<super::display::PrivacyGate>,
+    pub(super) ended: AtomicBool,
     inner: Mutex<SessionMutable>,
     pub(super) clipboard_ready: tokio::sync::Notify,
     pub(super) temporary_vdd: super::TempVddList,
@@ -550,7 +551,15 @@ impl SessionShared {
         worker_state: Arc<WorkerState>,
         temporary_vdd: super::TempVddList,
     ) -> Self {
+        let privacy = temporary_vdd
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .display
+            .privacy
+            .clone();
         Self {
+            privacy,
+            ended: AtomicBool::new(false),
             session_id,
             peer,
             extensions,
@@ -563,7 +572,6 @@ impl SessionShared {
                 display_epoch: 0,
                 desktop_held: false,
                 uac_control_active: false,
-                clipboard_epoch: 0,
                 vdd_permissions: VddPermissions::default(),
             }),
             temporary_vdd,
@@ -604,7 +612,7 @@ impl SessionShared {
     pub(super) fn set_view_only(&self, view_only: bool) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.view_only != view_only {
-            inner.clipboard_epoch = inner.clipboard_epoch.wrapping_add(1);
+            self.privacy.invalidate_clipboard();
         }
         inner.view_only = view_only;
         if view_only {
@@ -613,6 +621,11 @@ impl SessionShared {
         let summary = self.build_summary_locked(&inner);
         drop(inner);
         if view_only {
+            self.temporary_vdd
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .display
+                .disable("viewOnly");
             self.cancel_all_file_transfers();
         }
         self.worker_state.update_session_summary(summary);
@@ -638,10 +651,13 @@ impl SessionShared {
 
     pub(super) fn observe_file_desktop(&self, observed: DesktopKind) {
         if observed != DesktopKind::Default {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            self.temporary_vdd
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .display
+                .disable("secureDesktop");
             // Retire queued clipboard jobs even if this peer has no desktopState.
-            inner.clipboard_epoch = inner.clipboard_epoch.wrapping_add(1);
-            drop(inner);
+            self.privacy.invalidate_clipboard();
             self.cancel_all_file_transfers();
         }
     }
@@ -651,7 +667,8 @@ impl SessionShared {
     }
 
     pub(super) fn is_held(&self) -> bool {
-        self.scope_held()
+        self.privacy.paused()
+            || self.scope_held()
             || self
                 .inner
                 .lock()
@@ -706,7 +723,7 @@ impl SessionShared {
         // Layout-only barriers pause I/O but do not change clipboard authority.
         let revoke = initial || switched || held || desktop != DesktopKind::Default;
         if revoke {
-            inner.clipboard_epoch = inner.clipboard_epoch.wrapping_add(1);
+            self.privacy.invalidate_clipboard();
         }
         inner.uac_control_active =
             !held && !inner.view_only && desktop == DesktopKind::Winlogon && allow_uac;
@@ -736,10 +753,7 @@ impl SessionShared {
     }
 
     pub(super) fn clipboard_epoch(&self) -> u64 {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clipboard_epoch
+        self.privacy.clipboard_epoch.load(Ordering::Acquire)
     }
 
     pub(super) fn clipboard_watch_epoch(&self) -> Option<u64> {
@@ -751,9 +765,10 @@ impl SessionShared {
     pub(super) fn clipboard_watch_state(&self) -> (Option<u64>, bool, u64) {
         let enabled = self.shares_clipboard();
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let eligible = enabled && inner.active_desktop == DesktopKind::Default;
+        let eligible =
+            enabled && !self.privacy.paused() && inner.active_desktop == DesktopKind::Default;
         (
-            eligible.then_some(inner.clipboard_epoch),
+            eligible.then_some(self.clipboard_epoch()),
             inner.desktop_held || self.scope_held(),
             inner.display_epoch,
         )
@@ -773,7 +788,8 @@ impl SessionShared {
             && !self.scope_held()
             && !inner.desktop_held
             && inner.active_desktop == DesktopKind::Default
-            && inner.clipboard_epoch == expected_epoch
+            && !self.privacy.paused()
+            && self.clipboard_epoch() == expected_epoch
     }
 
     fn vdd_denial(&self) -> &'static str {
@@ -793,7 +809,7 @@ impl SessionShared {
     ) -> bool {
         let opts = self.options();
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if self.scope_held() || !self.has_ext(EXT_VIRTUAL_DISPLAY) {
+        if self.privacy.paused() || self.scope_held() || !self.has_ext(EXT_VIRTUAL_DISPLAY) {
             return false;
         }
         // Headless recovery is a local host policy, independent of viewer ACKs.
@@ -833,6 +849,13 @@ impl SessionShared {
             view_only: inner.view_only,
             active_desktop: inner.active_desktop,
             uac_control_active: inner.uac_control_active,
+            privacy_paused: self.privacy.paused(),
+            host_curtain_active: self
+                .temporary_vdd
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .display
+                .active(),
         }
     }
 }
@@ -862,7 +885,11 @@ pub(super) struct InputActor {
 }
 
 impl InputActor {
-    fn spawn(allow_uac: bool, scope_held: Arc<AtomicBool>) -> Result<Self, String> {
+    fn spawn(
+        allow_uac: bool,
+        scope_held: Arc<AtomicBool>,
+        privacy: Arc<super::display::PrivacyGate>,
+    ) -> Result<Self, String> {
         Self::spawn_with(allow_uac, |mut rx, live_policy| {
             let builder = thread::Builder::new().name("svc-host-input".into());
             builder.spawn(move || {
@@ -875,6 +902,7 @@ impl InputActor {
                 let mut actions = Win32InputInjector::with_release_queue(action_queue.clone());
                 let mut current_allow = allow_uac;
                 let mut current_epoch = 0;
+                let mut generation = privacy.generation();
                 while let Some(job) = rx.blocking_recv() {
                     // A policy revocation cannot be queued behind pending input.
                     let next = live_policy.load(Ordering::Acquire);
@@ -890,7 +918,8 @@ impl InputActor {
                             bounds,
                             reply,
                         } => {
-                            let res = if scope_held.load(Ordering::Acquire)
+                            let res = if !privacy.permits(generation)
+                                || scope_held.load(Ordering::Acquire)
                                 || snapshot.epoch != current_epoch
                             {
                                 Err("Input layout changed".into())
@@ -916,6 +945,7 @@ impl InputActor {
                             let _ = reply.send(res);
                         }
                         InputJob::ReleaseAll { reply } => {
+                            generation = privacy.generation();
                             let cleanup = actions.release_all_stuck_keys();
                             let res = injector
                                 .release_all_stuck_keys()
@@ -1017,6 +1047,7 @@ enum VddOp {
 }
 
 struct VddRequest {
+    generation: u64,
     request_id: String,
     expected_epoch: u64,
     op: VddOp,
@@ -1174,12 +1205,15 @@ async fn run_vdd_manager(
                 }
                 return (added, Some(probe_display_inventory()), auto);
             };
-            let allowed = match r.op {
-                VddOp::Add { .. } => shared_c.can_perform_vdd(Some(r.expected_epoch), true, None),
-                VddOp::Remove { monitor_id } => {
-                    shared_c.can_perform_vdd(Some(r.expected_epoch), false, Some(monitor_id))
-                }
-            };
+            let allowed = shared_c.privacy.permits(r.generation)
+                && match r.op {
+                    VddOp::Add { .. } => {
+                        shared_c.can_perform_vdd(Some(r.expected_epoch), true, None)
+                    }
+                    VddOp::Remove { monitor_id } => {
+                        shared_c.can_perform_vdd(Some(r.expected_epoch), false, Some(monitor_id))
+                    }
+                };
             if !allowed || query_active_input_desktop().ok() != Some(DesktopKind::Default) {
                 return (Err("displayUnavailable".into()), Some(probed), auto);
             }
@@ -1255,7 +1289,7 @@ async fn run_desktop_supervisor(
     input: InputActor,
     responses: mpsc::Sender<WireMessage>,
     snapshot: watch::Sender<Arc<SessionSnapshot>>,
-    layouts: watch::Receiver<Vec<MonitorInfo>>,
+    mut layouts: watch::Receiver<Vec<MonitorInfo>>,
     inventory: watch::Receiver<Option<VirtualDisplayStatus>>,
 ) -> Result<(), String> {
     let mut stable = DesktopStability::default();
@@ -1323,8 +1357,9 @@ async fn run_desktop_supervisor(
         if held && !desktop_changed && announced_initial {
             continue;
         }
+        let force_layout = !held && dynamic && layouts.has_changed().unwrap_or(false);
         let monitors = if !held && dynamic {
-            layouts.borrow().clone()
+            layouts.borrow_and_update().clone()
         } else {
             old.monitors.clone()
         };
@@ -1339,12 +1374,17 @@ async fn run_desktop_supervisor(
         let layout_changed = dynamic
             && !held
             && (!announced_initial
+                || force_layout
                 || monitors != old.monitors
                 || prev_policy != policy
                 || desktop_changed);
 
         if !desktop_changed && !layout_changed && announced_initial {
-            if !held && last_barrier.elapsed() >= Duration::from_secs(1) && shared.is_held() {
+            if !held
+                && last_barrier.elapsed() >= Duration::from_secs(1)
+                && !shared.privacy.paused()
+                && shared.is_held()
+            {
                 responses
                     .send(WireMessage::StateBarrier { epoch: old.epoch })
                     .await
@@ -1382,6 +1422,14 @@ async fn run_desktop_supervisor(
         );
         plan.prepare_input(&input, &snapshot).await;
 
+        if layout_changed {
+            shared
+                .temporary_vdd
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .display
+                .update_layout(&plan.next.monitors);
+        }
         for msg in plan.messages {
             if matches!(msg, WireMessage::StateBarrier { .. }) {
                 last_barrier = Instant::now();
@@ -1432,6 +1480,11 @@ fn valid_quick_action_chord(steps: &[KeyChordStep]) -> bool {
         return false;
     }
     let down = &steps[..steps.len() / 2];
+    // Reserve the local pause shortcut for the console operator.
+    let has_scan = |code: u16| down.iter().any(|key| key.scancode == code);
+    if has_scan(0x1d) && has_scan(0x38) && (has_scan(0x2a) || has_scan(0x36)) && has_scan(0x19) {
+        return false;
+    }
     let win = down.iter().any(|s| {
         matches!(s.scancode & 0xff, 0x5b | 0x5c) || matches!(s.virtual_key, Some(0x5b | 0x5c))
     });
@@ -1578,12 +1631,28 @@ async fn read_session_controls(
     };
     let mut last = Instant::now();
     let mut released = false;
+    let mut privacy = shared.privacy.subscribe();
 
     loop {
-        let bytes = match tokio::select! {
-            result = &mut worker => return result,
-            packet = read_control_frame(reader, &input, last, &mut released) => packet?,
-        } {
+        // Never cancel a partially read TLS frame on a local pause.
+        let packet = {
+            let read = read_control_frame(reader, &input, last, &mut released);
+            tokio::pin!(read);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = privacy.changed() => {
+                        window_moves.revoke();
+                        if let Some(asm) = images.as_mut() {
+                            asm.clear();
+                        }
+                    }
+                    result = &mut worker => return result,
+                    packet = &mut read => break packet?,
+                }
+            }
+        };
+        let bytes = match packet {
             SessionPacket::Frame(bytes) => bytes,
             SessionPacket::Skip => continue,
             SessionPacket::OversizedInput => {
@@ -1659,6 +1728,48 @@ async fn read_session_controls(
         last = Instant::now();
         released = false;
 
+        match message {
+            WireMessage::Input(InputEvent::ReleaseAllKeys) => {
+                let _ = input.release_all().await;
+                continue;
+            }
+            cmd @ (WireMessage::ListDisplayModes { .. }
+            | WireMessage::SetDisplayMode { .. }
+            | WireMessage::ConfirmDisplayMode { .. }
+            | WireMessage::RevertDisplayMode { .. })
+                if shared.has_ext(super::EXT_DISPLAY_MODE) =>
+            {
+                let owner = shared.clone();
+                let layout = current.clone();
+                let wake = refresh.clone();
+                let tx = responses.clone();
+                let generation = owner.privacy.generation();
+                let reply = tokio::task::spawn_blocking(move || {
+                    let held = held
+                        || !owner.privacy.permits(generation)
+                        || owner.is_held()
+                        || owner.display_epoch() != layout.epoch;
+                    owner.display_command(cmd, &layout, held, &wake, &tx)
+                })
+                .await
+                .map_err(|_| "Display worker stopped")?;
+                responses.send(reply).await.map_err(|_| "Session ended")?;
+                continue;
+            }
+            cmd @ WireMessage::SetHostCurtain { .. } if shared.has_ext(super::EXT_HOST_CURTAIN) => {
+                let reply = shared.display_command(cmd, &current, held, &refresh, &responses);
+                responses.send(reply).await.map_err(|_| "Session ended")?;
+                continue;
+            }
+            WireMessage::Ping { .. }
+            | WireMessage::AckState { .. }
+            | WireMessage::SessionControl(
+                ControlCommand::Disconnect { .. } | ControlCommand::SetViewOnly { view_only: true },
+            ) => {}
+            _ if shared.privacy.paused() => continue,
+            _ => {}
+        }
+
         if let Some(reply) = held_monitor_response(&message, held, multi, &current.active_ids) {
             responses
                 .send(reply)
@@ -1710,12 +1821,14 @@ async fn read_session_controls(
                 let snapshot = current.clone();
                 let live = current_rx.clone();
                 let policy = shared.clone();
+                let generation = shared.privacy.generation();
                 window_moves.submit(request, scope, &responses, move || {
                     let latest = live.borrow().clone();
                     latest.epoch == snapshot.epoch
                         && latest.active_ids == snapshot.active_ids
                         && latest.monitors == snapshot.monitors
                         && latest.desktop == DesktopKind::Default
+                        && policy.privacy.permits(generation)
                         && !policy.is_held()
                         && !policy.is_view_only()
                         && policy.display_epoch() == latest.epoch
@@ -1768,8 +1881,11 @@ async fn read_session_controls(
                     });
                 } else {
                     let policy = shared.clone();
+                    let generation = policy.privacy.generation();
                     let sas_result = tokio::task::spawn_blocking(move || {
-                        !policy.is_held() && send_sas(false).is_ok()
+                        policy.privacy.permits(generation)
+                            && !policy.is_held()
+                            && send_sas(false).is_ok()
                     })
                     .await;
                     if !matches!(sas_result, Ok(true)) {
@@ -1791,6 +1907,9 @@ async fn read_session_controls(
                         })
                         .await
                         .map_err(|_| "Session ended".to_owned())?;
+                    continue;
+                }
+                if next_view && view_only {
                     continue;
                 }
                 if next_view {
@@ -1823,6 +1942,7 @@ async fn read_session_controls(
                 if !can
                     || vdd_tx
                         .try_send(VddRequest {
+                            generation: shared.privacy.generation(),
                             request_id: request_id.clone(),
                             expected_epoch,
                             op: VddOp::Add {
@@ -1864,6 +1984,7 @@ async fn read_session_controls(
                 if !can
                     || vdd_tx
                         .try_send(VddRequest {
+                            generation: shared.privacy.generation(),
                             request_id: request_id.clone(),
                             expected_epoch,
                             op: VddOp::Remove { monitor_id },
@@ -1986,9 +2107,6 @@ async fn read_session_controls(
                 capture_control(&ctl, &refresh, ControlCommand::RequestKeyframe).await?;
             }
             _ if held => continue,
-            WireMessage::Input(InputEvent::ReleaseAllKeys) => {
-                let _ = input.release_all().await;
-            }
             WireMessage::Input(_) if view_only || bounds.is_none() => continue,
             WireMessage::Input(event) => {
                 if let InputEvent::MouseMove {
@@ -2111,14 +2229,21 @@ pub(super) struct ActiveSessionArgs {
 }
 
 // Also runs when the listener aborts the session future on a scope change.
-struct SessionFileGuard<'a>(&'a SessionShared);
+struct SessionGuard<'a>(&'a SessionShared);
 
-impl Drop for SessionFileGuard<'_> {
+impl Drop for SessionGuard<'_> {
     fn drop(&mut self) {
+        self.0.ended.store(true, Ordering::Release);
         let mut inner = self.0.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.desktop_held = true;
-        inner.clipboard_epoch = inner.clipboard_epoch.wrapping_add(1);
+        self.0.privacy.invalidate_clipboard();
         drop(inner);
+        self.0
+            .temporary_vdd
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .display
+            .detach();
         self.0.cancel_all_file_transfers();
     }
 }
@@ -2134,7 +2259,8 @@ pub(super) async fn run_active_session(args: ActiveSessionArgs) -> Result<(), St
         mut cancel_rx,
     } = args;
 
-    let file_guard = SessionFileGuard(&shared);
+    let file_guard = SessionGuard(&shared);
+    let _hotkey = super::hotkey::Hotkey::start(&shared.worker_state, &shared.temporary_vdd);
     let allow_uac = shared.allows_uac_control();
     wake_display(allow_uac).await?;
     let mut initial = SessionSnapshot::initial(monitors.clone(), allow_uac);
@@ -2158,7 +2284,7 @@ pub(super) async fn run_active_session(args: ActiveSessionArgs) -> Result<(), St
     let clip_img = shared.has_ext(EXT_CLIPBOARD_IMAGE);
     let h264 = capabilities.contains(&Capability::H264AnnexB);
 
-    let input = InputActor::spawn(allow_uac, shared.scope_held.clone())?;
+    let input = InputActor::spawn(allow_uac, shared.scope_held.clone(), shared.privacy.clone())?;
     let clipboard = Arc::new(ClipboardWorker::spawn(
         shared.clone(),
         snapshot_tx.subscribe(),
@@ -2169,6 +2295,7 @@ pub(super) async fn run_active_session(args: ActiveSessionArgs) -> Result<(), St
         snapshot: snapshot_tx.clone(),
         layouts: layouts_tx,
         scope_held: shared.scope_held.clone(),
+        privacy: shared.privacy.clone(),
     };
     let refresh = spawn_capture_thread(
         source,
@@ -2184,6 +2311,7 @@ pub(super) async fn run_active_session(args: ActiveSessionArgs) -> Result<(), St
         bridge,
     )?;
 
+    let mut privacy_updates = shared.privacy.subscribe();
     let mut restored_rx = snapshot_tx.subscribe();
     let wait_for_restore = resumed && !monitors.is_empty();
     let initial_headless = monitors.is_empty();
@@ -2192,6 +2320,13 @@ pub(super) async fn run_active_session(args: ActiveSessionArgs) -> Result<(), St
     let result = tokio::select! {
         biased;
         _ = &mut cancel_rx => Ok(()),
+        // Release keys independently of a blocked control reader or display driver.
+        _ = async {
+            while privacy_updates.changed().await.is_ok() {
+                refresh.wake();
+                let _ = input.release_all().await;
+            }
+        } => Err("Session ended".into()),
         r = reverify_peer(shared.peer.clone()) => r,
         r = run_desktop_supervisor(
             shared.clone(),
@@ -2375,6 +2510,7 @@ mod tests {
             &[][..],
             &[0x20],
             &[0x1d, 0x38, 0x53],
+            &[0x1d, 0x38, 0x2a, 0x19],
             &[0x5b, 0x26],
             &[0x5c, 0x26],
             &[0x1d, 0x36],
@@ -2593,7 +2729,7 @@ mod tests {
         let (shared, dir) = clipboard_fixture();
         let epoch = shared.clipboard_epoch();
         let start = || {
-            let _guard = SessionFileGuard(&shared);
+            let _guard = SessionGuard(&shared);
             let _input = InputActor::spawn_with(false, |_, _| {
                 Err(std::io::Error::other("thread creation failed"))
             })?;
@@ -2608,9 +2744,192 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pause_rejects_input_clipboard_files_sas_and_display_but_keeps_controls_alive() {
+        let (mut session, dir) = clipboard_fixture();
+        session.extensions.extend(
+            [
+                EXT_DESKTOP_STATE,
+                EXT_MULTI_MONITOR_STREAM,
+                EXT_VIRTUAL_DISPLAY,
+                EXT_FILE_TRANSFER,
+                super::super::EXT_DISPLAY_MODE,
+                super::super::EXT_HOST_CURTAIN,
+            ]
+            .map(str::to_owned),
+        );
+        let shared = Arc::new(session);
+        shared
+            .temporary_vdd
+            .lock()
+            .unwrap()
+            .display
+            .set_allowed(true);
+        let old = shared.clipboard_epoch();
+        shared.privacy.set(true);
+        let input =
+            InputActor::spawn(false, shared.scope_held.clone(), shared.privacy.clone()).unwrap();
+        let layout = Arc::new(SessionSnapshot::initial(sample_monitors(), false));
+        let bounds = VirtualDesktopBounds::from_monitors(&layout.monitors).unwrap();
+        assert!(input
+            .inject(InputEvent::ReleaseAllKeys, &layout, bounds)
+            .await
+            .is_err());
+        assert!(matches!(
+            shared.privacy_message(&layout),
+            Some(WireMessage::DesktopStateChanged {
+                desktop: DesktopKind::ScreenSaver,
+                controllable: false,
+                uipi_blocked: false,
+                ..
+            })
+        ));
+        assert!(!shared.allows_clipboard_send(old));
+        assert!(!shared.allows_clipboard_receive(shared.clipboard_epoch()));
+        assert!(!shared.can_perform_vdd(None, true, None));
+        let mut stream = vec![];
+        for cmd in [
+            WireMessage::Input(InputEvent::UnicodeChar {
+                ch: 'A',
+                pressed: true,
+            }),
+            WireMessage::Input(InputEvent::ReleaseAllKeys),
+            WireMessage::SessionControl(ControlCommand::SendSas),
+            WireMessage::SessionControl(ControlCommand::SetViewOnly { view_only: false }),
+            WireMessage::SessionControl(ControlCommand::RequestClipboard),
+            WireMessage::ClipboardText {
+                text: "hidden".into(),
+                sequence: 3,
+            },
+            WireMessage::FileOffer {
+                transfer_id: "file1".into(),
+                file_name: "test".into(),
+                size_bytes: 1,
+                sha256_hex: "a".repeat(64),
+                token: "b".repeat(64),
+            },
+            WireMessage::AddVirtualMonitor {
+                request_id: "add".into(),
+                expected_epoch: 0,
+                width: 1920,
+                height: 1080,
+                refresh_hz: 60,
+            },
+            WireMessage::SetDisplayMode {
+                request_id: "mode".into(),
+                monitor_id: 1,
+                width: 1280,
+                height: 720,
+                refresh_hz: 60,
+            },
+            WireMessage::SetHostCurtain {
+                request_id: "curtain".into(),
+                enabled: true,
+            },
+            WireMessage::AckState { epoch: 0 },
+            WireMessage::SessionControl(ControlCommand::SetViewOnly { view_only: true }),
+            WireMessage::Ping { timestamp_ms: 9 },
+            WireMessage::SessionControl(ControlCommand::Disconnect {
+                reason: "done".into(),
+            }),
+        ] {
+            stream.extend(encode_wire_message(&cmd).unwrap());
+        }
+        let (_snapshot, snapshot) = watch::channel(layout.clone());
+        let (tx, mut replies) = mpsc::channel(16);
+        let (ctl, mut commands) = mpsc::channel(2);
+        let (vdd, mut requests) = mpsc::channel(2);
+        let worker =
+            ClipboardWorker::spawn(shared.clone(), snapshot.clone(), mpsc::channel(1).0).unwrap();
+        read_session_controls(
+            &mut stream.as_slice(),
+            shared.clone(),
+            ctl,
+            input,
+            tx,
+            snapshot,
+            Arc::new(worker),
+            vdd,
+            super::super::video::CaptureRefresh::for_test(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(ControlCommand::SetViewOnly { view_only: true })
+        ));
+        assert!(commands.is_empty() && requests.try_recv().is_err());
+        assert!(
+            matches!(replies.try_recv(),Ok(WireMessage::DisplayModeResult{ok:false,code:Some(c),..}) if c=="privacyPaused")
+        );
+        assert!(
+            matches!(replies.try_recv(),Ok(WireMessage::HostCurtainState{active:false,reason:Some(c),..}) if c=="privacyPaused")
+        );
+        assert!(matches!(
+            replies.try_recv(),
+            Ok(WireMessage::Pong { timestamp_ms: 9 })
+        ));
+        assert!(replies.is_empty());
+        assert!(shared.is_view_only() && shared.privacy.paused());
+        shared.privacy.set(false);
+        assert!(matches!(
+            shared.privacy_message(&layout),
+            Some(WireMessage::DesktopStateChanged {
+                desktop: DesktopKind::Default,
+                controllable: true,
+                ..
+            })
+        ));
+        assert!(!shared.allows_clipboard_send(old));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn display_mode_denials_precede_driver_calls_for_set_and_revert() {
+        let (shared, dir) = clipboard_fixture();
+        let mut layout = SessionSnapshot::initial(vec![], false);
+        let wake = super::super::video::CaptureRefresh::for_test();
+        for (view, held, desktop, paused, reason) in [
+            (false, false, DesktopKind::Default, false, "unknownMonitor"),
+            (true, false, DesktopKind::Default, false, "viewOnly"),
+            (false, true, DesktopKind::Default, false, "secureDesktop"),
+            (false, false, DesktopKind::Winlogon, false, "secureDesktop"),
+            (false, false, DesktopKind::Default, true, "privacyPaused"),
+        ] {
+            layout.desktop = desktop;
+            shared.privacy.set(paused);
+            shared.set_view_only(view);
+            for cmd in [
+                WireMessage::SetDisplayMode {
+                    request_id: "set".into(),
+                    monitor_id: 42,
+                    width: 1280,
+                    height: 720,
+                    refresh_hz: 60,
+                },
+                WireMessage::RevertDisplayMode {
+                    request_id: "revert".into(),
+                    monitor_id: 42,
+                    restore_original: true,
+                },
+                WireMessage::ConfirmDisplayMode {
+                    request_id: "confirm".into(),
+                    monitor_id: 42,
+                },
+            ] {
+                let reply = shared.display_command(cmd, &layout, held, &wake, &mpsc::channel(1).0);
+                assert!(
+                    matches!(reply,WireMessage::DisplayModeResult{code:Some(c),ok:false,pending_confirm:false,confirm_secs:0,..} if c==reason)
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn scope_hold_stops_queued_input_and_stale_ack_cannot_resume_io() {
         let (shared, dir) = clipboard_fixture();
-        let input = InputActor::spawn(false, shared.scope_held.clone()).unwrap();
+        let input =
+            InputActor::spawn(false, shared.scope_held.clone(), shared.privacy.clone()).unwrap();
         let old = Arc::new(SessionSnapshot::initial(sample_monitors(), false));
         let bounds = VirtualDesktopBounds::from_monitors(&old.monitors).unwrap();
         shared.scope_held.store(true, Ordering::Release);
@@ -2644,7 +2963,7 @@ mod tests {
             DesktopKind::Unknown,
             DesktopKind::Winlogon,
         ] {
-            let input = InputActor::spawn(false, Arc::default()).unwrap();
+            let input = InputActor::spawn(false, Arc::default(), Arc::default()).unwrap();
             let old = Arc::new(SessionSnapshot::initial(sample_monitors(), false));
             let bounds = VirtualDesktopBounds::from_monitors(&old.monitors).unwrap();
             let (snapshot, current) = watch::channel(old.clone());
