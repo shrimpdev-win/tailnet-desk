@@ -396,6 +396,18 @@ impl HostManager {
         &self.store
     }
 
+    pub fn allow_uac_control(&self) -> bool {
+        if self.store.is_system_store() {
+            store::check_uac_control_policy()
+        } else {
+            self.config
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .options
+                .allow_uac_control
+        }
+    }
+
     pub fn wake(&self) {
         if let Ok(mut seq) = self.wake_lock.lock() {
             *seq = seq.wrapping_add(1);
@@ -583,7 +595,7 @@ impl HostManager {
 
     pub fn get_host_snapshot(&self) -> Response {
         let enabled = self.is_enabled();
-        let allow_uac_control = store::check_uac_control_policy();
+        let allow_uac_control = self.allow_uac_control();
         // Sample the active user and expiry after any blocking worker exchange.
         let access = || {
             let (devices, reauthorize_devices) = std::time::SystemTime::now()
@@ -947,20 +959,37 @@ impl HostManager {
     }
 
     pub fn set_host_options(&self, options: ServiceHostOptions) -> Response {
-        self.set_host_options_with(
+        let sync_policy = self.store.is_system_store() && is_running_as_system();
+        self.set_host_options_with_policy(
             options,
             || self.store.write_scope(),
             || Ok(preserved_options_scope(self.store.scoped_config()?)),
             |next| self.store.save_config(next),
+            sync_policy,
+            store::set_uac_control_policy,
         )
     }
 
+    #[cfg(test)]
     fn set_host_options_with(
         &self,
         options: ServiceHostOptions,
         read_caller: impl FnOnce() -> Result<SettingsScope, ServiceError>,
         read_scope: impl FnOnce() -> Result<Option<SettingsScope>, ServiceError>,
-        save: impl FnOnce(&HostConfig) -> Result<(), ServiceError>,
+        save: impl FnMut(&HostConfig) -> Result<(), ServiceError>,
+    ) -> Response {
+        self.set_host_options_with_policy(options, read_caller, read_scope, save, false, |_| Ok(()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn set_host_options_with_policy(
+        &self,
+        options: ServiceHostOptions,
+        read_caller: impl FnOnce() -> Result<SettingsScope, ServiceError>,
+        read_scope: impl FnOnce() -> Result<Option<SettingsScope>, ServiceError>,
+        mut save: impl FnMut(&HostConfig) -> Result<(), ServiceError>,
+        sync_policy: bool,
+        write_policy: impl FnOnce(bool) -> Result<(), ServiceError>,
     ) -> Response {
         let _guard = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
         {
@@ -987,6 +1016,12 @@ impl HostManager {
             else {
                 return scope_conflict(preserved);
             };
+            let prev_config = cfg.clone();
+            let prev_policy = if self.store.is_system_store() {
+                store::check_uac_control_policy()
+            } else {
+                cfg.options.allow_uac_control
+            };
             let mut next = cfg.clone();
             if !keep_enabled {
                 next.enabled = false;
@@ -996,6 +1031,16 @@ impl HostManager {
                 return Response::Error {
                     code: ErrorCode::Internal,
                     message: "failed to persist host options".into(),
+                };
+            }
+            if sync_policy
+                && options.allow_uac_control != prev_policy
+                && write_policy(options.allow_uac_control).is_err()
+            {
+                let _ = persist_with_scope(preserved.unwrap_or(write_scope), || save(&prev_config));
+                return Response::Error {
+                    code: ErrorCode::Internal,
+                    message: "failed to update UAC control policy".into(),
                 };
             }
             *cfg = next;
@@ -1426,15 +1471,32 @@ mod tests {
         ));
 
         // Options persist across manager reload.
+        assert!(mgr.allow_uac_control());
+        assert!(matches!(
+            mgr.get_host_snapshot(),
+            Response::HostSnapshot {
+                allow_uac_control: true,
+                ..
+            }
+        ));
         let opts = ServiceHostOptions {
             share_clipboard_to_viewer: false,
             auto_create_vdd_on_headless: true,
             allow_remote_vdd_control: true,
             cleanup_temp_vdd_on_disconnect: true,
+            allow_uac_control: false,
         };
         assert!(matches!(
             mgr.set_host_options(opts.clone()),
             Response::Ack { ok: true, .. }
+        ));
+        assert!(!mgr.allow_uac_control());
+        assert!(matches!(
+            mgr.get_host_snapshot(),
+            Response::HostSnapshot {
+                allow_uac_control: false,
+                ..
+            }
         ));
         assert!(matches!(
             mgr.set_host_enabled(true),
@@ -1443,6 +1505,7 @@ mod tests {
 
         let reloaded = HostManager::new(HostStore::for_dir(dir.clone(), false));
         assert_eq!(reloaded.store().load_config().unwrap().options, opts);
+        assert!(!reloaded.allow_uac_control());
         assert!(reloaded.store().load_config().unwrap().enabled);
 
         assert!(matches!(
@@ -1617,6 +1680,7 @@ mod tests {
             auto_create_vdd_on_headless: true,
             allow_remote_vdd_control: false,
             cleanup_temp_vdd_on_disconnect: true,
+            allow_uac_control: false,
         };
         let system_probe = HostStore::for_dir(PathBuf::new(), true);
 
@@ -1775,6 +1839,76 @@ mod tests {
             }
         ));
         assert_eq!(mgr.config.lock().unwrap().options, before_err);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn uac_policy_sync_failure_rolls_back_config_and_preserves_previous_options() {
+        let (dir, mgr) = temp_manager("uac-rollback");
+        let console_a = SettingsScope::console("S-1-5-21-11-22-33-1001").unwrap();
+        let system_probe = HostStore::for_dir(PathBuf::new(), true);
+        let original = HostConfig {
+            enabled: true,
+            options: store::default_host_options(),
+        };
+        assert!(original.options.allow_uac_control);
+        mgr.store.save_config(&original).unwrap();
+        *mgr.config.lock().unwrap() = original.clone();
+
+        let toggled_off = ServiceHostOptions {
+            allow_uac_control: false,
+            ..original.options.clone()
+        };
+        let mut saved_states = Vec::new();
+        let failed = console_a.with_request(|| {
+            mgr.set_host_options_with_policy(
+                toggled_off.clone(),
+                || system_probe.write_scope(),
+                || Ok(Some(console_a)),
+                |next| {
+                    saved_states.push((system_probe.write_scope()?, next.clone()));
+                    mgr.store.save_config(next)
+                },
+                true,
+                |enabled| {
+                    assert!(!enabled);
+                    Err(ServiceError::AccessDenied("registry write failed".into()))
+                },
+            )
+        });
+        assert!(matches!(
+            failed,
+            Response::Error {
+                code: ErrorCode::Internal,
+                ..
+            }
+        ));
+        assert_eq!(saved_states.len(), 2);
+        assert!(saved_states[0].0 == console_a && !saved_states[0].1.options.allow_uac_control);
+        assert!(saved_states[1].0 == console_a && saved_states[1].1 == original);
+        assert_eq!(*mgr.config.lock().unwrap(), original);
+        assert_eq!(mgr.store.load_config().unwrap(), original);
+
+        // When policy sync succeeds, options and allow_uac_control update cleanly.
+        let mut synced = None;
+        let ok = console_a.with_request(|| {
+            mgr.set_host_options_with_policy(
+                toggled_off.clone(),
+                || system_probe.write_scope(),
+                || Ok(Some(console_a)),
+                |next| mgr.store.save_config(next),
+                true,
+                |enabled| {
+                    synced = Some(enabled);
+                    Ok(())
+                },
+            )
+        });
+        assert!(matches!(ok, Response::Ack { ok: true, .. }));
+        assert_eq!(synced, Some(false));
+        assert!(!mgr.allow_uac_control());
+        assert!(!mgr.store.load_config().unwrap().options.allow_uac_control);
 
         let _ = std::fs::remove_dir_all(dir);
     }

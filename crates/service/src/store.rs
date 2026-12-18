@@ -74,6 +74,7 @@ pub fn default_host_options() -> ServiceHostOptions {
         auto_create_vdd_on_headless: false,
         allow_remote_vdd_control: false,
         cleanup_temp_vdd_on_disconnect: false,
+        allow_uac_control: true,
     }
 }
 
@@ -95,22 +96,15 @@ impl Default for HostConfig {
     }
 }
 
-pub(crate) fn resolve_uac_policy(
-    reg_value: Option<u32>,
-    sas_fallback: impl FnOnce() -> bool,
-) -> bool {
+pub(crate) fn resolve_uac_policy(reg_value: Option<u32>) -> bool {
     match reg_value {
-        Some(1) => true,
+        Some(1) | None => true,
         Some(_) => false,
-        None => sas_fallback(),
     }
 }
 
-fn legacy_consent(present: Option<u32>, prior: Option<u32>, sas: Option<u32>) -> bool {
-    matches!(present, Some(0 | 1)) && matches!(prior, Some(0 | 2)) && prior.map(|v| v | 1) == sas
-}
-
-// Only a missing value permits migration. Deny malformed values and read failures.
+// Missing AllowUacControl defaults to enabled when running under the Windows service.
+// Malformed values and registry read failures still fail closed.
 fn read_policy_dword(key: PCWSTR, name: PCWSTR) -> Result<Option<u32>, ()> {
     let mut value = 0u32;
     let mut bytes = size_of_val(&value) as u32;
@@ -135,53 +129,11 @@ fn read_policy_dword(key: PCWSTR, name: PCWSTR) -> Result<Option<u32>, ()> {
     }
 }
 
-// A host worker is a dedicated process. Its capture, input and VDD threads
-// all consult this policy. Overlapping teardown must never lift another
-// console-only session's restriction.
-static CONSOLE_SESSIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-pub(crate) struct ConsoleSession;
-
-impl ConsoleSession {
-    pub(crate) fn restrict(scope: SettingsScope) -> Option<Self> {
-        if scope == SettingsScope::Admin {
-            return None;
-        }
-        CONSOLE_SESSIONS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        Some(Self)
-    }
-}
-
-impl Drop for ConsoleSession {
-    fn drop(&mut self) {
-        CONSOLE_SESSIONS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-    }
-}
-
 pub fn check_uac_control_policy() -> bool {
-    if CONSOLE_SESSIONS.load(std::sync::atomic::Ordering::Acquire) != 0 {
-        return false;
-    }
     let Ok(explicit) = read_policy_dword(INSTALL_STATE_SUBKEY, ALLOW_UAC_VALUE) else {
         return false;
     };
-    resolve_uac_policy(explicit, || {
-        // Match the installer's Test-LegacyConsent, never system SAS alone.
-        legacy_consent(
-            read_policy_dword(INSTALL_STATE_SUBKEY, w!("Present"))
-                .ok()
-                .flatten(),
-            read_policy_dword(INSTALL_STATE_SUBKEY, w!("Prior"))
-                .ok()
-                .flatten(),
-            read_policy_dword(
-                w!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System"),
-                w!("SoftwareSASGeneration"),
-            )
-            .ok()
-            .flatten(),
-        )
-    })
+    resolve_uac_policy(explicit)
 }
 
 pub fn set_uac_control_policy(enabled: bool) -> Result<(), ServiceError> {
@@ -641,6 +593,10 @@ impl HostStore {
         &self.dir
     }
 
+    pub(crate) fn is_system_store(&self) -> bool {
+        self.apply_system_dacl
+    }
+
     pub fn ensure_dir(&self) -> Result<(), ServiceError> {
         self.pin_dir().map(drop)
     }
@@ -937,28 +893,12 @@ mod tests {
     }
 
     #[test]
-    fn external_sas_without_matching_legacy_consent_is_denied() {
-        for (prior, sas) in [(0, 1), (2, 3)] {
-            let valid = || legacy_consent(Some(1), Some(prior), Some(sas));
-            assert!(resolve_uac_policy(None, valid));
-            assert!(!resolve_uac_policy(Some(0), valid));
-            assert!(!legacy_consent(None, None, Some(sas)));
-            assert!(!legacy_consent(None, Some(prior), Some(sas)));
-            assert!(!legacy_consent(Some(1), None, Some(sas)));
-            assert!(!legacy_consent(Some(1), Some(prior), Some(sas ^ 2)));
-            assert!(!legacy_consent(Some(2), Some(prior), Some(sas)));
-            assert!(!legacy_consent(Some(1), Some(sas), Some(sas)));
-        }
-        assert!(legacy_consent(Some(0), Some(0), Some(1)));
-    }
-
-    #[test]
-    fn uac_policy_resolution_honors_explicit_dword_and_sas_fallback() {
-        assert!(resolve_uac_policy(Some(1), || false));
-        assert!(!resolve_uac_policy(Some(0), || true));
-        assert!(!resolve_uac_policy(Some(2), || true));
-        assert!(resolve_uac_policy(None, || true));
-        assert!(!resolve_uac_policy(None, || false));
+    fn uac_policy_defaults_enabled_when_missing_and_honors_explicit_dword() {
+        assert!(resolve_uac_policy(None));
+        assert!(resolve_uac_policy(Some(1)));
+        assert!(!resolve_uac_policy(Some(0)));
+        assert!(!resolve_uac_policy(Some(2)));
+        assert!(!resolve_uac_policy(Some(u32::MAX)));
     }
 
     #[test]
@@ -1009,6 +949,7 @@ mod tests {
         assert!(!default_cfg.options.auto_create_vdd_on_headless);
         assert!(!default_cfg.options.allow_remote_vdd_control);
         assert!(!default_cfg.options.cleanup_temp_vdd_on_disconnect);
+        assert!(default_cfg.options.allow_uac_control);
 
         let updated = HostConfig {
             enabled: true,
@@ -1017,10 +958,21 @@ mod tests {
                 auto_create_vdd_on_headless: true,
                 allow_remote_vdd_control: true,
                 cleanup_temp_vdd_on_disconnect: true,
+                allow_uac_control: false,
             },
         };
         store.save_config(&updated).unwrap();
         assert_eq!(store.load_config().unwrap(), updated);
+
+        // Legacy host_config.json without allowUacControl upgrades with UAC enabled.
+        fs::write(
+            dir.join(CONFIG_FILE),
+            br#"{"enabled":true,"options":{"shareClipboardToViewer":true,"autoCreateVddOnHeadless":false,"allowRemoteVddControl":false,"cleanupTempVddOnDisconnect":false}}"#,
+        )
+        .unwrap();
+        let upgraded = store.load_config().unwrap();
+        assert!(upgraded.enabled);
+        assert!(upgraded.options.allow_uac_control);
 
         assert!(!store.has_pin());
         let cred = PinCredential::from_pin("849271").unwrap();
@@ -1104,26 +1056,6 @@ mod tests {
         assert!(notice().is_empty());
         assert!(store.startup_config().1.is_empty());
         let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn overlapping_console_sessions_cannot_reenable_secure_desktop() {
-        let console = SettingsScope::Console([1; 32]);
-        assert!(ConsoleSession::restrict(SettingsScope::Admin).is_none());
-        let first = ConsoleSession::restrict(console).unwrap();
-        let second = ConsoleSession::restrict(console).unwrap();
-        assert!(!check_uac_control_policy());
-        drop(first);
-        assert_eq!(
-            CONSOLE_SESSIONS.load(std::sync::atomic::Ordering::Acquire),
-            1
-        );
-        assert!(!check_uac_control_policy());
-        drop(second);
-        assert_eq!(
-            CONSOLE_SESSIONS.load(std::sync::atomic::Ordering::Acquire),
-            0
-        );
     }
 
     #[test]

@@ -590,6 +590,10 @@ impl SessionShared {
         self.worker_state.options()
     }
 
+    pub(super) fn allows_uac_control(&self) -> bool {
+        !self.is_view_only() && self.worker_state.allows_uac_control()
+    }
+
     pub(super) fn is_view_only(&self) -> bool {
         self.inner
             .lock()
@@ -603,6 +607,9 @@ impl SessionShared {
             inner.clipboard_epoch = inner.clipboard_epoch.wrapping_add(1);
         }
         inner.view_only = view_only;
+        if view_only {
+            inner.uac_control_active = false;
+        }
         let summary = self.build_summary_locked(&inner);
         drop(inner);
         if view_only {
@@ -611,6 +618,8 @@ impl SessionShared {
         self.worker_state.update_session_summary(summary);
         self.worker_state
             .update_resume_view_only(&self.session_id, view_only);
+        self.worker_state
+            .enforce_active_scope(super::ScopeCheck::Ready, false);
     }
 
     pub(super) fn file_registry(&self) -> FileTransferRegistry {
@@ -669,7 +678,8 @@ impl SessionShared {
             if resume {
                 self.clipboard_ready.notify_one();
             }
-            inner.uac_control_active = desktop == DesktopKind::Winlogon && allow_uac;
+            inner.uac_control_active =
+                !inner.view_only && desktop == DesktopKind::Winlogon && allow_uac;
             let summary = self.build_summary_locked(&inner);
             drop(inner);
             self.worker_state.update_session_summary(summary);
@@ -698,7 +708,8 @@ impl SessionShared {
         if revoke {
             inner.clipboard_epoch = inner.clipboard_epoch.wrapping_add(1);
         }
-        inner.uac_control_active = !held && desktop == DesktopKind::Winlogon && allow_uac;
+        inner.uac_control_active =
+            !held && !inner.view_only && desktop == DesktopKind::Winlogon && allow_uac;
         inner.vdd_permissions = policy;
         let summary = self.build_summary_locked(&inner);
         drop(inner);
@@ -1117,7 +1128,7 @@ async fn run_vdd_manager(
         if req.is_none()
             && !is_desktop_controllable(
                 query_active_input_desktop().unwrap_or(DesktopKind::Unknown),
-                store::check_uac_control_policy(),
+                shared.allows_uac_control(),
             )
         {
             continue;
@@ -1133,7 +1144,7 @@ async fn run_vdd_manager(
             }
             let Some(r) = req else {
                 let desktop = query_active_input_desktop().unwrap_or(DesktopKind::Unknown);
-                if !is_desktop_controllable(desktop, store::check_uac_control_policy())
+                if !is_desktop_controllable(desktop, shared_c.allows_uac_control())
                     || !shared_c.can_perform_vdd(None, true, None)
                     || !auto.observe(&probed.driver_state, probed.display_count)
                 {
@@ -1255,7 +1266,7 @@ async fn run_desktop_supervisor(
             tick.reset();
         }
         let old = snapshot.borrow().clone();
-        let allow_uac = store::check_uac_control_policy();
+        let allow_uac = shared.allows_uac_control();
         let observed = crate::console_desktop();
         // Identity loss uses the existing held epoch and recovery barrier.
         // Preserve the real secure-desktop state for console-only viewers.
@@ -1739,7 +1750,7 @@ async fn read_session_controls(
                     || !desktop_state
                     || held
                     || !current.allow_uac
-                    || !store::check_uac_control_policy()
+                    || !shared.allows_uac_control()
                 {
                     let _ = responses.try_send(WireMessage::Error {
                         code: ErrorCode::Unauthorized,
@@ -2113,7 +2124,7 @@ pub(super) async fn run_active_session(args: ActiveSessionArgs) -> Result<(), St
         mut cancel_rx,
     } = args;
 
-    let allow_uac = store::check_uac_control_policy();
+    let allow_uac = shared.allows_uac_control();
     wake_display(allow_uac).await?;
     let mut initial = SessionSnapshot::initial(monitors.clone(), allow_uac);
     if shared.has_ext(EXT_DESKTOP_STATE) {
@@ -3025,6 +3036,53 @@ mod tests {
         assert!(shared.allows_clipboard_send(ep2));
         assert!(shared.allows_clipboard_receive(ep2));
         assert_eq!(shared.clipboard_watch_epoch(), Some(ep2));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_uac_control_honors_live_option_toggle_and_blocks_view_only() {
+        let (shared, dir) = clipboard_fixture();
+        // Default ON for non-view-only sessions.
+        assert!(shared.allows_uac_control());
+
+        // Mid-session toggle OFF immediately disables UAC control.
+        let mut opts = shared.options();
+        opts.allow_uac_control = false;
+        shared.worker_state.set_options(opts.clone());
+        assert!(!shared.allows_uac_control());
+
+        // Toggle back ON restores UAC control.
+        opts.allow_uac_control = true;
+        shared.worker_state.set_options(opts);
+        assert!(shared.allows_uac_control());
+
+        // Transition to Winlogon active, then switching to view_only immediately disables UAC.
+        shared.apply_transition(
+            1,
+            DesktopKind::Winlogon,
+            true,
+            false,
+            true,
+            VddPermissions::default(),
+        );
+        shared.ack_epoch(1, DesktopKind::Winlogon, true);
+        assert!(shared.summary().uac_control_active);
+
+        shared.set_view_only(true);
+        assert!(!shared.allows_uac_control());
+        assert!(!shared.summary().uac_control_active);
+
+        // View-only session constructed from scratch also never permits UAC control.
+        let view_only_session = SessionShared::new(
+            "sess-vo".into(),
+            shared.peer.clone(),
+            vec![EXT_DESKTOP_STATE.into()],
+            true,
+            shared.worker_state.clone(),
+            Arc::default(),
+        );
+        assert!(!view_only_session.allows_uac_control());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -42,6 +42,8 @@ pub struct HostConfigDto {
     pub firewall_rule_active: bool,
     #[serde(default)]
     pub uac_control_ready: bool,
+    #[serde(default)]
+    pub allow_uac_control: bool,
     #[serde(skip_serializing_if = "tailnet_desk_protocol::HostRecovery::is_empty")]
     pub recovery: tailnet_desk_protocol::HostRecovery,
 }
@@ -189,6 +191,8 @@ pub struct UiPreferencesDto {
     pub allow_remote_vdd_control: bool,
     #[serde(default)]
     pub cleanup_temp_vdd_on_disconnect: bool,
+    #[serde(default = "enabled_by_default")]
+    pub allow_uac_control: bool,
 }
 fn ready() -> String {
     "ready".into()
@@ -281,6 +285,7 @@ impl Default for UiPreferencesDto {
             auto_create_vdd_on_headless: false,
             allow_remote_vdd_control: false,
             cleanup_temp_vdd_on_disconnect: false,
+            allow_uac_control: enabled_by_default(),
         }
     }
 }
@@ -1006,6 +1011,7 @@ impl Inner {
             host_fingerprint_sha256: self.host.as_ref().map(|h| h.fingerprint.clone()),
             firewall_rule_active: self.firewall.is_some(),
             uac_control_ready: false,
+            allow_uac_control: false,
             recovery: Default::default(),
         }
     }

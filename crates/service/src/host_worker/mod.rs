@@ -221,25 +221,20 @@ fn permits_desktop(
     scope: SettingsScope,
     desktop: DesktopKind,
     active: impl FnOnce() -> Option<SettingsScope>,
+    allow_uac: bool,
 ) -> bool {
+    let desktop_ok =
+        desktop == DesktopKind::Default || (allow_uac && desktop == DesktopKind::Winlogon);
     match scope {
-        SettingsScope::Admin => matches!(desktop, DesktopKind::Default | DesktopKind::Winlogon),
-        SettingsScope::Console(_) => desktop == DesktopKind::Default && active() == Some(scope),
+        SettingsScope::Admin => desktop_ok,
+        SettingsScope::Console(_) => desktop_ok && active() == Some(scope),
         SettingsScope::LocalUser => desktop == DesktopKind::Default,
         SettingsScope::Unbound => false,
     }
 }
 
-fn permits_now(scope: SettingsScope) -> bool {
-    permits_desktop(
-        scope,
-        crate::console_desktop(),
-        SettingsScope::active_console,
-    )
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ScopeCheck {
+pub(super) enum ScopeCheck {
     Ready,
     Held,
     Missing,
@@ -259,20 +254,25 @@ impl ScopeCheck {
         scope: SettingsScope,
         desktop: DesktopKind,
         user: impl FnOnce() -> Option<SettingsScope>,
+        allow_uac: bool,
     ) -> Self {
         if let SettingsScope::Console(_) = scope {
             let active = user();
             if active.is_some_and(|other| other != scope) {
                 return Self::Revoked;
             }
-            // A secure desktop may outlast the grace period. Keep all I/O
-            // closed until the original user is verified again on Default.
-            if matches!(desktop, DesktopKind::Winlogon | DesktopKind::ScreenSaver) {
+            if desktop == DesktopKind::ScreenSaver {
                 return Self::Held;
             }
-            if active.is_none() {
+            if desktop == DesktopKind::Unknown || active.is_none() {
                 return Self::Missing;
             }
+            // When UAC control is off (or view-only), pause I/O on Winlogon
+            // without disconnecting so the session resumes cleanly on Default.
+            if desktop == DesktopKind::Winlogon && !allow_uac {
+                return Self::Held;
+            }
+            return Self::Ready;
         }
         if desktop == DesktopKind::Unknown {
             Self::Missing
@@ -396,7 +396,12 @@ impl WorkerState {
         };
         scope.is_some_and(|scope| {
             crate::console_desktop() == DesktopKind::Default
-                && permits_desktop(scope, DesktopKind::Default, SettingsScope::active_console)
+                && permits_desktop(
+                    scope,
+                    DesktopKind::Default,
+                    SettingsScope::active_console,
+                    false,
+                )
                 && self
                     .host_scope()
                     .and_then(|host| session_scope(host, scope))
@@ -410,6 +415,35 @@ impl WorkerState {
             .unwrap_or_else(|e| e.into_inner())
             .options
             .clone()
+    }
+
+    fn allows_uac_locked(store: &HostStore, inner: &WorkerInner) -> bool {
+        if store.is_system_store() {
+            store::check_uac_control_policy()
+        } else {
+            inner.options.allow_uac_control
+        }
+    }
+
+    pub(crate) fn allows_uac_control(&self) -> bool {
+        if self.store.is_system_store() {
+            store::check_uac_control_policy()
+        } else {
+            self.options().allow_uac_control
+        }
+    }
+
+    fn permits_now(&self, scope: SettingsScope) -> bool {
+        self.permits_now_for(scope, false)
+    }
+
+    fn permits_now_for(&self, scope: SettingsScope, view_only: bool) -> bool {
+        permits_desktop(
+            scope,
+            crate::console_desktop(),
+            SettingsScope::active_console,
+            !view_only && self.allows_uac_control(),
+        )
     }
 
     pub(crate) fn set_options(&self, options: ServiceHostOptions) {
@@ -437,19 +471,23 @@ impl WorkerState {
         }
     }
 
-    fn enforce_active_scope(&self, console: ScopeCheck, refresh: bool) {
+    pub(super) fn enforce_active_scope(&self, console: ScopeCheck, refresh: bool) {
         let mut watch = self.config_watch.lock().unwrap_or_else(|e| e.into_inner());
         if refresh {
             watch.invalidate();
         }
-        let slot = self
-            .inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .active
-            .as_ref()
-            .map(|active| (active.scope, active.scope_held.clone()));
-        let Some((scope, gate)) = slot else {
+        let slot = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let policy_uac = Self::allows_uac_locked(&self.store, &inner);
+            inner.active.as_ref().map(|active| {
+                (
+                    active.scope,
+                    !active.summary.view_only && policy_uac,
+                    active.scope_held.clone(),
+                )
+            })
+        };
+        let Some((scope, allow_uac, gate)) = slot else {
             return;
         };
         let check = if console == ScopeCheck::Ready {
@@ -457,6 +495,7 @@ impl WorkerState {
                 scope,
                 crate::console_desktop(),
                 SettingsScope::active_console,
+                allow_uac,
             )
         } else {
             console
@@ -503,7 +542,7 @@ impl WorkerState {
 
     fn has_pin(&self) -> bool {
         self.pin_scope()
-            .is_some_and(|scope| scope == SettingsScope::LocalUser || permits_now(scope))
+            .is_some_and(|scope| scope == SettingsScope::LocalUser || self.permits_now(scope))
     }
 
     fn auth_modes(&self, allow_approval_popup: bool) -> Vec<AuthMode> {
@@ -544,12 +583,13 @@ impl WorkerState {
         let has_pin = self.has_pin();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         Self::prune_pending_locked(&mut inner);
+        let allow_uac_control = Self::allows_uac_locked(&self.store, &inner);
         WorkerReply::Snapshot {
             bind_ip: inner.bind_ip.clone(),
             port: DEFAULT_PORT,
             unattended_pin_configured: has_pin,
             host_fingerprint_sha256: inner.fingerprint.clone(),
-            allow_uac_control: store::check_uac_control_policy(),
+            allow_uac_control,
             active_session: inner.active.as_ref().map(|a| a.summary.clone()),
             pending_approvals: inner.pending.iter().map(|p| p.item.clone()).collect(),
         }
@@ -769,6 +809,7 @@ impl WorkerState {
             return Err("Console temporarily unavailable".into());
         }
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let allow_uac = !view_only && Self::allows_uac_locked(&self.store, &inner);
         let Some(ticket) = inner
             .resume
             .as_ref()
@@ -788,10 +829,10 @@ impl WorkerState {
             && ticket.session_id == slot.session_id
             && ticket.view_only == view_only
             && (!ticket.devices.view_only() || view_only)
-            && permits_desktop(slot.scope, desktop, || console)
+            && permits_desktop(slot.scope, desktop, || console, allow_uac)
             && ticket.extensions == extensions
             && ticket.capabilities == non_view_capabilities(capabilities)
-            && is_desktop_controllable(desktop, store::check_uac_control_policy())
+            && is_desktop_controllable(desktop, allow_uac)
             && inner.active.as_ref().is_some_and(|a| {
                 a.scope == slot.scope
                     && a.summary.state == "reconnecting"
@@ -881,10 +922,7 @@ impl WorkerState {
 
     fn enter_resume_grace(&self, session_id: &str) -> Option<ResumeSlot> {
         self.files.cancel_session(session_id);
-        let allow_uac = store::check_uac_control_policy();
-        if !is_desktop_controllable(query_active_input_desktop().ok()?, allow_uac) {
-            return None;
-        }
+        let live_desktop = query_active_input_desktop().ok()?;
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let valid_ticket = inner
             .resume
@@ -893,8 +931,11 @@ impl WorkerState {
         if !valid_ticket {
             return None;
         }
+        let policy_uac = Self::allows_uac_locked(&self.store, &inner);
         let active = inner.active.as_mut()?;
-        if active.summary.session_id != session_id
+        let allow_uac = !active.summary.view_only && policy_uac;
+        if !is_desktop_controllable(live_desktop, allow_uac)
+            || active.summary.session_id != session_id
             || active.scope_held.load(Ordering::Acquire)
             || active.summary.state != "connected"
             || !is_desktop_controllable(active.summary.active_desktop, allow_uac)
@@ -1012,8 +1053,8 @@ impl WorkerState {
                 )
             }
             WorkerCommand::UpdateOptions { options } => {
-                self.enforce_active_scope(ScopeCheck::Ready, true);
                 self.set_options(options);
+                self.enforce_active_scope(ScopeCheck::Ready, true);
                 (
                     WorkerReply::Ack {
                         ok: true,
@@ -1128,7 +1169,7 @@ async fn authorize_peer(
         };
         (inner.pin_generation, c)
     };
-    if !permits_now(pin_scope) {
+    if !state.permits_now_for(pin_scope, auth.view_only) {
         return Ok((AuthStatus::Rejected, version));
     }
     let original = cred.clone();
@@ -1158,7 +1199,9 @@ async fn authorize_peer(
             .ok()
             .flatten()
             .is_some_and(|(scope, pin)| {
-                scope == pin_scope && pin == *original && permits_now(scope)
+                scope == pin_scope
+                    && pin == *original
+                    && state.permits_now_for(scope, auth.view_only)
             });
     let inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
     let status = match outcome {
@@ -1211,11 +1254,13 @@ fn can_authenticate_on_winlogon(
     pin: Option<SettingsScope>,
     resume: Option<SettingsScope>,
 ) -> bool {
-    // Approval and remembered-device proofs always belong to a signed-in
-    // user, including when an administrator enabled the host.
+    // Approval and remembered-device proofs always complete on Default.
+    // PIN and session-resume proofs may authenticate on Winlogon when their
+    // scope is compatible with the host scope (Console still requires matching
+    // active user via permits_desktop).
     desktop_state
-        && host == SettingsScope::Admin
-        && (pin == Some(SettingsScope::Admin) || resume == Some(SettingsScope::Admin))
+        && (pin.is_some_and(|p| session_scope(host, p).is_some())
+            || resume.is_some_and(|r| session_scope(host, r).is_some()))
 }
 
 async fn handshake_desktop() -> Result<(DesktopKind, Option<SettingsScope>), String> {
@@ -1280,21 +1325,28 @@ async fn handle_incoming(
     let resume_offer = state.offer_resume(&peer)?;
     let host_scope = state.host_scope().ok_or("Host disabled")?;
     let desktop_state = selected.iter().any(|e| e == EXT_DESKTOP_STATE);
-    let allow_uac = can_authenticate_on_winlogon(
-        host_scope,
-        desktop_state,
-        state.pin_scope(),
-        resume_offer
-            .as_ref()
-            .filter(|_| can_resume)
-            .map(|slot| slot.scope),
-    ) && store::check_uac_control_policy();
+    let view_only = capabilities.contains(&Capability::ViewOnly);
+    let allow_uac = !view_only
+        && state.allows_uac_control()
+        && can_authenticate_on_winlogon(
+            host_scope,
+            desktop_state,
+            state.pin_scope(),
+            resume_offer
+                .as_ref()
+                .filter(|_| can_resume)
+                .map(|slot| slot.scope),
+        );
     session::wake_display(allow_uac).await?;
     let (desktop, console) = handshake_desktop().await?;
     let allow_popup = desktop == DesktopKind::Default && console.is_some();
-    if !permits_desktop(host_scope, desktop, || console)
+    let can_resume_here = can_resume
+        && resume_offer
+            .as_ref()
+            .is_some_and(|slot| permits_desktop(slot.scope, desktop, || console, allow_uac));
+    if !permits_desktop(host_scope, desktop, || console, allow_uac)
         || !is_desktop_controllable(desktop, allow_uac)
-        || !(allow_popup || state.has_pin() || can_resume && resume_offer.is_some())
+        || !(allow_popup || state.has_pin() || can_resume_here)
     {
         return write_wire_message(
             &mut stream,
@@ -1320,7 +1372,6 @@ async fn handle_incoming(
         return Err("No monitor".into());
     }
 
-    let view_only = capabilities.contains(&Capability::ViewOnly);
     let device_attempt = if allow_popup && extra.iter().any(|ext| ext == EXT_REMEMBER_DEVICE) {
         DeviceAttempt::prepare(
             state.store.clone(),
@@ -1461,9 +1512,10 @@ async fn handle_incoming(
         } else {
             (crate::console_desktop(), None)
         };
-    let post_uac = store::check_uac_control_policy();
+    let post_uac = !view_only && state.allows_uac_control();
     let desktop_still_ok = state.host_scope() == Some(host_scope)
-        && access.is_some_and(|scope| permits_desktop(scope, post_desktop, || post_console))
+        && access
+            .is_some_and(|scope| permits_desktop(scope, post_desktop, || post_console, post_uac))
         && is_desktop_controllable(post_desktop, post_uac)
         && (post_desktop == DesktopKind::Default
             || (desktop_state && (resumed || mode == AuthMode::UnattendedPin)));
@@ -1499,7 +1551,6 @@ async fn handle_incoming(
     }
 
     let access = access.ok_or("Missing session scope")?;
-    let _console_guard = store::ConsoleSession::restrict(access);
     let (cancel_tx, cancel_rx) = oneshot::channel();
     let (devices, mut offer) = match resumed_devices {
         Some(devices) => (devices, None),
@@ -1681,7 +1732,7 @@ async fn run_listener_supervisor(
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .enabled_scope(&worker.store)
-                    .is_some_and(|scope| scope == SettingsScope::Admin || permits_now(scope))
+                    .is_some_and(|scope| scope == SettingsScope::Admin || worker.permits_now(scope))
         })
         .await;
         if !matches!(ready, Ok(true)) {
@@ -1983,32 +2034,48 @@ mod tests {
     }
 
     #[test]
-    fn console_scope_waits_for_the_same_user_after_uac() {
-        use DesktopKind::{Default, Unknown, Winlogon};
+    fn console_scope_permits_uac_when_enabled_and_holds_when_disabled() {
+        use DesktopKind::{Default, ScreenSaver, Unknown, Winlogon};
         use ScopeCheck::{Held, Missing, Ready, Revoked};
         let a = SettingsScope::Console([1; 32]);
         let b = SettingsScope::Console([2; 32]);
-        let check = |desktop, user| ScopeCheck::desktop(a, desktop, || user);
-        assert_eq!(check(Default, None), Missing);
-        assert_eq!(check(Unknown, Some(a)), Missing);
-        assert_eq!(check(Winlogon, Some(a)), Held);
-        assert_eq!(check(Winlogon, None), Held);
+        let check = |desktop, user, allow_uac| ScopeCheck::desktop(a, desktop, || user, allow_uac);
+        assert_eq!(check(Default, None, true), Missing);
+        assert_eq!(check(Unknown, Some(a), true), Missing);
+        // Active console user with UAC enabled gets live Ready on Winlogon.
+        assert_eq!(check(Winlogon, Some(a), true), Ready);
+        // With UAC disabled (or view-only), Winlogon holds without disconnecting.
+        assert_eq!(check(Winlogon, Some(a), false), Held);
         let mut since = Some(Instant::now() - Duration::from_secs(10));
         assert!(!Held.expires(&mut since, Instant::now()));
-        assert_eq!(check(Winlogon, Some(b)), Revoked);
-        assert_eq!(check(Default, Some(b)), Revoked);
-        assert_eq!(check(Default, Some(a)), Ready);
+        // ScreenSaver always holds regardless of UAC setting.
+        assert_eq!(check(ScreenSaver, Some(a), true), Held);
+        assert_eq!(check(ScreenSaver, None, true), Held);
+        // Logged-out Winlogon (active user None) is Missing and expires after grace.
+        assert_eq!(check(Winlogon, None, true), Missing);
+        assert_eq!(check(Winlogon, None, false), Missing);
+        // Fast User Switch to another user immediately revokes.
+        assert_eq!(check(Winlogon, Some(b), true), Revoked);
+        assert_eq!(check(Winlogon, Some(b), false), Revoked);
+        assert_eq!(check(Default, Some(b), true), Revoked);
+        assert_eq!(check(Default, Some(a), true), Ready);
+        assert_eq!(check(Default, Some(a), false), Ready);
         assert_eq!(
-            ScopeCheck::desktop(SettingsScope::Admin, Unknown, || None),
+            ScopeCheck::desktop(SettingsScope::Admin, Unknown, || None, true),
             Missing
+        );
+        assert_eq!(
+            ScopeCheck::desktop(SettingsScope::Admin, Winlogon, || None, true),
+            Ready
         );
     }
 
     #[test]
-    fn admin_host_without_pin_supports_only_console_approval() {
+    fn winlogon_authentication_supports_compatible_console_and_admin_scopes() {
         use SettingsScope::{Admin, Console};
         let (dir, state) = temp_worker_state("admin-popup");
         let user = Console([1; 32]);
+        let other = Console([2; 32]);
         assert_eq!(state.auth_modes(true), [AuthMode::HostApprovalPopup]);
         assert!(state.auth_modes(false).is_empty());
         assert!(session_scope(Admin, user) == Some(user));
@@ -2018,11 +2085,20 @@ mod tests {
             state.pin_scope(),
             None
         ));
-        assert!(!can_authenticate_on_winlogon(
+        assert!(can_authenticate_on_winlogon(
             Admin,
             true,
             Some(user),
             Some(user)
+        ));
+        assert!(can_authenticate_on_winlogon(user, true, Some(user), None));
+        assert!(can_authenticate_on_winlogon(user, true, None, Some(user)));
+        assert!(can_authenticate_on_winlogon(user, true, Some(Admin), None));
+        assert!(!can_authenticate_on_winlogon(
+            user,
+            true,
+            Some(other),
+            Some(other)
         ));
         assert!(!can_authenticate_on_winlogon(
             Admin,
@@ -2030,14 +2106,13 @@ mod tests {
             Some(Admin),
             None
         ));
-        assert!(!can_authenticate_on_winlogon(user, true, Some(Admin), None));
         assert!(can_authenticate_on_winlogon(Admin, true, Some(Admin), None));
         assert!(can_authenticate_on_winlogon(Admin, true, None, Some(Admin)));
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn console_credentials_need_matching_user_and_default_desktop() {
+    fn console_and_admin_desktop_permissions_enforce_uac_toggle_and_user_match() {
         use DesktopKind::{Default, ScreenSaver, Unknown, Winlogon};
         use SettingsScope::{Admin, Console, LocalUser, Unbound};
         let a = Console([1; 32]);
@@ -2045,11 +2120,17 @@ mod tests {
         for (host, proof) in [(a, a), (Admin, a), (a, Admin)] {
             let scope = session_scope(host, proof).unwrap();
             assert!(scope == a);
-            assert!(permits_desktop(scope, Default, || Some(a)));
-            assert!(!permits_desktop(scope, Default, || Some(b)));
-            assert!(!permits_desktop(scope, Default, || None));
-            for desktop in [Winlogon, ScreenSaver, Unknown] {
-                assert!(!permits_desktop(scope, desktop, || Some(a)));
+            assert!(permits_desktop(scope, Default, || Some(a), true));
+            assert!(permits_desktop(scope, Default, || Some(a), false));
+            assert!(!permits_desktop(scope, Default, || Some(b), true));
+            assert!(!permits_desktop(scope, Default, || None, true));
+            // Console(A) permits Winlogon ONLY when allow_uac is true AND active user is A.
+            assert!(permits_desktop(scope, Winlogon, || Some(a), true));
+            assert!(!permits_desktop(scope, Winlogon, || Some(a), false));
+            assert!(!permits_desktop(scope, Winlogon, || None, true));
+            assert!(!permits_desktop(scope, Winlogon, || Some(b), true));
+            for desktop in [ScreenSaver, Unknown] {
+                assert!(!permits_desktop(scope, desktop, || Some(a), true));
             }
             // A later machine-wide host cannot widen a resumed session.
             assert!(session_scope(Admin, scope) == Some(a));
@@ -2060,8 +2141,151 @@ mod tests {
             assert!(session_scope(bad, Admin).is_none());
         }
         assert!(session_scope(Admin, Admin) == Some(Admin));
-        assert!(permits_desktop(Admin, Winlogon, || None));
-        assert!(!permits_desktop(Admin, Unknown, || None));
+        assert!(permits_desktop(Admin, Winlogon, || None, true));
+        assert!(!permits_desktop(Admin, Winlogon, || None, false));
+        assert!(!permits_desktop(Admin, Unknown, || None, true));
+        assert!(!permits_desktop(LocalUser, Winlogon, || Some(a), true));
+        assert!(permits_desktop(LocalUser, Default, || None, false));
+    }
+
+    #[test]
+    fn worker_uac_option_toggle_updates_policy_and_winlogon_resume_gating() {
+        let (dir, state) = temp_worker_state("uac-resume");
+        assert!(state.allows_uac_control());
+        assert!(matches!(
+            state.snapshot(),
+            WorkerReply::Snapshot {
+                allow_uac_control: true,
+                ..
+            }
+        ));
+
+        let console_a = SettingsScope::Console([9; 32]);
+        let console_b = SettingsScope::Console([8; 32]);
+        let peer = sample_peer();
+        let exts = vec![EXT_SESSION_RESUME.to_owned(), EXT_DESKTOP_STATE.to_owned()];
+        let caps = vec![Capability::DirtyRectBgra];
+
+        let setup_resume = |view_only: bool| {
+            let attempt = state.reserve_attempt(None).unwrap();
+            let (cancel_tx, _cancel_rx) = oneshot::channel();
+            let vdd = TempVddList::default();
+            let summary = ServiceHostSession {
+                session_id: attempt.clone(),
+                peer_id: peer.peer_id.clone(),
+                peer_name: peer.host_name.clone(),
+                peer_ip: peer.tailscale_ip.to_string(),
+                state: "connected".into(),
+                view_only,
+                active_desktop: DesktopKind::Default,
+                uac_control_active: false,
+            };
+            state
+                .activate_new_session(&attempt, console_a, 0, summary, cancel_tx, vdd.clone())
+                .unwrap();
+            let token = state
+                .issue_resume_ticket(
+                    &attempt,
+                    &peer,
+                    0,
+                    view_only,
+                    exts.clone(),
+                    &caps,
+                    vdd,
+                    DeviceSession::default(),
+                )
+                .unwrap();
+            let mut inner = state.inner.lock().unwrap();
+            inner.active.as_mut().unwrap().summary.state = "reconnecting".into();
+            let deadline = Instant::now() + RESUME_GRACE;
+            let t = inner.resume.as_mut().unwrap();
+            t.expires_at = Some(deadline);
+            let slot = ResumeSlot {
+                scope: console_a,
+                marker: t.marker.clone(),
+                session_id: t.session_id.clone(),
+                deadline,
+            };
+            (slot, token)
+        };
+
+        // 1. UAC ON + non-view-only + matching Console(A) -> Winlogon resume allowed!
+        let (slot, token) = setup_resume(false);
+        let (ok, _, _) = state
+            .consume_resume_ticket(
+                &slot,
+                &peer,
+                false,
+                &exts,
+                &caps,
+                (DesktopKind::Winlogon, Some(console_a)),
+                Some(&token),
+            )
+            .unwrap();
+        assert!(ok);
+        state.finish_session(&slot.session_id);
+
+        // 2. UAC ON + wrong console user B -> Winlogon resume rejected!
+        let (slot, token) = setup_resume(false);
+        let (ok, _, _) = state
+            .consume_resume_ticket(
+                &slot,
+                &peer,
+                false,
+                &exts,
+                &caps,
+                (DesktopKind::Winlogon, Some(console_b)),
+                Some(&token),
+            )
+            .unwrap();
+        assert!(!ok);
+        state.finish_session(&slot.session_id);
+
+        // 3. UAC ON + view_only -> Winlogon resume rejected!
+        let (slot, token) = setup_resume(true);
+        let (ok, _, _) = state
+            .consume_resume_ticket(
+                &slot,
+                &peer,
+                true,
+                &exts,
+                &caps,
+                (DesktopKind::Winlogon, Some(console_a)),
+                Some(&token),
+            )
+            .unwrap();
+        assert!(!ok);
+        state.finish_session(&slot.session_id);
+
+        // 4. Toggle UAC OFF via UpdateOptions -> Winlogon resume rejected!
+        let mut opts = state.options();
+        opts.allow_uac_control = false;
+        let (reply, _) = state.handle_command(WorkerCommand::UpdateOptions { options: opts });
+        assert!(matches!(reply, WorkerReply::Ack { ok: true, .. }));
+        assert!(!state.allows_uac_control());
+        assert!(matches!(
+            state.snapshot(),
+            WorkerReply::Snapshot {
+                allow_uac_control: false,
+                ..
+            }
+        ));
+        let (slot, token) = setup_resume(false);
+        let (ok, _, _) = state
+            .consume_resume_ticket(
+                &slot,
+                &peer,
+                false,
+                &exts,
+                &caps,
+                (DesktopKind::Winlogon, Some(console_a)),
+                Some(&token),
+            )
+            .unwrap();
+        assert!(!ok);
+        state.finish_session(&slot.session_id);
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

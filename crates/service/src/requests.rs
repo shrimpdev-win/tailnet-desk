@@ -100,7 +100,10 @@ pub(super) fn dispatch_with_manager(
                 active_session_id: s.active_session_id,
                 active_desktop: s.active_desktop,
                 sas_policy_enabled: s.sas_policy_enabled,
-                allow_uac_control: store::check_uac_control_policy(),
+                allow_uac_control: manager.map_or_else(
+                    store::check_uac_control_policy,
+                    HostManager::allow_uac_control,
+                ),
                 version: s.version,
                 build_sha: s.build_sha,
             })

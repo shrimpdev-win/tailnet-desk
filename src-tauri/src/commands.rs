@@ -159,7 +159,7 @@ pub async fn set_host_enabled(
         host::bridge::run(&handle, |inner| {
             Some(ServiceIpcRequest::SetHostEnabled {
                 enabled,
-                initial_options: enabled.then(|| host::bridge::options(&inner.prefs)),
+                initial_options: enabled.then(|| host::bridge::options_for(inner, &inner.prefs)),
             })
         })
     })
@@ -613,7 +613,46 @@ fn launcher_preferences(inner: &Inner, mut next: UiPreferencesDto) -> UiPreferen
     next.magnetic_snap = inner.prefs.magnetic_snap;
     next.toolbar_click_only = inner.prefs.toolbar_click_only;
     next.auto_start_with_windows = inner.prefs.auto_start_with_windows;
+    next.allow_uac_control = inner.prefs.allow_uac_control;
     next
+}
+
+#[tauri::command]
+pub async fn set_allow_uac_control(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> R<HostConfigDto> {
+    let state = state.inner().clone();
+    blocking(move || {
+        main_only(&window)?;
+        let _gate = state
+            .preferences_gate
+            .lock()
+            .map_err(|_| "Preferences unavailable")?;
+        let Some((snapshot, _)) = host::bridge::run(&app, |inner| {
+            let mut opts = host::bridge::options_for(inner, &inner.prefs);
+            opts.allow_uac_control = enabled;
+            Some(ServiceIpcRequest::SetHostOptions { options: opts })
+        })?
+        else {
+            return Err("[td:service.unavailable] Service unavailable".into());
+        };
+        let mut prefs = state.lock()?.prefs.clone();
+        prefs.allow_uac_control = snapshot.config.allow_uac_control;
+        prefs.toolbar_defaults_v2 = true;
+        prefs.validate()?;
+        if let Ok(dir) = storage::directory(&app) {
+            if let Err(err) = storage::save_preferences(&dir, &prefs) {
+                tracing::warn!(%err, "failed to mirror allow_uac_control in preferences.json");
+            }
+        }
+        let public = state.lock()?.commit_preferences(&prefs);
+        let _ = app.emit("tailnet://ui-preferences-changed", &public);
+        Ok(snapshot.config)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -751,11 +790,16 @@ fn persist_locked(
     update: impl FnOnce(&Inner) -> R<UiPreferencesDto>,
 ) -> R<UiPreferencesDto> {
     let dir = storage::directory(app)?;
-    let mut prefs = update(&*state.lock()?)?;
-    prefs.toolbar_defaults_v2 = true;
-    prefs.validate()?;
-    let old = host::bridge::options(&state.lock()?.prefs);
-    let public = host::bridge::save_options(state, old, host::bridge::options(&prefs), || {
+    let (prefs, old, next) = {
+        let inner = state.lock()?;
+        let mut prefs = update(&inner)?;
+        prefs.toolbar_defaults_v2 = true;
+        prefs.validate()?;
+        let old = host::bridge::options_for(&inner, &inner.prefs);
+        let next = host::bridge::options_for(&inner, &prefs);
+        (prefs, old, next)
+    };
+    let public = host::bridge::save_options(state, old, next, || {
         storage::save_preferences(&dir, &prefs)?;
         let mut inner = state.lock()?;
         crate::viewer::magnet::MAGNETIC_SNAP
@@ -771,16 +815,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn stale_launcher_save_preserves_toolbar_click_only() {
+    fn stale_launcher_save_preserves_toolbar_click_only_and_allow_uac_control() {
         let state = AppState::default();
         let mut inner = state.lock().unwrap();
         for enabled in [true, false] {
             let stale = inner.prefs.clone();
             inner.prefs.toolbar_click_only = enabled;
-            assert_eq!(
-                launcher_preferences(&inner, stale).toolbar_click_only,
-                enabled
-            );
+            inner.prefs.allow_uac_control = !enabled;
+            let merged = launcher_preferences(&inner, stale);
+            assert_eq!(merged.toolbar_click_only, enabled);
+            assert_eq!(merged.allow_uac_control, !enabled);
         }
     }
 

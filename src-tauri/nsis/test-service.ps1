@@ -51,15 +51,23 @@ $key | Add-Member ScriptMethod GetValue { param($name) $script:values[$name] }
 function Get-Item($LiteralPath) { if ($LiteralPath -ne $policy) { throw 'Wrong policy' }; $key }
 function Test-Path($LiteralPath) { $null -ne $script:saved }
 function New-Item($Path, [switch]$Force) { $script:saved = @{} }
+$script:failPolicyWrite = $false
 function New-ItemProperty($LiteralPath, $Name, $PropertyType, $Value, [switch]$Force) {
     if ($PropertyType -ne 'DWord') { throw 'Incorrect type' }
     if ($LiteralPath -eq $marker) { $script:saved[$Name] = $Value }
-    elseif ($LiteralPath -eq $policy) { $script:values[$Name] = $Value }
+    elseif ($LiteralPath -eq $policy) {
+        if ($script:failPolicyWrite) { throw 'Simulated policy write error' }
+        $script:values[$Name] = $Value
+    }
     else { throw 'Unexpected registry path' }
 }
 function Get-ItemProperty($LiteralPath) { [pscustomobject]$script:saved }
 function Set-ItemProperty($LiteralPath, $Name, $Value) { $script:values[$Name] = $Value }
-function Remove-ItemProperty($LiteralPath, $Name) { $script:values.Remove($Name) }
+function Remove-ItemProperty($LiteralPath, $Name) {
+    if ($LiteralPath -eq $marker) { $script:saved.Remove($Name) }
+    elseif ($LiteralPath -eq $policy) { $script:values.Remove($Name) }
+    else { throw 'Unexpected registry path' }
+}
 function Remove-Item($LiteralPath) { if ($LiteralPath -ne $marker) { throw 'Unknown path' }; $script:saved = $null }
 foreach ($prior in $null,0,1,2,3) {
     $script:values = @{}
@@ -83,6 +91,43 @@ Enable-ServicePolicy
 if ($script:saved.AllowUacControl -ne 1 -or (Test-LegacyConsent)) { throw 'Migration must be one-shot' }
 Restore-ServicePolicy
 if ($script:values[$value] -ne 0) { throw 'Legacy restore failed' }
+
+# Existing AllowUacControl-only marker (from app Settings toggle) must not crash -OptIn
+# and must preserve the user's explicit UAC preference.
+foreach ($explicitUac in 0,1) {
+    $script:values = @{ SoftwareSASGeneration = 0 }
+    $script:saved = @{ AllowUacControl = $explicitUac }
+    Enable-ServicePolicy
+    if ($script:values[$value] -ne 1 -or $script:saved.AllowUacControl -ne $explicitUac -or
+        $script:saved.Prior -ne 0 -or $script:saved.Present -ne 1) {
+        throw "AllowUacControl-only marker upgrade failed for $explicitUac"
+    }
+    Restore-ServicePolicy
+    if ($null -ne $script:saved -or $script:values[$value] -ne 0) {
+        throw "AllowUacControl-only marker restore failed for $explicitUac"
+    }
+}
+# Failed SAS policy write against an existing AllowUacControl-only marker must preserve AllowUacControl
+# and remove only the newly written Present/Prior baseline values.
+$script:values = @{ SoftwareSASGeneration = 0 }
+$script:saved = @{ AllowUacControl = 0 }
+$script:failPolicyWrite = $true
+$threw = $false
+try { Enable-ServicePolicy } catch { $threw = $true }
+$script:failPolicyWrite = $false
+if (!$threw -or $null -eq $script:saved -or $script:saved.AllowUacControl -ne 0 -or
+    $script:saved.ContainsKey('Prior') -or $script:saved.ContainsKey('Present')) {
+    throw 'Rollback on existing AllowUacControl marker failed'
+}
+# Real external tampering with an existing Prior/Present marker still throws.
+$script:values = @{ SoftwareSASGeneration = 0 }
+$script:saved = @{ Present = 1; Prior = 0 }
+$tamperBlocked = $false
+try { Enable-ServicePolicy } catch {
+    if ($_.Exception.Message -eq 'Policy changed externally') { $tamperBlocked = $true }
+    else { throw }
+}
+if (!$tamperBlocked) { throw 'External policy change was not detected' }
 
 $base = Join-Path $PSScriptRoot 'TailnetDesk'
 $exe = Join-Path $base 'Service\tailnet-desk-svc.exe'

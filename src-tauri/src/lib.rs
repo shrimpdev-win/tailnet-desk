@@ -192,6 +192,7 @@ pub fn run() {
             commands::set_magnetic_snap,
             commands::set_toolbar_click_only,
             commands::set_auto_start,
+            commands::set_allow_uac_control,
             display::install_virtual_display,
             display::add_virtual_monitor,
             display::remove_virtual_monitor,
