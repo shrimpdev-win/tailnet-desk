@@ -36,19 +36,39 @@ impl Format {
     }
 }
 
+struct Retry {
+    size: (u32, u32),
+    after: Instant,
+    delay: Duration,
+}
+
 #[derive(Default)]
-struct FailedSizes(VecDeque<(u32, u32)>);
+struct FailedSizes(VecDeque<Retry>);
 
 impl FailedSizes {
-    fn remember(&mut self, format: Format) {
+    fn forget(&mut self, format: Format) -> Option<Retry> {
+        let index = self.0.iter().position(|r| r.size == format.size())?;
+        self.0.remove(index)
+    }
+
+    fn remember(&mut self, format: Format, now: Instant) {
+        let delay = self.forget(format).map_or(Duration::from_secs(5), |old| {
+            (old.delay * 2).min(Duration::from_secs(60))
+        });
         if self.0.len() == 8 {
             self.0.pop_front();
         }
-        self.0.push_back(format.size());
+        self.0.push_back(Retry {
+            size: format.size(),
+            after: now + delay,
+            delay,
+        });
     }
 
-    fn contains(&self, format: Format) -> bool {
-        self.0.contains(&format.size())
+    fn cooling_down(&self, format: Format, now: Instant) -> bool {
+        self.0
+            .iter()
+            .any(|r| r.size == format.size() && now < r.after)
     }
 }
 
@@ -142,18 +162,27 @@ fn run(rx: Receiver<Request>, ready: Sender<Result<HardwareEncoderInfo>>) {
         {
             active = None;
         }
-        let start = active.as_ref().map_or(0, |(i, _)| *i);
-        for (index, candidate) in candidates.iter_mut().enumerate().skip(start) {
-            if candidate.failed.contains(job.format) {
+        let current = active.as_ref().map_or(0, |(i, _)| *i);
+        let software = active.is_some() && !candidates[current].hardware;
+        let now = Instant::now();
+        for (index, candidate) in candidates.iter_mut().enumerate() {
+            // Keep a working hardware encoder. Software fallback must still
+            // revisit earlier hardware candidates once their cooldown expires.
+            if (index < current && !(software && candidate.hardware))
+                || candidate.failed.cooling_down(job.format, now)
+            {
                 continue;
             }
-            if active.is_none() {
+            // Keep the software stream intact until a fresh transform has
+            // actually produced its first verified IDR.
+            let mut previous = None;
+            if active.as_ref().is_none_or(|(i, _)| *i != index) {
                 match Transform::new(&mf, &candidate.object, job.format) {
-                    Ok(t) => active = Some((index, t)),
+                    Ok(t) => previous = active.replace((index, t)),
                     Err(e) => {
                         tracing::debug!(%e,"MFT activation failed");
                         if candidate.hardware {
-                            candidate.failed.remember(job.format);
+                            candidate.failed.remember(job.format, Instant::now());
                         }
                         result = Some(Err(e));
                         continue;
@@ -166,6 +195,7 @@ fn run(rx: Receiver<Request>, ready: Sender<Result<HardwareEncoderInfo>>) {
             encoder.update_rates(job.format);
             match encoder.encode(&mf, &job.nv12, job.force) {
                 Ok((payload, idr)) => {
+                    candidate.failed.forget(job.format);
                     result = Some(Ok(Picture {
                         payload,
                         idr,
@@ -176,10 +206,10 @@ fn run(rx: Receiver<Request>, ready: Sender<Result<HardwareEncoderInfo>>) {
                 Err(e) => {
                     tracing::debug!(%e,"MFT encoding failed");
                     if candidate.hardware {
-                        candidate.failed.remember(job.format);
+                        candidate.failed.remember(job.format, Instant::now());
                     }
                     result = Some(Err(e));
-                    active = None;
+                    active = previous;
                 }
             }
         }
@@ -395,7 +425,7 @@ impl AdaptiveEncoder {
         match video.encode(frame, force || self.reset || self.retry.is_some()) {
             Ok(output) => {
                 self.reset = false;
-                if self.retry.take().is_some() {
+                if self.retry.take().is_some() || video.hardware_active() == Some(true) {
                     self.fallback = None;
                 }
                 if video.hardware_active() == Some(false) && self.fallback.is_none() {
@@ -520,28 +550,47 @@ mod tests {
     }
 
     #[test]
-    fn failed_hardware_sizes_ignore_rate_changes_and_are_bounded() {
+    fn failed_hardware_sizes_retry_with_bounded_backoff_and_ignore_rate_changes() {
         let mut failures = FailedSizes::default();
+        let now = Instant::now();
         let format = Format {
             width: 1920,
             height: 1080,
             fps: 60,
             bitrate: 8_000_000,
         };
-        failures.remember(format);
-        assert!(failures.contains(Format {
-            fps: 30,
-            bitrate: 4_000_000,
-            ..format
-        }));
-        assert!(!failures.contains(Format {
-            height: 1200,
-            ..format
-        }));
-        for width in (2..=16).step_by(2) {
-            failures.remember(Format { width, ..format });
+        failures.remember(format, now);
+        assert!(failures.cooling_down(
+            Format {
+                fps: 30,
+                bitrate: 4_000_000,
+                ..format
+            },
+            now
+        ));
+        assert!(!failures.cooling_down(
+            Format {
+                height: 1200,
+                ..format
+            },
+            now
+        ));
+        let mut probe = now;
+        for seconds in [5, 10, 20, 40, 60, 60] {
+            probe += Duration::from_secs(seconds);
+            assert!(failures.cooling_down(format, probe - Duration::from_millis(1)));
+            assert!(!failures.cooling_down(format, probe));
+            failures.remember(format, probe);
         }
-        assert!(!failures.contains(format));
+        assert_eq!(failures.0.len(), 1);
+        failures.forget(format);
+        assert!(!failures.cooling_down(format, probe));
+        failures.remember(format, probe);
+        assert!(!failures.cooling_down(format, probe + Duration::from_secs(5)));
+        for width in (2..=16).step_by(2) {
+            failures.remember(Format { width, ..format }, probe);
+        }
+        assert!(!failures.cooling_down(format, probe));
         assert_eq!(failures.0.len(), 8);
     }
 

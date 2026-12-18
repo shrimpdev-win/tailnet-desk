@@ -25,12 +25,15 @@ enum Action {
     Complete,
 }
 
-fn stalled(first: bool, primed: usize) -> Action {
-    if first && primed < 2 {
+fn startup_action(first: bool, primed: usize, draining: bool, credits: u32) -> Option<Action> {
+    if !first || draining || credits == 0 {
+        return None;
+    }
+    Some(if primed < 2 {
         Action::Prime
     } else {
         Action::Drain
-    }
+    })
 }
 
 fn verified_picture(
@@ -274,21 +277,21 @@ impl Transform {
         let Some(events) = &self.events else {
             return Ok(Action::Read);
         };
-        // NeedInput can be speculative. Give an in-flight picture time to arrive
-        // before supplying up to two copies of the very first source image.
+        // NeedInput is speculative. Only startup may need duplicate inputs.
+        // During steady encoding wait for HaveOutput up to the picture deadline;
+        // draining because another input is allowed resets a healthy, busy MFT.
         let grace = Instant::now() + Duration::from_millis(12);
         loop {
-            let can_feed = !draining && self.input_credits != 0;
-            let until = if can_feed {
+            let startup = startup_action(first, primed, draining, self.input_credits);
+            let until = if startup.is_some() {
                 grace.min(deadline)
             } else {
                 deadline
             };
             let Some(kind) = events.until(until)? else {
-                if can_feed && until < deadline {
-                    return Ok(stalled(first, primed));
-                }
-                return Err(failure("MFT output timed out"));
+                return startup
+                    .filter(|_| until < deadline)
+                    .ok_or_else(|| failure("MFT output timed out"));
             };
             if kind == METransformHaveOutput.0 as u32 {
                 return Ok(Action::Read);
@@ -483,10 +486,13 @@ mod tests {
 
     #[test]
     fn startup_can_prime_twice_but_never_duplicates_steady_frames() {
-        assert_eq!(stalled(true, 0), Action::Prime);
-        assert_eq!(stalled(true, 1), Action::Prime);
-        assert_eq!(stalled(true, 2), Action::Drain);
-        assert_eq!(stalled(false, 0), Action::Drain);
+        assert_eq!(startup_action(true, 0, false, 1), Some(Action::Prime));
+        assert_eq!(startup_action(true, 1, false, 1), Some(Action::Prime));
+        assert_eq!(startup_action(true, 2, false, 1), Some(Action::Drain));
+        assert_eq!(startup_action(true, 0, false, 0), None);
+        assert_eq!(startup_action(true, 2, true, 2), None);
+        assert_eq!(startup_action(false, 0, false, 1), None);
+        assert_eq!(startup_action(false, 0, false, u32::MAX), None);
     }
 
     #[test]

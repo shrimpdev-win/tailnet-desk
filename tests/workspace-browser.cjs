@@ -534,7 +534,7 @@ async function delivery(ctx) {
     view.setUint8(28, 1); view.setUint8(29, 1); view.setUint32(54, 4);
     let reads = 0;
     const drawn = TD.viewerStats.framesDrawn;
-    TD.ipc.pollViewerFrame = async () => ++reads <= 4 ? buffer : new ArrayBuffer(0);
+    TD.ipc.pollViewerFrame = async () => ++reads <= 9 ? buffer : new ArrayBuffer(0);
     const nextTask = () => new Promise(resolve => setTimeout(resolve, 0));
     signal();
     await nextTask();
@@ -564,16 +564,16 @@ async function delivery(ctx) {
     let burst = 0;
     TD.ipc.pollViewerFrame = async () => {
       if (++burst === 1) signal();
-      return burst <= 5 ? buffer : new ArrayBuffer(0);
+      return burst <= 10 ? buffer : new ArrayBuffer(0);
     };
     signal();
     await nextTask();
     await nextTask();
     return [...drained, emptyReads, late, TD.viewerStats.framesDrawn - drawn - late];
   });
-  assert.deepEqual(frames, [4, 4, 5, 5, 5]);
+  assert.deepEqual(frames, [9, 9, 10, 10, 10]);
   await p.close();
-  console.log('Delivery: cached coordinates, wheel direction and drift, four queued frames and stale signals passed.');
+  console.log('Delivery: cached coordinates, wheel direction and drift, nine queued frames and stale signals passed.');
 }
 
 async function interruptions(ctx) {
@@ -1079,7 +1079,7 @@ async function h264AndSession(ctx) {
         decoders.push(this);
       }
       configure(cfg) { this.cfg = cfg; this.state = 'configured'; }
-      decode() {}
+      decode() { this.decodeQueueSize++; }
       close() { this.closed = true; this.state = 'closed'; }
     }
     window.VideoDecoder = FakeVD;
@@ -1124,12 +1124,12 @@ async function h264AndSession(ctx) {
       TD.mock.simulateFrameReady(1);
       await waitTick();
       const afterPane1Delta = keyRequests.length;
-      // Immediately (within 1s throttle), Pane 2 also gets H264 delta -> per-monitor keyAsked must NOT suppress Pane 2!
+      // Pane 2 also gets an H264 delta. Its recovery is independent of pane 1.
       queue.get(2).push(makeH264Frame(2, false));
       TD.mock.simulateFrameReady(2);
       await waitTick();
       const afterPane2Delta = keyRequests.length;
-      // Pane 1 receives keyframe, then decoder async error fires within 1s -> forced requestKey(true, 1) must fire!
+      // A decoder error just after the keyframe must force a fresh request.
       queue.get(1).push(makeH264Frame(1, true));
       TD.mock.simulateFrameReady(1);
       await waitTick();
@@ -1137,7 +1137,33 @@ async function h264AndSession(ctx) {
       pane1Dec._init.error(new Error('decode error'));
       await waitTick();
       const afterPane1Error = keyRequests.length;
-      // Pane 1 recovers with H264 keyframe, then switches to RAW -> old H264 VideoDecoder must be closed!
+      queue.get(2).push(makeH264Frame(2, true));
+      TD.mock.simulateFrameReady(2);
+      await waitTick();
+      // Simulate a slow decoder. A whole FIFO must fit, and losing a reference
+      // afterwards must recover even if a different request just went out.
+      const recovery = [], originalNow = performance.now;
+      let clock = performance.now();
+      performance.now = () => clock;
+      try {
+        const burst = async (count, key) => {
+          for (let i = 0; i < count; ++i) queue.get(1).push(makeH264Frame(1, key && i === 0));
+          TD.mock.simulateFrameReady(1);
+          await waitTick();
+        };
+        const baseline = keyRequests.length;
+        await burst(9, true);
+        const full = decoders.at(-1);
+        recovery.push(full.decodeQueueSize, keyRequests.length - baseline);
+        await burst(3, false);
+        recovery.push(keyRequests.length - baseline);
+        clock += 210;
+        await burst(2, false);
+        recovery.push(keyRequests.length - baseline);
+        await burst(1, true);
+        recovery.push(full.closed, decoders.at(-1).decodeQueueSize);
+      } finally { performance.now = originalNow; }
+      // Switching to RAW closes the recovered H264 VideoDecoder.
       queue.get(1).push(makeH264Frame(1, true));
       TD.mock.simulateFrameReady(1);
       await waitTick();
@@ -1164,7 +1190,7 @@ async function h264AndSession(ctx) {
       const openAfterHide = decoders.filter(d => !d.closed).length;
 
       return {
-        afterPane1Delta, afterPane2Delta, afterPane1Error, closedOnRawSwitch,
+        afterPane1Delta, afterPane2Delta, afterPane1Error, recovery, closedOnRawSwitch,
         canBefore, canFalse, canRestored, openBeforeHide, openAfterHide,
       };
     } finally {
@@ -1178,6 +1204,7 @@ async function h264AndSession(ctx) {
   assert.equal(integration.afterPane1Delta, 1, 'feed()===false must trigger requestKeyframe');
   assert.equal(integration.afterPane2Delta, 2, 'split pane 2 must not be throttled by pane 1 keyAsked');
   assert.equal(integration.afterPane1Error, 3, 'H264Sink onError must force requestKeyframe');
+  assert.deepEqual(integration.recovery, [9, 0, 1, 2, true, 1], 'IDR recovery must be prompt and bounded');
   assert.equal(integration.closedOnRawSwitch, true, 'codec switch to RAW must close VideoDecoder');
   assert.equal(integration.canBefore, true);
   assert.equal(integration.canFalse, false, 'sessionState controllable:false must disable input');

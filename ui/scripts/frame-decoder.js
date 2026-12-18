@@ -135,7 +135,8 @@
   }
 
   const H264_ACCEL = Object.freeze(['prefer-hardware', 'prefer-software', 'no-preference']);
-  const MAX_DECODE_QUEUE = 4;
+  // One native FIFO (MAX_QUEUED_FRAMES in state.rs) can arrive in a burst.
+  const MAX_DECODE_QUEUE = 9;
   const HW_FALLBACK_ERRORS = 2;
 
   function h264CodecFor(width, height) {
@@ -212,9 +213,15 @@
       }
       this.ensure(f.width, f.height);
       if (this.waitKey && !f.isKeyframe) return false;
-      if (!f.isKeyframe && this.decoder.decodeQueueSize >= MAX_DECODE_QUEUE) {
-        this.waitKey = true;
-        return false;
+      if (this.decoder.decodeQueueSize >= MAX_DECODE_QUEUE) {
+        if (!f.isKeyframe) {
+          this.waitKey = true;
+          return false;
+        }
+        // A fresh IDR supersedes the backlog. Keep even keyframe bursts bounded
+        // and invalidate callbacks from the saturated decoder.
+        this.close();
+        this.ensure(f.width, f.height);
       }
       this.waitKey = false;
       try {

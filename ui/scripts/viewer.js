@@ -1910,7 +1910,9 @@
       }, () => {
         if (panes.get(p.mid) === p && !S.ended && !S.reconnecting) requestKey(true, p.mid);
       });
-      if (!p.h264.feed(f)) requestKey(false, p.mid);
+      const waiting = p.h264.waitKey;
+      // Losing a reference after successful decoding starts a new recovery.
+      if (!p.h264.feed(f)) requestKey(!waiting, p.mid);
       return;
     }
     if (p.h264) { p.h264.close(); p.h264 = null; }
@@ -1936,7 +1938,8 @@
     const key = mid != null ? mid : 'all';
     const now = performance.now();
     const last = S.keyAsked.has(key) ? S.keyAsked.get(key) : -Infinity;
-    if (force || now - last > 1000) {
+    const retryMs = panes.get(mid)?.h264?.waitKey ? 200 : 1000;
+    if (force || now - last >= retryMs) {
       S.keyAsked.set(key, now);
       ipc.sendSessionControl(sessionId, { kind: 'requestKeyframe' }).catch(() => {});
     }
@@ -1946,7 +1949,7 @@
     : buf && buf.buffer instanceof ArrayBuffer ? buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength)
       : Array.isArray(buf) ? new Uint8Array(buf).buffer : null);
 
-  // A single notification can cover a full native FIFO (head plus three deltas).
+  // A single notification can cover a full native FIFO.
   async function pullFrame(p) {
     if (!p || !currentFrame(p, S.frameGen)) return;
     if (p.pulling) { p.pendingPull = 1; return; }
@@ -1957,7 +1960,7 @@
       await Promise.resolve();
       const gen = S.frameGen;
       p.pendingPull = 0;
-      for (let reads = 0; reads < 4 && currentFrame(p, gen); ++reads) {
+      for (let reads = 0; reads < TD.frame.MAX_DECODE_QUEUE && currentFrame(p, gen); ++reads) {
         const signaled = p.pendingPull;
         p.pendingPull = 0;
         const ab = toArrayBuffer(await ipc.pollViewerFrame(sessionId, p.mid));
@@ -1986,6 +1989,8 @@
     const now = performance.now();
     for (const p of panes.values()) {
       if (!currentFrame(p, S.frameGen) || p.pulling || now - p.lastRead < 200) continue;
+      // A dropped final delta may leave no further events to retry recovery.
+      if (p.h264?.waitKey) requestKey(false, p.mid);
       stats.backupPulls++;
       pullFrame(p);
     }
