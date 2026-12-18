@@ -239,7 +239,7 @@
       unattendedPinConfigured: scenario === 'stress', hostFingerprintSha256: '4C:9E:21:B7:0D:5A:E3:11:6F:A0:28:D4:91:0C:7B:E2:44:5A:D8:16:2B:90:4E:11:C7:AF:63:D0:C4:5D:E8:20',
       firewallRuleActive: scenario !== 'empty' && scenario !== 'error',
     },
-    service: { runningAsSystem: serviceSystem, activeSessionId: 1, activeDesktop: 'default', sasPolicyEnabled: false, pipeName: '\\\\.\\pipe\\TailnetDeskSvcV1', version: '1.0.1' },
+    service: { runningAsSystem: serviceSystem, activeSessionId: 1, activeDesktop: 'default', sasPolicyEnabled: false, pipeName: '\\\\.\\pipe\\TailnetDeskSvcV1', version: '1.1.0' },
     virtualDisplay: vddStatus(),
     hardwareEncoder: { mfH264Available: true, preferredVendor: 'NVIDIA', fallbackReason: null },
     prefs: initPrefs,
@@ -710,7 +710,7 @@
       // 실제 백엔드(state.rs)와 동일: activeSession 은 발신이 없으면 수신(호스트) 세션으로 폴백
       const deviceAccess = deviceData();
       if (!supportsRemember) deviceAccess.host = null;
-      return { appVersion: '1.0.1', deviceAccess, tailnet: state.tailnet, host: hostDto(), service: state.service, virtualDisplay: state.virtualDisplay, hardwareEncoder: state.hardwareEncoder, activeSession: live[0] || hostSess, hostSession: hostSess, viewerSessions: live, pendingApprovals: state.approvals.slice(), uiPreferences: state.prefs };
+      return { appVersion: '1.1.0', deviceAccess, tailnet: state.tailnet, host: hostDto(), service: state.service, virtualDisplay: state.virtualDisplay, hardwareEncoder: state.hardwareEncoder, activeSession: live[0] || hostSess, hostSession: hostSess, viewerSessions: live, pendingApprovals: state.approvals.slice(), uiPreferences: state.prefs };
     },
     async refresh_peers() {
       await sleep(250);

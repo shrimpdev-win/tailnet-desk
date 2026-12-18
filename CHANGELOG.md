@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.1.0] - 2026-12-19
+
+### Remote displays and privacy
+
+- The resolution switcher lists each width × height once and chooses a refresh rate automatically, preferring 60 Hz. **Match Viewer** fits the remote desktop to the viewer. Unconfirmed changes roll back after 15 seconds, and disconnecting restores the original mode.
+- **Host Privacy Curtain** covers the host's physical monitors while the viewer continues working. It requires opt-in under Host security and fails closed if Windows cannot exclude the curtain from capture with `WDA_EXCLUDEFROMCAPTURE`. Press **Ctrl+Alt+Shift+Esc** locally to lift it.
+- **Host-Initiated Viewer Privacy Pause** blocks video, remote input, clipboard sharing and file transfers at the host. Use the global **Ctrl+Alt+Shift+P** shortcut or the one-click tray toggle. Reconnecting preserves the pause until the host explicitly resumes sharing, which takes effect immediately.
+
+### Launcher and reliability
+
+- The live incoming sessions bar (내 PC에 연결 중) and status badges (상태) show who is connected. Right-click to hide a PC or hide offline PCs in bulk via **Ctrl+K**. A compact footer lets you restore hidden PCs.
+- Tightened transport bounds, coalesced capture notifications and limited repeated keyframe requests. Hardened service input startup and desktop detection during display changes. Viewer frame polling now recovers after interruptions and pauses in hidden windows.
+
+[Windows download](https://shrimpdev.win/en/programs/tailnet-desk/) · [한국어 다운로드](https://shrimpdev.win/ko/programs/tailnet-desk/)
+
 ## [1.0.1] - 2026-12-18
 
 ### Native Windows service installer and uninstaller

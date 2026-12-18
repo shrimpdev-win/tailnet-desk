@@ -9,7 +9,7 @@
 [![Download — shrimpdev.win](https://img.shields.io/badge/Download-shrimpdev.win-087f75)](https://shrimpdev.win/ko/programs/tailnet-desk/)
 [![Checks](https://github.com/shrimpdev-win/tailnet-desk/actions/workflows/check.yml/badge.svg)](https://github.com/shrimpdev-win/tailnet-desk/actions/workflows/check.yml)
 [![License — GPL-3.0-only](https://img.shields.io/badge/License-GPL--3.0--only-365a92)](LICENSE)
-[![Version — 1.0.1](https://img.shields.io/badge/Version-1.0.1-365a92)](https://shrimpdev.win/ko/programs/tailnet-desk/)
+[![Version — 1.1.0](https://img.shields.io/badge/Version-1.1.0-365a92)](https://shrimpdev.win/ko/programs/tailnet-desk/)
 ![Stack — Tauri 2 · Rust](https://img.shields.io/badge/Stack-Tauri_2_%C2%B7_Rust-485260)
 ![Platform — Windows 10/11 x64](https://img.shields.io/badge/Platform-Windows_10%2F11_x64-485260)
 ![Languages — KO · EN · ZH · JA](https://img.shields.io/badge/Languages-KO_%C2%B7_EN_%C2%B7_ZH_%C2%B7_JA-485260)
@@ -25,6 +25,13 @@
 </picture>
 
 </div>
+
+## 1.1.0의 새 기능
+
+- **원격 해상도 변경**에서 원하는 크기를 고르거나 **내 화면에 맞추기**를 누르세요. 15초 안에 유지를 누르면 연결을 끊을 때까지 적용되고, 연결이 끝나면 원래 해상도로 돌아갑니다.
+- **호스트 화면 가리기**를 호스트 보안 설정에서 허용하면 원격 작업 중 호스트의 실제 모니터를 검게 가릴 수 있습니다. 호스트 앞에서 **Ctrl+Alt+Shift+Esc**를 누르면 바로 해제됩니다.
+- **화면 공유 일시 정지**로 호스트에서 개인 작업을 할 수 있습니다. 호스트에서 **Ctrl+Alt+Shift+P**를 누르면 영상 전송, 원격 입력, 클립보드 공유, 파일 전송이 멈춥니다. 다시 누르면 공유를 재개합니다.
+- 첫 화면의 **내 PC에 연결 중** 표시줄과 **상태** 열에서 접속 중인 PC를 확인하세요. PC를 우클릭해 숨기거나 **Ctrl+K**로 오프라인 PC를 한꺼번에 숨길 수 있습니다. 숨긴 PC는 목록 아래에서 다시 표시할 수 있습니다.
 
 ## 다운로드 및 설치
 

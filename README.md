@@ -9,7 +9,7 @@ Control Windows PCs on your Tailscale network and arrange their monitors around 
 [![Download — shrimpdev.win](https://img.shields.io/badge/Download-shrimpdev.win-087f75)](https://shrimpdev.win/en/programs/tailnet-desk/)
 [![Checks](https://github.com/shrimpdev-win/tailnet-desk/actions/workflows/check.yml/badge.svg)](https://github.com/shrimpdev-win/tailnet-desk/actions/workflows/check.yml)
 [![License — GPL-3.0-only](https://img.shields.io/badge/License-GPL--3.0--only-365a92)](LICENSE)
-[![Version — 1.0.1](https://img.shields.io/badge/Version-1.0.1-365a92)](https://shrimpdev.win/en/programs/tailnet-desk/)
+[![Version — 1.1.0](https://img.shields.io/badge/Version-1.1.0-365a92)](https://shrimpdev.win/en/programs/tailnet-desk/)
 ![Stack — Tauri 2 · Rust](https://img.shields.io/badge/Stack-Tauri_2_%C2%B7_Rust-485260)
 ![Platform — Windows 10/11 x64](https://img.shields.io/badge/Platform-Windows_10%2F11_x64-485260)
 ![Languages — KO · EN · ZH · JA](https://img.shields.io/badge/Languages-KO_%C2%B7_EN_%C2%B7_ZH_%C2%B7_JA-485260)
@@ -25,6 +25,13 @@ Control Windows PCs on your Tailscale network and arrange their monitors around 
 </picture>
 
 </div>
+
+## What's new in 1.1.0
+
+- **Fit the remote desktop to your window.** Choose a resolution or use **Match Viewer**. Confirm within 15 seconds to keep the change for this session. The host restores its original resolution on disconnect.
+- **Host Privacy Curtain** lets the viewer black out the host's physical screens while continuing to work remotely. Enable it under **Host security** first. Anyone at the host can lift the curtain with **Ctrl+Alt+Shift+Esc**.
+- **Host-Initiated Viewer Privacy Pause** lets you work privately at the host. Press **Ctrl+Alt+Shift+P** to stop video, remote input, clipboard sharing and file transfers. Press it again to resume.
+- **See who's connected** in the launcher's live incoming sessions bar and status column. Right-click a PC to hide it, or use **Ctrl+K** to hide offline PCs in bulk. Restore hidden PCs from the footer.
 
 ## Download and install
 
