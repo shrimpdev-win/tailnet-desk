@@ -38,6 +38,7 @@ pub(super) struct Boundary {
 
 #[derive(Clone)]
 pub(super) struct VideoBridge {
+    pub(super) scope_held: Arc<AtomicBool>,
     pub(super) snapshot: watch::Sender<Arc<SessionSnapshot>>,
     pub(super) layouts: watch::Sender<Vec<MonitorInfo>>,
 }
@@ -492,7 +493,8 @@ pub(super) fn spawn_capture_thread(
                 }
                 let live_desktop =
                     crate::query_active_input_desktop().unwrap_or(DesktopKind::Unknown);
-                let controllable_now = live_desktop == current.desktop
+                let controllable_now = !bridge.scope_held.load(Ordering::Acquire)
+                    && live_desktop == current.desktop
                     && is_desktop_controllable(live_desktop, current.allow_uac);
                 if !controllable_now {
                     if !held {
@@ -539,7 +541,9 @@ pub(super) fn spawn_capture_thread(
                             cap.source.set_view_only(view_only);
                         }
                         ControlCommand::RequestKeyframe => {
-                            tailnet_desk_input::wake_console_display(cap.allow_uac);
+                            if !bridge.scope_held.load(Ordering::Acquire) {
+                                tailnet_desk_input::wake_console_display(cap.allow_uac);
+                            }
                             next_check = start;
                             for deadline in cap.retry.values_mut() {
                                 *deadline = start;
@@ -559,7 +563,10 @@ pub(super) fn spawn_capture_thread(
                 let profile = pipeline::profile(params.h264, quality);
                 let mut produced = false;
                 for offset in 0..outputs {
-                    if !cap.ready || bridge.snapshot.borrow().epoch != cap.epoch {
+                    if !cap.ready
+                        || bridge.scope_held.load(Ordering::Acquire)
+                        || bridge.snapshot.borrow().epoch != cap.epoch
+                    {
                         break;
                     }
                     let id = cap.active[(cursor + offset) % outputs];
@@ -850,7 +857,7 @@ pub(super) async fn write_session_packets(
                 }
                 _ = std::future::ready(()), if pending.is_some() => {
                     let cur = snapshot.borrow().clone();
-                    if !is_desktop_controllable(cur.desktop, cur.allow_uac)
+                    if shared.scope_held() || !is_desktop_controllable(cur.desktop, cur.allow_uac)
                         || cur.epoch < announced
                         || cur.active_ids.is_empty()
                     {

@@ -533,6 +533,7 @@ pub(super) struct SessionShared {
     pub(super) peer: VerifiedPeer,
     pub(super) extensions: Vec<String>,
     worker_state: Arc<WorkerState>,
+    pub(super) scope_held: Arc<AtomicBool>,
     inner: Mutex<SessionMutable>,
     pub(super) clipboard_ready: tokio::sync::Notify,
     pub(super) temporary_vdd: super::TempVddList,
@@ -554,6 +555,7 @@ impl SessionShared {
             peer,
             extensions,
             worker_state,
+            scope_held: Arc::default(),
             clipboard_ready: tokio::sync::Notify::new(),
             inner: Mutex::new(SessionMutable {
                 view_only,
@@ -635,11 +637,17 @@ impl SessionShared {
         }
     }
 
+    pub(super) fn scope_held(&self) -> bool {
+        self.scope_held.load(Ordering::Acquire)
+    }
+
     pub(super) fn is_held(&self) -> bool {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .desktop_held
+        self.scope_held()
+            || self
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .desktop_held
     }
 
     pub(super) fn display_epoch(&self) -> u64 {
@@ -651,7 +659,8 @@ impl SessionShared {
 
     pub(super) fn ack_epoch(&self, epoch: u64, desktop: DesktopKind, allow_uac: bool) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.display_epoch == epoch
+        if !self.scope_held()
+            && inner.display_epoch == epoch
             && inner.active_desktop == desktop
             && is_desktop_controllable(desktop, allow_uac)
         {
@@ -734,7 +743,7 @@ impl SessionShared {
         let eligible = enabled && inner.active_desktop == DesktopKind::Default;
         (
             eligible.then_some(inner.clipboard_epoch),
-            inner.desktop_held,
+            inner.desktop_held || self.scope_held(),
             inner.display_epoch,
         )
     }
@@ -750,6 +759,7 @@ impl SessionShared {
     pub(super) fn allows_clipboard_receive(&self, expected_epoch: u64) -> bool {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         !inner.view_only
+            && !self.scope_held()
             && !inner.desktop_held
             && inner.active_desktop == DesktopKind::Default
             && inner.clipboard_epoch == expected_epoch
@@ -772,7 +782,7 @@ impl SessionShared {
     ) -> bool {
         let opts = self.options();
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if !self.has_ext(EXT_VIRTUAL_DISPLAY) {
+        if self.scope_held() || !self.has_ext(EXT_VIRTUAL_DISPLAY) {
             return false;
         }
         // Headless recovery is a local host policy, independent of viewer ACKs.
@@ -841,7 +851,7 @@ pub(super) struct InputActor {
 }
 
 impl InputActor {
-    fn spawn(allow_uac: bool) -> Self {
+    fn spawn(allow_uac: bool, scope_held: Arc<AtomicBool>) -> Self {
         let (tx, mut rx) = mpsc::channel::<InputJob>(64);
         let policy = Arc::new(AtomicBool::new(allow_uac));
         let live_policy = policy.clone();
@@ -872,7 +882,9 @@ impl InputActor {
                             bounds,
                             reply,
                         } => {
-                            let res = if snapshot.epoch != current_epoch {
+                            let res = if scope_held.load(Ordering::Acquire)
+                                || snapshot.epoch != current_epoch
+                            {
                                 Err("Input layout changed".into())
                             } else if matches!(event, InputEvent::KeyChord { .. }) {
                                 // Recheck on the OS thread after any wait in the input queue.
@@ -1232,6 +1244,7 @@ async fn run_desktop_supervisor(
     let mut prev_policy = VddPermissions::default();
     let mut last_barrier = Instant::now();
     let mut announced_initial = false;
+    let mut legacy_held = false;
     let mut last_keep_awake = Instant::now();
     let mut last_wake: Option<Instant> = None;
 
@@ -1243,7 +1256,14 @@ async fn run_desktop_supervisor(
         }
         let old = snapshot.borrow().clone();
         let allow_uac = store::check_uac_control_policy();
-        let observed = query_active_input_desktop().unwrap_or(DesktopKind::Unknown);
+        let observed = crate::console_desktop();
+        // Identity loss uses the existing held epoch and recovery barrier.
+        // Preserve the real secure-desktop state for console-only viewers.
+        let observed = if shared.scope_held() && is_desktop_controllable(observed, allow_uac) {
+            DesktopKind::Unknown
+        } else {
+            observed
+        };
         shared.observe_file_desktop(observed);
         if last_keep_awake.elapsed() >= Duration::from_secs(25) {
             tailnet_desk_input::keep_display_awake();
@@ -1257,6 +1277,17 @@ async fn run_desktop_supervisor(
         }
         input.update_policy(allow_uac);
         if !shared.has_ext(EXT_DESKTOP_STATE) {
+            // A legacy viewer cannot acknowledge a new desktop. Gate a missing
+            // observation until the watchdog verifies the original console.
+            if observed == DesktopKind::Unknown {
+                shared.scope_held.store(true, Ordering::Release);
+                if !legacy_held {
+                    let _ = input.release_all().await;
+                }
+            } else if observed != DesktopKind::Default {
+                return Err("Interactive desktop unavailable".into());
+            }
+            legacy_held = observed == DesktopKind::Unknown;
             announced_initial = true;
             continue;
         }
@@ -1560,7 +1591,7 @@ async fn read_session_controls(
         let desktop_ok = live_desktop == current.desktop
             && is_desktop_controllable(live_desktop, current.allow_uac);
         // Give legacy peers an in-band rejection for chords during a desktop change.
-        let end_on_switch = !desktop_ok && !desktop_state;
+        let end_on_switch = !desktop_ok && !desktop_state && live_desktop != DesktopKind::Unknown;
         if end_on_switch && bytes[6] != FrameKind::Input as u8 {
             break;
         }
@@ -1715,8 +1746,12 @@ async fn read_session_controls(
                         message: "SAS unavailable for this session".into(),
                     });
                 } else {
-                    let sas_result = tokio::task::spawn_blocking(|| send_sas(false)).await;
-                    if !matches!(sas_result, Ok(Ok(()))) {
+                    let policy = shared.clone();
+                    let sas_result = tokio::task::spawn_blocking(move || {
+                        !policy.is_held() && send_sas(false).is_ok()
+                    })
+                    .await;
+                    if !matches!(sas_result, Ok(true)) {
                         let _ = responses.try_send(WireMessage::Error {
                             code: ErrorCode::Unauthorized,
                             message: "SoftwareSASGeneration policy is not enabled".into(),
@@ -2063,7 +2098,7 @@ pub(super) async fn run_active_session(args: ActiveSessionArgs) -> Result<(), St
     wake_display(allow_uac).await?;
     let mut initial = SessionSnapshot::initial(monitors.clone(), allow_uac);
     if shared.has_ext(EXT_DESKTOP_STATE) {
-        initial.desktop = query_active_input_desktop().unwrap_or(DesktopKind::Unknown);
+        initial.desktop = crate::console_desktop();
     }
     let initial_snapshot = Arc::new(initial);
     let (snapshot_tx, snapshot_rx) = watch::channel(initial_snapshot);
@@ -2083,7 +2118,7 @@ pub(super) async fn run_active_session(args: ActiveSessionArgs) -> Result<(), St
     let h264 = capabilities.contains(&Capability::H264AnnexB);
 
     let file_guard = SessionFileGuard(&shared);
-    let input = InputActor::spawn(allow_uac);
+    let input = InputActor::spawn(allow_uac, shared.scope_held.clone());
     let clipboard = Arc::new(ClipboardWorker::spawn(
         shared.clone(),
         snapshot_tx.subscribe(),
@@ -2093,6 +2128,7 @@ pub(super) async fn run_active_session(args: ActiveSessionArgs) -> Result<(), St
     let bridge = VideoBridge {
         snapshot: snapshot_tx.clone(),
         layouts: layouts_tx,
+        scope_held: shared.scope_held.clone(),
     };
     let refresh = spawn_capture_thread(
         source,
@@ -2513,13 +2549,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scope_hold_stops_queued_input_and_stale_ack_cannot_resume_io() {
+        let (shared, dir) = clipboard_fixture();
+        let input = InputActor::spawn(false, shared.scope_held.clone());
+        let old = Arc::new(SessionSnapshot::initial(sample_monitors(), false));
+        let bounds = VirtualDesktopBounds::from_monitors(&old.monitors).unwrap();
+        shared.scope_held.store(true, Ordering::Release);
+        assert!(shared.is_held());
+        assert!(!shared.allows_clipboard_receive(0));
+        assert!(!shared.allows_clipboard_send(0));
+        assert_eq!(
+            input.inject(InputEvent::ReleaseAllKeys, &old, bounds).await,
+            Err("Input layout changed".into()),
+        );
+        shared.apply_transition(
+            1,
+            DesktopKind::Default,
+            false,
+            false,
+            true,
+            VddPermissions::default(),
+        );
+        shared.ack_epoch(1, DesktopKind::Default, false);
+        shared.scope_held.store(false, Ordering::Release);
+        assert!(shared.is_held());
+        shared.ack_epoch(1, DesktopKind::Default, false);
+        assert!(!shared.is_held());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn held_transition_rejects_input_from_the_previous_epoch() {
         for desktop in [
             DesktopKind::ScreenSaver,
             DesktopKind::Unknown,
             DesktopKind::Winlogon,
         ] {
-            let input = InputActor::spawn(false);
+            let input = InputActor::spawn(false, Arc::default());
             let old = Arc::new(SessionSnapshot::initial(sample_monitors(), false));
             let bounds = VirtualDesktopBounds::from_monitors(&old.monitors).unwrap();
             let (snapshot, current) = watch::channel(old.clone());

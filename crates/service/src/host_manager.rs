@@ -148,8 +148,19 @@ struct RunningWorker {
     process: OwnedHandle,
     pipe: File,
     session_id: u32,
+    console_missing_since: Option<Instant>,
     consecutive_failures: u8,
     seq: u64,
+}
+
+// Only keep an existing process during a short WTS transition. The worker
+// independently blocks I/O until the physical console has been verified.
+fn keep_worker(expected: u32, active: u32, missing: &mut Option<Instant>, now: Instant) -> bool {
+    if matches!(active, 0 | u32::MAX) {
+        return now.duration_since(*missing.get_or_insert(now)) < Duration::from_secs(2);
+    }
+    *missing = None;
+    expected == active
 }
 
 impl RunningWorker {
@@ -301,6 +312,7 @@ fn launch_on_desktop(
         process: child,
         pipe,
         session_id: session,
+        console_missing_since: None,
         consecutive_failures: 0,
         seq: 0,
     })
@@ -493,11 +505,16 @@ impl HostManager {
         }
         let active_session = query_active_console_session_id();
         let needs_restart = {
-            let guard = self.worker.lock().unwrap_or_else(|e| e.into_inner());
-            !matches!(
-                guard.as_ref(),
-                Some(w) if w.is_alive() && w.session_id == active_session
-            )
+            let mut guard = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+            !guard.as_mut().is_some_and(|w| {
+                w.is_alive()
+                    && keep_worker(
+                        w.session_id,
+                        active_session,
+                        &mut w.console_missing_since,
+                        Instant::now(),
+                    )
+            })
         };
         if !needs_restart {
             return Ok(());
@@ -953,6 +970,21 @@ mod tests {
     }
 
     #[test]
+    fn console_transition_only_tolerates_short_unknown_periods() {
+        let start = Instant::now();
+        let mut missing = None;
+        let mut keep =
+            |id, millis| keep_worker(5, id, &mut missing, start + Duration::from_millis(millis));
+        assert!(keep(u32::MAX, 0));
+        assert!(keep(0, 1900));
+        assert!(keep(5, 1910));
+        assert!(keep(0, 2000));
+        assert!(!keep(6, 2010));
+        assert!(keep(u32::MAX, 3000));
+        assert!(!keep(0, 5000));
+    }
+
+    #[test]
     fn disable_during_probe_supersedes_the_pending_enable() {
         let (dir, manager) = temp_manager("probe");
         let result = manager.set_enabled_with(true, || {
@@ -997,6 +1029,7 @@ mod tests {
             process: event(),
             pipe,
             session_id: 1,
+            console_missing_since: None,
             consecutive_failures: 1,
             seq: 1,
         });

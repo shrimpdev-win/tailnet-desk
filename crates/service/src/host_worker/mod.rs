@@ -52,6 +52,7 @@ use zeroize::Zeroizing;
 
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(30);
 const RESUME_GRACE: Duration = Duration::from_secs(30);
+const CONSOLE_GRACE: Duration = Duration::from_secs(2);
 
 const SUPPORTED_EXTRA_EXTENSIONS: &[&str] = &[
     EXT_REMEMBER_DEVICE,
@@ -236,6 +237,58 @@ fn permits_now(scope: SettingsScope) -> bool {
     )
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ScopeCheck {
+    Ready,
+    Held,
+    Missing,
+    Revoked,
+}
+
+impl ScopeCheck {
+    fn console(expected: u32, actual: u32) -> Self {
+        match actual {
+            0 | u32::MAX => Self::Missing,
+            id if id == expected => Self::Ready,
+            _ => Self::Revoked,
+        }
+    }
+
+    fn desktop(
+        scope: SettingsScope,
+        desktop: DesktopKind,
+        user: impl FnOnce() -> Option<SettingsScope>,
+    ) -> Self {
+        if let SettingsScope::Console(_) = scope {
+            let active = user();
+            if active.is_some_and(|other| other != scope) {
+                return Self::Revoked;
+            }
+            // A secure desktop may outlast the grace period. Keep all I/O
+            // closed until the original user is verified again on Default.
+            if matches!(desktop, DesktopKind::Winlogon | DesktopKind::ScreenSaver) {
+                return Self::Held;
+            }
+            if active.is_none() {
+                return Self::Missing;
+            }
+        }
+        if desktop == DesktopKind::Unknown {
+            Self::Missing
+        } else {
+            Self::Ready
+        }
+    }
+
+    fn expires(self, missing_since: &mut Option<Instant>, now: Instant) -> bool {
+        if self == Self::Missing {
+            return now.duration_since(*missing_since.get_or_insert(now)) >= CONSOLE_GRACE;
+        }
+        *missing_since = None;
+        self == Self::Revoked
+    }
+}
+
 struct ResumeTicket {
     digest: Zeroizing<[u8; 32]>,
     devices: DeviceSession,
@@ -262,6 +315,8 @@ struct ResumeSlot {
 
 struct ActiveSlot {
     scope: SettingsScope,
+    scope_held: Arc<AtomicBool>,
+    missing_since: Option<Instant>,
     summary: ServiceHostSession,
     cancel: Option<oneshot::Sender<()>>,
     temporary_vdd: TempVddList,
@@ -281,6 +336,7 @@ struct WorkerInner {
 
 pub(crate) struct WorkerState {
     store: HostStore,
+    config_watch: Mutex<store::watch::ConfigWatch>,
     inner: Mutex<WorkerInner>,
     limiter: Arc<Mutex<AuthRateLimiter>>,
     pin_gate: Arc<Semaphore>,
@@ -298,6 +354,7 @@ impl WorkerState {
         let fp = store.load_fingerprint();
         Self {
             store,
+            config_watch: Mutex::default(),
             inner: Mutex::new(WorkerInner {
                 bind_ip: None,
                 fingerprint: fp,
@@ -327,6 +384,7 @@ impl WorkerState {
                 .as_ref()
                 .filter(|a| {
                     a.summary.session_id == session_id
+                        && !a.scope_held.load(Ordering::Acquire)
                         && a.summary.state == "connected"
                         && a.summary.active_desktop == DesktopKind::Default
                         && !a.summary.view_only
@@ -378,24 +436,54 @@ impl WorkerState {
         }
     }
 
-    fn enforce_active_scope(&self) {
-        let scope = self
+    fn enforce_active_scope(&self, console: ScopeCheck, refresh: bool) {
+        let mut watch = self.config_watch.lock().unwrap_or_else(|e| e.into_inner());
+        if refresh {
+            watch.invalidate();
+        }
+        let slot = self
             .inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .active
             .as_ref()
-            .map(|active| active.scope);
-        if let Some(scope) = scope {
-            if (matches!(scope, SettingsScope::Console(_)) && !permits_now(scope))
-                || self
-                    .host_scope()
-                    .and_then(|host| session_scope(host, scope))
-                    != Some(scope)
-            {
-                self.disconnect_active();
-            }
+            .map(|active| (active.scope, active.scope_held.clone()));
+        let Some((scope, gate)) = slot else {
+            return;
+        };
+        let check = if console == ScopeCheck::Ready {
+            ScopeCheck::desktop(
+                scope,
+                crate::console_desktop(),
+                SettingsScope::active_console,
+            )
+        } else {
+            console
+        };
+        // Block queued I/O immediately, before a settings read can block.
+        if check != ScopeCheck::Ready {
+            gate.store(true, Ordering::Release);
         }
+        let authorized = check != ScopeCheck::Revoked
+            && watch
+                .enabled_scope(&self.store)
+                .and_then(|host| session_scope(host, scope))
+                == Some(scope);
+        self.disconnect_if(|slot| {
+            // A resumed session has a new gate even when its ID is reused.
+            let Some(active) = slot.filter(|a| Arc::ptr_eq(&a.scope_held, &gate)) else {
+                return false;
+            };
+            if !authorized || check.expires(&mut active.missing_since, Instant::now()) {
+                return true;
+            }
+            if check == ScopeCheck::Ready {
+                gate.store(false, Ordering::Release);
+            } else {
+                self.files.cancel_session(&active.summary.session_id);
+            }
+            false
+        });
     }
 
     fn host_scope(&self) -> Option<SettingsScope> {
@@ -517,14 +605,22 @@ impl WorkerState {
     }
 
     pub(crate) fn disconnect_active(&self) -> bool {
-        self.files.cancel_all();
+        self.disconnect_if(|_| true)
+    }
+
+    fn disconnect_if(&self, check: impl FnOnce(Option<&mut ActiveSlot>) -> bool) -> bool {
         let (cancel, cleanup_ids) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if !check(inner.active.as_mut()) {
+                return false;
+            }
+            self.files.cancel_all();
             inner.pending.clear();
             inner.resume.take();
             let Some(mut active) = inner.active.take() else {
                 return false;
             };
+            active.scope_held.store(true, Ordering::Release);
             let ids = close_displays(&active.temporary_vdd);
             (active.cancel.take(), ids)
         };
@@ -632,7 +728,7 @@ impl WorkerState {
         summary: ServiceHostSession,
         cancel: oneshot::Sender<()>,
         temporary_vdd: TempVddList,
-    ) -> Result<(), String> {
+    ) -> Result<Arc<AtomicBool>, String> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.pin_generation != pin_generation
             || inner.attempt_in_flight.as_deref() != Some(attempt_id)
@@ -641,13 +737,16 @@ impl WorkerState {
             return Err("Session reservation lost".into());
         }
         inner.attempt_in_flight = None;
+        let scope_held = Arc::new(AtomicBool::new(false));
         inner.active = Some(ActiveSlot {
             scope,
+            scope_held: scope_held.clone(),
+            missing_since: None,
             summary,
             cancel: Some(cancel),
             temporary_vdd,
         });
-        Ok(())
+        Ok(scope_held)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -658,13 +757,21 @@ impl WorkerState {
         view_only: bool,
         extensions: &[String],
         capabilities: &[Capability],
-        desktop: DesktopKind,
+        observation: (DesktopKind, Option<SettingsScope>),
         token: Option<&str>,
     ) -> Result<(bool, TempVddList, DeviceSession), String> {
+        // Resolve a transient WTS failure before consuming the single-use proof.
+        let (desktop, console) = observation;
+        if desktop == DesktopKind::Unknown
+            || (matches!(slot.scope, SettingsScope::Console(_)) && console.is_none())
+        {
+            return Err("Console temporarily unavailable".into());
+        }
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let Some(ticket) = inner
             .resume
-            .take_if(|t| Arc::ptr_eq(&t.marker, &slot.marker))
+            .as_ref()
+            .filter(|t| Arc::ptr_eq(&t.marker, &slot.marker))
         else {
             return Err("Resume attempt superseded".into());
         };
@@ -680,8 +787,7 @@ impl WorkerState {
             && ticket.session_id == slot.session_id
             && ticket.view_only == view_only
             && (!ticket.devices.view_only() || view_only)
-            && ticket.devices.permits_resume(now_unix())
-            && permits_desktop(slot.scope, desktop, SettingsScope::active_console)
+            && permits_desktop(slot.scope, desktop, || console)
             && ticket.extensions == extensions
             && ticket.capabilities == non_view_capabilities(capabilities)
             && is_desktop_controllable(desktop, store::check_uac_control_policy())
@@ -689,7 +795,13 @@ impl WorkerState {
                 a.scope == slot.scope
                     && a.summary.state == "reconnecting"
                     && a.summary.session_id == slot.session_id
-            });
+            })
+            && ticket
+                .devices
+                .resume_permission(now_unix())
+                .ok_or("Console temporarily unavailable")?;
+        // Under the same lock, consume both successful and rejected attempts.
+        let ticket = inner.resume.take().ok_or("Resume attempt superseded")?;
         Ok((ok, ticket.temporary_vdd, ticket.devices))
     }
 
@@ -700,7 +812,7 @@ impl WorkerState {
         cancel: oneshot::Sender<()>,
         temporary_vdd: TempVddList,
         expected_pin_gen: u64,
-    ) -> Result<(), String> {
+    ) -> Result<Arc<AtomicBool>, String> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.pin_generation != expected_pin_gen
             || inner.resume.is_some()
@@ -710,13 +822,16 @@ impl WorkerState {
         {
             return Err("Resume cancelled".into());
         }
+        let scope_held = Arc::new(AtomicBool::new(false));
         inner.active = Some(ActiveSlot {
             scope,
+            scope_held: scope_held.clone(),
+            missing_since: None,
             summary,
             cancel: Some(cancel),
             temporary_vdd,
         });
-        Ok(())
+        Ok(scope_held)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -779,6 +894,7 @@ impl WorkerState {
         }
         let active = inner.active.as_mut()?;
         if active.summary.session_id != session_id
+            || active.scope_held.load(Ordering::Acquire)
             || active.summary.state != "connected"
             || !is_desktop_controllable(active.summary.active_desktop, allow_uac)
         {
@@ -895,7 +1011,7 @@ impl WorkerState {
                 )
             }
             WorkerCommand::UpdateOptions { options } => {
-                self.enforce_active_scope();
+                self.enforce_active_scope(ScopeCheck::Ready, true);
                 self.set_options(options);
                 (
                     WorkerReply::Ack {
@@ -1088,6 +1204,41 @@ fn initial_capture(
     Ok((source, Vec::new()))
 }
 
+fn can_authenticate_on_winlogon(
+    host: SettingsScope,
+    desktop_state: bool,
+    pin: Option<SettingsScope>,
+    resume: Option<SettingsScope>,
+) -> bool {
+    // Approval and remembered-device proofs always belong to a signed-in
+    // user, including when an administrator enabled the host.
+    desktop_state
+        && host == SettingsScope::Admin
+        && (pin == Some(SettingsScope::Admin) || resume == Some(SettingsScope::Admin))
+}
+
+async fn handshake_desktop() -> Result<(DesktopKind, Option<SettingsScope>), String> {
+    // WTS can briefly have no user during a desktop transition. Retry only
+    // missing information, never a known different account or Winlogon.
+    let mut retries = 6;
+    loop {
+        let (desktop, console) = tokio::task::spawn_blocking(|| {
+            let console = SettingsScope::active_console();
+            (crate::console_desktop(), console)
+        })
+        .await
+        .map_err(|_| "Console check stopped".to_owned())?;
+        if retries == 0
+            || desktop == DesktopKind::Winlogon
+            || (desktop == DesktopKind::Default && console.is_some())
+        {
+            return Ok((desktop, console));
+        }
+        retries -= 1;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 async fn handle_incoming(
     state: Arc<WorkerState>,
     scope: HostScope,
@@ -1131,27 +1282,22 @@ async fn handle_incoming(
     let can_resume = selected.iter().any(|e| e == EXT_SESSION_RESUME);
     let resume_offer = state.offer_resume(&peer)?;
     let host_scope = state.host_scope().ok_or("Host disabled")?;
-    let allow_uac = host_scope == SettingsScope::Admin
-        && (state.pin_scope() == Some(SettingsScope::Admin)
-            || resume_offer
-                .as_ref()
-                .is_some_and(|slot| slot.scope == SettingsScope::Admin))
-        && store::check_uac_control_policy();
-    session::wake_display(allow_uac).await?;
-    let mut desktop = query_active_input_desktop().unwrap_or(DesktopKind::Unknown);
-    for _ in 0..6 {
-        if desktop != DesktopKind::ScreenSaver {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        desktop = query_active_input_desktop().unwrap_or(DesktopKind::Unknown);
-    }
     let desktop_state = selected.iter().any(|e| e == EXT_DESKTOP_STATE);
-    let console = SettingsScope::active_console();
+    let allow_uac = can_authenticate_on_winlogon(
+        host_scope,
+        desktop_state,
+        state.pin_scope(),
+        resume_offer
+            .as_ref()
+            .filter(|_| can_resume)
+            .map(|slot| slot.scope),
+    ) && store::check_uac_control_policy();
+    session::wake_display(allow_uac).await?;
+    let (desktop, console) = handshake_desktop().await?;
+    let allow_popup = desktop == DesktopKind::Default && console.is_some();
     if !permits_desktop(host_scope, desktop, || console)
         || !is_desktop_controllable(desktop, allow_uac)
-        || (desktop == DesktopKind::Winlogon
-            && (!desktop_state || !(state.has_pin() || can_resume && resume_offer.is_some())))
+        || !(allow_popup || state.has_pin() || can_resume && resume_offer.is_some())
     {
         return write_wire_message(
             &mut stream,
@@ -1177,7 +1323,6 @@ async fn handle_incoming(
         return Err("No monitor".into());
     }
 
-    let allow_popup = desktop == DesktopKind::Default;
     let view_only = capabilities.contains(&Capability::ViewOnly);
     let device_attempt = if allow_popup && extra.iter().any(|ext| ext == EXT_REMEMBER_DEVICE) {
         DeviceAttempt::prepare(
@@ -1257,14 +1402,14 @@ async fn handle_incoming(
             .unwrap_or_else(|e| e.into_inner())
             .pin_generation;
         {
-            let now_desktop = query_active_input_desktop().unwrap_or(DesktopKind::Unknown);
+            let observation = handshake_desktop().await?;
             let (ok, vdd, devices) = state.consume_resume_ticket(
                 &slot,
                 &peer,
                 view_only,
                 &selected,
                 &capabilities,
-                now_desktop,
+                observation,
                 supplied_secret.as_deref().map(String::as_str),
             )?;
             resumed_devices = Some(devices);
@@ -1313,12 +1458,15 @@ async fn handle_incoming(
         AuthMode::HostApprovalPopup | AuthMode::RememberedDevice => console,
     };
     let access = proof.and_then(|proof| session_scope(host_scope, proof));
-    let post_desktop = crate::console_desktop();
+    let (post_desktop, post_console) =
+        if status == AuthStatus::Accepted && matches!(access, Some(SettingsScope::Console(_))) {
+            handshake_desktop().await?
+        } else {
+            (crate::console_desktop(), None)
+        };
     let post_uac = store::check_uac_control_policy();
     let desktop_still_ok = state.host_scope() == Some(host_scope)
-        && access.is_some_and(|scope| {
-            permits_desktop(scope, post_desktop, SettingsScope::active_console)
-        })
+        && access.is_some_and(|scope| permits_desktop(scope, post_desktop, || post_console))
         && is_desktop_controllable(post_desktop, post_uac)
         && (post_desktop == DesktopKind::Default
             || (desktop_state && (resumed || mode == AuthMode::UnattendedPin)));
@@ -1364,22 +1512,26 @@ async fn handle_incoming(
         offer = None;
     }
     let remember_until_unix = offer.as_ref().map(store::RememberOffer::until);
-    let shared = Arc::new(
-        SessionShared::new(
-            session_id.clone(),
-            peer.clone(),
-            selected.clone(),
-            view_only,
-            state.clone(),
-            temp_vdd.clone(),
-        )
-        .with_devices(devices.clone(), offer),
-    );
+    let mut shared = SessionShared::new(
+        session_id.clone(),
+        peer.clone(),
+        selected.clone(),
+        view_only,
+        state.clone(),
+        temp_vdd.clone(),
+    )
+    .with_devices(devices.clone(), offer);
     let summary = shared.summary();
     if resumed {
-        state.activate_resumed_session(access, summary, cancel_tx, temp_vdd.clone(), pin_gen)?;
+        shared.scope_held = state.activate_resumed_session(
+            access,
+            summary,
+            cancel_tx,
+            temp_vdd.clone(),
+            pin_gen,
+        )?;
     } else {
-        state.activate_new_session(
+        shared.scope_held = state.activate_new_session(
             &session_id,
             access,
             pin_gen,
@@ -1391,6 +1543,7 @@ async fn handle_incoming(
         cleanup_guard.session_id = Some(session_id.clone());
     }
 
+    let shared = Arc::new(shared);
     let mut next_ticket = can_resume
         .then(|| {
             state.issue_resume_ticket(
@@ -1474,28 +1627,32 @@ async fn monitor_tailnet_scope(scope: HostScope) {
 }
 
 async fn console_session_watchdog(expected_session: u32, state: &Arc<WorkerState>) {
+    let mut missing_since = None;
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tick.tick().await;
-        if query_active_console_session_id() != expected_session {
+        let console = ScopeCheck::console(expected_session, query_active_console_session_id());
+        if console.expires(&mut missing_since, Instant::now()) {
             return;
         }
-        // DPAPI and WTS queries may block. Keep them off the network runtime.
-        if state
-            .inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .active
-            .is_some()
         {
-            let worker = state.clone();
-            if tokio::task::spawn_blocking(move || worker.enforce_active_scope())
-                .await
-                .is_err()
-            {
-                return;
+            let inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(active) = &inner.active else {
+                continue;
+            };
+            if console != ScopeCheck::Ready {
+                active.scope_held.store(true, Ordering::Release);
+                state.files.cancel_session(&active.summary.session_id);
             }
+        }
+        // DPAPI and WTS queries may block. Keep them off the network runtime.
+        let worker = state.clone();
+        if tokio::task::spawn_blocking(move || worker.enforce_active_scope(console, false))
+            .await
+            .is_err()
+        {
+            return;
         }
     }
 }
@@ -1513,15 +1670,21 @@ async fn run_listener_supervisor(
     expected_session: u32,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
+    let mut missing_since = None;
     while !*shutdown_rx.borrow() {
-        if query_active_console_session_id() != expected_session {
+        let console = ScopeCheck::console(expected_session, query_active_console_session_id());
+        if console.expires(&mut missing_since, Instant::now()) {
             break;
         }
         let worker = state.clone();
         let ready = tokio::task::spawn_blocking(move || {
-            worker
-                .host_scope()
-                .is_some_and(|scope| scope == SettingsScope::Admin || permits_now(scope))
+            console == ScopeCheck::Ready
+                && worker
+                    .config_watch
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .enabled_scope(&worker.store)
+                    .is_some_and(|scope| scope == SettingsScope::Admin || permits_now(scope))
         })
         .await;
         if !matches!(ready, Ok(true)) {
@@ -1806,6 +1969,76 @@ mod tests {
     }
 
     #[test]
+    fn missing_console_is_bounded_but_a_verified_switch_is_immediate() {
+        let start = Instant::now();
+        let mut since = None;
+        for unavailable in [0, u32::MAX] {
+            assert_eq!(ScopeCheck::console(7, unavailable), ScopeCheck::Missing);
+        }
+        assert!(!ScopeCheck::Missing.expires(&mut since, start));
+        assert!(!ScopeCheck::Missing.expires(&mut since, start + Duration::from_millis(1999)));
+        assert!(!ScopeCheck::console(7, 7).expires(&mut since, start + CONSOLE_GRACE));
+        assert!(since.is_none());
+        assert!(!ScopeCheck::Missing.expires(&mut since, start));
+        assert!(ScopeCheck::Missing.expires(&mut since, start + CONSOLE_GRACE));
+        assert!(ScopeCheck::console(7, 8).expires(&mut since, start));
+    }
+
+    #[test]
+    fn console_scope_waits_for_the_same_user_after_uac() {
+        use DesktopKind::{Default, Unknown, Winlogon};
+        use ScopeCheck::{Held, Missing, Ready, Revoked};
+        let a = SettingsScope::Console([1; 32]);
+        let b = SettingsScope::Console([2; 32]);
+        let check = |desktop, user| ScopeCheck::desktop(a, desktop, || user);
+        assert_eq!(check(Default, None), Missing);
+        assert_eq!(check(Unknown, Some(a)), Missing);
+        assert_eq!(check(Winlogon, Some(a)), Held);
+        assert_eq!(check(Winlogon, None), Held);
+        let mut since = Some(Instant::now() - Duration::from_secs(10));
+        assert!(!Held.expires(&mut since, Instant::now()));
+        assert_eq!(check(Winlogon, Some(b)), Revoked);
+        assert_eq!(check(Default, Some(b)), Revoked);
+        assert_eq!(check(Default, Some(a)), Ready);
+        assert_eq!(
+            ScopeCheck::desktop(SettingsScope::Admin, Unknown, || None),
+            Missing
+        );
+    }
+
+    #[test]
+    fn admin_host_without_pin_supports_only_console_approval() {
+        use SettingsScope::{Admin, Console};
+        let (dir, state) = temp_worker_state("admin-popup");
+        let user = Console([1; 32]);
+        assert_eq!(state.auth_modes(true), [AuthMode::HostApprovalPopup]);
+        assert!(state.auth_modes(false).is_empty());
+        assert!(session_scope(Admin, user) == Some(user));
+        assert!(!can_authenticate_on_winlogon(
+            Admin,
+            true,
+            state.pin_scope(),
+            None
+        ));
+        assert!(!can_authenticate_on_winlogon(
+            Admin,
+            true,
+            Some(user),
+            Some(user)
+        ));
+        assert!(!can_authenticate_on_winlogon(
+            Admin,
+            false,
+            Some(Admin),
+            None
+        ));
+        assert!(!can_authenticate_on_winlogon(user, true, Some(Admin), None));
+        assert!(can_authenticate_on_winlogon(Admin, true, Some(Admin), None));
+        assert!(can_authenticate_on_winlogon(Admin, true, None, Some(Admin)));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn console_credentials_need_matching_user_and_default_desktop() {
         use DesktopKind::{Default, ScreenSaver, Unknown, Winlogon};
         use SettingsScope::{Admin, Console, LocalUser, Unbound};
@@ -1893,7 +2126,7 @@ mod tests {
         state.inner.lock().unwrap().active.as_mut().unwrap().scope =
             SettingsScope::Console([0; 32]);
         assert!(!state.can_attach_file_stream(&attempt, &peer));
-        state.enforce_active_scope();
+        state.enforce_active_scope(ScopeCheck::Ready, false);
         assert!(state.inner.lock().unwrap().active.is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -2105,7 +2338,7 @@ mod tests {
                     false,
                     &exts,
                     &caps,
-                    DesktopKind::Default,
+                    (DesktopKind::Default, None),
                     Some(&token)
                 )
                 .is_err());
@@ -2113,6 +2346,23 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
             return;
         }
+        let transient = if scope == SettingsScope::Admin {
+            DesktopKind::Unknown
+        } else {
+            DesktopKind::Default
+        };
+        assert!(state
+            .consume_resume_ticket(
+                &slot,
+                &peer,
+                false,
+                &exts,
+                &caps,
+                (transient, None),
+                Some(&token)
+            )
+            .is_err());
+        assert!(state.offer_resume(&peer).unwrap().is_some());
         let (ok, _, _) = state
             .consume_resume_ticket(
                 &slot,
@@ -2120,7 +2370,7 @@ mod tests {
                 false,
                 &exts,
                 &caps,
-                DesktopKind::Default,
+                (DesktopKind::Default, Some(SettingsScope::Console([2; 32]))),
                 Some(&token),
             )
             .unwrap();
@@ -2133,7 +2383,7 @@ mod tests {
                 false,
                 &exts,
                 &caps,
-                DesktopKind::Default,
+                (DesktopKind::Default, Some(scope)),
                 Some(&token),
             )
             .is_err());

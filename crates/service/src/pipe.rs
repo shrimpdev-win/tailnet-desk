@@ -94,13 +94,16 @@ fn verify_service(pipe: HANDLE) -> Result<(), ServiceError> {
 
 enum Limit {
     Deadline(Instant),
-    Session(u64),
+    Session(u64, Option<Instant>),
 }
 impl Limit {
     fn expired(&self) -> bool {
         match self {
             Self::Deadline(end) => Instant::now() >= *end,
-            Self::Session(epoch) => EPOCH.load(Ordering::Acquire) != *epoch,
+            Self::Session(epoch, retry) => {
+                EPOCH.load(Ordering::Acquire) != *epoch
+                    || retry.is_some_and(|at| Instant::now() >= at)
+            }
         }
     }
 }
@@ -296,6 +299,7 @@ pub struct ServiceIpcServer {
     security: PipeSecurityConfig,
     console: bool,
     epoch: u64,
+    retry_sid: Option<Instant>,
 }
 
 fn create(name: &str, sddl: &str, first: bool) -> Result<File, ServiceError> {
@@ -403,6 +407,7 @@ impl ServiceIpcServer {
             security,
             console: false,
             epoch: EPOCH.load(Ordering::Acquire),
+            retry_sid: None,
         })
     }
 
@@ -421,33 +426,57 @@ impl ServiceIpcServer {
         )?;
         server.console = true;
         server.epoch = epoch;
+        server.schedule_sid_retry();
         Ok(server)
     }
 
+    // A logon notification can precede the availability of the user's token.
+    // Retain the restricted DACL and retry even if no client can connect yet.
+    fn schedule_sid_retry(&mut self) {
+        self.retry_sid = self
+            .security
+            .allowed_user_sid
+            .is_none()
+            .then(|| Instant::now() + Duration::from_secs(2));
+    }
+
     fn refresh_session(&mut self) -> Result<(), ServiceError> {
-        let epoch = EPOCH.load(Ordering::Acquire);
-        if epoch == self.epoch {
+        if !Limit::Session(self.epoch, self.retry_sid).expired() {
             return Ok(());
         }
+        let epoch = EPOCH.load(Ordering::Acquire);
         if self.console {
-            self.security.allowed_user_sid = caller::active_user_sid();
-            self.sddl = build_pipe_sddl(&self.security)?;
-            let mut sd = PSECURITY_DESCRIPTOR::default();
-            // SAFETY: Update the pipe object in place so the name never lapses.
-            unsafe {
-                ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                    &HSTRING::from(self.sddl.as_str()),
-                    SDDL_REVISION_1,
-                    &mut sd,
-                    None,
-                )?;
-                let result =
-                    SetKernelObjectSecurity(handle(&self.pipe), DACL_SECURITY_INFORMATION, sd);
-                let _ = LocalFree(HLOCAL(sd.0));
-                result?;
+            let sid = caller::active_user_sid();
+            if self.security.allowed_user_sid != sid {
+                self.replace_console_access(sid)?;
             }
+            self.schedule_sid_retry();
         }
         self.epoch = epoch;
+        Ok(())
+    }
+
+    fn replace_console_access(&mut self, sid: Option<String>) -> Result<(), ServiceError> {
+        let security = PipeSecurityConfig {
+            allowed_user_sid: sid,
+            ..self.security.clone()
+        };
+        let sddl = build_pipe_sddl(&security)?;
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: Update the pipe object in place so the name never lapses.
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                &HSTRING::from(sddl.as_str()),
+                SDDL_REVISION_1,
+                &mut sd,
+                None,
+            )?;
+            let result = SetKernelObjectSecurity(handle(&self.pipe), DACL_SECURITY_INFORMATION, sd);
+            let _ = LocalFree(HLOCAL(sd.0));
+            result?;
+        }
+        self.security = security;
+        self.sddl = sddl;
         Ok(())
     }
 
@@ -491,10 +520,15 @@ impl ServiceIpcServer {
                     continue;
                 }
                 let accepted_epoch = self.epoch;
-                let result = operation(&self.pipe, stop, Limit::Session(self.epoch), |h, ov| {
-                    // SAFETY: operation keeps the overlapped record alive.
-                    unsafe { ConnectNamedPipe(h, Some(ov)) }
-                });
+                let result = operation(
+                    &self.pipe,
+                    stop,
+                    Limit::Session(self.epoch, self.retry_sid),
+                    |h, ov| {
+                        // SAFETY: operation keeps the overlapped record alive.
+                        unsafe { ConnectNamedPipe(h, Some(ov)) }
+                    },
+                );
                 if stop.load(Ordering::Acquire) {
                     break;
                 }
@@ -527,6 +561,16 @@ impl ServiceIpcServer {
             Ok(())
         })
     }
+}
+
+#[cfg(test)]
+#[test]
+fn missing_sid_interrupts_idle_listener_without_another_logon() {
+    let epoch = EPOCH.load(Ordering::Acquire);
+    assert!(Limit::Session(epoch, Some(Instant::now())).expired());
+    assert!(!Limit::Session(epoch, Some(Instant::now() + TIMEOUT)).expired());
+    assert!(!Limit::Session(epoch, None).expired());
+    assert!(Limit::Session(epoch.wrapping_sub(1), None).expired());
 }
 
 #[cfg(test)]
@@ -568,6 +612,7 @@ fn idle_connection_does_not_block_second_client() {
         security: PipeSecurityConfig::default(),
         console: false,
         epoch: EPOCH.load(Ordering::Acquire),
+        retry_sid: None,
     };
     let stop = AtomicBool::new(false);
     thread::scope(|scope| {
@@ -610,6 +655,7 @@ fn pipe_exhaustion_recovers_without_releasing_the_name() {
         security: PipeSecurityConfig::default(),
         console: false,
         epoch: EPOCH.load(Ordering::Acquire),
+        retry_sid: None,
     };
     let mut instances: Vec<_> = (1..24)
         .map(|_| create(&name, &sddl, false).unwrap())

@@ -623,17 +623,28 @@ impl DeviceSession {
     }
 
     pub fn permits_resume(&self, now: u64) -> bool {
+        self.resume_permission(now) == Some(true)
+    }
+
+    // None means the console cannot be observed. Never grant access in this
+    // state, but leave a still-valid single-use proof available for a retry.
+    pub(crate) fn resume_permission(&self, now: u64) -> Option<bool> {
         let Some(lease) = self.lease.get() else {
-            return true;
+            return Some(true);
         };
         let Ok(_guard) = lease.store.lock_devices() else {
-            return false;
+            return Some(false);
         };
-        lease.store.device_book().is_ok_and(|book| {
+        if !lease.store.device_book().is_ok_and(|book| {
             book.find(&lease.binding, lease.view_only, now)
                 .is_some_and(|g| g.summary.id == lease.id)
-                && lease.store.worker_account() == Some(lease.binding.account)
-        })
+        }) {
+            return Some(false);
+        }
+        lease
+            .store
+            .worker_account()
+            .map(|account| account == lease.binding.account)
     }
 }
 
@@ -936,6 +947,22 @@ mod tests {
         console.switch(Some(USER_A));
         assert!(existing.permits_resume(START + 32));
         assert_eq!(store.device_access(START + 32).unwrap().devices.len(), 1);
+    }
+
+    #[test]
+    fn resume_distinguishes_missing_user_from_revoked_access() {
+        let Temp(ref store) = Temp::new();
+        let console = ConsoleGuard::service();
+        store.set_remember_policy(true).unwrap();
+        let session = enroll(store, "viewer", false);
+        console.switch(None);
+        assert_eq!(session.resume_permission(START + 10), None);
+        assert!(!session.permits_resume(START + 10));
+        console.switch(Some(USER_B));
+        assert_eq!(session.resume_permission(START + 11), Some(false));
+        console.switch(Some(USER_A));
+        assert_eq!(session.resume_permission(START + 12), Some(true));
+        assert_eq!(session.resume_permission(END + 1), Some(false));
     }
 
     #[test]
