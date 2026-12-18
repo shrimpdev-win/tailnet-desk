@@ -32,6 +32,20 @@ use windows::{
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
+fn request_stop(stop: &AtomicBool) {
+    stop.store(true, Ordering::Release);
+    notify_session_change(0);
+}
+
+// Drop inside the scope, before it joins even a partially started monitor pair.
+struct StopOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        request_stop(self.0);
+    }
+}
+
 unsafe extern "system" fn control(
     code: u32,
     event: u32,
@@ -40,8 +54,7 @@ unsafe extern "system" fn control(
 ) -> u32 {
     match code {
         SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
-            STOP.store(true, Ordering::Release);
-            notify_session_change(0);
+            request_stop(&STOP);
             0
         }
         SERVICE_CONTROL_SESSIONCHANGE => {
@@ -97,20 +110,24 @@ unsafe extern "system" fn service_main(_count: u32, _args: *mut PWSTR) {
         let manager = Arc::new(HostManager::system_default()?);
         install_global_manager(manager.clone());
         let mut server = ServiceIpcServer::console_server()?;
-        report(SERVICE_RUNNING, 0)?;
         let result = std::thread::scope(|scope| {
-            let monitor_mgr = manager.clone();
-            scope.spawn(|| SessionHelperLauncher::monitor(&STOP));
-            scope.spawn(move || monitor_mgr.monitor(&STOP));
-            let result = server.serve_until(&STOP);
-            STOP.store(true, Ordering::Release);
-            manager.wake();
-            result
+            let _shutdown = StopOnDrop(&STOP);
+            std::thread::Builder::new()
+                .name("svc-helper-monitor".into())
+                .spawn_scoped(scope, || SessionHelperLauncher::monitor(&STOP))
+                .map_err(|e| ServiceError::Win32(format!("helper monitor: {e}")))?;
+            std::thread::Builder::new()
+                .name("svc-host-monitor".into())
+                .spawn_scoped(scope, || manager.monitor(&STOP))
+                .map_err(|e| ServiceError::Win32(format!("host monitor: {e}")))?;
+            report(SERVICE_RUNNING, 0)?;
+            server.serve_until(&STOP)
         });
         report(SERVICE_STOP_PENDING, 0)?;
         result
     };
-    let result = run();
+    let result = std::panic::catch_unwind(run)
+        .unwrap_or_else(|_| Err(ServiceError::Win32("service thread panicked".into())));
     if let Err(e) = &result {
         tracing::error!(error=%e,"service failed");
         if matches!(e, ServiceError::PipeSquatted) {
@@ -129,6 +146,24 @@ unsafe extern "system" fn service_main(_count: u32, _args: *mut PWSTR) {
         Err(_) => 1,
     };
     let _ = report(SERVICE_STOPPED, code);
+}
+
+#[test]
+fn partial_monitor_start_signals_stop_before_join() {
+    let stop = AtomicBool::new(false);
+    let result = std::thread::scope(|scope| {
+        let _shutdown = StopOnDrop(&stop);
+        std::thread::Builder::new().spawn_scoped(scope, || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !stop.load(Ordering::Acquire) {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        })?;
+        Err::<(), _>(std::io::Error::other("second monitor failed"))
+    });
+    assert!(result.is_err());
+    assert!(stop.load(Ordering::Acquire));
 }
 
 fn enable_physical_coordinates() {

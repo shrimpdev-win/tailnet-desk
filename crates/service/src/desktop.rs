@@ -60,14 +60,21 @@ pub fn query_active_input_desktop() -> Result<DesktopKind, ServiceError> {
 
 fn classify_desktop(name: &[u16]) -> DesktopKind {
     let end = name.iter().position(|c| *c == 0).unwrap_or(name.len());
-    match String::from_utf16_lossy(&name[..end])
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "default" => DesktopKind::Default,
-        "winlogon" => DesktopKind::Winlogon,
-        "screensaver" | "screen-saver" => DesktopKind::ScreenSaver,
-        _ => DesktopKind::Unknown,
+    let matches = |expected: &[u8]| {
+        end == expected.len()
+            && name[..end]
+                .iter()
+                .zip(expected)
+                .all(|(&unit, byte)| unit <= 0x7f && (unit as u8).eq_ignore_ascii_case(byte))
+    };
+    if matches(b"Default") {
+        DesktopKind::Default
+    } else if matches(b"Winlogon") {
+        DesktopKind::Winlogon
+    } else if matches(b"ScreenSaver") || matches(b"screen-saver") {
+        DesktopKind::ScreenSaver
+    } else {
+        DesktopKind::Unknown
     }
 }
 
@@ -76,12 +83,20 @@ fn desktop_classification_is_exact_and_never_guesses_default() {
     use DesktopKind::*;
     for (name, expected) in [
         ("DEFAULT\0garbage", Default),
+        ("dEfAuLt", Default),
+        ("wINloGOn", Winlogon),
         ("Winlogon", Winlogon),
         ("ScreenSaver", ScreenSaver),
         ("screen-SAVER", ScreenSaver),
         ("", Unknown),
         ("Default ", Unknown),
         ("Winlogon2", Unknown),
+        ("Defaul", Unknown),
+        ("ScreenSaverExtra", Unknown),
+        ("screen-saver2", Unknown),
+        ("screen saver", Unknown),
+        ("Other", Unknown),
+        ("\u{144}efault", Unknown), // Low byte alone would match 'D'.
     ] {
         assert_eq!(
             classify_desktop(&name.encode_utf16().collect::<Vec<_>>()),

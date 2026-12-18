@@ -218,12 +218,21 @@ impl CaptureLoop {
         self.invalidate();
     }
 
+    fn reserve_boundary(&self) -> Result<Option<mpsc::OwnedPermit<Boundary>>, String> {
+        match self.output.boundaries.clone().try_reserve_owned() {
+            Ok(slot) => Ok(Some(slot)),
+            Err(mpsc::error::TrySendError::Full(_)) => Ok(None),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err("Session ended".into()),
+        }
+    }
+
     fn boundary(
         &mut self,
+        slot: mpsc::OwnedPermit<Boundary>,
         ids: Vec<u32>,
         cause: MonitorChangeCause,
         code: Option<ErrorCode>,
-    ) -> Result<(), String> {
+    ) {
         self.queues.retain(|id, _| ids.contains(id));
         self.retry.retain(|id, _| ids.contains(id));
         self.keys.retain(|id| ids.contains(id));
@@ -233,21 +242,27 @@ impl CaptureLoop {
             }
         }
         self.active = ids.clone();
-        self.output
-            .boundaries
-            .try_send(Boundary {
-                epoch: self.epoch,
-                ids,
-                cause,
-                code,
-            })
-            .map_err(|_| "Session ended".to_owned())
+        slot.send(Boundary {
+            epoch: self.epoch,
+            ids,
+            cause,
+            code,
+        });
     }
 
-    fn change(&mut self, ids: Vec<u32>) -> Result<(), String> {
-        if self.active.is_empty() || (!self.tagged && !self.ready) {
-            return Ok(());
+    // Keep one blocked selection ahead of later commands without blocking capture.
+    fn change(&mut self, ids: Vec<u32>) -> Result<Option<Vec<u32>>, String> {
+        if self.active.is_empty() {
+            // Only the layout notification can represent zero outputs.
+            return Ok(None);
         }
+        if !self.tagged && !self.ready {
+            // Legacy viewers cannot receive a rejection during recovery.
+            return Ok(Some(ids));
+        }
+        let Some(slot) = self.reserve_boundary()? else {
+            return Ok(Some(ids));
+        };
         let now = Instant::now();
         self.changes
             .retain(|&at| now.duration_since(at) < Duration::from_secs(1));
@@ -263,7 +278,8 @@ impl CaptureLoop {
                 && tiles_fit(&ids, &self.layout)
                 && (self.active == ids || self.source.set_active_monitors(&ids).is_ok())
             {
-                return self.boundary(ids, MonitorChangeCause::Applied, None);
+                self.boundary(slot, ids, MonitorChangeCause::Applied, None);
+                return Ok(None);
             } else {
                 ErrorCode::CaptureUnavailable
             }
@@ -272,10 +288,12 @@ impl CaptureLoop {
             return Err("Monitor unavailable".into());
         }
         self.boundary(
+            slot,
             self.active.clone(),
             MonitorChangeCause::Rejected,
             Some(error),
-        )
+        );
+        Ok(None)
     }
 
     fn refresh(
@@ -304,12 +322,16 @@ impl CaptureLoop {
             if retained.is_empty() {
                 return Err("No subscribed monitor available".into());
             }
+            if retained != self.active {
+                // Suspend polling detached outputs until the writer has room.
+                self.ready = false;
+                let Some(slot) = self.reserve_boundary()? else {
+                    return Ok(());
+                };
+                self.boundary(slot, retained, MonitorChangeCause::Removed, None);
+            }
             self.layout
                 .retain(|old| live.iter().any(|m| m.id == old.id && same_mode(old, m)));
-            if retained != self.active {
-                self.ready = false;
-                self.boundary(retained, MonitorChangeCause::Removed, None)?;
-            }
         }
         if self.ready || self.active.is_empty() {
             return Ok(());
@@ -442,6 +464,10 @@ impl CaptureRefresh {
 
     pub(super) fn request(&self) {
         self.requested.store(true, Ordering::Release);
+        self.wake();
+    }
+
+    pub(super) fn wake(&self) {
         if let Some(waker) = self.waker.get() {
             waker.wake();
         }
@@ -492,6 +518,7 @@ pub(super) fn spawn_capture_thread(
             let mut held = false;
             let mut force = initial.monitors.is_empty();
             let mut cursor = 0usize;
+            let mut deferred = None;
 
             while !cap.output.frames.is_closed() {
                 let start = Instant::now();
@@ -525,18 +552,23 @@ pub(super) fn spawn_capture_thread(
                     }
                 }
 
-                while let Ok(command) = commands.try_recv() {
+                while let Some(command) = deferred.take().or_else(|| commands.try_recv().ok()) {
                     match command {
                         ControlCommand::SetActiveMonitors { monitor_ids } => {
-                            if cap.change(monitor_ids).is_err() {
-                                return;
+                            match cap.change(monitor_ids) {
+                                Ok(None) => continue,
+                                Ok(Some(monitor_ids)) => {
+                                    deferred =
+                                        Some(ControlCommand::SetActiveMonitors { monitor_ids });
+                                    break;
+                                }
+                                Err(_) => return,
                             }
-                            continue;
                         }
                         ControlCommand::SelectMonitor { monitor_id } => {
-                            if cap.change(vec![monitor_id]).is_err() {
-                                return;
-                            }
+                            deferred = Some(ControlCommand::SetActiveMonitors {
+                                monitor_ids: vec![monitor_id],
+                            });
                             continue;
                         }
                         ControlCommand::SetQuality {
@@ -553,7 +585,10 @@ pub(super) fn spawn_capture_thread(
                             if !bridge.scope_held.load(Ordering::Acquire) {
                                 tailnet_desk_input::wake_console_display(cap.allow_uac);
                             }
-                            next_check = start;
+                            // Healthy outputs only need a new baseline.
+                            if !cap.ready || cap.active.is_empty() || !cap.retry.is_empty() {
+                                next_check = start;
+                            }
                             for deadline in cap.retry.values_mut() {
                                 *deadline = start;
                             }
@@ -905,6 +940,58 @@ pub(super) async fn write_session_packets(
 mod tests {
     use super::*;
     use tailnet_desk_capture::{FrameSource, MockFrameSource, RectHint};
+
+    #[test]
+    fn wake_preserves_explicit_refresh_without_requesting_enumeration() {
+        let refresh = CaptureRefresh::for_test();
+        refresh.wake();
+        assert!(!refresh.requested.load(Ordering::Acquire));
+        refresh.request();
+        refresh.wake();
+        assert!(refresh.requested.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn full_boundaries_defer_changes_without_retiring_or_charging() {
+        let (output, mut input) = video_channel();
+        let mut cap = CaptureLoop {
+            source: MultiMonitorCaptureManager::new().unwrap(),
+            output,
+            active: vec![0],
+            queues: HashMap::from([(0, FrameQueue::default())]),
+            keys: HashSet::new(),
+            retry: HashMap::new(),
+            changes: VecDeque::new(),
+            epoch: 1,
+            ready: true,
+            layout: MockFrameSource::new(8, 8).list_monitors().unwrap(),
+            desktop: DesktopKind::Default,
+            tagged: true,
+            allow_uac: false,
+        };
+        let retired = cap.queues[&0].retired.clone();
+        let slots: Vec<_> = (0..16)
+            .map(|_| cap.reserve_boundary().unwrap().unwrap())
+            .collect();
+        let pending = cap.change(vec![0]).unwrap().unwrap();
+        assert_eq!(cap.change(vec![99]).unwrap(), Some(vec![99]));
+        assert!(cap.changes.is_empty());
+        assert_eq!(cap.active, [0]);
+        assert!(!retired.load(Ordering::Acquire));
+        drop(slots);
+        assert_eq!(cap.change(pending).unwrap(), None);
+        assert_eq!(cap.change(vec![99]).unwrap(), None);
+        let applied = input.boundaries.try_recv().unwrap();
+        assert_eq!(applied.cause, MonitorChangeCause::Applied);
+        assert_eq!(applied.ids, [0]);
+        let rejected = input.boundaries.try_recv().unwrap();
+        assert_eq!(rejected.cause, MonitorChangeCause::Rejected);
+        assert_eq!(rejected.code, Some(ErrorCode::ProtocolMismatch));
+        assert_eq!(rejected.ids, [0]);
+        assert!(!retired.load(Ordering::Acquire));
+        drop(input);
+        assert!(cap.change(vec![0]).is_err());
+    }
 
     fn pending(sequence: u64, key: bool) -> PendingFrame {
         let mut source = MockFrameSource::new(16, 16);

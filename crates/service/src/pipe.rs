@@ -552,15 +552,49 @@ impl ServiceIpcServer {
                 }
                 let security = self.security.clone();
                 let epoch = self.epoch;
-                workers.push(scope.spawn(move || {
-                    if let Err(err) = exchange(connected, &security, stop, epoch) {
-                        tracing::debug!(error=%err,"pipe exchange closed");
-                    }
-                }));
+                let worker =
+                    thread::Builder::new()
+                        .name("svc-pipe".into())
+                        .spawn_scoped(scope, move || {
+                            if let Err(err) = exchange(connected, &security, stop, epoch) {
+                                tracing::debug!(error=%err,"pipe exchange closed");
+                            }
+                        });
+                track_worker(&mut workers, worker);
             }
             Ok(())
         })
     }
+}
+
+fn track_worker<'scope>(
+    workers: &mut Vec<thread::ScopedJoinHandle<'scope, ()>>,
+    worker: std::io::Result<thread::ScopedJoinHandle<'scope, ()>>,
+) {
+    match worker {
+        Ok(handle) => workers.push(handle),
+        Err(error) => {
+            // The failed closure drops the connected pipe. Keep the replacement
+            // listener open and back off before accepting another client.
+            tracing::warn!(%error, "pipe worker unavailable");
+            sleep(POLL);
+        }
+    }
+}
+
+#[test]
+fn failed_worker_start_preserves_capacity_for_the_next_client() {
+    thread::scope(|scope| {
+        let mut workers = Vec::new();
+        track_worker(&mut workers, Err(std::io::Error::other("spawn failed")));
+        assert!(workers.is_empty());
+        track_worker(
+            &mut workers,
+            thread::Builder::new().spawn_scoped(scope, || {}),
+        );
+        assert_eq!(workers.len(), 1);
+        workers.pop().unwrap().join().unwrap();
+    });
 }
 
 #[cfg(test)]

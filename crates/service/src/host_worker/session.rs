@@ -862,13 +862,10 @@ pub(super) struct InputActor {
 }
 
 impl InputActor {
-    fn spawn(allow_uac: bool, scope_held: Arc<AtomicBool>) -> Self {
-        let (tx, mut rx) = mpsc::channel::<InputJob>(64);
-        let policy = Arc::new(AtomicBool::new(allow_uac));
-        let live_policy = policy.clone();
-        let _ = thread::Builder::new()
-            .name("svc-host-input".into())
-            .spawn(move || {
+    fn spawn(allow_uac: bool, scope_held: Arc<AtomicBool>) -> Result<Self, String> {
+        Self::spawn_with(allow_uac, |mut rx, live_policy| {
+            let builder = thread::Builder::new().name("svc-host-input".into());
+            builder.spawn(move || {
                 let queue = PendingReleaseQueue::new();
                 queue.set_desktop_epoch(0);
                 let mut injector =
@@ -942,11 +939,24 @@ impl InputActor {
                 drop(actions);
                 drop(injector);
                 let _ = tailnet_desk_input::release_thread_desktop();
-            });
-        Self {
+            })
+        })
+    }
+
+    fn spawn_with(
+        allow_uac: bool,
+        spawn: impl FnOnce(
+            mpsc::Receiver<InputJob>,
+            Arc<AtomicBool>,
+        ) -> std::io::Result<thread::JoinHandle<()>>,
+    ) -> Result<Self, String> {
+        let (tx, rx) = mpsc::channel(64);
+        let policy = Arc::new(AtomicBool::new(allow_uac));
+        spawn(rx, policy.clone()).map_err(|_| "Input thread unavailable".to_owned())?;
+        Ok(Self {
             tx,
             allow_uac: policy,
-        }
+        })
     }
 
     async fn inject(
@@ -1530,12 +1540,12 @@ async fn capture_control(
     // Preserve ordered monitor acknowledgements and the latest quality setting.
     // Wake a parked consumer before awaiting capacity, and again after enqueue.
     if ctl.capacity() == 0 {
-        refresh.request();
+        refresh.wake();
     }
     ctl.send(command)
         .await
         .map_err(|_| "Capture stopped".to_owned())?;
-    refresh.request();
+    refresh.wake();
     Ok(())
 }
 
@@ -2124,6 +2134,7 @@ pub(super) async fn run_active_session(args: ActiveSessionArgs) -> Result<(), St
         mut cancel_rx,
     } = args;
 
+    let file_guard = SessionFileGuard(&shared);
     let allow_uac = shared.allows_uac_control();
     wake_display(allow_uac).await?;
     let mut initial = SessionSnapshot::initial(monitors.clone(), allow_uac);
@@ -2147,8 +2158,7 @@ pub(super) async fn run_active_session(args: ActiveSessionArgs) -> Result<(), St
     let clip_img = shared.has_ext(EXT_CLIPBOARD_IMAGE);
     let h264 = capabilities.contains(&Capability::H264AnnexB);
 
-    let file_guard = SessionFileGuard(&shared);
-    let input = InputActor::spawn(allow_uac, shared.scope_held.clone());
+    let input = InputActor::spawn(allow_uac, shared.scope_held.clone())?;
     let clipboard = Arc::new(ClipboardWorker::spawn(
         shared.clone(),
         snapshot_tx.subscribe(),
@@ -2578,10 +2588,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn input_start_failure_ends_session_without_resume_grace() {
+        let (shared, dir) = clipboard_fixture();
+        let epoch = shared.clipboard_epoch();
+        let start = || {
+            let _guard = SessionFileGuard(&shared);
+            let _input = InputActor::spawn_with(false, |_, _| {
+                Err(std::io::Error::other("thread creation failed"))
+            })?;
+            Ok::<_, String>(())
+        };
+        let error = start().unwrap_err();
+        assert_eq!(error, "Input thread unavailable");
+        assert!(!is_transient_error(&error));
+        assert!(shared.is_held());
+        assert_ne!(shared.clipboard_epoch(), epoch);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[tokio::test]
     async fn scope_hold_stops_queued_input_and_stale_ack_cannot_resume_io() {
         let (shared, dir) = clipboard_fixture();
-        let input = InputActor::spawn(false, shared.scope_held.clone());
+        let input = InputActor::spawn(false, shared.scope_held.clone()).unwrap();
         let old = Arc::new(SessionSnapshot::initial(sample_monitors(), false));
         let bounds = VirtualDesktopBounds::from_monitors(&old.monitors).unwrap();
         shared.scope_held.store(true, Ordering::Release);
@@ -2615,7 +2644,7 @@ mod tests {
             DesktopKind::Unknown,
             DesktopKind::Winlogon,
         ] {
-            let input = InputActor::spawn(false, Arc::default());
+            let input = InputActor::spawn(false, Arc::default()).unwrap();
             let old = Arc::new(SessionSnapshot::initial(sample_monitors(), false));
             let bounds = VirtualDesktopBounds::from_monitors(&old.monitors).unwrap();
             let (snapshot, current) = watch::channel(old.clone());
