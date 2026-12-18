@@ -23,6 +23,16 @@ use zeroize::{Zeroize, Zeroizing};
 
 const VIEWER_QUEUE_CAPACITY: usize = 256;
 const VIEWER_IDLE: Duration = Duration::from_secs(30);
+// Every negotiated multi-monitor video packet, fragmented or not, fits 16 KiB on the wire.
+const MAX_TAGGED_VIDEO_BYTES: usize = 16 * 1024 - FRAME_HEADER_LEN;
+
+fn video_limit(multi: bool) -> usize {
+    if multi {
+        MAX_TAGGED_VIDEO_BYTES
+    } else {
+        MAX_FRAME_PAYLOAD_BYTES
+    }
+}
 
 // Only locally classified transport failures can enter the resume path.
 pub(crate) fn transient(error: &str) -> bool {
@@ -90,6 +100,19 @@ impl std::ops::Deref for Packet {
     }
 }
 
+// The declared length is untrusted. A failed reservation must end this
+// connection instead of aborting the process.
+fn frame_buffer(raw: [u8; FRAME_HEADER_LEN], size: usize) -> R<Vec<u8>> {
+    let total = FRAME_HEADER_LEN.checked_add(size).ok_or("Invalid frame")?;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(total)
+        .map_err(|_| "Frame allocation failed")?;
+    bytes.extend_from_slice(&raw);
+    bytes.resize(total, 0);
+    Ok(bytes)
+}
+
 async fn read_body(
     reader: &mut (impl AsyncRead + Unpin),
     raw: [u8; FRAME_HEADER_LEN],
@@ -99,9 +122,7 @@ async fn read_body(
     if size == 0 || size > limit {
         return Err("Invalid frame".into());
     }
-    let mut bytes = vec![0; FRAME_HEADER_LEN + size];
-    bytes[..FRAME_HEADER_LEN].copy_from_slice(&raw);
-    let mut packet = Packet::new(bytes);
+    let mut packet = Packet::new(frame_buffer(raw, size)?);
     let data: &mut [u8] = match &mut packet {
         Packet::Plain(bytes) => bytes,
         Packet::Sensitive(bytes) => bytes,
@@ -125,7 +146,7 @@ pub(crate) async fn session_packet(
     limit: usize,
 ) -> R<Option<Zeroizing<Vec<u8>>>> {
     // The local host reader retains its original guarded buffer contract.
-    Ok(viewer_packet(reader, limit)
+    Ok(viewer_packet(reader, limit, usize::MAX)
         .await?
         .map(|packet| match packet {
             Packet::Plain(bytes) => Zeroizing::new(bytes),
@@ -133,7 +154,12 @@ pub(crate) async fn session_packet(
         }))
 }
 
-async fn viewer_packet(reader: &mut (impl AsyncRead + Unpin), limit: usize) -> R<Option<Packet>> {
+// Errors leave the body unread, so the caller must drop the connection.
+async fn viewer_packet(
+    reader: &mut (impl AsyncRead + Unpin),
+    limit: usize,
+    video_limit: usize,
+) -> R<Option<Packet>> {
     let (raw, header) = read_header(reader).await?;
     let size = header.payload_len as usize;
     if header.kind == FrameKind::Clipboard && size == 0 {
@@ -154,6 +180,11 @@ async fn viewer_packet(reader: &mut (impl AsyncRead + Unpin), limit: usize) -> R
         }
         return Ok(None);
     }
+    let limit = if header.kind == FrameKind::Video {
+        limit.min(video_limit)
+    } else {
+        limit
+    };
     read_body(reader, raw, size, limit).await.map(Some)
 }
 
@@ -881,7 +912,8 @@ async fn read_packets(
     };
     let mut clipboard_images = images.then(ClipboardImageAssembler::new);
     loop {
-        let Some(bytes) = timeout(VIEWER_IDLE, viewer_packet(reader, MAX_FRAME_PAYLOAD_BYTES))
+        let next = viewer_packet(reader, MAX_FRAME_PAYLOAD_BYTES, video_limit(multi));
+        let Some(bytes) = timeout(VIEWER_IDLE, next)
             .await
             .map_err(|_| "Heartbeat lost")??
         else {
@@ -918,24 +950,23 @@ async fn read_packets(
             };
             if let Some(frame) = complete.map_err(|e| e.to_string())? {
                 let mid = frame.monitor_id;
+                {
+                    let mut inner = state.lock()?;
+                    let Some(s) = video_target(&mut inner, id, &frame, multi)? else {
+                        continue;
+                    };
+                    if !s.admit_frame(mid, frame.sequence, frame.is_keyframe)? {
+                        continue;
+                    }
+                }
+                // Encoding copies the whole frame, so never do it under the state lock.
                 let data = viewer_payload(&frame)?;
                 let label = {
                     let mut inner = state.lock()?;
-                    let s = inner.viewers.get_mut(id).ok_or("Session unavailable")?;
-                    if !s.subscribed.contains(&mid) {
-                        if multi {
-                            return Err("Unsubscribed monitor".into());
-                        }
+                    // A window command can change the layout while unlocked.
+                    let Some(s) = video_target(&mut inner, id, &frame, multi)? else {
                         continue;
-                    }
-                    if !s
-                        .info
-                        .monitors
-                        .iter()
-                        .any(|m| m.id == mid && m.width == frame.width && m.height == frame.height)
-                    {
-                        return Err("Frame geometry mismatch".into());
-                    }
+                    };
                     if !s.queue_received(mid, frame.sequence, frame.is_keyframe, data, received)?
                         || !s.info.open_monitor_ids.contains(&mid)
                     {
@@ -1061,6 +1092,32 @@ async fn read_packets(
     }
 }
 
+// None skips a late frame from a legacy host.
+fn video_target<'a>(
+    inner: &'a mut Inner,
+    id: &str,
+    frame: &EncodedFrame,
+    multi: bool,
+) -> R<Option<&'a mut Session>> {
+    let s = inner.viewers.get_mut(id).ok_or("Session unavailable")?;
+    let mid = frame.monitor_id;
+    if !s.subscribed.contains(&mid) {
+        if multi {
+            return Err("Unsubscribed monitor".into());
+        }
+        return Ok(None);
+    }
+    if !s
+        .info
+        .monitors
+        .iter()
+        .any(|m| m.id == mid && m.width == frame.width && m.height == frame.height)
+    {
+        return Err("Frame geometry mismatch".into());
+    }
+    Ok(Some(s))
+}
+
 pub(crate) fn viewer_payload(frame: &EncodedFrame) -> R<Vec<u8>> {
     encode_video_payload(frame).map_err(|e| e.to_string())
 }
@@ -1175,6 +1232,122 @@ mod clipboard_frame_tests {
         malformed[6] = FrameKind::Control as u8;
         malformed.push(b'{');
         assert!(session_message(&malformed).is_err());
+    }
+}
+
+#[cfg(test)]
+mod video_receive_tests {
+    use super::*;
+
+    fn frame(sequence: u64, payload: usize, key: bool) -> EncodedFrame {
+        EncodedFrame {
+            sequence,
+            monitor_id: 0,
+            width: 16,
+            height: 16,
+            timestamp_ms: 1,
+            codec: VideoCodec::H264AnnexB,
+            is_keyframe: key,
+            rects: vec![],
+            payload: vec![7; payload],
+        }
+    }
+
+    fn declared(size: usize) -> Vec<u8> {
+        let mut wire = split_encoded_frame_chunks(&frame(1, 1, true), usize::MAX)
+            .unwrap()
+            .remove(0);
+        wire[8..12].copy_from_slice(&(size as u32).to_be_bytes());
+        wire.truncate(FRAME_HEADER_LEN);
+        wire
+    }
+
+    async fn read(mut wire: &[u8], multi: bool) -> R<Option<Packet>> {
+        viewer_packet(&mut wire, MAX_FRAME_PAYLOAD_BYTES, video_limit(multi)).await
+    }
+
+    #[tokio::test]
+    async fn negotiated_video_length_is_rejected_before_the_body_is_read() {
+        let mut wire = declared(MAX_TAGGED_VIDEO_BYTES + 1);
+        wire.resize(FRAME_HEADER_LEN + MAX_TAGGED_VIDEO_BYTES + 1, 0);
+        let mut reader = wire.as_slice();
+        let result = viewer_packet(&mut reader, MAX_FRAME_PAYLOAD_BYTES, video_limit(true)).await;
+        assert_eq!(result.err().unwrap(), "Invalid frame");
+        assert_eq!(reader.len(), MAX_TAGGED_VIDEO_BYTES + 1);
+        // The legacy limit still accepts the same packet.
+        assert!(read(&wire, false).await.unwrap().is_some());
+        assert_eq!(
+            read(&declared(MAX_FRAME_PAYLOAD_BYTES + 1), false)
+                .await
+                .err()
+                .unwrap(),
+            "Invalid frame"
+        );
+        // Only video is bound by the chunk size.
+        let text = encode_wire_message(&WireMessage::ClipboardText {
+            text: "x".repeat(32 * 1024),
+            sequence: 1,
+        })
+        .unwrap();
+        assert!(read(&text, true).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn whole_and_fragmented_multi_monitor_video_pass() {
+        for payload in [100, 40_000] {
+            let sent = frame(1, payload, true);
+            let parts = split_encoded_frame_chunks_tagged(&sent, usize::MAX).unwrap();
+            assert_eq!(parts.len() == 1, payload == 100);
+            let wire = parts.concat();
+            let mut reader = wire.as_slice();
+            let mut assembler = MultiMonitorChunkAssembler::default();
+            let mut complete = None;
+            while !reader.is_empty() {
+                let packet = viewer_packet(&mut reader, MAX_FRAME_PAYLOAD_BYTES, video_limit(true))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                complete = assembler.push_wire_frame(&packet).unwrap();
+            }
+            assert_eq!(complete, Some(sent));
+        }
+    }
+
+    #[tokio::test]
+    async fn truncated_video_and_impossible_reservations_are_errors() {
+        let mut wire = declared(100);
+        wire.resize(FRAME_HEADER_LEN + 99, 0);
+        for multi in [false, true] {
+            assert_eq!(read(&wire, multi).await.err().unwrap(), "Truncated frame");
+        }
+        let raw = [0; FRAME_HEADER_LEN];
+        assert_eq!(frame_buffer(raw, usize::MAX).unwrap_err(), "Invalid frame");
+        assert_eq!(
+            frame_buffer(raw, usize::MAX - FRAME_HEADER_LEN).unwrap_err(),
+            "Frame allocation failed"
+        );
+        assert_eq!(frame_buffer(raw, 3).unwrap().len(), FRAME_HEADER_LEN + 3);
+    }
+
+    #[test]
+    fn deltas_nobody_can_use_are_refused_before_encoding() {
+        let mut session = test_session();
+        // No window yet: keep the keyframe for it, but not the deltas.
+        assert!(session.admit_frame(0, 1, true).unwrap());
+        assert!(session
+            .queue_received(0, 1, true, vec![1], tokio::time::Instant::now())
+            .unwrap());
+        assert!(!session.admit_frame(0, 2, false).unwrap());
+        session.info.open_monitor_ids = vec![0];
+        // The dropped delta broke the chain until another keyframe arrives.
+        assert!(!session.admit_frame(0, 3, false).unwrap());
+        assert!(session.admit_frame(0, 4, true).unwrap());
+        assert!(session
+            .queue_received(0, 4, true, vec![1], tokio::time::Instant::now())
+            .unwrap());
+        assert!(session.admit_frame(0, 5, false).unwrap());
+        // test_session negotiates multi-monitor, where sequences are continuous.
+        assert!(!session.admit_frame(0, 7, false).unwrap());
     }
 }
 

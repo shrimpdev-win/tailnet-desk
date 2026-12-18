@@ -1704,3 +1704,95 @@ fn sas_requires_control_and_desktop_negotiation() {
     }
     assert!(state.control(&id, ControlCommand::SendSas).is_err());
 }
+
+#[tokio::test(start_paused = true)]
+async fn unread_queues_stop_requesting_keyframes_until_polled_again() {
+    let state = AppState::default();
+    let (id, mut rx) = viewer_with_monitors(&state, "a", &[0]);
+    let label = viewer_label(&id, 0);
+    let mut requests = move || std::iter::from_fn(|| rx.try_recv().ok()).count();
+    let retry = || {
+        state.lock().unwrap().session(&id).unwrap().retry_keyframe();
+    };
+    // A delta with no keyframe before it leaves the queue waiting.
+    assert!(!state
+        .lock()
+        .unwrap()
+        .session(&id)
+        .unwrap()
+        .queue_frame(0, 2, false, vec![1])
+        .unwrap());
+    assert_eq!(requests(), 1);
+    tokio::time::advance(IDLE_QUEUE - Duration::from_millis(1)).await;
+    retry();
+    assert_eq!(requests(), 1);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    retry();
+    assert!(!state
+        .lock()
+        .unwrap()
+        .session(&id)
+        .unwrap()
+        .queue_frame(0, 3, false, vec![1])
+        .unwrap());
+    assert_eq!(requests(), 0);
+    assert!(state.poll(&label, &id, None).unwrap().is_empty());
+    retry();
+    assert_eq!(requests(), 1);
+}
+
+#[test]
+fn frame_notifications_coalesce_and_rearm_after_reads_and_failures() {
+    let state = AppState::default();
+    let (id, _rx) = viewer_with_monitors(&state, "a", &[0]);
+    let label = viewer_label(&id, 0);
+    let queue = |seq, key| {
+        state
+            .lock()
+            .unwrap()
+            .session(&id)
+            .unwrap()
+            .queue_frame(0, seq, key, vec![seq as u8])
+            .unwrap()
+    };
+    let notify = |label: &str, result: Result<(), ()>| {
+        let mut emitted = false;
+        let returned = state.notify_frame(&id, 0, label, || {
+            emitted = true;
+            result
+        });
+        assert_eq!(returned, if emitted { result } else { Ok(()) });
+        emitted
+    };
+    assert!(queue(1, true));
+    assert!(!notify("replaced-window", Ok(())));
+    assert!(notify(&label, Err(())));
+    assert!(notify(&label, Ok(())));
+    assert!(queue(2, false));
+    assert!(!notify(&label, Ok(())));
+    // A frame that arrives while the reader is draining signals again.
+    assert_eq!(state.poll(&label, &id, None).unwrap(), [1]);
+    assert!(queue(3, false));
+    assert!(notify(&label, Ok(())));
+    // So does one that follows an empty read.
+    for expected in [vec![2], vec![3], vec![]] {
+        assert_eq!(state.poll(&label, &id, None).unwrap(), expected);
+    }
+    assert!(queue(4, false));
+    assert!(notify(&label, Ok(())));
+}
+
+#[test]
+fn large_discarded_frames_survive_the_hand_off() {
+    let state = AppState::default();
+    let (id, _rx) = viewer_with_monitors(&state, "a", &[0]);
+    let label = viewer_label(&id, 0);
+    let large = vec![5; DEFERRED_FREE_BYTES];
+    let mut inner = state.lock().unwrap();
+    let s = inner.session(&id).unwrap();
+    for seq in 1..=32 {
+        assert!(s.queue_frame(0, seq, true, large.clone()).unwrap());
+    }
+    drop(inner);
+    assert_eq!(state.poll(&label, &id, None).unwrap(), large);
+}

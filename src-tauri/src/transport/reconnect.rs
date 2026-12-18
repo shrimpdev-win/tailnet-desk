@@ -505,7 +505,8 @@ async fn await_subscription(
     let mut replayed_epoch = None;
     let mut replays = 0;
     loop {
-        let Some(bytes) = session_packet(reader, MAX_FRAME_PAYLOAD_BYTES).await? else {
+        let limit = video_limit(staged.multi());
+        let Some(bytes) = viewer_packet(reader, MAX_FRAME_PAYLOAD_BYTES, limit).await? else {
             continue;
         };
         if bytes[6] == FrameKind::Video as u8 {

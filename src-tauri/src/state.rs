@@ -3,7 +3,8 @@ use std::{
     net::{Ipv4Addr, SocketAddr},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex, MutexGuard,
+        mpsc::{sync_channel, SyncSender},
+        Arc, Mutex, MutexGuard, OnceLock,
     },
     time::Duration,
     time::{SystemTime, UNIX_EPOCH},
@@ -359,16 +360,43 @@ pub(crate) fn viewer_label(id: &str, index: u32) -> String {
 
 const MAX_QUEUED_FRAMES: usize = 1 + 8;
 const LATENCY_SAMPLES: usize = 512;
+// A queue nobody has read for this long stops asking the host for keyframes.
+const IDLE_QUEUE: Duration = Duration::from_secs(10);
+const DEFERRED_FREE_BYTES: usize = 1024 * 1024;
 
 struct QueuedFrame {
     received: Instant,
     data: Vec<u8>,
 }
 
+// Queues are trimmed and sessions end under the state and queue locks, often in
+// callers of this module. Large buffers are therefore freed on another thread.
+impl Drop for QueuedFrame {
+    fn drop(&mut self) {
+        if self.data.capacity() >= DEFERRED_FREE_BYTES {
+            // A full or missing reaper returns the buffer, which frees it here.
+            let _ = reaper().try_send(std::mem::take(&mut self.data));
+        }
+    }
+}
+
+fn reaper() -> &'static SyncSender<Vec<u8>> {
+    static REAPER: OnceLock<SyncSender<Vec<u8>>> = OnceLock::new();
+    REAPER.get_or_init(|| {
+        let (tx, rx) = sync_channel::<Vec<u8>>(MAX_QUEUED_FRAMES);
+        let _ = std::thread::Builder::new()
+            .name("frame-reaper".into())
+            .spawn(move || rx.into_iter().for_each(drop));
+        tx
+    })
+}
+
 struct FrameQueue {
     pending: VecDeque<QueuedFrame>,
     last: Option<u64>,
     waiting: bool,
+    notified: bool,
+    last_polled: Instant,
     samples: [u32; LATENCY_SAMPLES],
     count: usize,
     since: Instant,
@@ -380,6 +408,8 @@ impl Default for FrameQueue {
             pending: VecDeque::with_capacity(MAX_QUEUED_FRAMES),
             last: None,
             waiting: false,
+            notified: false,
+            last_polled: Instant::now(),
             samples: [0; LATENCY_SAMPLES],
             count: 0,
             since: Instant::now(),
@@ -388,11 +418,26 @@ impl Default for FrameQueue {
 }
 
 impl FrameQueue {
+    // A delta is useful only on top of the frame queued just before it.
+    fn accepts_delta(&self, continuous: bool, seq: u64) -> bool {
+        !self.waiting
+            && self.last.is_some()
+            && (!continuous || self.last.and_then(|last| last.checked_add(1)) == Some(seq))
+            && self.pending.len() < MAX_QUEUED_FRAMES
+    }
+
+    fn idle(&self) -> bool {
+        self.last_polled.elapsed() >= IDLE_QUEUE
+    }
+
     fn pop(&mut self, mid: u32) -> Vec<u8> {
-        let Some(frame) = self.pending.pop_front() else {
+        let now = Instant::now();
+        self.last_polled = now;
+        // Also after an empty read: nothing is pending, so the next frame must signal.
+        self.notified = false;
+        let Some(mut frame) = self.pending.pop_front() else {
             return Vec::new();
         };
-        let now = Instant::now();
         self.samples[self.count % LATENCY_SAMPLES] = now
             .duration_since(frame.received)
             .as_micros()
@@ -412,7 +457,7 @@ impl FrameQueue {
             self.count = 0;
             self.since = now;
         }
-        frame.data
+        std::mem::take(&mut frame.data)
     }
 }
 
@@ -622,6 +667,34 @@ impl Session {
         self.queue_received(mid, seq, key, data, Instant::now())
     }
 
+    // Cheap check made before the viewer payload is copied. Keyframes always
+    // pass, so a window that is about to open has a picture to start from.
+    pub(crate) fn admit_frame(&mut self, mid: u32, seq: u64, key: bool) -> R<bool> {
+        if key {
+            return Ok(true);
+        }
+        let continuous = self.multi();
+        let open = self.info.open_monitor_ids.contains(&mid);
+        let mut stream = self
+            .streams
+            .entry(mid)
+            .or_default()
+            .lock()
+            .map_err(|_| "Frame queue unavailable")?;
+        if open && stream.accepts_delta(continuous, seq) {
+            return Ok(true);
+        }
+        // Dropping a delta breaks the chain. Without a window, keep what is
+        // queued and ask for a keyframe once one opens (install_windows).
+        stream.waiting = true;
+        if open {
+            stream.pending.clear();
+            drop(stream);
+            self.request_keyframe(mid);
+        }
+        Ok(false)
+    }
+
     // Keep dependent deltas in order. Only a keyframe can supersede the queue.
     pub(crate) fn queue_received(
         &mut self,
@@ -641,10 +714,7 @@ impl Session {
         if key {
             stream.pending.clear();
             stream.waiting = false;
-        } else if stream.waiting
-            || stream.last.is_none()
-            || (continuous && stream.last.and_then(|last| last.checked_add(1)) != Some(seq))
-            || stream.pending.len() >= MAX_QUEUED_FRAMES
+        } else if !stream.accepts_delta(continuous, seq)
             || stream.pending.iter().map(|f| f.data.len()).sum::<usize>() + data.len()
                 > 64 * 1024 * 1024
         {
@@ -659,7 +729,15 @@ impl Session {
         Ok(true)
     }
 
+    // Callers must not hold this monitor's queue lock.
     fn request_keyframe(&mut self, mid: u32) {
+        if self
+            .streams
+            .get(&mid)
+            .is_some_and(|queue| queue.lock().is_ok_and(|s| s.idle()))
+        {
+            return;
+        }
         if self
             .last_request
             .get(&mid)
@@ -675,6 +753,9 @@ impl Session {
     pub fn retry_keyframe(&mut self) {
         for i in 0..self.subscribed.len() {
             let mid = self.subscribed[i];
+            if !self.info.open_monitor_ids.contains(&mid) {
+                continue;
+            }
             if self
                 .streams
                 .get(&mid)
@@ -739,7 +820,13 @@ impl Session {
         // A different consumer has no reference frame for the previous window's deltas.
         for (label, monitors) in &windows {
             for &mid in monitors {
-                if self.owner(mid).is_some_and(|old| old != label) {
+                let owner = self.owner(mid);
+                if owner.is_none() {
+                    // The idle period starts when a window first takes the queue.
+                    if let Some(Ok(mut queue)) = self.streams.get(&mid).map(|q| q.lock()) {
+                        queue.last_polled = Instant::now();
+                    }
+                } else if owner != Some(label.as_str()) {
                     self.last_request.remove(&mid);
                     self.streams.insert(
                         mid,
@@ -1432,6 +1519,34 @@ impl AppState {
             self.transfers.stop_session(id);
         }
         Ok(info)
+    }
+    // One unread frame-ready per queue. The claim and the reader's reset share the
+    // queue lock, so a frame queued after a read is always signalled again.
+    pub(crate) fn notify_frame<E>(
+        &self,
+        id: &str,
+        mid: u32,
+        label: &str,
+        emit: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(), E> {
+        let claimed = self.lock().ok().and_then(|state| {
+            let session = state.viewers.get(id)?;
+            // A replaced owner must not consume the new queue's notification.
+            if session.owner(mid) != Some(label) {
+                return None;
+            }
+            let queue = session.streams.get(&mid)?.clone();
+            let notified = std::mem::replace(&mut queue.lock().ok()?.notified, true);
+            (!notified).then_some(queue)
+        });
+        let Some(queue) = claimed else {
+            return Ok(());
+        };
+        emit().inspect_err(|_| {
+            if let Ok(mut stream) = queue.lock() {
+                stream.notified = false;
+            }
+        })
     }
     pub(crate) fn try_poll(
         &self,

@@ -4,7 +4,16 @@ use crate::{
     storage,
     transport::{self, blocking},
 };
-use tailnet_desk_capture::{probe_display_inventory, MfH264Encoder, VirtualDisplayStatus};
+use std::{
+    collections::HashMap,
+    future::Future,
+    net::Ipv4Addr,
+    sync::{Arc, LazyLock, Mutex, OnceLock},
+    time::Duration,
+};
+use tailnet_desk_capture::{
+    probe_display_inventory, HardwareEncoderInfo, MfH264Encoder, VirtualDisplayStatus,
+};
 use tailnet_desk_protocol::{
     ControlCommand, EncodedFrame, InputEvent, ServiceIpcRequest, ServiceIpcResponse, DEFAULT_PORT,
     PIPE_NAME,
@@ -13,10 +22,11 @@ use tailnet_desk_service::{
     collect_local_service_snapshot, ServiceIpcClient, ServiceStatusSnapshot,
 };
 use tailnet_desk_tailnet::{
-    CliTailscaleClient, FirewallManager, PinCredential, TailnetStatus, TailscaleClient,
-    WindowsFirewallManager,
+    CliTailscaleClient, ConnectionKind, FirewallManager, PinCredential, TailnetStatus,
+    TailscaleClient, WindowsFirewallManager,
 };
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
+use tokio::time::Instant;
 use zeroize::Zeroizing;
 
 fn require_main_label(label: &str) -> R<()> {
@@ -80,6 +90,12 @@ pub async fn get_app_state(app: AppHandle, window: WebviewWindow) -> Result<AppS
     blocking(move || read_app_state(app)).await
 }
 
+// Probing starts and stops a Media Foundation thread, so do it once per process.
+fn hardware_encoder() -> HardwareEncoderInfo {
+    static ENCODER: OnceLock<HardwareEncoderInfo> = OnceLock::new();
+    ENCODER.get_or_init(MfH264Encoder::probe_hardware).clone()
+}
+
 fn read_app_state(app: AppHandle) -> R<AppStateDto> {
     let state = app.state::<AppState>();
     let status = tailnet_status();
@@ -109,7 +125,7 @@ fn read_app_state(app: AppHandle) -> R<AppStateDto> {
         status,
         read_service_status(app.clone()),
         probe_display_inventory(),
-        MfH264Encoder::probe_hardware(),
+        hardware_encoder(),
     )?;
     snapshot.device_access = crate::device_access::snapshot(&app, &snapshot.tailnet, bridge);
     Ok(snapshot)
@@ -127,23 +143,59 @@ pub async fn refresh_peers(app: AppHandle, window: WebviewWindow) -> Result<Tail
     .await
 }
 
+// Each window pings every five seconds. Share one tailscale.exe run per peer.
+const PING_TTL: Duration = Duration::from_millis(3500);
+
+type Slot<V> = Arc<tokio::sync::Mutex<Option<(Instant, V)>>>;
+
+struct Shared<K, V>(Mutex<HashMap<K, Slot<V>>>);
+
+impl<K: std::hash::Hash + Eq, V: Clone> Shared<K, V> {
+    fn new() -> Self {
+        Self(Mutex::default())
+    }
+
+    // Callers for one key queue on its slot and reuse the result of the first.
+    async fn get(&self, key: K, ttl: Duration, work: impl Future<Output = V>) -> V {
+        let slot = self
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(key)
+            .or_default()
+            .clone();
+        let mut cached = slot.lock().await;
+        if let Some((at, value)) = cached.as_ref() {
+            if at.elapsed() < ttl {
+                return value.clone();
+            }
+        }
+        let value = work.await;
+        *cached = Some((Instant::now(), value.clone()));
+        value
+    }
+}
+
+type Ping = R<(ConnectionKind, Option<u32>)>;
+
 #[tauri::command]
 pub async fn ping_peer(peer_ip: String) -> Result<PeerPingDto, String> {
-    blocking(move || {
-        let ip = peer_address(&peer_ip, DEFAULT_PORT)?;
+    static PINGS: LazyLock<Shared<Ipv4Addr, Ping>> = LazyLock::new(Shared::new);
+    let ip = peer_address(&peer_ip, DEFAULT_PORT)?;
+    let measure = blocking(move || {
         let client = CliTailscaleClient::new();
         let peer = client.verify_peer(ip).map_err(|e| e.to_string())?;
         if peer.tailscale_ip != ip || peer.is_expired(now_unix()?) {
             return Err("Peer not verified".into());
         }
-        let (connection_kind, latency_ms) = client.ping_peer(ip).map_err(|e| e.to_string())?;
-        Ok(PeerPingDto {
-            peer_ip,
-            connection_kind,
-            latency_ms,
-        })
+        client.ping_peer(ip).map_err(|e| e.to_string())
+    });
+    let (connection_kind, latency_ms) = PINGS.get(ip, PING_TTL, measure).await?;
+    Ok(PeerPingDto {
+        peer_ip,
+        connection_kind,
+        latency_ms,
     })
-    .await
 }
 
 #[tauri::command]
@@ -380,9 +432,24 @@ pub async fn send_session_control(
             .await
             .map(|_| true);
     }
+    let publish = changes_session(&command);
     let info = state.control(&session_id, command)?;
-    session_changed(&app, &info);
+    if publish {
+        session_changed(&app, &info);
+    }
     Ok(true)
+}
+
+// Publishing reaches every window and rebuilds the tray. Skip it for requests
+// such as RequestKeyframe that leave the session DTO untouched.
+fn changes_session(command: &ControlCommand) -> bool {
+    matches!(
+        command,
+        ControlCommand::SetQuality { .. }
+            | ControlCommand::SetViewOnly { .. }
+            | ControlCommand::SelectMonitor { .. }
+            | ControlCommand::SetActiveMonitors { .. }
+    )
 }
 
 #[tauri::command]
@@ -470,15 +537,18 @@ pub(crate) fn frame_ready(
     frame: &EncodedFrame,
     label: String,
 ) -> tauri::Result<()> {
-    app.emit_to(
-        label,
-        "tailnet://frame-ready",
-        serde_json::json!({
-            "sessionId": session_id, "sequence": frame.sequence,
-            "width": frame.width, "height": frame.height,
-            "monitorId": frame.monitor_id, "codec": frame.codec
-        }),
-    )
+    let state = app.state::<AppState>();
+    state.notify_frame(session_id, frame.monitor_id, &label, || {
+        app.emit_to(
+            label.as_str(),
+            "tailnet://frame-ready",
+            serde_json::json!({
+                "sessionId": session_id, "sequence": frame.sequence,
+                "width": frame.width, "height": frame.height,
+                "monitorId": frame.monitor_id, "codec": frame.codec
+            }),
+        )
+    })
 }
 
 fn firewall_result(response: ServiceIpcResponse) -> R<()> {
@@ -826,6 +896,38 @@ mod tests {
             assert_eq!(merged.toolbar_click_only, enabled);
             assert_eq!(merged.allow_uac_control, !enabled);
         }
+    }
+
+    #[test]
+    fn only_commands_that_change_the_session_are_published() {
+        assert!(!changes_session(&ControlCommand::RequestKeyframe));
+        assert!(!changes_session(&ControlCommand::SendSas));
+        assert!(changes_session(&ControlCommand::SetViewOnly {
+            view_only: true
+        }));
+        assert!(changes_session(&ControlCommand::SetQuality {
+            profile: tailnet_desk_protocol::QualityProfile::Auto,
+            target_fps: 30,
+        }));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn concurrent_pings_share_one_run_until_the_result_expires() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let shared = Shared::<u8, usize>::new();
+        let runs = AtomicUsize::new(0);
+        let work = || async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            runs.fetch_add(1, Ordering::SeqCst) + 1
+        };
+        let get = |key| shared.get(key, PING_TTL, work());
+        assert_eq!(tokio::join!(get(1), get(1), get(1)), (1, 1, 1));
+        tokio::time::advance(PING_TTL - Duration::from_millis(1)).await;
+        assert_eq!(get(1).await, 1);
+        // Another peer is measured on its own.
+        assert_eq!(get(2).await, 2);
+        tokio::time::advance(PING_TTL).await;
+        assert_eq!(get(1).await, 3);
     }
 
     #[test]
