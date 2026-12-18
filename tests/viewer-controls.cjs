@@ -162,7 +162,22 @@ async function files(browser) {
   ]);
   assert.ok(sendTabBox.x < receiveTabBox.x, 'Send tab (local->remote) must appear first');
   assert.match(await p.innerText('#received-empty'), /아직 보낸/);
-  assert.match(await p.innerText('#file-send-hint'), /내 PC 탐색기에서 이 창으로 파일을 끌어 놓거나/);
+  // The footer speaks only when a state needs words: no drag-and-drop tutorial beside the action.
+  assert.equal(await p.textContent('#file-send-hint'), '');
+  assert.equal(await p.isVisible('#file-send-hint'), false);
+  assert.equal(await p.getAttribute('#file-send', 'aria-describedby'), 'file-send-hint');
+  assert.doesNotMatch(await p.innerText('#fcard'), /끌어|아래 버튼/);
+  const footOf = (panel, button) => p.evaluate(([panel, button]) => {
+    const foot = TD.$(panel + ' .fc-foot').getBoundingClientRect();
+    const cta = TD.$(button).getBoundingClientRect();
+    const inbox = TD.$(panel + ' #file-inbox')?.getBoundingClientRect();
+    return {
+      height: foot.height, end: foot.right - cta.right, ctaHeight: cta.height,
+      inboxFirst: !inbox || (inbox.right <= cta.left && Math.abs(inbox.top + inbox.height / 2 - cta.top - cta.height / 2) < 1),
+    };
+  }, [panel, button]);
+  const sendFoot = await footOf('#received-panel', '#file-send');
+  assert.ok(sendFoot.height <= 48 && sendFoot.end >= 0 && sendFoot.end <= 4, 'Send action sits alone at the end of one row: ' + JSON.stringify(sendFoot));
   assert.match(await p.innerText('#file-direction'), /^내 PC → .+/);
   assert.equal(await p.evaluate(() => calls.includes('viewer_inbox')), false);
   const reasons = await p.evaluate(() => ['Download unavailable', 'File receive user unavailable',
@@ -174,7 +189,12 @@ async function files(browser) {
   await p.click('#file-sent');
   await p.waitForSelector('#sent-panel[aria-busy=false]');
   assert.match(await p.innerText('#sent-empty'), /아직 받은/);
-  assert.match(await p.innerText('#file-receive-hint'), /원격 화면에서는 끌어올 수 없습니다/);
+  assert.equal(await p.textContent('#file-receive-hint'), '');
+  assert.equal(await p.isVisible('#file-receive-hint'), false);
+  assert.doesNotMatch(await p.innerText('#fcard'), /끌어|아래 버튼/);
+  const receiveFoot = await footOf('#sent-panel', '#file-request');
+  assert.ok(receiveFoot.height <= 48 && receiveFoot.end >= 0 && receiveFoot.end <= 4 && receiveFoot.inboxFirst,
+    'Folder button and request action share one row: ' + JSON.stringify(receiveFoot));
   assert.equal(await p.innerText('#file-request'), '원격 파일 선택');
   assert.match(await p.innerText('#file-direction'), /.+ → 내 PC$/);
   assert.equal(await p.isEnabled('#file-request'), true);
@@ -458,21 +478,15 @@ async function surfaces(browser) {
   await p.keyboard.press('Home');
   await p.keyboard.press('End');
   assert.equal(await p.inputValue('#custom-transparency'), '40');
-  const glass = () => p.evaluate(() => ['#tb', '#cpop', '#rail-pop', '.perf-values', '#perf-close']
+  // One material: the file manager and the dock wear exactly what the toolbar and its popovers wear.
+  const glass = () => p.evaluate(() => ['#tb', '#cpop', '#fcard', '#rail', '#rail-pop', '.perf-values', '#perf-close']
     .map(s => getComputedStyle(TD.$(s)).backgroundColor));
-  const alphaOf = bg => {
-    const m = /rgba?\([^,]+,[^,]+,[^,]+(?:,\s*([0-9.]+))?\)/.exec(bg);
-    return m ? (m[1] == null ? 1 : Number(m[1])) : NaN;
-  };
   const colors = await glass();
   assert.deepEqual(await p.evaluate(() =>
     ['#tb', '#handle', '#fcard', '#rail', '#rail-tab', '.perf-values', '#perf-close']
       .filter(s => getComputedStyle(TD.$(s)).backdropFilter !== 'none')), []);
-  assert.ok(colors.every(color => color === colors[0] && /, 0\.6\)$/.test(color)), colors.join('/'));
-  const fcardAlpha40 = alphaOf(await p.evaluate(() => getComputedStyle(TD.$('#fcard')).backgroundColor));
-  const railAlpha40 = alphaOf(await p.evaluate(() => getComputedStyle(TD.$('#rail')).backgroundColor));
-  assert.ok(fcardAlpha40 >= 0.92, 'fcard must remain high-opacity: ' + fcardAlpha40);
-  assert.ok(Math.abs(railAlpha40 - 0.84) < 0.015, 'rail must track opacity with elevated contrast: ' + railAlpha40);
+  // The slider spends half its travel on opacity, so its 40% maximum still leaves a readable 0.8.
+  assert.ok(colors.every(color => color === colors[0] && /, 0\.8\)$/.test(color)), colors.join('/'));
   await p.click('#b-custom');
   await p.mouse.move(1240, 400);
   await p.waitForFunction(() => getComputedStyle(TD.$('#rail-tab')).opacity === '1');
@@ -489,11 +503,10 @@ async function surfaces(browser) {
   await p.focus('#rail-transparency');
   await p.keyboard.press('ArrowLeft');
   assert.equal(await p.inputValue('#custom-transparency'), '39');
-  assert.ok((await glass()).every(color => /, 0\.61\)$/.test(color)));
-  const fcardAlpha39 = alphaOf(await p.evaluate(() => getComputedStyle(TD.$('#fcard')).backgroundColor));
-  const railAlpha39 = alphaOf(await p.evaluate(() => getComputedStyle(TD.$('#rail')).backgroundColor));
-  assert.equal(fcardAlpha39, fcardAlpha40, 'fcard opacity must stay decoupled from toolbar slider');
-  assert.ok(Math.abs(railAlpha39 - 0.85) < 0.015, 'rail opacity must step with slider: ' + railAlpha39);
+  const stepped = await glass();
+  const steppedAlpha = Number(/, ([0-9.]+)\)$/.exec(stepped[0])?.[1]);
+  assert.ok(stepped.every(color => color === stepped[0]) && Math.abs(steppedAlpha - 0.805) < 0.003,
+    'Every surface steps with the slider: ' + stepped.join('/'));
   await shot(p, 'rail-settings');
   await p.keyboard.press('End');
   await p.click('#rail-click-only');
@@ -801,8 +814,9 @@ async function fileManagerRegressions(browser) {
 }
 
 async function sprint3Regressions(browser) {
-  // 1) Solid .btn.primary contrast + disabled distinction, opaque #fcard decoupled from 16% toolbar opacity,
-  //    z-index popovers above #fcard, #cpop 2-column desktop + narrow fallback, and Option A docking notches.
+  // 1) Monochrome .btn.primary contrast + disabled distinction, one shared surface material that every
+  //    floating panel (including #fcard and #rail) follows, z-index popovers above #fcard,
+  //    #cpop 2-column desktop + narrow fallback, and Option A docking notches.
   for (const theme of ['dark', 'light']) {
     const p = await open(browser, { width: 1280, height: 960, theme });
     await p.click('#b-file');
@@ -813,38 +827,54 @@ async function sprint3Regressions(browser) {
       const disabledBtn = TD.h('button', { class: 'btn primary', type: 'button', disabled: true, text: 'Disabled' });
       document.body.append(disabledBtn);
       const disabled = getComputedStyle(disabledBtn);
+      const track = on => {
+        const sw = TD.switchBtn(on, 'probe', () => {});
+        TD.$('#fcard').append(sw);
+        const color = getComputedStyle(TD.$('.trk', sw)).backgroundColor;
+        sw.remove();
+        return color;
+      };
       const result = {
-        bg: enabled.backgroundColor, fg: enabled.color,
+        bg: enabled.backgroundColor, fg: enabled.color, switchOn: track(true), switchOff: track(false),
         disBg: disabled.backgroundColor, disFg: disabled.color, disOpacity: disabled.opacity, disCursor: disabled.cursor,
       };
       disabledBtn.remove();
       return result;
     });
-    assert.equal(cta.bg, 'rgb(37, 99, 235)', theme + ' primary CTA must be solid #2563eb');
-    assert.equal(cta.fg, 'rgb(255, 255, 255)', theme + ' primary CTA text must be crisp white');
+    // Ink primary: off-white on dark surfaces, near-black on light ones. Blue is left to focus and drop targets.
+    const ink = theme === 'dark' ? ['rgb(245, 245, 247)', 'rgb(13, 15, 19)'] : ['rgb(17, 24, 39)', 'rgb(255, 255, 255)'];
+    assert.equal(cta.bg, ink[0], theme + ' primary CTA must be solid monochrome ink');
+    assert.equal(cta.fg, ink[1], theme + ' primary CTA label must invert against the ink');
+    assert.equal(cta.switchOn, ink[0], theme + ' switch ON track must share the primary ink');
+    assert.notEqual(cta.switchOff, ink[0], theme + ' switch OFF track must stay distinct');
     assert.notEqual(cta.disBg, cta.bg, theme + ' disabled primary CTA must be visually distinct');
     assert.equal(cta.disOpacity, '1');
     assert.equal(cta.disCursor, 'not-allowed');
 
-    // Decouple #fcard from extreme 16% toolbar opacity (--vt-alpha: 0.16)
+    // Unified transparency: #tb, #fcard, #rail and #rail-pop resolve to one colour at every slider stop,
+    // and the stop maps to 1 / .92 / .84 / .8 so no panel washes out to flat grey over a white desktop.
     const surfaces = await p.evaluate(() => {
       const link = TD.$('link[href$="styles/viewer-tools.css"]');
       const rule = Array.from(link.sheet.cssRules).find(r => r.selectorText === 'body.viewer');
       const prev = rule.style.getPropertyValue('--vt-alpha');
-      rule.style.setProperty('--vt-alpha', '0.16');
-      const alphaOf = bg => {
-        const m = /rgba?\([^,]+,[^,]+,[^,]+(?:,\s*([0-9.]+))?\)/.exec(bg);
-        return m ? (m[1] == null ? 1 : Number(m[1])) : NaN;
-      };
-      const out = {
-        tbAlpha: alphaOf(getComputedStyle(TD.$('#tb')).backgroundColor),
-        fcardAlpha: alphaOf(getComputedStyle(TD.$('#fcard')).backgroundColor),
-      };
-      rule.style.setProperty('--vt-alpha', prev || '.68');
+      const read = () => ['#tb', '#fcard', '#rail', '#rail-pop'].map(s => getComputedStyle(TD.$(s)).backgroundColor);
+      const out = { base: read(), stops: {} };
+      for (const level of [0, 16, 32, 40]) {
+        rule.style.setProperty('--vt-alpha', String((200 - level) / 200));
+        out.stops[level] = read();
+      }
+      rule.style.setProperty('--vt-alpha', prev);
+      out.edges = ['#tb', '#fcard', '#rail'].map(s => getComputedStyle(TD.$(s)).boxShadow);
       return out;
     });
-    assert.ok(Math.abs(surfaces.tbAlpha - 0.16) < 0.02, theme + ' toolbar follows 16% opacity');
-    assert.ok(surfaces.fcardAlpha >= 0.92, theme + ' #fcard stays high-opacity >= 0.92: ' + surfaces.fcardAlpha);
+    const rgb = theme === 'dark' ? '17, 19, 24' : '250, 250, 252';
+    const expectAt = { 0: 'rgb(' + rgb + ')', 16: 'rgba(' + rgb + ', 0.92)', 32: 'rgba(' + rgb + ', 0.84)', 40: 'rgba(' + rgb + ', 0.8)' };
+    assert.ok(surfaces.base.every(color => color === expectAt[32]), theme + ' default 32% surfaces: ' + surfaces.base.join('/'));
+    for (const level of [0, 16, 32, 40])
+      assert.ok(surfaces.stops[level].every(color => color === expectAt[level]),
+        theme + ' surfaces at ' + level + '%: ' + surfaces.stops[level].join('/'));
+    assert.ok(surfaces.edges.every(edge => edge === surfaces.edges[0] && /inset/.test(edge)),
+      theme + ' surfaces share one rim, contour and drop shadow: ' + surfaces.edges.join(' | '));
 
     // Z-index hierarchy: open toolbar popover & #qa-dock/#rail-pop must layer strictly above #fcard
     await p.click('#b-custom');
@@ -1075,7 +1105,7 @@ async function sprint3Regressions(browser) {
     assert.ok(checkL.errs.every(msg => !/[가-힣]/.test(msg)), 'Launcher file errors must be translated in ' + lang + ': ' + JSON.stringify(checkL.errs));
     await ctxL.close();
   }
-  console.log('Sprint 3 regressions: solid CTA, opaque fcard, z-index, 2-col cpop, docking notches, modal inert, safeDisplay, fullscreen aria-label, HiDPI 1:1, keyAsked <1000ms, launcher narrow & i18n passed.');
+  console.log('Sprint 3 regressions: monochrome CTA, unified surface opacity, z-index, 2-col cpop, docking notches, modal inert, safeDisplay, fullscreen aria-label, HiDPI 1:1, keyAsked <1000ms, launcher narrow & i18n passed.');
 }
 
 (async () => {

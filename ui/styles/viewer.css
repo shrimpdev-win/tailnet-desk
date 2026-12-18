@@ -1,13 +1,16 @@
 /* Viewer overlays keep the full canvas available in single and split views. */
 
-/* One background opacity for controls floating on top of video. */
+/* One material for every control floating on top of video: the toolbar, its popovers,
+ * the file manager, the action rail and the performance readout share a base colour,
+ * an opacity and an edge. The transparency level is the only thing that changes it.
+ * A lit rim and a dark contour keep each panel crisp over white pages and black frames. */
 :root body.viewer,
 [data-theme="dark"] body.viewer {
-  --mat-float: rgba(28, 30, 36, var(--vt-alpha, .68));
+  --vt-surface: 17 19 24;
+  --vt-rim: rgb(255 255 255 / 11%);
+  --vt-contour: rgb(0 0 0 / 55%);
+  --vt-drop: 0 18px 40px -14px rgb(0 0 0 / 70%), 0 2px 6px rgb(0 0 0 / 38%);
   --fg2: #e7e7eb;
-  --fcard-bg: rgb(18 21 28 / 95%);
-  --fcard-border: rgb(255 255 255 / 12%);
-  --fcard-shadow: 0 18px 40px -12px rgb(0 0 0 / 68%), 0 2px 6px rgb(0 0 0 / 40%);
   --cue-bg: rgba(17, 19, 24, 0.88);
   --cue-border: rgba(255, 255, 255, 0.14);
   --cue-hover-bg: rgba(24, 28, 36, 0.96);
@@ -16,11 +19,11 @@
   --cue-chevron: #ffffff;
 }
 [data-theme="light"] body.viewer {
-  --mat-float: rgba(250, 250, 252, var(--vt-alpha, .68));
+  --vt-surface: 250 250 252;
+  --vt-rim: rgb(255 255 255 / 85%);
+  --vt-contour: rgb(15 23 42 / 16%);
+  --vt-drop: 0 18px 40px -14px rgb(15 23 42 / 30%), 0 2px 6px rgb(15 23 42 / 10%);
   --fg2: #34343b;
-  --fcard-bg: rgb(255 255 255 / 96%);
-  --fcard-border: rgb(15 23 42 / 14%);
-  --fcard-shadow: 0 18px 40px -12px rgb(15 23 42 / 24%), 0 2px 6px rgb(15 23 42 / 10%);
   --cue-bg: rgba(248, 250, 252, 0.92);
   --cue-border: rgba(15, 23, 42, 0.16);
   --cue-hover-bg: rgba(255, 255, 255, 0.98);
@@ -29,6 +32,8 @@
   --cue-chevron: #0f172a;
 }
 body.viewer {
+  --mat-float: rgb(var(--vt-surface) / var(--vt-alpha, .84));
+  --vt-shadow: inset 0 0 0 1px var(--vt-rim), 0 0 0 1px var(--vt-contour), var(--vt-drop);
   background: #000;
   width: 100vw;
   height: 100vh;
@@ -315,8 +320,8 @@ body.viewer {
   padding: 6px;
   background: var(--mat-float);
   backdrop-filter: var(--blur);
-  border: 1px solid var(--edge-c);
-  box-shadow: 0 8px 30px rgba(0,0,0,.22);
+  border: 1px solid var(--vt-rim);
+  box-shadow: 0 0 0 1px var(--vt-contour), var(--vt-drop);
   border-radius: 13px;
   color: var(--fg);
   font-size: 12px;
@@ -380,7 +385,7 @@ body.viewer {
   background: var(--mat-float);
   -webkit-backdrop-filter: var(--blur);
   backdrop-filter: var(--blur);
-  box-shadow: 0 0 0 0.5px var(--edge-c), var(--specular), var(--sh-2);
+  box-shadow: var(--vt-shadow);
   color: var(--fg);
 }
 
@@ -692,7 +697,7 @@ body.viewer {
 }
 .mseg button.cur {
   font-weight: 600;
-  box-shadow: inset 0 0 0 1px var(--accent);
+  box-shadow: inset 0 0 0 1px var(--fg);
 }
 .mseg button:hover {
   color: var(--fg);
@@ -773,11 +778,6 @@ body.viewer {
   font-size: 12.5px;
   font-variant-numeric: tabular-nums;
 }
-#fcard.pop {
-  background: var(--fcard-bg);
-  border: 1px solid var(--fcard-border);
-  box-shadow: var(--fcard-shadow);
-}
 .fcard.drop-ready { outline: 2px solid var(--accent); outline-offset: 2px; }
 .fcard.drop-ready.deny { outline-color: var(--bad); }
 .fc-h {
@@ -836,17 +836,37 @@ body.viewer {
   text-align: center;
   color: var(--fg2);
 }
+/* One action row: an optional utility on the left, the primary action on the right.
+ * The note only appears for a state the buttons cannot show on their own. */
 .fc-foot {
   display: flex;
-  justify-content: space-between;
-  gap: 8px;
+  flex-wrap: wrap;
   align-items: center;
-  padding: 8px 3px 2px 6px;
+  gap: 6px 8px;
+  margin-top: 4px;
+  padding: 8px 2px 2px;
   border-top: 1px solid var(--line);
 }
-.fc-foot p { font-size: 11.5px; color: var(--fg2); text-wrap: pretty; }
-.fc-foot .btn { flex: none; padding-inline: 11px; height: 32px; }
-.fc-inbox-tools { display: flex; align-items: center; gap: 4px; }
+.fc-note {
+  flex: 1 1 128px;
+  min-width: 0;
+  padding-left: 4px;
+  color: var(--fg2);
+  font-size: 11.5px;
+  line-height: 1.35;
+  text-wrap: pretty;
+}
+.fc-note:empty { display: none; }
+.fc-foot .btn { flex: none; height: 32px; margin-left: auto; padding-inline: 12px; }
+.fc-foot .ib {
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  background: var(--fill);
+  box-shadow: inset 0 0 0 0.5px var(--edge-c);
+  color: var(--fg);
+}
+.fc-foot .ib:hover { background: var(--fill-hi); }
 .fc-list {
   margin: 4px 0 0;
   padding: 0;
@@ -857,11 +877,6 @@ body.viewer {
   overscroll-behavior: contain;
 }
 .frow.failed .fr-meta { white-space: normal; overflow-wrap: anywhere; }
-@media (max-width: 410px) {
-  .fc-foot { flex-direction: column; padding: 8px 0 2px; }
-  .fc-foot .btn, .fc-inbox-tools { width: 100%; }
-  .fc-inbox-tools .btn { width: auto; flex: 1; }
-}
 .frow {
   position: relative;
   display: grid;
@@ -1036,15 +1051,18 @@ body.viewer {
 #b-vadd { anchor-name: --vdd; }
 #popout-pop { position-anchor: --popout; }
 #vdd-pop { position-anchor: --vdd; }
-/* Keep this editor's original neutral controls in both themes. */
-[data-theme="dark"] .split-pop {
+/* Controls on a floating surface use neutral tints in both themes, so none of them
+ * picks up a colour cast from the picture showing through. */
+[data-theme="dark"] :is(.tb, .pop, #rail, #rail-pop, #perf-panel, .monitor-menu, .move-panel) {
   --fg: #f5f5f7;
   --fill: rgba(255, 255, 255, .07);
   --fill-hi: rgba(255, 255, 255, .14);
   --sel-bg: rgba(255, 255, 255, .15);
   --edge-c: rgba(255, 255, 255, .1);
+  --bg-track: rgba(0, 0, 0, .26);
+  --bg-pill-active: rgba(255, 255, 255, .15);
 }
-[data-theme="light"] .split-pop {
+[data-theme="light"] :is(.tb, .pop, #rail, #rail-pop, #perf-panel, .monitor-menu, .move-panel) {
   --fg: #1d1d1f;
   --fill: rgba(0, 0, 0, .05);
   --fill-hi: rgba(0, 0, 0, .09);
@@ -1238,13 +1256,6 @@ body.viewer {
 .pp-last .muted {
   color: var(--fg2);
 }
-.pp-note {
-  margin: 0;
-  padding: 0 6px;
-  color: var(--fg3);
-  font-size: 11.5px;
-  line-height: 1.4;
-}
 .pp-f {
   display: flex;
   justify-content: flex-end;
@@ -1261,7 +1272,6 @@ body.viewer {
 .cp-mode strong { font-weight: 600; }
 .cp-mode p { margin: 3px 0 0; font-size: 11.5px; color: var(--fg2); }
 .cp-mode .switch { flex: none; margin-left: auto; }
-.custom-pop .pp-note { padding: 0 4px; color: var(--fg2); }
 .cp-list { display: grid; gap: 2px 6px; }
 .cp-row { display: flex; align-items: center; gap: 2px; min-width: 0; }
 .cp-it, .cp-visibility {
@@ -1530,10 +1540,17 @@ body:has(#notice:not([hidden])) .toasts {
   padding: 0 10px;
   font: 13px var(--font);
 }
+#qa-ed .inp:hover, #qpal .inp:hover { border-color: var(--fg3); }
+#qa-ed .inp:focus-visible, #qpal .inp:focus-visible {
+  outline: 2px solid transparent;
+  outline-offset: 0;
+  border-color: var(--field-focus);
+  box-shadow: 0 0 0 3px var(--field-halo);
+}
 .qa-line .btn { height: 30px; }
 .qa-line .qa-capture { flex: 1; justify-content: flex-start; overflow: hidden; text-overflow: ellipsis; }
 .qa-capture.empty { color: var(--fg2); }
-.qa-capture.recording { box-shadow: inset 0 0 0 1px var(--accent); }
+.qa-capture.recording { box-shadow: inset 0 0 0 1px var(--field-focus), 0 0 0 3px var(--field-halo); }
 .qa-form > .qa-line { padding-top: 12px; border-top: 1px solid var(--line); }
 #qa-delete { margin-left: auto; }
 .qa-error { font-size: 12px; color: var(--bad); overflow-wrap: anywhere; }

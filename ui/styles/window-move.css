@@ -7,8 +7,8 @@
   color: var(--fg);
   background: var(--mat-float);
   border-radius: 17px;
-  border: 1px solid var(--edge-c);
-  box-shadow: var(--sh-2);
+  border: 1px solid var(--vt-rim, var(--edge-c));
+  box-shadow: 0 0 0 1px var(--vt-contour, transparent), var(--vt-drop, var(--sh-2));
   backdrop-filter: var(--blur);
   overflow: auto;
   overscroll-behavior: contain;

@@ -1,5 +1,11 @@
 /* Semantic surfaces for the launcher. The viewer supplies its own video
- * backdrop opacity while sharing the palette and control states below. */
+ * backdrop opacity while sharing the palette and control states below.
+ *
+ * Colour roles, shared with the installer wizard:
+ *   Ink     Primary actions, switches that are on, armed controls and checked boxes invert the surface.
+ *   Neutral Selection, tabs, segments and fields use fills and hairlines only.
+ *   Blue    Keyboard focus and live drag or drop targets. It never rests on screen.
+ *   Status  Green, amber, red and violet describe state. They are not decoration. */
 :root,
 [data-theme="dark"] {
   color-scheme: dark;
@@ -27,15 +33,25 @@
   --accent-border: rgb(96 165 250 / 45%);
   --accent-ring: 0 0 0 3px rgb(59 130 246 / 20%);
   --accent-text: #a7ceff;
-  --primary-ring: rgba(255, 255, 255, 0.14);
+  --primary-bg: #f5f5f7;
+  --primary-hover: #ffffff;
+  --primary-active: #dfe1e6;
+  --primary-fg: #0d0f13;
+  --primary-ring: rgb(13 15 19 / 8%);
+  --primary-drop: 0 1px 2px rgb(0 0 0 / 45%);
   --primary-disabled-bg: #272c36;
   --primary-disabled-fg: #8590a3;
   --primary-disabled-ring: rgba(255, 255, 255, 0.08);
+  --danger-fill: rgb(255 180 170 / 11%);
+  --danger-fill-hi: rgb(255 180 170 / 18%);
+  --danger-ring: rgb(255 180 170 / 26%);
+  --field-focus: #c9ced8;
+  --field-halo: rgb(255 255 255 / 11%);
   --status-online: #10b981;
   --track: #303643;
   --thumb-off: #b0b7c6;
-  --sw-on: var(--accent-primary);
-  --sw-on-thumb: #fff;
+  --sw-on: var(--primary-bg);
+  --sw-on-thumb: #111318;
   --shadow-modal: 0 32px 64px -16px rgb(0 0 0 / 65%), 0 12px 28px -8px rgb(0 0 0 / 45%), inset 0 1px rgb(255 255 255 / 5%);
   --shadow-pill: 0 1px 3px rgb(0 0 0 / 24%);
   --scroll-thumb: rgb(255 255 255 / 25%);
@@ -97,14 +113,24 @@
   --accent-border: rgb(37 99 235 / 30%);
   --accent-ring: 0 0 0 3px rgb(37 99 235 / 10%);
   --accent-text: #1d4ed8;
-  --primary-ring: rgba(29, 78, 216, 0.2);
+  --primary-bg: #111827;
+  --primary-hover: #1f2937;
+  --primary-active: #030712;
+  --primary-fg: #ffffff;
+  --primary-ring: rgb(255 255 255 / 10%);
+  --primary-drop: 0 1px 2px rgb(15 23 42 / 22%);
   --primary-disabled-bg: #e2e8f0;
   --primary-disabled-fg: #64748b;
   --primary-disabled-ring: rgba(15, 23, 42, 0.1);
+  --danger-fill: rgb(180 35 24 / 7%);
+  --danger-fill-hi: rgb(180 35 24 / 12%);
+  --danger-ring: rgb(180 35 24 / 22%);
+  --field-focus: #334155;
+  --field-halo: rgb(15 23 42 / 10%);
   --status-online: #059669;
   --track: #cbd2dd;
   --thumb-off: #fff;
-  --sw-on: var(--accent-primary);
+  --sw-on: var(--primary-bg);
   --sw-on-thumb: #fff;
   --shadow-modal: 0 24px 48px -12px rgb(15 23 42 / 18%), 0 8px 20px -6px rgb(15 23 42 / 8%);
   --shadow-pill: 0 1px 3px rgb(15 23 42 / 8%), 0 1px 1px rgb(15 23 42 / 4%);
@@ -166,10 +192,6 @@
   --blur: blur(28px) saturate(1.6);
   --blur-sheet: blur(32px) saturate(1.8);
   --edge: 0.5px solid var(--edge-c);
-  --primary-bg: #2563eb;
-  --primary-hover: #3b82f6;
-  --primary-active: #1d4ed8;
-  --primary-fg: #ffffff;
   --close-hover: #c42b1c;
   --r-sm: 6px;
   --r-md: 10px;

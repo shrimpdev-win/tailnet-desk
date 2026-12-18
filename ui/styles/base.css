@@ -1,4 +1,5 @@
-/* Shared controls. Tooltip coordinates are written to the #td-tip CSS rule. */
+/* Shared controls. Tooltip coordinates are written to the #td-tip CSS rule.
+ * Primary actions and on-states are ink. Blue is kept for keyboard focus. */
 
 *,
 *::before,
@@ -124,7 +125,7 @@ kbd {
 }
 .btn.primary {
   background: var(--primary-bg);
-  box-shadow: inset 0 0 0 1px var(--primary-ring), var(--sh-1);
+  box-shadow: inset 0 0 0 1px var(--primary-ring), var(--primary-drop);
   color: var(--primary-fg);
   font-weight: 600;
 }
@@ -139,12 +140,13 @@ kbd {
   outline-offset: 2px;
 }
 .btn.danger {
-  background: transparent;
-  box-shadow: none;
+  background: var(--danger-fill);
+  box-shadow: inset 0 0 0 0.5px var(--danger-ring);
   color: var(--bad);
 }
-.btn.danger:hover {
-  background: var(--fill);
+.btn.danger:hover,
+.btn.danger:active {
+  background: var(--danger-fill-hi);
 }
 .btn.sm {
   height: 24px;
@@ -165,9 +167,11 @@ kbd {
   cursor: default;
   background: var(--fill);
 }
-.btn.ghost:disabled,
-.btn.danger:disabled {
+.btn.ghost:disabled {
   background: transparent;
+}
+.btn.danger:disabled {
+  background: var(--danger-fill);
 }
 .btn.primary:disabled,
 .btn.primary[aria-disabled="true"] {
@@ -394,6 +398,7 @@ kbd {
   inset: 0;
   border-radius: inherit;
   background: var(--track);
+  box-shadow: inset 0 0 0 1px var(--line-2);
   transition: background-color var(--m-enter) var(--ease-out);
 }
 .switch .trk::after {
@@ -410,14 +415,27 @@ kbd {
 }
 .switch[aria-checked="true"] .trk {
   background: var(--sw-on);
+  box-shadow: none;
 }
 .switch[aria-checked="true"] .trk::after {
   translate: 16px 0;
   background: var(--sw-on-thumb);
 }
+.switch:hover .trk {
+  background: color-mix(in srgb, var(--track) 82%, var(--fg));
+}
+.switch[aria-checked="true"]:hover .trk {
+  background: var(--primary-hover);
+}
 .switch:disabled {
   opacity: 0.42;
   cursor: default;
+}
+.switch:disabled:hover .trk {
+  background: var(--track);
+}
+.switch[aria-checked="true"]:disabled:hover .trk {
+  background: var(--sw-on);
 }
 
 /* ---------- 세그먼트 ---------- */
@@ -472,9 +490,16 @@ kbd {
   font-size: 13px;
   outline: none;
 }
+.field:hover {
+  box-shadow: inset 0 0 0 0.5px var(--fg3);
+}
 .field:focus-visible,
 .field:focus {
-  box-shadow: inset 0 0 0 1px var(--accent-primary), var(--accent-ring);
+  box-shadow: inset 0 0 0 1px var(--field-focus), 0 0 0 3px var(--field-halo);
+}
+.field:disabled {
+  opacity: 0.5;
+  cursor: default;
 }
 .field::placeholder {
   color: var(--fg3);

@@ -284,7 +284,7 @@ async function drawer(context) {
       && style.backdropFilter === 'none'
       && tabStyle.backdropFilter === 'none'
       && tabStyle.backgroundColor === 'rgba(17, 19, 24, 0.88)'
-      && style.backgroundColor === 'rgba(17, 19, 24, 0.92)'
+      && style.backgroundColor === 'rgba(17, 19, 24, 0.84)'
       && Math.round(btnBox.width) === 34 && Math.round(btnBox.height) === 34;
   }), true);
   await page.click(top);

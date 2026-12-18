@@ -2,7 +2,6 @@
 (() => {
   'use strict';
   const rows = [
-    ['항목을 눌러 실행 · 눈 아이콘으로 표시 전환', 'Click to run · Use the eye to show or hide', '点击执行 · 用眼睛图标切换显示', '項目を押して実行 · 目のアイコンで表示切替'],
     ['툴바에 {name} 표시', 'Show {name} on toolbar', '在工具栏显示{name}', 'ツールバーに「{name}」を表示'],
     ['툴바에서 숨기기', 'Hide from toolbar', '从工具栏隐藏', 'ツールバーから隠す'],
     ['툴바에 표시', 'Show on toolbar', '在工具栏显示', 'ツールバーに表示'],
@@ -24,16 +23,13 @@
     ['아직 보낸 파일이 없습니다', 'No files sent yet', '尚未发送文件', '送信したファイルはまだありません'],
     ['아직 받은 파일이 없습니다', 'No files received yet', '尚未接收文件', '受信したファイルはまだありません'],
     ['받은 파일을 확인할 수 없습니다', 'Couldn’t load received files', '无法读取已接收的文件', '受信したファイルを確認できません'],
-    ['이 창에 파일을 끌어 놓아도 됩니다', 'You can also drop files here', '也可以将文件拖到此窗口', 'このウィンドウにファイルをドロップすることもできます'],
-    ['내 PC 탐색기에서 이 창으로 파일을 끌어 놓거나 아래 버튼을 누르세요', 'Drag files from this PC’s Explorer here or click below', '从本机资源管理器将文件拖到此窗口，或点击下方按钮', 'このPCのエクスプローラーからここにドロップするか、下のボタンを押してください'],
-    ['원격 화면에서는 끌어올 수 없습니다 · 아래 버튼으로 원격 파일을 고르세요', 'Can’t drag from the remote screen · Choose remote files below', '无法从远程画面拖出 · 请点击下方按钮选择远程文件', 'リモート画面からはドラッグできません · 下のボタンでリモートファイルを選択してください'],
-    ['드래그 앤 드롭을 초기화하지 못했습니다 · 아래 버튼으로 파일을 보내세요', 'Drag-and-drop couldn’t start · Use the button below to send files', '拖放功能初始化失败 · 请使用下方按钮发送文件', 'ドラッグ＆ドロップを初期化できませんでした · 下のボタンから送信してください'],
+    ['드래그 앤 드롭을 사용할 수 없습니다', 'Drag-and-drop is unavailable', '无法使用拖放', 'ドラッグ＆ドロップは利用できません'],
     ['이 PC에서 앱을 실행한 뒤 받은 파일입니다', 'Files received on this PC since app startup', '本机在应用启动后接收的文件', 'アプリ起動後にこの PC で受信したファイルです'],
     ['이 PC의 수신 폴더', 'This PC’s inbox', '本机接收文件夹', 'この PC の受信フォルダー'],
     ['이 PC의 수신 폴더 · 최대 20개', 'This PC’s inbox · up to 20 recent files', '本机接收文件夹 · 最近 20 个文件', 'この PC の受信フォルダー · 最新 20 件'],
     ['배경 투명도', 'Background transparency', '背景透明度', '背景の透明度'],
     ['클릭으로만 열기', 'Open only on click', '仅点击时打开', 'クリック時のみ開く'],
-    ['툴바와 빠른 액션에 함께 적용됩니다', 'Applies to the toolbar and Quick Actions.', '同时应用于工具栏和快捷操作。', 'ツールバーとクイックアクションの両方に適用します。'],
+    ['툴바 · 빠른 액션 공통', 'Toolbar and Quick Actions', '工具栏与快捷操作通用', 'ツールバーとクイックアクション共通'],
     ['툴바 고정', 'Pin toolbar', '固定工具栏', 'ツールバーを固定'],
     ['툴바 고정 해제', 'Unpin toolbar', '取消固定工具栏', 'ツールバーの固定を解除'],
     ['툴바 펼치기', 'Show toolbar', '展开工具栏', 'ツールバーを開く'],

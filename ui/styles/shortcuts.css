@@ -45,7 +45,7 @@
 }
 .sk-entry + .sk-entry, .sk-list > details { margin-top: 1px; }
 .sk-row:hover, .sk-row:focus-within { background: var(--fill); }
-.sk-row[aria-pressed="true"] { background: var(--accent-tint, rgba(var(--accent-rgb), .14)); }
+.sk-row[aria-pressed="true"] { background: var(--sel-bg); box-shadow: inset 0 0 0 .5px var(--sel-ring); }
 .sk-row > span:first-child { min-width: 0; overflow-wrap: anywhere; }
 .sk-row kbd, .sk-row select, .sk-summary {
   flex: none;
@@ -60,11 +60,14 @@
 .sk-row select { cursor: pointer; padding: 2px 3px; }
 .sk-row option { color: var(--fg); background: var(--mat-solid); }
 .sk-row.empty kbd { color: var(--fg2); background: transparent; border-style: dashed; }
+/* An edited or recording shortcut is ink, like every other active control. */
 .sk-row.changed kbd, .sk-row[aria-pressed="true"] kbd {
-  color: var(--accent-text);
-  background: var(--accent-tint, rgba(var(--accent-rgb), .16));
-  border-color: var(--accent-primary, var(--accent));
+  color: var(--fg);
+  background: var(--fill-hi);
+  border-color: var(--fg2);
+  font-weight: 600;
 }
+.sk-row[aria-pressed="true"] kbd { border-color: var(--fg); }
 .sk-monitors summary { list-style: none; }
 .sk-monitors summary span:first-child::after {
   display: inline-block;
