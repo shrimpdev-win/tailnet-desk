@@ -167,11 +167,7 @@ async fn monitor_scope(scope: &Scope) {
             }
             let result = blocking(move || {
                 let client = CliTailscaleClient::new();
-                let observed = Scope::new(&client.status().map_err(|e| e.to_string())?)?;
-                client
-                    .validate_local_ip(observed.ip)
-                    .map_err(|e| e.to_string())?;
-                Ok(observed)
+                Scope::new(&client.verified_local_status().map_err(|e| e.to_string())?)
             })
             .await;
             match result {
@@ -715,6 +711,58 @@ impl Drop for HostSessionGuard {
 const HOST_SOFT_IDLE: Duration = Duration::from_secs(3);
 const HOST_IDLE: Duration = Duration::from_secs(30);
 
+// At most one quality change and one key request. Ordered controls drain both
+// before enqueueing, after the reader has enforced input policy locally.
+#[derive(Default)]
+struct PendingControls(std::collections::VecDeque<ControlCommand>);
+
+impl PendingControls {
+    fn coalesce(&mut self, ctl: &mpsc::Sender<ControlCommand>, mut cmd: ControlCommand) -> R<()> {
+        if self.0.is_empty() {
+            match ctl.try_send(cmd) {
+                Ok(()) => return Ok(()),
+                Err(mpsc::error::TrySendError::Closed(_)) => return Err("Capture stopped".into()),
+                Err(mpsc::error::TrySendError::Full(full)) => cmd = full,
+            }
+        }
+        if let Some(old) = self
+            .0
+            .iter_mut()
+            .find(|old| std::mem::discriminant(*old) == std::mem::discriminant(&cmd))
+        {
+            *old = cmd;
+        } else {
+            self.0.push_back(cmd);
+        }
+        Ok(())
+    }
+
+    async fn drain(&mut self, ctl: &mpsc::Sender<ControlCommand>) -> R<()> {
+        while !self.0.is_empty() {
+            // Cancellation before reserve completes leaves the command intact.
+            let slot = ctl.reserve().await.map_err(|_| "Capture stopped")?;
+            slot.send(self.0.pop_front().unwrap());
+        }
+        Ok(())
+    }
+
+    async fn ordered(
+        &mut self,
+        ctl: &mpsc::Sender<ControlCommand>,
+        cmd: ControlCommand,
+        last: Instant,
+    ) -> R<()> {
+        timeout_at(last + HOST_IDLE, async {
+            self.drain(ctl).await?;
+            ctl.send(cmd)
+                .await
+                .map_err(|_| "Capture stopped".to_owned())
+        })
+        .await
+        .map_err(|_| "Heartbeat lost")?
+    }
+}
+
 async fn read_control_frame(
     reader: &mut (impl AsyncRead + Unpin),
     input: &HostSessionGuard,
@@ -917,10 +965,20 @@ async fn read_session_controls(
     let mut images = negotiated(info, EXT_CLIPBOARD_IMAGE).then(ClipboardImageAssembler::new);
     let mut last = Instant::now();
     let mut released = false;
+    let mut pending = PendingControls::default();
     loop {
-        let Some(bytes) = (tokio::select! {
-            result = &mut worker => return result,
-            packet = read_control_frame(reader, &input, last, &mut released) => packet?,
+        let Some(bytes) = ({
+            // Keep the same read (including its soft release deadline) across retries.
+            let packet = read_control_frame(reader, &input, last, &mut released);
+            tokio::pin!(packet);
+            loop {
+                tokio::select! {
+                    biased;
+                    result = &mut worker => return result,
+                    result = pending.drain(&ctl), if !pending.0.is_empty() => result?,
+                    packet = &mut packet => break packet?,
+                }
+            }
         }) else {
             continue;
         };
@@ -1118,8 +1176,9 @@ async fn read_session_controls(
                 if let Some(cx) = &context {
                     cx.update_view(&info.session_id, true)?;
                 }
-                ctl.try_send(ControlCommand::SetViewOnly { view_only: true })
-                    .map_err(|_| "Control busy")?;
+                pending
+                    .ordered(&ctl, ControlCommand::SetViewOnly { view_only: true }, last)
+                    .await?;
             }
             WireMessage::RevealReceivedFile { transfer_id }
                 if negotiated(info, EXT_REMOTE_FILE_REVEAL) =>
@@ -1263,8 +1322,9 @@ async fn read_session_controls(
                 if let Some(cx) = &context {
                     cx.update_view(&info.session_id, view)?;
                 }
-                ctl.try_send(ControlCommand::SetViewOnly { view_only })
-                    .map_err(|_| "Control busy")?;
+                pending
+                    .ordered(&ctl, ControlCommand::SetViewOnly { view_only }, last)
+                    .await?;
             }
             WireMessage::SessionControl(cmd @ ControlCommand::SetActiveMonitors { .. })
                 if multi =>
@@ -1275,7 +1335,7 @@ async fn read_session_controls(
                     }
                     continue;
                 }
-                ctl.try_send(cmd).map_err(|_| "Control busy")?;
+                pending.ordered(&ctl, cmd, last).await?;
             }
             WireMessage::SessionControl(cmd @ ControlCommand::SelectMonitor { monitor_id }) => {
                 if !multi && !info.monitors.iter().any(|m| m.id == monitor_id) {
@@ -1284,11 +1344,11 @@ async fn read_session_controls(
                 if !input.release_or_defer(desktop_state, &interactive)? {
                     continue;
                 }
-                ctl.try_send(cmd).map_err(|_| "Control busy")?;
+                pending.ordered(&ctl, cmd, last).await?;
             }
             WireMessage::SessionControl(
                 cmd @ (ControlCommand::SetQuality { .. } | ControlCommand::RequestKeyframe),
-            ) => ctl.try_send(cmd).map_err(|_| "Control busy")?,
+            ) => pending.coalesce(&ctl, cmd)?,
             WireMessage::ClipboardText { text, .. } => {
                 if !view
                     && text.len() <= 1024 * 1024
@@ -1350,6 +1410,95 @@ mod tests {
 
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::AsyncWriteExt;
+
+    #[tokio::test(start_paused = true)]
+    async fn saturated_controls_drain_during_partial_reads_and_stop_on_close() {
+        let quality = |target_fps| ControlCommand::SetQuality {
+            profile: QualityProfile::Balanced,
+            target_fps,
+        };
+        let select = ControlCommand::SelectMonitor { monitor_id: 0 };
+        let wire = encode_wire_message(&WireMessage::SessionControl(select.clone())).unwrap();
+        for cut in [4, FRAME_HEADER_LEN + 1] {
+            let info = sample_info();
+            let (mut tx, mut rx) = tokio::io::duplex(4096);
+            let (ctl, mut commands) = mpsc::channel(16);
+            for _ in 0..16 {
+                ctl.try_send(quality(1)).unwrap();
+            }
+            for cmd in [
+                quality(10),
+                ControlCommand::RequestKeyframe,
+                quality(60),
+                ControlCommand::RequestKeyframe,
+            ] {
+                write(&mut tx, WireMessage::SessionControl(cmd))
+                    .await
+                    .unwrap();
+            }
+            tx.write_all(&wire[..cut]).await.unwrap();
+            let releases = Arc::new(AtomicUsize::new(0));
+            let guard = HostSessionGuard::new(CountReleases(releases.clone()));
+            let read = read_controls(&mut rx, &info, ctl, guard, || true);
+            tokio::pin!(read);
+            assert!(timeout(Duration::from_millis(10), &mut read).await.is_err());
+            for _ in 0..16 {
+                assert_eq!(commands.try_recv().unwrap(), quality(1));
+            }
+            assert!(timeout(Duration::from_millis(10), &mut read).await.is_err());
+            assert_eq!(commands.try_recv().unwrap(), quality(60));
+            assert_eq!(
+                commands.try_recv().unwrap(),
+                ControlCommand::RequestKeyframe
+            );
+            assert!(commands.try_recv().is_err());
+            tx.write_all(&wire[cut..]).await.unwrap();
+            assert!(timeout(Duration::from_millis(10), &mut read).await.is_err());
+            assert_eq!(releases.load(Ordering::SeqCst), 1);
+            assert_eq!(commands.try_recv().unwrap(), select);
+            drop(commands);
+            write(&mut tx, WireMessage::SessionControl(quality(30)))
+                .await
+                .unwrap();
+            assert_eq!(read.await.unwrap_err(), "Capture stopped");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ordered_controls_release_input_before_waiting_for_capacity() {
+        let mut info = sample_info();
+        info.capabilities = extensions();
+        let (mut tx, mut rx) = tokio::io::duplex(4096);
+        let (ctl, mut commands) = mpsc::channel(1);
+        ctl.try_send(ControlCommand::RequestKeyframe).unwrap();
+        let ordered = [
+            ControlCommand::SetViewOnly { view_only: true },
+            ControlCommand::SetActiveMonitors {
+                monitor_ids: vec![0],
+            },
+            ControlCommand::SelectMonitor { monitor_id: 0 },
+        ];
+        for cmd in &ordered {
+            write(&mut tx, WireMessage::SessionControl(cmd.clone()))
+                .await
+                .unwrap();
+        }
+        let releases = Arc::new(AtomicUsize::new(0));
+        let guard = HostSessionGuard::new(CountReleases(releases.clone()));
+        let read = read_controls(&mut rx, &info, ctl, guard, || true);
+        tokio::pin!(read);
+        assert!(timeout(Duration::from_millis(10), &mut read).await.is_err());
+        assert_eq!(releases.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            commands.try_recv().unwrap(),
+            ControlCommand::RequestKeyframe
+        );
+        for expected in ordered {
+            assert!(timeout(Duration::from_millis(10), &mut read).await.is_err());
+            assert_eq!(commands.try_recv().unwrap(), expected);
+        }
+        assert_eq!(releases.load(Ordering::SeqCst), 3);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn pong_survives_a_full_state_queue() {

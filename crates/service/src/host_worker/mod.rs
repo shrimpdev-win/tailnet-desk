@@ -1654,12 +1654,8 @@ async fn monitor_tailnet_scope(scope: HostScope) {
             }
             let res = tokio::task::spawn_blocking(|| {
                 let client = CliTailscaleClient::new();
-                let status = client.status().map_err(|e| e.to_string())?;
-                let observed = HostScope::from_status(&status)?;
-                client
-                    .validate_local_ip(observed.ip)
-                    .map_err(|e| e.to_string())?;
-                Ok::<_, String>(observed)
+                let status = client.verified_local_status().map_err(|e| e.to_string())?;
+                HostScope::from_status(&status)
             })
             .await
             .map_err(|_| "Scope monitor stopped".to_owned())

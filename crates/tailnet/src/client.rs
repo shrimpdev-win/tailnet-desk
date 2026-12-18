@@ -219,6 +219,25 @@ impl CliTailscaleClient {
         Ok((Status::parse(&json)?, now))
     }
 
+    /// Verify the local identity and adapter against the same fresh snapshot.
+    pub fn verified_local_status(&self) -> Result<TailnetStatus, TailnetError> {
+        let (status, now) = self.current_status()?;
+        Self::check_local_status(status, now, platform::adapter)
+    }
+
+    fn check_local_status(
+        status: Status,
+        now: u64,
+        adapter: impl FnOnce(Ipv4Addr) -> Result<String, TailnetError>,
+    ) -> Result<TailnetStatus, TailnetError> {
+        let (ip, _) = status.verified_local(now).ok_or_else(|| {
+            TailnetError::TailscaleUnavailable("Self or key expiry mismatch".into())
+        })?;
+        validate_tailscale_ip(ip)?;
+        adapter(ip)?;
+        Ok(Self::summarize(status))
+    }
+
     pub fn validate_local_ip(&self, own: Ipv4Addr) -> Result<String, TailnetError> {
         validate_tailscale_ip(own)?;
         let (status, now) = self.current_status()?;
@@ -258,7 +277,10 @@ impl CliTailscaleClient {
     }
 
     pub fn parse_status_json(json: &str) -> Result<TailnetStatus, TailnetError> {
-        let status = Status::parse(json)?;
+        Ok(Self::summarize(Status::parse(json)?))
+    }
+
+    fn summarize(status: Status) -> TailnetStatus {
         let peers = status
             .nodes()
             .filter(|n| n.os.eq_ignore_ascii_case("windows"))
@@ -288,7 +310,7 @@ impl CliTailscaleClient {
                 })
             })
             .collect();
-        Ok(TailnetStatus {
+        TailnetStatus {
             installed: true,
             running: status.running(),
             tailnet_name: status.network().map(|n| n.name.clone()),
@@ -307,7 +329,7 @@ impl CliTailscaleClient {
                 .health
                 .filter(|v| !v.is_empty())
                 .map(|v| v.join(", ")),
-        })
+        }
     }
 
     pub fn verify_peer_from_status_json(
@@ -426,6 +448,49 @@ impl TailscaleClient for CliTailscaleClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verified_scope_checks_the_same_snapshot_and_adapter() {
+        let snapshot = || {
+            Status::parse(
+                r#"{
+            "BackendState":"Running","CurrentTailnet":{"Name":"example.test"},
+            "Self":{"ID":"local","DNSName":"host.example.test.",
+                    "TailscaleIPs":["100.64.0.1"],"KeyExpiry":"2030-01-01T00:00:00Z"}
+        }"#,
+            )
+            .unwrap()
+        };
+        let result = CliTailscaleClient::check_local_status(snapshot(), 1, |ip| {
+            assert_eq!(ip, Ipv4Addr::new(100, 64, 0, 1));
+            Ok("Tailscale".into())
+        })
+        .unwrap();
+        assert_eq!(result.self_ip.as_deref(), Some("100.64.0.1"));
+        assert_eq!(result.self_peer_id.as_deref(), Some("local"));
+        assert_eq!(result.tailnet_name.as_deref(), Some("example.test"));
+        assert!(CliTailscaleClient::check_local_status(snapshot(), 1, |_| {
+            Err(TailnetError::TailscaleUnavailable("No adapter".into()))
+        })
+        .is_err());
+        let mut conflict = snapshot();
+        conflict.peer = Some(BTreeMap::from([(
+            "peer".into(),
+            Node {
+                id: "other".into(),
+                ips: conflict.local.as_ref().unwrap().ips.clone(),
+                ..Node::default()
+            },
+        )]));
+        for (status, now) in [(snapshot(), u64::MAX), (conflict, 1)] {
+            assert!(
+                CliTailscaleClient::check_local_status(status, now, |_| unreachable!()).is_err()
+            );
+        }
+        assert!(CliTailscaleClient { executable: None }
+            .verified_local_status()
+            .is_err());
+    }
     #[test]
     fn ping_formats() {
         assert_eq!(
