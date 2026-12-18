@@ -220,6 +220,7 @@ fn launch_on_desktop(
         let _tcb = enable_privilege(&proc_token, w!("SeTcbPrivilege"))?;
         let _assign = enable_privilege(&proc_token, w!("SeAssignPrimaryTokenPrivilege"))?;
         let _quota = enable_privilege(&proc_token, w!("SeIncreaseQuotaPrivilege"))?;
+        let _impersonate = enable_privilege(&proc_token, w!("SeImpersonatePrivilege"))?;
 
         let mut primary_raw = HANDLE::default();
         DuplicateTokenEx(

@@ -1,4 +1,6 @@
-//! User-session telemetry only. Neither authorization nor SAS relies on it.
+//! The desktop observer reports telemetry only. Neither authorization nor SAS relies on it.
+pub(crate) mod console_user;
+
 use super::{
     caller, console_desktop, current_session, is_running_as_system, live_console,
     query_active_console_session_id, DesktopKind, ServiceError,
@@ -20,8 +22,7 @@ use windows::{
             Authorization::{
                 ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
             },
-            GetTokenInformation, TokenElevation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
-            TOKEN_ELEVATION,
+            PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
         },
         System::{
             Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock},
@@ -107,21 +108,17 @@ fn signal(sid: &str, nonce: u128) -> Result<OwnedHandle, ServiceError> {
 // Only accept a non-elevated token from the logged-in user. No token is
 // duplicated, retargeted, or transferred from the service account.
 fn user_token(session: u32) -> Result<OwnedHandle, ServiceError> {
+    let mut check = console_user::Check::new("observer", session);
     let mut token = HANDLE::default();
-    let mut elevation = TOKEN_ELEVATION::default();
-    let mut len = 0;
-    // SAFETY: WTS returns an owned token. The result structure is one DWORD.
+    // SAFETY: WTS returns one owned handle for the requested session.
     unsafe {
-        WTSQueryUserToken(session, &mut token)?;
+        WTSQueryUserToken(session, &mut token).inspect_err(|error| {
+            check.warn("query_console", Some(error));
+        })?;
         let user = OwnedHandle::from_raw_handle(token.0);
-        GetTokenInformation(
-            token,
-            TokenElevation,
-            Some(std::ptr::addr_of_mut!(elevation).cast()),
-            size_of::<TOKEN_ELEVATION>() as u32,
-            &mut len,
-        )?;
-        if len as usize != size_of::<TOKEN_ELEVATION>() || elevation.TokenIsElevated != 0 {
+        if check.elevated(token).map_err(|_| denied())? {
+            let _ = check.inspect(token);
+            check.warn("observer_elevated", None);
             return Err(denied());
         }
         Ok(user)
@@ -145,7 +142,10 @@ fn launch(session: u32) -> Result<Observer, ServiceError> {
     {
         return Err(denied());
     }
-    let sid = caller::active_user_sid().ok_or_else(denied)?;
+    let sid = caller::active_user_sid().ok_or_else(|| {
+        console_user::Check::new("observer", session).warn("active_user", None);
+        denied()
+    })?;
     let user = user_token(session)?;
     let nonce = rand::random::<u128>();
     let event = signal(&sid, nonce)?;

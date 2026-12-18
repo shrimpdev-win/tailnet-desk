@@ -52,14 +52,19 @@ fn children_require_a_private_pipe_and_the_installed_executable() {
 async fn rejects_a_foreign_session_and_a_caller_outside_the_installed_worker() {
     use std::os::windows::io::FromRawHandle;
     use windows::Win32::{
-        Security::TOKEN_QUERY,
+        Security::{TOKEN_DUPLICATE, TOKEN_QUERY},
         System::Threading::{GetCurrentProcess, OpenProcessToken},
     };
 
     let mut handle = HANDLE::default();
-    // SAFETY: The fixture borrows its own query-only token and owns its handle.
+    // SAFETY: The fixture borrows its own account for group checks and owns its handle.
     let token = unsafe {
-        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut handle).unwrap();
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_QUERY | TOKEN_DUPLICATE,
+            &mut handle,
+        )
+        .unwrap();
         OwnedHandle::from_raw_handle(handle.0)
     };
     let session = current_session().unwrap();

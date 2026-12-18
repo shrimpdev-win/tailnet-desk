@@ -78,8 +78,15 @@ struct RevertGuard;
 impl RevertGuard {
     fn enter(token: HANDLE) -> Result<Self, String> {
         // SAFETY: token is a live non-elevated console user token.
-        unsafe { ImpersonateLoggedOnUser(token) }
-            .map_err(|_| "Console user impersonation unavailable".to_owned())?;
+        unsafe { ImpersonateLoggedOnUser(token) }.map_err(|err| {
+            let mut check = crate::helper::console_user::Check::new(
+                "files",
+                crate::current_session().unwrap_or(u32::MAX),
+            );
+            let _ = check.inspect(token);
+            check.warn("impersonate", Some(&err));
+            "Console user impersonation unavailable".to_owned()
+        })?;
         Ok(Self)
     }
 }

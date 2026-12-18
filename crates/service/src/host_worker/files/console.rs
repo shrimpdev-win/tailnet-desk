@@ -1,21 +1,20 @@
-//! Select and validate a non-elevated token before any console file access.
+//! Select and validate a non-elevated user before any console file access.
 use super::RevertGuard;
-use crate::{current_session, live_console, query_active_console_session_id};
+use crate::{
+    current_session,
+    helper::console_user::{Check, User},
+    live_console, query_active_console_session_id,
+};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use windows::Win32::{
-    Foundation::{BOOL, HANDLE},
+    Foundation::HANDLE,
     Security::{
-        CheckTokenMembership, CreateRestrictedToken, CreateWellKnownSid, GetLengthSid,
-        GetTokenInformation, IsWellKnownSid, TokenElevation, TokenElevationType,
-        TokenElevationTypeDefault, TokenElevationTypeFull, TokenLinkedToken, TokenSessionId,
-        TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid, DISABLE_MAX_PRIVILEGE,
-        LUA_TOKEN, PSID, SID_AND_ATTRIBUTES, TOKEN_ELEVATION, TOKEN_ELEVATION_TYPE,
-        TOKEN_LINKED_TOKEN, TOKEN_USER,
+        CreateRestrictedToken, GetTokenInformation, TokenElevationTypeDefault,
+        TokenElevationTypeFull, TokenElevationTypeLimited, TokenLinkedToken, DISABLE_MAX_PRIVILEGE,
+        LUA_TOKEN, SID_AND_ATTRIBUTES, TOKEN_LINKED_TOKEN,
     },
     System::RemoteDesktop::WTSQueryUserToken,
 };
-
-const DENIED: &str = "Non-elevated console user unavailable";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Selection {
@@ -24,121 +23,32 @@ enum Selection {
     Restricted,
 }
 
-fn select(system: bool, elevated: bool, kind: TOKEN_ELEVATION_TYPE) -> Option<Selection> {
-    if system {
-        None
-    } else if !elevated {
-        Some(Selection::Original)
-    } else if kind == TokenElevationTypeFull {
-        Some(Selection::Linked)
-    } else if kind == TokenElevationTypeDefault {
+fn select(user: &User) -> Option<Selection> {
+    // Check the enabled group separately. Some configurations expose an
+    // active administrator group even without an elevation flag.
+    if !user.elevated && user.member {
         Some(Selection::Restricted)
+    } else if user.kind == TokenElevationTypeFull {
+        Some(Selection::Linked)
+    } else if user.elevated && user.kind == TokenElevationTypeDefault {
+        Some(Selection::Restricted)
+    } else if !user.elevated
+        && (user.kind == TokenElevationTypeDefault || user.kind == TokenElevationTypeLimited)
+    {
+        Some(Selection::Original)
     } else {
         None
     }
 }
 
-struct Identity {
-    sid: Vec<u8>,
-    session: u32,
-    system: bool,
-    elevated: bool,
-}
-
-impl Identity {
-    fn permits(&self, candidate: &Self, session: u32) -> bool {
-        !self.system
-            && !candidate.system
-            && !candidate.elevated
-            && self.session == session
-            && candidate.session == session
-            && self.sid == candidate.sid
-    }
-}
-
-fn identity(token: HANDLE) -> Result<Identity, String> {
-    let mut storage = [0usize; 64];
-    let mut session = 0u32;
-    let mut elevation = TOKEN_ELEVATION::default();
-    let mut len = 0;
-    // SAFETY: TokenUser returns an aligned TOKEN_USER followed by its SID. Copy
-    // the SID while the buffer is alive. Both fixed-size queries check lengths.
-    unsafe {
-        GetTokenInformation(
-            token,
-            TokenUser,
-            Some(storage.as_mut_ptr().cast()),
-            size_of_val(&storage) as u32,
-            &mut len,
-        )
-        .map_err(|_| DENIED)?;
-        let user = &*storage.as_ptr().cast::<TOKEN_USER>();
-        let sid = user.User.Sid;
-        let system = IsWellKnownSid(sid, WinLocalSystemSid).as_bool();
-        if system {
-            return Err(DENIED.into());
-        }
-        let sid =
-            std::slice::from_raw_parts(sid.0.cast::<u8>(), GetLengthSid(sid) as usize).to_vec();
-        GetTokenInformation(
-            token,
-            TokenSessionId,
-            Some(std::ptr::addr_of_mut!(session).cast()),
-            size_of_val(&session) as u32,
-            &mut len,
-        )
-        .map_err(|_| DENIED)?;
-        if len as usize != size_of_val(&session) {
-            return Err(DENIED.into());
-        }
-        GetTokenInformation(
-            token,
-            TokenElevation,
-            Some(std::ptr::addr_of_mut!(elevation).cast()),
-            size_of_val(&elevation) as u32,
-            &mut len,
-        )
-        .map_err(|_| DENIED)?;
-        if len as usize != size_of_val(&elevation) {
-            return Err(DENIED.into());
-        }
-        Ok(Identity {
-            sid,
-            session,
-            system,
-            elevated: elevation.TokenIsElevated != 0,
-        })
-    }
-}
-
-fn elevation_kind(token: HANDLE) -> Result<TOKEN_ELEVATION_TYPE, String> {
-    let mut kind = TokenElevationTypeDefault;
-    let mut len = 0;
-    // SAFETY: The output is exactly one TOKEN_ELEVATION_TYPE.
-    unsafe {
-        GetTokenInformation(
-            token,
-            TokenElevationType,
-            Some(std::ptr::addr_of_mut!(kind).cast()),
-            size_of_val(&kind) as u32,
-            &mut len,
-        )
-        .map_err(|_| DENIED)?;
-    }
-    if len as usize != size_of_val(&kind) {
-        return Err(DENIED.into());
-    }
-    Ok(kind)
-}
-
 fn candidate(
     original: OwnedHandle,
     selection: Selection,
-    admin: PSID,
-) -> Result<OwnedHandle, String> {
+    check: &Check,
+) -> Result<OwnedHandle, &'static str> {
     let raw = HANDLE(original.as_raw_handle());
-    // SAFETY: The input and the caller's admin SID buffer remain live. Both
-    // successful calls return a new handle whose ownership is transferred once.
+    // SAFETY: The input and admin SID buffer remain live. Both successful calls
+    // return a new handle whose ownership is transferred exactly once.
     unsafe {
         match selection {
             Selection::Original => Ok(original),
@@ -148,23 +58,24 @@ fn candidate(
                 GetTokenInformation(
                     raw,
                     TokenLinkedToken,
-                    Some(std::ptr::addr_of_mut!(linked).cast()),
+                    Some((&raw mut linked).cast()),
                     size_of_val(&linked) as u32,
                     &mut len,
                 )
-                .map_err(|_| DENIED)?;
+                .map_err(|e| check.warn("linked", Some(&e)))?;
                 let owned = OwnedHandle::from_raw_handle(linked.LinkedToken.0);
                 if len as usize != size_of_val(&linked) {
-                    return Err(DENIED.into());
+                    return Err(check.warn("linked_size", None));
                 }
                 Ok(owned)
             }
             Selection::Restricted => {
-                let mut restricted = HANDLE::default();
+                let mut buffer = [0u32; 17];
                 let disabled = [SID_AND_ATTRIBUTES {
-                    Sid: admin,
+                    Sid: check.admin(&mut buffer)?,
                     Attributes: 0,
                 }];
+                let mut restricted = HANDLE::default();
                 CreateRestrictedToken(
                     raw,
                     LUA_TOKEN | DISABLE_MAX_PRIVILEGE,
@@ -173,51 +84,52 @@ fn candidate(
                     None,
                     &mut restricted,
                 )
-                .map_err(|_| DENIED)?;
-                Ok(OwnedHandle::from_raw_handle(restricted.0))
+                .map_err(|e| check.warn("restrict", Some(&e)))?;
+                let owned = OwnedHandle::from_raw_handle(restricted.0);
+                check.lower_copy(restricted)?;
+                Ok(owned)
             }
         }
     }
 }
 
+fn same_user(user: &User, selected: &User, selection: Selection) -> bool {
+    user.sid == selected.sid
+        && !selected.member
+        && (!selected.elevated || selection == Selection::Restricted)
+}
+
 pub(super) fn query() -> Result<OwnedHandle, String> {
     let session = query_active_console_session_id();
+    let mut check = Check::new("console", session);
     if !live_console(session) || current_session() != Some(session) {
-        return Err(DENIED.into());
+        return Err(check.warn("inactive_session", None).into());
     }
     let mut raw = HANDLE::default();
     // SAFETY: WTS returns an owned handle to the indicated session.
     let original = unsafe {
-        WTSQueryUserToken(session, &mut raw).map_err(|_| DENIED)?;
+        WTSQueryUserToken(session, &mut raw).map_err(|e| check.warn("query_console", Some(&e)))?;
         OwnedHandle::from_raw_handle(raw.0)
     };
-    let user = identity(raw)?;
-    let kind = if user.elevated {
-        elevation_kind(raw)?
-    } else {
-        TokenElevationTypeDefault
-    };
-    let selection = select(user.system, user.elevated, kind).ok_or(DENIED)?;
-    let mut buffer = [0u32; 17];
-    let mut len = size_of_val(&buffer) as u32;
-    let admin = PSID(buffer.as_mut_ptr().cast());
-    // SAFETY: The aligned buffer stays alive until all SID checks finish.
-    unsafe { CreateWellKnownSid(WinBuiltinAdministratorsSid, None, admin, &mut len) }
-        .map_err(|_| DENIED)?;
-    let selected = candidate(original, selection, admin)?;
+    let user = check.inspect(raw)?;
+    let selection = select(&user).ok_or_else(|| check.warn("unknown_elevation", None))?;
+    let selected = candidate(original, selection, &check)?;
     let handle = HANDLE(selected.as_raw_handle());
-    if !user.permits(&identity(handle)?, session) || query_active_console_session_id() != session {
-        return Err(DENIED.into());
+    let mut check = Check::new("candidate", session);
+    let selected_user = check.inspect(handle)?;
+    if !same_user(&user, &selected_user, selection) {
+        return Err(check.warn("user_or_access_changed", None).into());
     }
-    // Confirm the effective impersonation does not have an enabled admin group.
+    check.verify(handle, selection == Selection::Restricted)?;
+    // Confirm the effective impersonation before any directory or file access.
     {
         let _guard = RevertGuard::enter(handle)?;
-        let mut member = BOOL::default();
-        // SAFETY: None queries the thread's effective token under the guard.
-        unsafe { CheckTokenMembership(None, admin, &mut member) }.map_err(|_| DENIED)?;
-        if member.as_bool() {
-            return Err(DENIED.into());
+        if check.membership(None)? {
+            return Err(check.warn("effective_admin", None).into());
         }
+    }
+    if query_active_console_session_id() != session {
+        return Err(check.warn("session_changed", None).into());
     }
     Ok(selected)
 }
@@ -225,56 +137,83 @@ pub(super) fn query() -> Result<OwnedHandle, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::Security::TokenElevationTypeLimited;
+    use windows::Win32::{
+        Security::{TOKEN_ADJUST_DEFAULT, TOKEN_DUPLICATE, TOKEN_QUERY},
+        System::Threading::{GetCurrentProcess, OpenProcessToken},
+    };
 
-    #[test]
-    fn selects_only_known_non_system_console_token_routes() {
-        for kind in [
-            TokenElevationTypeDefault,
-            TokenElevationTypeFull,
-            TokenElevationTypeLimited,
-        ] {
-            assert_eq!(select(true, false, kind), None);
-            assert_eq!(select(true, true, kind), None);
-            assert_eq!(select(false, false, kind), Some(Selection::Original));
+    fn account() -> User {
+        User {
+            sid: "caller".to_owned(),
+            elevated: false,
+            kind: TokenElevationTypeDefault,
+            member: false,
         }
-        assert_eq!(
-            select(false, true, TokenElevationTypeFull),
-            Some(Selection::Linked)
-        );
-        assert_eq!(
-            select(false, true, TokenElevationTypeDefault),
-            Some(Selection::Restricted)
-        );
-        assert_eq!(select(false, true, TokenElevationTypeLimited), None);
     }
 
     #[test]
-    fn candidate_must_be_non_elevated_same_user_and_same_console() {
-        let user = Identity {
-            sid: vec![1],
-            session: 7,
-            system: false,
-            elevated: true,
+    fn routes_enabled_admin_even_when_elevation_bit_is_clear() {
+        let mut user = account();
+        assert_eq!(select(&user), Some(Selection::Original));
+        user.member = true;
+        assert_eq!(select(&user), Some(Selection::Restricted));
+        user.elevated = true;
+        assert_eq!(select(&user), Some(Selection::Restricted));
+        user.kind = TokenElevationTypeFull;
+        assert_eq!(select(&user), Some(Selection::Linked));
+        user.kind = TokenElevationTypeLimited;
+        assert_eq!(select(&user), None);
+        user.elevated = false;
+        assert_eq!(select(&user), Some(Selection::Restricted));
+        user.member = false;
+        assert_eq!(select(&user), Some(Selection::Original));
+    }
+
+    #[test]
+    fn candidate_must_match_and_cannot_retain_enabled_administrators() {
+        let user = account();
+        let mut other = account();
+        assert!(same_user(&user, &other, Selection::Original));
+        other.elevated = true;
+        assert!(!same_user(&user, &other, Selection::Original));
+        assert!(!same_user(&user, &other, Selection::Linked));
+        assert!(same_user(&user, &other, Selection::Restricted));
+        other.member = true;
+        assert!(!same_user(&user, &other, Selection::Restricted));
+        other.member = false;
+        other.sid = "different".to_owned();
+        assert!(!same_user(&user, &other, Selection::Restricted));
+    }
+
+    #[test]
+    fn restricted_copy_keeps_session_and_drops_privileges() {
+        let session = current_session().unwrap();
+        let mut raw = HANDLE::default();
+        // SAFETY: Only the caller's own process is opened. The test never
+        // installs a thread context, launches a process, or modifies the input.
+        let original = unsafe {
+            OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ADJUST_DEFAULT,
+                &mut raw,
+            )
+            .unwrap();
+            OwnedHandle::from_raw_handle(raw.0)
         };
-        let mut candidate = Identity {
-            sid: vec![1],
-            session: 7,
-            system: false,
-            elevated: false,
-        };
-        assert!(user.permits(&candidate, 7));
-        assert!(!user.permits(&candidate, 8));
-        candidate.elevated = true;
-        assert!(!user.permits(&candidate, 7));
-        candidate.elevated = false;
-        candidate.system = true;
-        assert!(!user.permits(&candidate, 7));
-        candidate.system = false;
-        candidate.session = 8;
-        assert!(!user.permits(&candidate, 7));
-        candidate.session = 7;
-        candidate.sid = vec![2];
-        assert!(!user.permits(&candidate, 7));
+        let mut check = Check::new("test", session);
+        if crate::is_running_as_system() {
+            assert!(check.inspect(raw).is_err());
+            return;
+        }
+        let user = check.inspect(raw).unwrap();
+        let copy = candidate(original, Selection::Restricted, &check).unwrap();
+        let handle = HANDLE(copy.as_raw_handle());
+        let mut check = Check::new("test_copy", session);
+        let selected = check.inspect(handle).unwrap();
+        assert!(same_user(&user, &selected, Selection::Restricted));
+        check.verify(handle, true).unwrap();
+        assert!(Check::new("wrong_session", session.wrapping_add(1))
+            .inspect(handle)
+            .is_err());
     }
 }

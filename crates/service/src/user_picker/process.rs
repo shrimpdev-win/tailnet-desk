@@ -96,6 +96,12 @@ fn prepare(token: &OwnedHandle) -> Checked<(Lifetime, Pending)> {
     }
     let session = active_session()?;
     let sid = user_sid(token, session)?;
+    let failed = |stage, error: Option<&windows::core::Error>| {
+        let mut check = crate::helper::console_user::Check::new("picker_launch", session);
+        let _ = check.inspect(raw(token));
+        check.warn(stage, error);
+        UNAVAILABLE
+    };
     let exe = executable()?;
     let path = exe.to_str().ok_or(UNAVAILABLE)?;
     let dir = HSTRING::from(exe.parent().ok_or(UNAVAILABLE)?.as_os_str());
@@ -122,12 +128,13 @@ fn prepare(token: &OwnedHandle) -> Checked<(Lifetime, Pending)> {
     let mut info = PROCESS_INFORMATION::default();
     let mut env = std::ptr::null_mut();
     if !permission(session, &sid) {
-        return Err(UNAVAILABLE);
+        return Err(failed("console_changed", None));
     }
     // SAFETY: All input buffers remain live until creation completes. No handles
     // are inherited. The user process stays suspended until assigned to the job.
     unsafe {
-        CreateEnvironmentBlock(&mut env, raw(token), false).map_err(|_| UNAVAILABLE)?;
+        CreateEnvironmentBlock(&mut env, raw(token), false)
+            .map_err(|e| failed("environment", Some(&e)))?;
         let result = CreateProcessAsUserW(
             raw(token),
             &HSTRING::from(path),
@@ -142,7 +149,7 @@ fn prepare(token: &OwnedHandle) -> Checked<(Lifetime, Pending)> {
             &mut info,
         );
         let _ = DestroyEnvironmentBlock(env);
-        result.map_err(|_| UNAVAILABLE)?;
+        result.map_err(|e| failed("launch_as_user", Some(&e)))?;
         let process = OwnedHandle::from_raw_handle(info.hProcess.0);
         let thread = OwnedHandle::from_raw_handle(info.hThread.0);
         if lifetime.assign(&process).is_err() {

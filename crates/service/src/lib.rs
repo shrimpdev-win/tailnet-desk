@@ -87,6 +87,7 @@ pub fn validate_sid(sid: &str) -> Result<(), ServiceError> {
     let invalid = || ServiceError::InvalidSid(sid.to_owned());
     let mut parts = sid
         .strip_prefix("S-1-5-21-")
+        .or_else(|| sid.strip_prefix("S-1-12-1-"))
         .ok_or_else(invalid)?
         .split('-');
     for _ in 0..4 {

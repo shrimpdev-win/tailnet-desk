@@ -6,12 +6,9 @@ use std::{
 use windows::{
     core::{Interface, HRESULT, HSTRING},
     Win32::{
-        Foundation::{BOOL, ERROR_CANCELLED, ERROR_NO_TOKEN, HANDLE, HWND},
+        Foundation::{ERROR_CANCELLED, ERROR_NO_TOKEN, HANDLE, HWND},
         Globalization::GetUserDefaultUILanguage,
-        Security::{
-            CheckTokenMembership, CreateWellKnownSid, WinBuiltinAdministratorsSid, PSID,
-            TOKEN_QUERY,
-        },
+        Security::{TOKEN_DUPLICATE, TOKEN_QUERY},
         System::{
             Com::{
                 CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -39,28 +36,34 @@ fn require_user(session: u32) -> Checked<()> {
         return Err(UNAVAILABLE);
     }
     let mut token = HANDLE::default();
-    let mut admin = [0u32; 17];
-    let mut size = size_of_val(&admin) as u32;
-    let sid = PSID(admin.as_mut_ptr().cast());
-    let mut member = BOOL::default();
-    // SAFETY: Successful token queries transfer one handle each. With no thread
-    // impersonation, membership is checked against this process's primary token.
+    let check = crate::helper::console_user::Check::new("picker", session);
+    // SAFETY: Successful queries transfer one handle each. Reject thread
+    // impersonation and check a duplicate of the process's primary handle.
     unsafe {
         match OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, true, &mut token) {
             Ok(()) => {
                 drop(OwnedHandle::from_raw_handle(token.0));
+                check.warn("unexpected_impersonation", None);
                 return Err(UNAVAILABLE);
             }
             Err(error) if error.code() == ERROR_NO_TOKEN.to_hresult() => {}
-            Err(_) => return Err(UNAVAILABLE),
+            Err(error) => {
+                check.warn("query_thread", Some(&error));
+                return Err(UNAVAILABLE);
+            }
         }
-        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).map_err(|_| UNAVAILABLE)?;
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_QUERY | TOKEN_DUPLICATE,
+            &mut token,
+        )
+        .map_err(|error| {
+            check.warn("query_process", Some(&error));
+            UNAVAILABLE
+        })?;
         user_sid(&OwnedHandle::from_raw_handle(token.0), session)?;
-        CreateWellKnownSid(WinBuiltinAdministratorsSid, None, sid, &mut size)
-            .map_err(|_| UNAVAILABLE)?;
-        CheckTokenMembership(None, sid, &mut member).map_err(|_| UNAVAILABLE)?;
     }
-    (!member.as_bool()).then_some(()).ok_or(UNAVAILABLE)
+    Ok(())
 }
 
 pub(super) fn labels(language: u16) -> (&'static str, &'static str) {

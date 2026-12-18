@@ -20,10 +20,8 @@ use std::{
 use windows::Win32::{
     Foundation::{LocalFree, HANDLE, HLOCAL},
     Security::{
-        Authorization::{ConvertSidToStringSidW, GetSecurityInfo, SE_KERNEL_OBJECT},
-        GetTokenInformation, IsWellKnownSid, TokenElevation, TokenSessionId, TokenUser,
-        WinLocalSystemSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, TOKEN_ELEVATION,
-        TOKEN_USER,
+        Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT},
+        IsWellKnownSid, WinLocalSystemSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
     },
     System::Pipes::GetNamedPipeServerSessionId,
 };
@@ -80,9 +78,11 @@ fn console(session: u32) -> bool {
 
 fn active_session() -> Checked<u32> {
     let session = query_active_console_session_id();
-    (live_console(session) && console(session))
-        .then_some(session)
-        .ok_or(UNAVAILABLE)
+    if !live_console(session) || !console(session) {
+        crate::helper::console_user::Check::new("picker", session).warn("inactive_session", None);
+        return Err(UNAVAILABLE);
+    }
+    Ok(session)
 }
 
 fn executable() -> Checked<PathBuf> {
@@ -98,54 +98,10 @@ fn executable() -> Checked<PathBuf> {
 }
 
 fn user_sid(token: &OwnedHandle, session: u32) -> Checked<String> {
-    let mut len = 0;
-    let mut elevation = TOKEN_ELEVATION::default();
-    let mut id = 0u32;
-    let mut storage = [0usize; 64];
-    // SAFETY: The token is borrowed for all three queries. Fixed-size query
-    // lengths are checked. The aligned TOKEN_USER and its SID share storage.
-    unsafe {
-        GetTokenInformation(
-            raw(token),
-            TokenElevation,
-            Some(std::ptr::addr_of_mut!(elevation).cast()),
-            size_of_val(&elevation) as u32,
-            &mut len,
-        )
-        .map_err(|_| UNAVAILABLE)?;
-        if len as usize != size_of_val(&elevation) || elevation.TokenIsElevated != 0 {
-            return Err(UNAVAILABLE);
-        }
-        GetTokenInformation(
-            raw(token),
-            TokenSessionId,
-            Some(std::ptr::addr_of_mut!(id).cast()),
-            size_of_val(&id) as u32,
-            &mut len,
-        )
-        .map_err(|_| UNAVAILABLE)?;
-        if len as usize != size_of_val(&id) || id != session {
-            return Err(UNAVAILABLE);
-        }
-        GetTokenInformation(
-            raw(token),
-            TokenUser,
-            Some(storage.as_mut_ptr().cast()),
-            size_of_val(&storage) as u32,
-            &mut len,
-        )
-        .map_err(|_| UNAVAILABLE)?;
-        let sid = (*storage.as_ptr().cast::<TOKEN_USER>()).User.Sid;
-        let mut result = windows::core::PWSTR::null();
-        ConvertSidToStringSidW(sid, &mut result).map_err(|_| UNAVAILABLE)?;
-        let text = result.to_string();
-        let _ = LocalFree(HLOCAL(result.0.cast()));
-        let text = text.map_err(|_| UNAVAILABLE)?;
-        if matches!(text.as_str(), "S-1-5-18" | "S-1-5-19" | "S-1-5-20") {
-            return Err(UNAVAILABLE);
-        }
-        Ok(text)
-    }
+    let mut check = crate::helper::console_user::Check::new("picker", session);
+    let user = check.inspect(raw(token)).map_err(|_| UNAVAILABLE)?;
+    check.verify(raw(token), false).map_err(|_| UNAVAILABLE)?;
+    Ok(user.sid)
 }
 
 fn pipe_name(nonce: &str) -> Checked<String> {
