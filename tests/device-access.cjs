@@ -142,6 +142,49 @@ async function connect(page, view = false, pin = false, remember = false) {
 const events = page => page.evaluate(() => TD.mock.accessEvents);
 const notices = page => page.evaluate(() => TD.mock.noticeKeys);
 
+async function upgradeRecovery(browser) {
+  const page = await open(browser, '&scenario=empty&rememberPolicy=1', 'ko', 'dark');
+  try {
+    await page.evaluate(() => {
+      const recovery = { enableHost: true, resetPin: true, reauthorizeDevices: true };
+      TD.mock.simulateHostStop(recovery);
+      TD.mock.simulateHostStop(recovery);
+    });
+    await page.locator('.toast.info .btn').click();
+    assert.deepEqual((await notices(page)).filter(key => key === 'host-recovery'), ['host-recovery']);
+    const panel = page.locator('#settings-panel');
+    await panel.waitFor();
+    const text = await panel.innerText();
+    assert.match(text, /이전 설정의 계정/);
+    assert.match(text, /이전 PIN/);
+    assert.match(text, /다시 인증해야/);
+    assert.equal(await page.locator('#sw-host').getAttribute('aria-checked'), 'false');
+    await audit(page, 'after-host-recovery');
+    await page.evaluate(() => {
+      const original = TD.mock.invoke;
+      TD.mock.invoke = (cmd, args) => cmd === 'set_host_enabled'
+        ? Promise.reject('[td:host.adminRequired] private service detail') : original(cmd, args);
+    });
+    await page.locator('#sw-host').click();
+    const error = page.locator('[data-row=host] + .kv-err');
+    await error.waitFor();
+    assert.match(await error.innerText(), /관리자 권한/);
+    assert.doesNotMatch(await error.innerText(), /private/);
+    assert.equal(await page.locator('#sw-host').getAttribute('aria-checked'), 'false');
+    await audit(page, 'after-host-admin');
+    await page.evaluate(() => {
+      const invoke = TD.mock.invoke;
+      TD.mock.invoke = async (cmd, args) => cmd === 'set_host_enabled'
+        ? { ...(await TD.ipc.getAppState()).host, enabled: true, bindIp: null } : invoke(cmd, args);
+    });
+    await error.locator('button').click();
+    await page.locator('#sw-host[aria-checked=true]:not([aria-busy])').waitFor();
+    assert.match(await panel.innerText(), /수신 주소 확인 중/);
+    assert.match(await page.locator('#self').getAttribute('data-tip'), /수신 주소 확인 중/);
+    assert.equal(await page.locator('#self-dot.ok').count(), 0);
+  } finally { await page.context().close(); }
+}
+
 async function hostPolicy(browser) {
   const page = await open(browser, '&rememberAccepted=1');
   try {
@@ -434,6 +477,7 @@ async function layout(browser) {
   const browser = await launch();
   try {
     await hostPolicy(browser);
+    await upgradeRecovery(browser);
     await viewerConsent(browser);
     await edgeCases(browser);
     await layout(browser);

@@ -20,7 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tailnet_desk_protocol::{
-    ErrorCode, ServiceHostOptions, ServiceIpcResponse as Response, DEFAULT_PORT,
+    ErrorCode, HostRecovery, ServiceHostOptions, ServiceIpcResponse as Response, DEFAULT_PORT,
 };
 use tailnet_desk_tailnet::{
     validate_tailscale_ip, CliTailscaleClient, PinCredential, TailscaleClient,
@@ -357,6 +357,8 @@ struct HostTransition {
 pub struct HostManager {
     store: HostStore,
     config: Mutex<HostConfig>,
+    confirm_enabled: AtomicBool,
+    replace_pin: AtomicBool,
     worker: Mutex<Option<RunningWorker>>,
     lifecycle: Mutex<()>,
     transition: Mutex<HostTransition>,
@@ -367,13 +369,15 @@ pub struct HostManager {
 
 impl HostManager {
     pub fn new(store: HostStore) -> Self {
-        let mut config = store.load_config().unwrap_or_default();
+        let (mut config, recovery) = store.startup_config();
         if store.device_reset_pending().unwrap_or(true) {
             config.enabled = false;
         }
         Self {
             store,
             config: Mutex::new(config),
+            confirm_enabled: AtomicBool::new(recovery.enable_host),
+            replace_pin: AtomicBool::new(recovery.reset_pin),
             worker: Mutex::new(None),
             lifecycle: Mutex::new(()),
             transition: Mutex::default(),
@@ -580,12 +584,19 @@ impl HostManager {
         let enabled = self.is_enabled();
         let allow_uac_control = store::check_uac_control_policy();
         // Sample the active user and expiry after any blocking worker exchange.
-        let device_access = || {
-            std::time::SystemTime::now()
+        let access = || {
+            let (devices, reauthorize_devices) = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .ok()
-                .and_then(|elapsed| self.store.device_access(elapsed.as_secs()).ok())
-                .map(Box::new)
+                .and_then(|elapsed| self.store.device_access_with_notice(elapsed.as_secs()).ok())
+                .map(|(list, notice)| (Some(Box::new(list)), notice))
+                .unwrap_or_default();
+            let recovery = HostRecovery {
+                enable_host: !enabled && self.confirm_enabled.load(Ordering::Acquire),
+                reset_pin: self.replace_pin.load(Ordering::Acquire),
+                reauthorize_devices,
+            };
+            (devices, recovery)
         };
         if enabled {
             if let Some(WorkerReply::Snapshot {
@@ -598,6 +609,7 @@ impl HostManager {
                 ..
             }) = self.worker_exchange(&WorkerCommand::GetSnapshot, Duration::from_secs(3))
             {
+                let (device_access, recovery) = access();
                 return Response::HostSnapshot {
                     enabled: true,
                     bind_ip,
@@ -607,10 +619,12 @@ impl HostManager {
                     allow_uac_control,
                     active_session,
                     pending_approvals,
-                    device_access: device_access(),
+                    device_access,
+                    recovery,
                 };
             }
         }
+        let (device_access, recovery) = access();
         Response::HostSnapshot {
             enabled,
             bind_ip: None,
@@ -620,12 +634,21 @@ impl HostManager {
             allow_uac_control,
             active_session: None,
             pending_approvals: Vec::new(),
-            device_access: device_access(),
+            device_access,
+            recovery,
         }
     }
 
     pub fn set_host_enabled(&self, enabled: bool) -> Response {
-        self.set_enabled_with(enabled, || {
+        self.set_host_enabled_with_options(enabled, None)
+    }
+
+    pub(crate) fn set_host_enabled_with_options(
+        &self,
+        enabled: bool,
+        initial_options: Option<&ServiceHostOptions>,
+    ) -> Response {
+        self.set_enabled_with(enabled, initial_options, || {
             if is_running_as_system() && current_session() == Some(0) {
                 verify_tailscale_ready().map(Some)
             } else {
@@ -637,6 +660,7 @@ impl HostManager {
     fn set_enabled_with(
         &self,
         enabled: bool,
+        initial_options: Option<&ServiceHostOptions>,
         probe: impl FnOnce() -> Result<Option<(String, Ipv4Addr)>, ServiceError>,
     ) -> Response {
         let mut transition = self.transition.lock().unwrap_or_else(|e| e.into_inner());
@@ -647,8 +671,18 @@ impl HostManager {
             let persisted = {
                 let mut cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
                 cfg.enabled = false;
-                self.store.save_config(&cfg)
+                // Stopping a host never transfers ownership of its settings.
+                self.store.scoped_config().and_then(|stored| {
+                    let scope = match preserved_options_scope(stored) {
+                        Some(owner) => owner,
+                        None => self.store.write_scope()?,
+                    };
+                    persist_with_scope(scope, || self.store.save_config(&cfg))
+                })
             };
+            if persisted.is_ok() {
+                self.confirm_enabled.store(false, Ordering::Release);
+            }
             {
                 let _guard = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
                 self.stop_worker();
@@ -670,6 +704,14 @@ impl HostManager {
                 }
             };
         }
+        // Reject a conflicting principal before changing device state or probing.
+        let options_before_probe = {
+            let cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(error) = self.activation_scope() {
+                return *error;
+            }
+            (!cfg.enabled).then(|| cfg.options.clone())
+        };
         if transition.pending_reset && self.store.invalidate_device_grants().is_err()
             || self.store.finish_device_reset().is_err()
         {
@@ -705,41 +747,59 @@ impl HostManager {
 
         {
             let mut cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
+            // An explicit settings edit can complete while the CLI is running.
+            let (scope, same_owner) = match self.activation_scope() {
+                Ok(value) => value,
+                Err(error) => return *error,
+            };
             let mut next = cfg.clone();
+            // The owner can edit privacy preferences while the service is
+            // stopped. Apply those on activation only, never across owners
+            // or over a newer edit that completed during the CLI probe.
+            if let Some(options) = initial_options.filter(|_| {
+                same_owner && !cfg.enabled && options_before_probe.as_ref() == Some(&cfg.options)
+            }) {
+                next.options = options.clone();
+            }
             next.enabled = enabled;
-            if self.store.save_config(&next).is_err() {
+            if persist_with_scope(scope, || self.store.save_config(&next)).is_err() {
                 return Response::Error {
                     code: ErrorCode::Internal,
                     message: "failed to persist host configuration".into(),
                 };
             }
             *cfg = next;
+            self.confirm_enabled.store(false, Ordering::Release);
         }
 
         drop(transition);
-        if is_running_as_system() && current_session() == Some(0) {
-            if self.ensure_worker_running(&self.stop_flag).is_err() {
-                tracing::warn!("host worker start deferred to supervisor");
-            } else {
-                // Wait briefly for the worker listener to report bind_ip ready.
-                let deadline = Instant::now() + Duration::from_secs(3);
-                while Instant::now() < deadline && self.is_enabled() {
-                    if let Some(WorkerReply::Snapshot {
-                        bind_ip: Some(_), ..
-                    }) =
-                        self.worker_exchange(&WorkerCommand::GetSnapshot, Duration::from_secs(2))
-                    {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(60));
-                }
-            }
-        }
+        // The two desktop launch attempts can outlast a request. The supervisor
+        // owns startup and reports actual listener readiness through bind_ip.
         self.wake();
         Response::Ack {
             ok: true,
             detail: "host enabled".into(),
         }
+    }
+
+    fn activation_scope(&self) -> Result<(SettingsScope, bool), Box<Response>> {
+        let caller = self.store.write_scope().map_err(|_| scope_conflict(None))?;
+        let stored = self.store.scoped_config().map_err(|_| Response::Error {
+            code: ErrorCode::Internal,
+            message: "failed to read host configuration".into(),
+        })?;
+        let preserved = preserved_options_scope(stored);
+        let (scope, _) = resolve_options_write_scope(caller, preserved)
+            .ok_or_else(|| Box::new(scope_conflict(preserved)))?;
+        // An administrator's explicit option edits do not change the console
+        // account allowed to host. Avoid starting a listener that cannot serve.
+        if caller == SettingsScope::Admin
+            && matches!(scope, SettingsScope::Console(_))
+            && SettingsScope::active_console().is_some_and(|active| active != scope)
+        {
+            return Err(Box::new(scope_conflict(preserved)));
+        }
+        Ok((scope, scope == caller))
     }
 
     pub fn set_unattended_pin(&self, enabled: bool, pin: Option<&str>) -> Response {
@@ -778,6 +838,7 @@ impl HostManager {
             };
         }
 
+        self.replace_pin.store(false, Ordering::Release);
         self.sync_security(WorkerCommand::ReloadPin, "unattended access updated")
     }
 
@@ -890,10 +951,7 @@ impl HostManager {
             };
             let Some((write_scope, keep_enabled)) = resolve_options_write_scope(caller, preserved)
             else {
-                return Response::Error {
-                    code: ErrorCode::Unauthorized,
-                    message: "unauthorized to modify host options".into(),
-                };
+                return scope_conflict(preserved);
             };
             let mut next = cfg.clone();
             if !keep_enabled {
@@ -912,6 +970,18 @@ impl HostManager {
             WorkerCommand::UpdateOptions { options },
             "host options updated",
         )
+    }
+}
+
+fn scope_conflict(owner: Option<SettingsScope>) -> Response {
+    Response::Error {
+        code: ErrorCode::Unauthorized,
+        message: match owner {
+            Some(SettingsScope::Admin) => "administrator required for host configuration",
+            Some(SettingsScope::Console(_)) => "host configuration belongs to another account",
+            _ => "unauthorized to modify host options",
+        }
+        .into(),
     }
 }
 
@@ -985,9 +1055,54 @@ mod tests {
     }
 
     #[test]
+    fn activation_applies_offline_preferences_and_preserves_an_edit_during_probe() {
+        let (dir, manager) = temp_manager("initial");
+        let initial = ServiceHostOptions::default();
+        assert!(!initial.share_clipboard_to_viewer);
+        assert!(matches!(
+            manager.set_host_enabled_with_options(true, Some(&initial)),
+            Response::Ack { ok: true, .. }
+        ));
+        assert_eq!(manager.store.load_config().unwrap().options, initial);
+        let offline = store::default_host_options();
+        assert!(matches!(
+            manager.set_host_enabled_with_options(true, Some(&offline)),
+            Response::Ack { ok: true, .. }
+        ));
+        assert_eq!(manager.store.load_config().unwrap().options, initial);
+        assert!(matches!(
+            manager.set_host_enabled(false),
+            Response::Ack { ok: true, .. }
+        ));
+        assert!(matches!(
+            manager.set_host_enabled_with_options(true, Some(&offline)),
+            Response::Ack { ok: true, .. }
+        ));
+        assert_eq!(manager.store.load_config().unwrap().options, offline);
+        assert!(matches!(
+            manager.set_host_enabled(false),
+            Response::Ack { ok: true, .. }
+        ));
+        let edited = ServiceHostOptions {
+            cleanup_temp_vdd_on_disconnect: true,
+            ..initial.clone()
+        };
+        let reply = manager.set_enabled_with(true, Some(&initial), || {
+            assert!(matches!(
+                manager.set_host_options(edited.clone()),
+                Response::Ack { ok: true, .. }
+            ));
+            Ok(None)
+        });
+        assert!(matches!(reply, Response::Ack { ok: true, .. }));
+        assert_eq!(manager.store.load_config().unwrap().options, edited);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn disable_during_probe_supersedes_the_pending_enable() {
         let (dir, manager) = temp_manager("probe");
-        let result = manager.set_enabled_with(true, || {
+        let result = manager.set_enabled_with(true, None, || {
             assert!(manager.transition.try_lock().is_ok());
             assert!(matches!(
                 manager.set_host_enabled(false),

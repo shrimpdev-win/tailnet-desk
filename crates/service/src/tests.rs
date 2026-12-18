@@ -417,7 +417,10 @@ fn active_console_user_may_control_host_rpcs_but_never_sas_or_unauthenticated() 
 
     for operation in [
         Request::GetHostSnapshot,
-        Request::SetHostEnabled { enabled: true },
+        Request::SetHostEnabled {
+            enabled: true,
+            initial_options: None,
+        },
         Request::SetUnattendedPin {
             enabled: true,
             pin: Some("849271".into()),

@@ -42,6 +42,8 @@ pub struct HostConfigDto {
     pub firewall_rule_active: bool,
     #[serde(default)]
     pub uac_control_ready: bool,
+    #[serde(skip_serializing_if = "tailnet_desk_protocol::HostRecovery::is_empty")]
+    pub recovery: tailnet_desk_protocol::HostRecovery,
 }
 
 #[derive(Clone, Serialize, PartialEq)]
@@ -1004,6 +1006,7 @@ impl Inner {
             host_fingerprint_sha256: self.host.as_ref().map(|h| h.fingerprint.clone()),
             firewall_rule_active: self.firewall.is_some(),
             uac_control_ready: false,
+            recovery: Default::default(),
         }
     }
     pub fn session(&mut self, id: &str) -> R<&mut Session> {

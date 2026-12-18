@@ -691,30 +691,60 @@ impl HostStore {
         &self,
         name: &str,
     ) -> Result<Option<(SettingsScope, T)>, ServiceError> {
+        self.load_settings_with_notice(name, |_| {})
+    }
+
+    fn load_settings_with_notice<T: serde::de::DeserializeOwned + Serialize>(
+        &self,
+        name: &str,
+        unbound: impl FnOnce(&T),
+    ) -> Result<Option<(SettingsScope, T)>, ServiceError> {
         let Some(bytes) = self.read_file(name)? else {
             return Ok(None);
         };
         let mut bytes = Zeroizing::new(bytes);
         let invalid = || ServiceError::AccessDenied(format!("invalid {name}"));
-        if bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{') {
+        let (scope, value) = if bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{') {
             // Legacy SYSTEM settings could have been written on behalf of
             // any console user. Encrypt them without granting admin authority.
             let value: T = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
             let scope = self.legacy_scope();
             self.save_settings(name, &value, scope)?;
-            return Ok((scope == SettingsScope::LocalUser).then_some((scope, value)));
-        }
-        let plain = dpapi_unprotect(&mut bytes)?;
-        let settings: Settings<T> = serde_json::from_slice(&plain).map_err(|_| invalid())?;
-        if settings.purpose != name {
-            return Err(invalid());
-        }
-        let valid = match settings.scope {
+            (scope, value)
+        } else {
+            let plain = dpapi_unprotect(&mut bytes)?;
+            let settings: Settings<T> = serde_json::from_slice(&plain).map_err(|_| invalid())?;
+            if settings.purpose != name {
+                return Err(invalid());
+            }
+            (settings.scope, settings.value)
+        };
+        let valid = match scope {
             SettingsScope::LocalUser => !self.apply_system_dacl,
             SettingsScope::Admin | SettingsScope::Console(_) => self.apply_system_dacl,
             SettingsScope::Unbound => false,
         };
-        Ok(valid.then_some((settings.scope, settings.value)))
+        if !valid && matches!(scope, SettingsScope::Unbound | SettingsScope::LocalUser) {
+            unbound(&value);
+        }
+        Ok(valid.then_some((scope, value)))
+    }
+
+    // Inspect legacy state once during startup. An upgrade notice never
+    // supplies the configuration or credential used for authentication.
+    pub(crate) fn startup_config(&self) -> (HostConfig, tailnet_desk_protocol::HostRecovery) {
+        let mut recovery = tailnet_desk_protocol::HostRecovery::default();
+        let config = self
+            .load_settings_with_notice(CONFIG_FILE, |cfg: &HostConfig| {
+                recovery.enable_host = cfg.enabled
+            })
+            .ok()
+            .flatten()
+            .map(|(_, cfg)| cfg)
+            .unwrap_or_default();
+        let _ =
+            self.load_settings_with_notice(PIN_FILE, |_: &PinCredential| recovery.reset_pin = true);
+        (config, recovery)
     }
 
     pub fn load_config(&self) -> Result<HostConfig, ServiceError> {
@@ -937,6 +967,63 @@ mod tests {
         assert!(matches!(system.legacy_scope(), SettingsScope::Unbound));
         let local = HostStore::for_dir(PathBuf::new(), false);
         assert!(local.write_scope().unwrap() == local.legacy_scope());
+    }
+
+    #[test]
+    fn unbound_upgrade_notices_persist_until_explicit_recovery() {
+        let (dir, store) = temp_store("unbound");
+        store.ensure_dir().unwrap();
+        let old = HostConfig {
+            enabled: true,
+            options: ServiceHostOptions {
+                allow_remote_vdd_control: true,
+                ..Default::default()
+            },
+        };
+        store
+            .save_settings(CONFIG_FILE, &old, SettingsScope::Unbound)
+            .unwrap();
+        store
+            .save_settings(
+                PIN_FILE,
+                &PinCredential::from_pin("849271").unwrap(),
+                SettingsScope::Unbound,
+            )
+            .unwrap();
+        let manager = crate::HostManager::new(store.clone());
+        let notice = || {
+            let tailnet_desk_protocol::ServiceIpcResponse::HostSnapshot { recovery, .. } =
+                manager.get_host_snapshot()
+            else {
+                panic!()
+            };
+            recovery
+        };
+        assert_eq!(store.load_config().unwrap(), HostConfig::default());
+        assert!(store.scoped_pin().unwrap().is_none());
+        assert!(notice().enable_host && notice().reset_pin);
+        assert!(
+            manager.set_host_enabled(true)
+                == tailnet_desk_protocol::ServiceIpcResponse::Ack {
+                    ok: true,
+                    detail: "host enabled".to_owned()
+                }
+        );
+        assert!(
+            !store
+                .load_config()
+                .unwrap()
+                .options
+                .allow_remote_vdd_control
+        );
+        assert!(!notice().enable_host && notice().reset_pin);
+        assert!(matches!(
+            manager.set_unattended_pin(false, None),
+            tailnet_desk_protocol::ServiceIpcResponse::Ack { ok: true, .. }
+        ));
+        assert!(notice().is_empty());
+        assert!(store.startup_config().1.is_empty());
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

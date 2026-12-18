@@ -156,7 +156,8 @@
     const help = policy.enabled
       ? t('매번 확인으로 바꾸거나 원격 허용을 끄거나 PIN을 변경·해제하면 모든 재접속 권한이 사라집니다.')
       : t('허용하면 승인이나 무인 PIN 인증 후 재인증을 건너뛸 수 있습니다. 원격 허용 설정은 바뀌지 않습니다.');
-    const rows = [kv(label, null, policyControl, help, key)];
+    const rows = [kv(label, null, policyControl, policy.enabled && app.host?.recovery?.reauthorizeDevices
+      ? t('이전에 허용한 기기는 다음 연결 때 다시 인증해야 합니다.') : help, key)];
     for (const item of policy.devices || []) {
       if (item.expiresAtUnix * 1000 <= Date.now()) continue;
       const id = 'revoke-' + item.id;
@@ -187,7 +188,7 @@
 
   /* ---------- 호스트 보안 ---------- */
   function hostPanel(app) {
-    const host = app.host, tn = app.tailnet;
+    const host = app.host;
     const setHost = (hc) => { app.host = hc; ctx.onChange(); render(); };
     const modes = Array.isArray(host.authModes) ? host.authModes : ['hostApprovalPopup'].concat(host.unattendedPinConfigured ? ['unattendedPin'] : []);
     const pinOn = modes.includes('unattendedPin') || !!host.unattendedPinConfigured;
@@ -195,7 +196,8 @@
       group(t('접속 보안'), [
         kv(t('원격 허용'), t('켜면 이 PC의 Tailscale IP(100.x)에서만 연결을 받습니다.\nLAN · 공인 IP에는 열리지 않습니다.'),
           switchRow('host', t('원격 허용'), host.enabled, (on) => ipc.setHostEnabled(on), { ok: (on) => (on ? t('원격 허용 켜짐') : t('원격 허용 꺼짐')), done: setHost }),
-          !host.enabled && host.firewallRuleActive ? t('꺼짐 · 방화벽 규칙만 남아 있어 다른 PC가 연결할 수 없습니다 · 켜거나 규칙을 끄세요') : t('같은 테일넷의 PC만 이 PC에 연결할 수 있습니다'), 'host'),
+          !host.enabled && host.recovery?.enableHost ? t('이전 설정의 계정을 확인할 수 없습니다. 연결을 받으려면 다시 켜세요.')
+            : !host.enabled && host.firewallRuleActive ? t('꺼짐 · 방화벽 규칙만 남아 있어 다른 PC가 연결할 수 없습니다 · 켜거나 규칙을 끄세요') : t('같은 테일넷의 PC만 이 PC에 연결할 수 있습니다'), 'host'),
         ...rememberRows(app),
         // B2: 승인 팝업은 끌 수 없는 기본 인증 — 항상 켜짐(점 + 글자), 무인 PIN 은 추가 방식
         kv(t('연결 승인 팝업'), t('새 승인 요청은 이 PC에서 30초 안에 허용해야 합니다.'),
@@ -204,10 +206,11 @@
           h('span', { class: 'acts2' }, pinOn
             ? [TD.badge(t('설정됨'), 'ok'), h('button', { class: 'btn sm', type: 'button', text: t('변경'), attrs: { 'aria-label': t('무인 PIN 변경') }, on: { click: () => pinDialog(setHost) } }), h('button', { class: 'btn sm danger', type: 'button', text: t('해제'), attrs: { 'aria-label': t('무인 PIN 해제') }, on: { click: async () => { const r = await guard(() => ipc.setUnattendedPin(false, null), t('무인 PIN 해제')); if (r) setHost(r); } } })]
             : [TD.badge(t('꺼짐'), ''), h('button', { class: 'btn sm', type: 'button', text: t('설정'), attrs: { 'aria-label': t('무인 PIN 설정') }, on: { click: () => pinDialog(setHost) } })]),
-          t('기본은 꺼짐 · 승인 팝업만 사용')),
+          !pinOn && host.recovery?.resetPin ? t('이전 PIN은 비활성화되었습니다. 무인 접속을 사용하려면 새 PIN을 설정하세요.') : t('기본은 꺼짐 · 승인 팝업만 사용')),
       ]),
       group(t('연결 받기'), [
-        kv(t('수신 주소'), t('Tailscale 인터페이스(100.64.0.0/10)에만 바인딩합니다.'), host.enabled ? text((host.bindIp || tn.selfIp || '—') + ':' + host.port, true) : TD.badge(t('꺼짐'), '')),
+        kv(t('수신 주소'), t('Tailscale 인터페이스(100.64.0.0/10)에만 바인딩합니다.'), !host.enabled
+          ? TD.badge(t('꺼짐'), '') : host.bindIp ? text(host.bindIp + ':' + host.port, true) : text(t('수신 주소 확인 중'))),
         kv(t('방화벽 규칙'), t('Windows 방화벽에 "Tailscale 100.64.0.0/10 → TCP {port}" 규칙만 추가합니다.', { port: host.port }),
           // 원격 허용이 꺼진 채 규칙만 남은 경우에도 규칙을 끌 수 있게 (켜기는 원격 허용이 켜졌을 때만)
           switchRow('firewall', t('방화벽 규칙'), host.firewallRuleActive, (on) => ipc.setHostFirewall(on), { ok: (on) => (on ? t('방화벽 규칙 추가') : t('방화벽 규칙 제거')), done: setHost, disabled: !host.enabled && !host.firewallRuleActive }),

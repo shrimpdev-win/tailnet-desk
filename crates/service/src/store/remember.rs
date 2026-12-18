@@ -143,6 +143,7 @@ pub(super) struct DeviceList {
     sampled: u64,
     refresh_at: u64,
     display: DeviceAccess,
+    reauthorize: bool,
 }
 
 impl std::fmt::Debug for DeviceList {
@@ -272,13 +273,21 @@ impl HostStore {
     }
 
     pub fn device_access(&self, now: u64) -> Result<DeviceAccess, ServiceError> {
+        self.device_access_with_notice(now)
+            .map(|(display, _)| display)
+    }
+
+    pub(crate) fn device_access_with_notice(
+        &self,
+        now: u64,
+    ) -> Result<(DeviceAccess, bool), ServiceError> {
         let mut cache = self.device_list.lock().map_err(|_| unavailable())?;
         let previous = cache.take();
         let stamp = self.list_stamp()?;
         if let Some(list) =
             previous.filter(|v| v.stamp == stamp && v.sampled <= now && now < v.refresh_at)
         {
-            let display = list.display.clone();
+            let display = (list.display.clone(), list.reauthorize);
             *cache = Some(list);
             return Ok(display);
         }
@@ -292,6 +301,14 @@ impl HostStore {
             .filter(|&boundary| boundary > now)
             .min()
             .unwrap_or(u64::MAX);
+        // Unscoped grants in SYSTEM storage need one fresh approval. Never
+        // expose their device names or bind them to the next person to log on.
+        let reauthorize = book.enabled
+            && account != Account::LocalUser
+            && book
+                .grants
+                .iter()
+                .any(|g| g.binding.account == Account::LocalUser && g.valid_at(now));
         let display = DeviceAccess {
             enabled: book.enabled,
             devices: book
@@ -309,8 +326,9 @@ impl HostStore {
             sampled: now,
             refresh_at,
             display: display.clone(),
+            reauthorize,
         });
-        Ok(display)
+        Ok((display, reauthorize))
     }
 
     pub fn set_remember_policy(&self, enabled: bool) -> Result<(), ServiceError> {
@@ -980,14 +998,17 @@ mod tests {
             .write_atomic(FILE, &dpapi_protect(&mut plain).unwrap())
             .unwrap();
         assert!(legacy.permits_resume(START + 30));
+        assert!(!store.device_access_with_notice(START + 30).unwrap().1);
         assert!(attempt(store, "viewer", false, START + 30).can_reconnect());
 
         let _console = ConsoleGuard::service();
         assert!(!legacy.permits_resume(START + 31));
         assert!(!attempt(store, "viewer", false, START + 31).can_reconnect());
         assert!(store.device_access(START + 31).unwrap().devices.is_empty());
+        assert!(store.device_access_with_notice(START + 31).unwrap().1);
         let current = enroll(store, "viewer", false);
         assert!(current.permits_resume(START + 32));
+        assert!(!store.device_access_with_notice(START + 32).unwrap().1);
         assert_eq!(store.device_book().unwrap().grants.len(), 1);
     }
 

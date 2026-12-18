@@ -289,14 +289,15 @@
     const tn = S.app && S.app.tailnet, host = S.app && S.app.host;
     const el = $('#self');
     const ip = (tn && tn.selfIp) || '100.—.—.—';
-    const listening = host && host.enabled;
+    const listening = host?.enabled && !!host.bindIp;
     $('#self-dot').className = 'dot ' + (!tn || !tn.running ? 'err' : listening ? 'ok' : '');
     $('#self-ip').textContent = ip;
     el.dataset.tip = !tn || !tn.running ? t('Tailscale이 실행 중이 아닙니다')
       : t('내 PC {host} · {tailnet}', { host: tn.selfHostName || '', tailnet: tn.tailnetName || '' }) + '\n'
-        + (listening ? t('수신 대기 {addr} · LAN 미노출', { addr: (host.bindIp || ip) + ':' + host.port }) + (host.firewallRuleActive ? '' : ' · ' + t('방화벽 규칙 꺼짐'))
+        + (listening ? t('수신 대기 {addr} · LAN 미노출', { addr: host.bindIp + ':' + host.port }) + (host.firewallRuleActive ? '' : ' · ' + t('방화벽 규칙 꺼짐'))
+          : host?.enabled ? t('수신 주소 확인 중')
           : host && host.firewallRuleActive ? t('원격 허용 꺼짐 · 방화벽 규칙만 켜져 있어 다른 PC가 연결할 수 없습니다') : t('원격 허용 꺼짐 — 설정 › 호스트 보안'));
-    el.setAttribute('aria-label', t('내 Tailscale IP {ip}', { ip }) + ', ' + (listening ? t('원격 허용 켜짐') : t('원격 허용 꺼짐')));
+    el.setAttribute('aria-label', t('내 Tailscale IP {ip}', { ip }) + ', ' + (listening ? t('원격 허용 켜짐') : host?.enabled ? t('수신 주소 확인 중') : t('원격 허용 꺼짐')));
     // 설정 경고 = ⚙ 주황 점
     const w = Object.values(TD.settings.warnings(S.app));
     const sb = $('#settings-btn');
@@ -330,11 +331,21 @@
     ipc.applyTheme(p.theme);
     if (p.language && TD.i18n.pref !== p.language) TD.i18n.setPref(p.language);
   }
+  let recoveryNotified = false;
+  function showRecovery(host) {
+    const r = host?.recovery;
+    if (recoveryNotified || !(r?.enableHost || r?.resetPin || r?.reauthorizeDevices)) return;
+    recoveryNotified = true;
+    TD.toast(t('업데이트 후 호스트 보안 설정을 다시 확인하세요.'), 'info', {
+      key: 'host-recovery', ms: 8000, action: { label: t('설정'), run: () => TD.settings.open('host') }
+    });
+  }
   async function load() {
     try {
       S.app = await ipc.getAppState();
       S.peers = S.app.tailnet.peers || [];
       if (S.app.uiPreferences) applyPrefs(S.app.uiPreferences);
+      showRecovery(S.app.host);
       adoptViewerSessions();
       syncApprovals(S.app.pendingApprovals || []);
     } catch (e) {
@@ -1145,6 +1156,7 @@
     if (!hc || !S.app) return;
     const was = S.app.host && S.app.host.enabled;
     S.app.host = hc;
+    showRecovery(hc);
     refreshDeviceAccess();
     renderSelf(); TD.settings.render();
     if (was && !hc.enabled) TD.toast(t('원격 허용이 꺼졌습니다 · 설정 › 호스트 보안에서 다시 켜세요'), 'warn', { key: 'host-stop', action: { label: t('설정'), run: () => TD.settings.open('host') } });

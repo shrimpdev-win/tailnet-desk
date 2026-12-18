@@ -573,6 +573,21 @@ pub struct ServiceHostOptions {
     pub cleanup_temp_vdd_on_disconnect: bool,
 }
 
+/// Informational upgrade prompts. No identities or credentials cross the pipe.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostRecovery {
+    pub enable_host: bool,
+    pub reset_pin: bool,
+    pub reauthorize_devices: bool,
+}
+
+impl HostRecovery {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum ServiceIpcRequest {
@@ -589,6 +604,8 @@ pub enum ServiceIpcRequest {
     GetHostSnapshot,
     SetHostEnabled {
         enabled: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        initial_options: Option<ServiceHostOptions>,
     },
     SetUnattendedPin {
         enabled: bool,
@@ -635,6 +652,8 @@ pub enum ServiceIpcResponse {
         pending_approvals: Vec<ServiceApprovalItem>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         device_access: Option<Box<DeviceAccess>>,
+        #[serde(default, skip_serializing_if = "HostRecovery::is_empty")]
+        recovery: HostRecovery,
     },
     DesktopState {
         active_session_id: u32,
@@ -671,7 +690,7 @@ impl std::fmt::Debug for ServiceIpcRequest {
                 .finish(),
             Self::ConfigureFirewall { .. } => f.write_str("ConfigureFirewall(..)"),
             Self::GetHostSnapshot => f.write_str("GetHostSnapshot"),
-            Self::SetHostEnabled { enabled } => {
+            Self::SetHostEnabled { enabled, .. } => {
                 f.debug_tuple("SetHostEnabled").field(enabled).finish()
             }
             Self::SetUnattendedPin { enabled, .. } => f

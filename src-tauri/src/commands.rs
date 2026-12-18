@@ -156,8 +156,11 @@ pub async fn set_host_enabled(
     main_only(&window)?;
     let handle = app.clone();
     if let Some((snapshot, _)) = blocking(move || {
-        host::bridge::run(&handle, |_| {
-            Some(ServiceIpcRequest::SetHostEnabled { enabled })
+        host::bridge::run(&handle, |inner| {
+            Some(ServiceIpcRequest::SetHostEnabled {
+                enabled,
+                initial_options: enabled.then(|| host::bridge::options(&inner.prefs)),
+            })
         })
     })
     .await?

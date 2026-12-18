@@ -1224,7 +1224,7 @@
     /* §11.2: 승인 요청을 이벤트 없이 만료/취소 (respond_approval → false 확인용) */
     expireApproval(requestId) { state.approvals = requestId ? state.approvals.filter((r) => r.requestId !== requestId) : []; },
     /* §11.2: 호스트 감독자가 리스너를 내림(일시 CLI 실패 등) → host-state-changed */
-    simulateHostStop() { state.host.enabled = false; emit('tailnet://host-state-changed', JSON.parse(JSON.stringify(hostDto()))); },
+    simulateHostStop(recovery) { state.host.enabled = false; emit('tailnet://host-state-changed', JSON.parse(JSON.stringify({ ...hostDto(), recovery }))); },
     simulateVdd(reason) {
       return updateSession(P.get('sessionId'), {
         vddUnavailableReason: reason, canAddVirtualDisplay: !reason,

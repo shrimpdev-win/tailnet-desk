@@ -71,6 +71,7 @@ impl Snapshot {
             active_session,
             pending_approvals,
             device_access,
+            recovery,
         } = response
         else {
             return Err(UNAVAILABLE.into());
@@ -90,6 +91,7 @@ impl Snapshot {
                 require_approval_popup: !unattended_pin_configured,
                 firewall_rule_active: firewall,
                 uac_control_ready: system && allow_uac_control,
+                recovery,
             },
             session: active_session,
             device_access: device_access.map(|devices| *devices),
@@ -195,6 +197,27 @@ fn change(pipe: Pipe<'_>, mut req: Request) -> R<bool> {
         {
             Ok(false)
         }
+        Response::Error { code, message }
+            if matches!(
+                req,
+                Request::SetHostEnabled { .. } | Request::SetHostOptions { .. }
+            ) =>
+        {
+            use tailnet_desk_protocol::ErrorCode;
+            Err(match (code, message.as_str()) {
+                (ErrorCode::Unauthorized, "administrator required for host configuration") => {
+                    "[td:host.adminRequired] Administrator access required"
+                }
+                (ErrorCode::Unauthorized, "host configuration belongs to another account") => {
+                    "[td:host.ownerRequired] Sign in with the original host account"
+                }
+                (ErrorCode::Internal, "Tailscale is offline or unavailable") => {
+                    "[td:host.offline] Tailscale is offline"
+                }
+                _ => "Host request rejected",
+            }
+            .into())
+        }
         _ => Err("Host request rejected".into()),
     }
 }
@@ -274,7 +297,7 @@ fn refresh(
     pipe: Pipe<'_>,
 ) -> R<(Option<Snapshot>, Snapshot, bool)> {
     authenticate(pipe)?;
-    let (req, initial) = {
+    let req = {
         let mut inner = state.lock()?;
         if inner.service_host.is_none() {
             inner.host_generation += 1;
@@ -282,16 +305,9 @@ fn refresh(
             inner.stop_host();
             inner.credential = None;
         }
-        // A read-only poll must not overwrite a service's saved settings.
-        // Apply local preferences before explicitly enabling the listener.
-        let req = command(&inner);
-        let initial = matches!(req, Some(Request::SetHostEnabled { enabled: true }))
-            .then(|| options(&inner.prefs));
-        (req, initial)
+        // Activation is one authorized operation. Polling is always read-only.
+        command(&inner)
     };
-    if let Some(options) = initial {
-        change(pipe, Request::SetHostOptions { options })?;
-    }
     let ok = req
         .map(|req| change(pipe, req))
         .transpose()?
@@ -335,7 +351,10 @@ pub fn tray_action(app: &AppHandle) -> R<()> {
         if snapshot.session.is_some() {
             Some(Request::DisconnectHostSession)
         } else if snapshot.config.enabled {
-            Some(Request::SetHostEnabled { enabled: false })
+            Some(Request::SetHostEnabled {
+                enabled: false,
+                initial_options: None,
+            })
         } else {
             None
         }
@@ -409,6 +428,7 @@ mod tests {
                 uac_control_active: true,
             }),
             device_access: None,
+            recovery: Default::default(),
             pending_approvals: requests
                 .iter()
                 .map(|id| ServiceApprovalItem {
@@ -485,7 +505,12 @@ mod tests {
         assert_eq!(state.lock().unwrap().service_failures, 0);
         refresh(
             &state,
-            |_| Some(Request::SetHostEnabled { enabled: true }),
+            |inner| {
+                Some(Request::SetHostEnabled {
+                    enabled: true,
+                    initial_options: Some(options(&inner.prefs)),
+                })
+            },
             &mut pipe,
         )
         .unwrap();
@@ -495,12 +520,45 @@ mod tests {
                 Request::GetStatus,
                 Request::GetHostSnapshot,
                 Request::GetStatus,
-                Request::SetHostOptions { .. },
-                Request::SetHostEnabled { enabled: true },
+                Request::SetHostEnabled {
+                    enabled: true,
+                    initial_options: Some(_)
+                },
                 Request::GetHostSnapshot
             ]
         ));
         assert!(state.lock().unwrap().host.is_none());
+    }
+
+    #[test]
+    fn activation_failure_explains_ownership_without_exposing_service_text() {
+        use tailnet_desk_protocol::ErrorCode;
+        for (message, code) in [
+            (
+                "administrator required for host configuration",
+                "host.adminRequired",
+            ),
+            (
+                "host configuration belongs to another account",
+                "host.ownerRequired",
+            ),
+        ] {
+            let error = change(
+                &mut |_| {
+                    Ok(Response::Error {
+                        code: ErrorCode::Unauthorized,
+                        message: message.into(),
+                    })
+                },
+                Request::SetHostEnabled {
+                    enabled: true,
+                    initial_options: None,
+                },
+            )
+            .unwrap_err();
+            assert!(error.starts_with(&format!("[td:{code}]")));
+            assert!(!error.contains(message));
+        }
     }
 
     #[test]
@@ -524,7 +582,10 @@ mod tests {
                 enabled: false,
                 pin: None,
             },
-            Request::SetHostEnabled { enabled: true },
+            Request::SetHostEnabled {
+                enabled: true,
+                initial_options: None,
+            },
             Request::RespondApproval {
                 request_id: "a".into(),
                 allow: true,

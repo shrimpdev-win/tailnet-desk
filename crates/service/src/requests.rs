@@ -122,16 +122,20 @@ pub(super) fn dispatch_with_manager(
                 active_session: None,
                 pending_approvals: Vec::new(),
                 device_access: None,
+                recovery: Default::default(),
             })
         }
-        Request::SetHostEnabled { enabled } => {
+        Request::SetHostEnabled {
+            enabled,
+            initial_options,
+        } => {
             let Some(mgr) = manager else {
                 return Ok(Response::Error {
                     code: ErrorCode::Unauthorized,
                     message: "service hosting is unavailable".into(),
                 });
             };
-            Ok(mgr.set_host_enabled(*enabled))
+            Ok(mgr.set_host_enabled_with_options(*enabled, initial_options.as_ref()))
         }
         Request::SetUnattendedPin { enabled, pin } => {
             let Some(mgr) = manager else {
