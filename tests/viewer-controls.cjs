@@ -735,6 +735,7 @@ async function fileManagerRegressions(browser) {
   await p2.addInitScript(() => {
     window.__unlistenCalls = [];
     window.__listenTargets = [];
+    window.__eventTargets = [];
     let nextId = 1;
     window.__TAURI_INTERNALS__ = {
       metadata: { currentWebview: { label: 'viewer-s-w1' } },
@@ -745,7 +746,10 @@ async function fileManagerRegressions(browser) {
           if (args.event === 'tauri://drag-drop') throw new Error('event permission denied');
           return nextId++;
         }
-        if (cmd === 'plugin:event|listen') return nextId++;
+        if (cmd === 'plugin:event|listen') {
+          window.__eventTargets.push([args.event, args.target]);
+          return nextId++;
+        }
         if (cmd === 'plugin:event|unlisten') {
           window.__unlistenCalls.push(args.event);
           return null;
@@ -768,6 +772,30 @@ async function fileManagerRegressions(browser) {
   assert.ok(dragResult.targets.every(([, lbl]) => lbl === 'viewer-s-w1'));
   assert.ok(dragResult.unlistened.includes('tauri://drag-enter'));
   assert.ok(warnings.some(w => w.includes('native drag-drop listen failed')));
+  const subscriptions = await p2.evaluate(async () => {
+    const { listen, EVENTS } = TD.ipc;
+    const run = async () => {
+      window.__eventTargets = [];
+      for (const name of ['frameReady', 'fileProgress', 'fileTransferUpdated', 'peersUpdated']) {
+        const off = await listen(EVENTS[name], () => {});
+        await off();
+      }
+      return window.__eventTargets;
+    };
+    const raw = await run();
+    window.__TAURI__ = { event: { listen: (name, callback, options) => {
+      window.__eventTargets.push([name, options?.target]);
+      return () => {};
+    } } };
+    return [raw, await run()];
+  });
+  const onlyViewer = { kind: 'WebviewWindow', label: 'viewer-s-w1' };
+  for (const handlers of subscriptions) assert.deepEqual(handlers, [
+    ['tailnet://frame-ready', onlyViewer],
+    ['tailnet://file-progress', onlyViewer],
+    ['tailnet://file-transfer-updated', onlyViewer],
+    ['tailnet://peers-updated', { kind: 'Any' }],
+  ]);
   await ctx2.close();
   console.log('File manager regressions: stage transition, relabel order, and native onDragDrop error visibility passed.');
 }

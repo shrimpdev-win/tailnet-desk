@@ -51,6 +51,7 @@ const DROP_TTL: Duration = Duration::from_secs(10);
 pub(crate) struct FileTransferDto {
     transfer_id: String,
     session_id: String,
+    is_host: bool,
     direction: &'static str,
     file_name: String,
     bytes_sent: u64,
@@ -463,6 +464,7 @@ impl Job {
         let dto = FileTransferDto {
             transfer_id: offer.id,
             session_id: session_id.into(),
+            is_host,
             direction: if receiving { "receive" } else { "send" },
             file_name: offer.name,
             bytes_sent: 0,
@@ -1454,6 +1456,7 @@ mod tests {
             dto: FileTransferDto {
                 transfer_id: "test".into(),
                 session_id: "host-session".into(),
+                is_host: true,
                 direction: "receive",
                 file_name: "test.txt".into(),
                 bytes_sent: 0,

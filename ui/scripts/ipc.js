@@ -49,6 +49,7 @@
     desktopState: 'tailnet://desktop-state',
   });
   const EVENT_NAMES = new Set(Object.values(EVENTS));
+  const WINDOW_EVENTS = new Set([EVENTS.fileProgress, EVENTS.fileTransferUpdated, EVENTS.frameReady]);
 
   function invoke(cmd, args) {
     if (!COMMANDS.includes(cmd)) return Promise.reject(new Error('unknown command: ' + cmd));
@@ -59,10 +60,11 @@
   async function listen(event, cb) {
     if (!EVENT_NAMES.has(event)) throw new Error('unknown event: ' + event);
     if (!isTauri) return TD.mock.listen(event, cb);
+    const target = WINDOW_EVENTS.has(event) ? { kind: 'WebviewWindow', label } : { kind: 'Any' };
     const G = window.__TAURI__;
-    if (G && G.event && typeof G.event.listen === 'function') return G.event.listen(event, (e) => cb(e.payload));
+    if (G && G.event && typeof G.event.listen === 'function') return G.event.listen(event, (e) => cb(e.payload), { target });
     const handler = T.transformCallback((e) => cb(e.payload));
-    const eventId = await T.invoke('plugin:event|listen', { event, target: { kind: 'Any' }, handler });
+    const eventId = await T.invoke('plugin:event|listen', { event, target, handler });
     return () => T.invoke('plugin:event|unlisten', { event, eventId });
   }
 

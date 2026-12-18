@@ -48,7 +48,7 @@
 
     // A picker result or a second event channel may trail a more recent progress notification.
     function update(x, quiet = false) {
-      if (!x || x.sessionId !== sessionId || !x.transferId || dismissed.has(x.transferId)) return;
+      if (!x || x.isHost || x.sessionId !== sessionId || !x.transferId || dismissed.has(x.transferId)) return;
       const old = records.get(x.transferId);
       const r = { id: x.transferId, direction: x.direction || 'send', name: x.savedName || x.fileName || t('파일 선택'), total: x.totalBytes || 0,
         sent: x.bytesSent || 0, bps: x.bytesPerSec || 0, state: x.state, error: x.error || null };

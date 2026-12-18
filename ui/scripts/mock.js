@@ -1025,7 +1025,7 @@
       const fileName = String(localPath || '').split(/[\\/]/).pop() || 'file.bin';
       if (/[:*?"<>|]/.test(fileName)) throw 'invalid file name';
       const size = /\.zip$/i.test(fileName) ? 186 * 1024 * 1024 : 12 * 1024 * 1024 + (fileName.length * 77777);
-      const t = { transferId: 'tx-' + (tSeq++), sessionId, direction: 'send', fileName, bytesSent: 0, totalBytes: size, bytesPerSec: 0, state: 'transferring', savedName: null, error: null };
+      const t = { transferId: 'tx-' + (tSeq++), sessionId, isHost: false, direction: 'send', fileName, bytesSent: 0, totalBytes: size, bytesPerSec: 0, state: 'transferring', savedName: null, error: null };
       if (transfers.size >= 64) transfers.delete(transfers.keys().next().value); // TransferHistory 최대 64건
       transfers.set(t.transferId, Object.assign({ fail: /fail/i.test(fileName) }, t));
       setTimeout(() => fileTick(t.transferId), 150);
@@ -1082,7 +1082,7 @@
       if (!myLabel(sessionId) || info?.state !== 'connected') throw 'Session ended';
       if (!info.capabilities.includes('hostFilePicker')) throw 'Host file picker unavailable';
       if (info.viewOnly || info.displayState !== 'ready') throw 'File receive requires control';
-      const t = { transferId: 'rx-' + (tSeq++), sessionId, direction: 'receive', fileName: '',
+      const t = { transferId: 'rx-' + (tSeq++), sessionId, isHost: false, direction: 'receive', fileName: '',
         bytesSent: 0, totalBytes: 0, bytesPerSec: 0, state: 'selecting', savedName: null, error: null };
       if (transfers.size >= 64) transfers.delete(transfers.keys().next().value);
       transfers.set(t.transferId, t);
@@ -1248,7 +1248,7 @@
     // 호스트(수신) 파일: 상대 PC 가 이 PC 로 파일을 보냄 → 런처 수신 칩
     simulateReceive(fileName, error = null) {
       const name = fileName || '회의자료.pdf';
-      const t = { transferId: 'rx-' + (tSeq++), sessionId: hostSess ? hostSess.sessionId : 'host-sim', direction: 'receive', fileName: name, bytesSent: 0, totalBytes: 24 * 1024 * 1024, bytesPerSec: 0, state: 'transferring', savedName: null, error: null };
+      const t = { transferId: 'rx-' + (tSeq++), sessionId: hostSess ? hostSess.sessionId : 'host-sim', isHost: true, direction: 'receive', fileName: name, bytesSent: 0, totalBytes: 24 * 1024 * 1024, bytesPerSec: 0, state: 'transferring', savedName: null, error: null };
       if (error) {
         emitProgress({ ...t, state: 'failed', error });
         return t.transferId;

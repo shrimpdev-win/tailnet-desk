@@ -179,6 +179,7 @@ mod tests {
         FileTransferDto {
             transfer_id: id.into(),
             session_id: "session-a".into(),
+            is_host: false,
             direction: "send",
             file_name: "report.txt".into(),
             bytes_sent: 12,

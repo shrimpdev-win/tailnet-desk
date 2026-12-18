@@ -951,10 +951,17 @@
     for (const [id] of shown.slice(0, shown.length - 3)) dropRx(id);
   }
   function upsertRx(p) {
-    if (!p || !p.transferId || RX_DISMISSED.has(p.transferId)) return;
+    if (p?.isHost !== true || p.direction !== 'receive' || !p.transferId || RX_DISMISSED.has(p.transferId)) return;
+    if (typeof p.fileName !== 'string' || !p.fileName.trim()) return;
     const kind = rxKind(p.state);
     let rec = RX.get(p.transferId);
-    if (rec && rec.kind && rec.kind !== 'active' && kind === 'active') return;
+    if (rec && rec.kind !== 'active') return;
+    if (kind === 'failed') {
+      // A retry has a new transfer id. Keep only the latest failure for this file.
+      for (const [id, prev] of RX) {
+        if (prev.kind === 'failed' && prev.session === p.sessionId && prev.name === p.fileName && prev.error === p.error) dropRx(id);
+      }
+    }
     if (!rxBox || !rxBox.isConnected) { rxBox = h('div', { class: 'rxchips', attrs: { 'aria-live': 'polite', 'aria-label': t('받는 파일') } }); document.body.append(rxBox); }
     if (!rec) {
       rec = { el: h('div', { class: 'rxchip' }), at: Date.now(), t: 0 };
@@ -971,7 +978,6 @@
       bar.setAttribute('aria-label', `${TD.safeDisplay(p.fileName)} ${pct}%`);
       return;
     }
-    if (rec.kind === kind) return;
     clearTimeout(rec.t);
     rec.t = 0;
     rec.kind = kind;
@@ -987,7 +993,9 @@
         h('button', { class: 'btn ghost sm', type: 'button', text: t('폴더 열기'), on: { click: () => ipc.openTransferFolder(p.transferId).catch((e) => TD.toast(t('폴더를 열 수 없습니다') + ' · ' + ipc.errText(e), 'err', { key: 'rx-open', action: { label: t('받은 파일 폴더'), run: () => ipc.openDownloadsFolder().catch((e2) => TD.toast(ipc.errText(e2), 'err')) } })) } }), x];
       rec.t = setTimeout(() => dropRx(p.transferId), 8000);
     } else {
+      if (kind === 'failed') Object.assign(rec, { session: p.sessionId, name: p.fileName, error: p.error });
       kids = [TD.icon('warn', true), name(p.fileName), h('span', { class: 'rx-meta', text: kind === 'failed' ? t('실패') + (p.error ? ' · ' + ipc.errText(p.error, '파일 전송이 중단되었습니다 · 다시 시도하세요') : '') : t('취소됨') }), x];
+      rec.t = setTimeout(() => dropRx(p.transferId), 8000);
     }
     rec.el.className = 'rxchip ' + kind;
     rec.el.replaceChildren(...kids);
@@ -1163,7 +1171,7 @@
     renderList();
   });
   on(ipc.EVENTS.tofuMismatch, showTofu);
-  on(ipc.EVENTS.fileProgress, (p) => { if (p && p.direction === 'receive') upsertRx(p); });
+  on(ipc.EVENTS.fileProgress, upsertRx);
   // 창 포커스 · 표시 복귀(트레이에서 돌아옴) → 가벼운 로컬 승인 스냅숏으로 재동기화
   window.addEventListener('focus', resyncApprovals);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) resyncApprovals(); });

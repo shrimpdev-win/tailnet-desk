@@ -1441,7 +1441,7 @@ async function frontendPerfRegressions(ctx) {
 
   // RX cleanup: fmtSize(0) -> '0 B', stale active cannot revert terminal done, RX.delete + bounded dismissed (<=64)
   const rxAudit = await lp.evaluate(() => {
-    const emit = (payload) => (window.__evHooks['tailnet://file-progress'] || []).forEach(fn => fn(payload));
+    const emit = (payload) => (window.__evHooks['tailnet://file-progress'] || []).forEach(fn => fn({ isHost: true, ...payload }));
     emit({ transferId: 'rx-zero', direction: 'receive', fileName: 'empty.txt', totalBytes: 0, bytesSent: 0, bytesPerSec: 0, state: 'transferring' });
     const zeroTip = document.querySelector('.rxchip .rx-name')?.dataset.tip || '';
     emit({ transferId: 'rx-zero', direction: 'receive', fileName: 'empty.txt', savedName: 'empty.txt', totalBytes: 0, bytesSent: 0, state: 'done' });
@@ -1465,6 +1465,24 @@ async function frontendPerfRegressions(ctx) {
   assert.equal(rxAudit.afterCleanup.rxActive, 0, 'dismissed RX entries must be deleted from RX Map');
   assert.equal(rxAudit.afterCleanup.rxDismissed, 64, 'dismissed Set must be bounded to 64');
   assert.equal(rxAudit.afterStale.rxActive, 0, 'dismissed transfer must ignore stale progress');
+
+  const failedRx = await lp.evaluate(() => {
+    const notify = (id, values = {}) => (window.__evHooks['tailnet://file-progress'] || []).forEach(fn => fn({
+      transferId: id, sessionId: 'host-session', isHost: true, direction: 'receive', fileName: 'report.txt',
+      state: 'failed', error: 'user-unavailable', ...values,
+    }));
+    notify('viewer-selection', { isHost: false, fileName: '' });
+    notify('viewer-download', { isHost: false });
+    notify('unknown-role', { isHost: undefined });
+    notify('sent', { direction: 'send' });
+    notify('unnamed', { fileName: '   ' });
+    const unrelated = TD.launcherState().rxActive;
+    for (let i = 0; i < 3; i++) notify('try-' + i);
+    const repeated = TD.launcherState().rxActive;
+    notify('other-session', { sessionId: 'another-host-session' });
+    return { unrelated, repeated, distinct: document.querySelectorAll('.rxchip.failed').length };
+  });
+  assert.deepEqual(failedRx, { unrelated: 0, repeated: 1, distinct: 2 });
 
   // refreshSeq: slow failing refreshPeers must not clobber newer peersUpdated or show stale error banner
   const refreshAudit = await lp.evaluate(async () => {
@@ -1519,6 +1537,8 @@ async function frontendPerfRegressions(ctx) {
   assert.equal(imeBlocked, true, 'IME composing Enter must not execute/close palette');
   await lp.keyboard.press('Escape');
 
+  await lp.waitForFunction(() => TD.launcherState().rxActive === 0, null, { timeout: 12000 });
+  assert.equal(await lp.locator('.rxchip').count(), 0, 'failed transfer notices must expire');
   await lp.close();
   console.log('Frontend perf regressions: chorded mouse buttons, 0x0 norm, GPU CSS, savePrefs serialization, refreshSystem, RX cleanup, refreshSeq, and IME guard passed.');
 }
