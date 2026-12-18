@@ -9,7 +9,11 @@
  *   창의 모니터 집합은 set_window_monitors 로 창을 부수지 않고 바꿈 (§10.5 · 창 레이블 viewer-<sid>-w<n>)
  * · #9 재연결: reconnecting(n/5) 카드는 창을 유지 · 복구되면 토스트 · disconnected 면 [다시 연결] [창 닫기]
  * · #10 FPS: 최근 64프레임 링 버퍼 · 1.2초 넘게 새 프레임이 없으면 "대기" · 목표 FPS 로 상한
- * · #12 툴바 편집(#b-custom) · #14 파일 전송 카드 · #15 클립보드 팝오버 · #5 4개 언어 */
+ * · #12 툴바 편집(#b-custom) · #14 파일 전송 카드 · #15 클립보드 팝오버 · #5 4개 언어
+ * v1.1
+ * · 원격 해상도(#b-res · #res-pop): 지원 모드 목록 · 내 화면에 맞추기 · 원본 복원 → 바꾼 뒤 #res-confirm 에서 15초 안에 [유지] / [되돌리기]
+ * · 호스트 화면 가리기(#b-curtain): 원격 PC 의 실제 모니터를 가림 — 호스트가 허용했을 때만 · 호스트가 풀면 이유를 알림
+ * · 호스트의 화면 공유 일시 중지(tailnet://host-privacy-changed): 픽셀 지움 · 입력 차단 · 전용 카드, 연결은 유지 */
 (function () {
   'use strict';
   const TD = window.TD;
@@ -29,12 +33,12 @@
   /* #12 숨길 수 있는 툴바 항목 (상태 칩 · 모니터 · 편집 · 끊기는 항상 고정) */
   const ITEMS = [
     ['split', '#b-split', 'split', '스플릿 보기'], ['popout', '#b-pop', 'popout', '새 창으로 분리'], ['move', '#b-move', 'window', '창 옮기기'],
-    ['quality', '#b-q', 'quality', '화질'], ['scale', '#b-scale', 'scale-fit', '배율'], ['clipboard', '#b-clip', 'clipboard', '클립보드'],
+    ['quality', '#b-q', 'quality', '화질'], ['displayMode', '#b-res', 'sliders', '원격 해상도'], ['scale', '#b-scale', 'scale-fit', '배율'], ['clipboard', '#b-clip', 'clipboard', '클립보드'],
     ['file', '#b-file', 'folder', '파일 관리'], ['actions', '#b-actions', 'drawer', '빠른 액션'], ['magnet', '#b-snap', 'magnet', '자석 모드'],
-    ['viewOnly', '#b-mode', 'eye', '보기 전용'], ['fullscreen', '#b-full', 'fullscreen', '전체화면'],
+    ['viewOnly', '#b-mode', 'eye', '보기 전용'], ['hostCurtain', '#b-curtain', 'eye-off', '호스트 화면 가리기'], ['fullscreen', '#b-full', 'fullscreen', '전체화면'],
     ['keyframe', '#b-key', 'keyframe', '화면 새로고침'], ['sas', '#b-sas', 'shield', 'Ctrl+Alt+Del'],
   ];
-  const POPS = { split: ['#b-split', '#split-pop'], popout: ['#b-pop', '#popout-pop'], vdd: ['#b-vadd', '#vdd-pop'], q: ['#b-q', '#pop'], help: [null, '#hpop'], clip: ['#b-clip', '#clpop'], custom: ['#b-custom', '#cpop'] };
+  const POPS = { split: ['#b-split', '#split-pop'], popout: ['#b-pop', '#popout-pop'], vdd: ['#b-vadd', '#vdd-pop'], q: ['#b-q', '#pop'], res: ['#b-res', '#res-pop'], help: [null, '#hpop'], clip: ['#b-clip', '#clpop'], custom: ['#b-custom', '#cpop'] };
   const MOVE_INTERVAL_MS = 8; // ~120Hz 마우스 이동 스로틀
   const RETRACT_MS = 350; // 영역 이탈 → 수축 시작 (페이드 140ms 포함 총 ≤ 490ms)
   const IDLE_MS = 1200; // 새 프레임이 없으면 "대기"
@@ -55,7 +59,13 @@
     desktop: null, frameGen: 0, controllable: true,
     ipcFallback: false,
     display: 'ready', uipi: false, epoch: 0, aliases: {}, snap: true, snapBusy: false, vddBusy: false, vddPreset: '1080p',
+    // v1.1: 호스트가 화면 공유를 멈춤(privacyPaused) · 호스트 화면 가리기(curtain: 호스트가 알려 준 상태만 믿음)
+    privacyPaused: false, privacyEpoch: 0,
+    curtain: { active: false, allowed: false, reason: null, busy: false },
   };
+  /* v1.1 원격 해상도: data = 마지막으로 받은 모드 목록(mid 별 1개) · pending = 유지/되돌리기를 기다리는 변경(이 창이 요청한 것만)
+   * seen/queue = 커맨드 응답과 같은 내용의 이벤트를 한 번만 처리하기 위한 서명 · 대기열 */
+  const R = { mid: null, data: null, loading: false, error: '', token: 0, busy: false, pending: null, timer: 0, grace: 0, lastRequest: new Map(), hasOriginal: new Map(), seen: [], queue: [] };
   /* §11.4 별칭 우선 제목 (원래 이름은 툴팁) */
   const peerTitle = () => { if (!S.info) return ''; const a = S.aliases[S.info.peerId]; return TD.safeDisplay(typeof a === 'string' && a.trim() ? a.trim() : S.info.peerName); };
   // QA/진단용 읽기 전용 카운터
@@ -221,6 +231,7 @@
     else if (kind === 'split') renderSplit();
     else if (kind === 'popout') renderPopout();
     else if (kind === 'vdd') renderVdd();
+    else if (kind === 'res') loadModes();
     ovEnter();
     toolbarTools.refresh();
     const first = $(POPS[kind][1]).querySelector('[aria-checked="true"], button:not(:disabled)');
@@ -269,7 +280,7 @@
     if (!popButton(S.pop).contains(e.target) && !$(POPS[S.pop][1]).contains(e.target)) setPop(null);
   });
   ov.addEventListener('keydown', (e) => {
-    if (!['vdd', 'popout', 'split'].includes(S.pop) || !['ArrowDown', 'ArrowUp'].includes(e.key)) return;
+    if (!['vdd', 'popout', 'split', 'res'].includes(S.pop) || !['ArrowDown', 'ArrowUp'].includes(e.key)) return;
     const items = Array.from($(POPS[S.pop][1]).querySelectorAll('button:enabled'));
     if (!items.length) return;
     e.preventDefault();
@@ -347,8 +358,10 @@
     } else focusCanvas();
     button.click();
   }
+  /* v1.1 호스트 제어 두 항목은 같은 목록 안의 별도 행(.cp-host) — .cp-row 는 v1.0 의 13개 항목 집합을 그대로 가리킵니다 */
+  const HOST_ITEMS = new Set(['displayMode', 'hostCurtain']);
   function visibilityRow([id, selector, icon]) {
-    return h('div', { class: 'cp-row', data: { item: id } }, [
+    return h('div', { class: HOST_ITEMS.has(id) ? 'cp-host' : 'cp-row', data: { item: id } }, [
       h('button', { type: 'button', class: 'cp-it', data: { v: id },
         on: { click: () => runItem(selector) } }, [TD.icon(icon, true), h('span', { class: 'ell' })]),
       h('button', { type: 'button', class: 'cp-visibility',
@@ -387,8 +400,8 @@
     $('.cp-mode strong', cpop).textContent = clickLabel;
     $('.cp-list', cpop).setAttribute('aria-label', t('툴바에 표시할 버튼'));
     $('.cp-help .ell', cpop).textContent = t('단축키');
-    cpop.querySelectorAll('.cp-row').forEach((row, i) => {
-      const [id, , , label] = ITEMS[i];
+    cpop.querySelectorAll('.cp-row, .cp-host').forEach((row) => {
+      const [id, , , label] = ITEMS.find((it) => it[0] === row.dataset.item);
       const name = label === 'Ctrl+Alt+Del' ? label : t(label);
       const visible = !S.hidden.includes(id);
       const eye = $('.cp-visibility', row);
@@ -835,6 +848,8 @@
       else back.focus({ preventScroll: true });
     } else if (!drag && !fileCard.hidden && fileCard.contains(e.target)) {
       closeFiles(true);
+    } else if (!drag && R.pending && $('#res-confirm').contains(e.target)) {
+      if (!e.repeat) resolveConfirm(false);
     } else if ((isCanvas(e.target) || e.target === document.body) && localAction(e)) return;
     else if (OV.open && !drag && (S.clickOnly || ov.contains(e.target)) && !$('#qa-dock').contains(e.target) &&
       !$('#qa-dock.open[data-mode="drawer"]') && $('#rail-pop').hidden) ovSnapClose();
@@ -919,12 +934,13 @@
   function vddReason() {
     if (S.info?.viewOnly) return t('보기 전용에서는 가상 모니터를 변경할 수 없습니다');
     if (S.display === 'desktopHeld') return t('원격 PC에서 보안(UAC) 화면을 처리하고 있습니다');
+    if (S.privacyPaused) return t(PAUSED_HINT);
     if (S.reconnecting) return t('재연결 중');
     if (S.vddBusy) return t('처리 중…');
     const reason = S.info?.vddUnavailableReason;
     return t(Object.hasOwn(VDD_REASONS, reason) ? VDD_REASONS[reason] : '지금은 가상 모니터를 추가할 수 없습니다');
   }
-  const vddLive = () => S.info && !S.ended && !S.reconnecting && !S.info.viewOnly && !S.vddBusy && S.display !== 'desktopHeld';
+  const vddLive = () => S.info && !S.ended && !S.reconnecting && !S.info.viewOnly && !S.vddBusy && S.display !== 'desktopHeld' && !S.privacyPaused;
   const canAddVdd = () => vddLive() && S.info.canAddVirtualDisplay === true;
   const canRemoveVdd = (id) => vddLive() && S.info.canRemoveVirtualDisplay && S.info.managedVirtualIds?.includes(id);
   function renderVddBtns() {
@@ -1444,8 +1460,9 @@
     if (off) { btn.setAttribute('aria-disabled', 'true'); btn.dataset.tip = reason; }
     else { btn.removeAttribute('aria-disabled'); btn.dataset.tip = normalTip; }
   }
-  const canTransfer = () => S.display === 'ready' && S.info?.activeDesktop === 'default';
-  const transferHint = (fallback) => t(S.display === 'ready' && !canTransfer()
+  const PAUSED_HINT = '호스트가 화면 공유를 일시 중지한 동안에는 사용할 수 없습니다';
+  const canTransfer = () => S.display === 'ready' && !S.privacyPaused && S.info?.activeDesktop === 'default';
+  const transferHint = (fallback) => t(S.privacyPaused ? PAUSED_HINT : S.display === 'ready' && !canTransfer()
     ? '보안 화면에서는 파일과 클립보드 전송이 일시 중지됩니다' : fallback);
   function syncChipTip() {
     const i = S.info;
@@ -1477,6 +1494,7 @@
     syncChipTip();
     renderSeg();
     renderPop();
+    renderShield();
     if (S.pop === 'clip') renderClip();
   }
   /* #10 FPS: 최근 64프레임 링 버퍼 → 지난 1초 프레임 수(목표 FPS 상한) · 1.2초 넘게 새 프레임이 없으면 "대기" */
@@ -1499,11 +1517,11 @@
       if (chipDot.className !== dot) chipDot.className = dot;
     }
     setText(chipMs, S.ended ? t('종료') : S.reconnecting ? t('재연결 중') : S.latency != null ? S.latency + 'ms' : '—');
-    const idle = !S.ended && !S.reconnecting && S.gotFrame && performance.now() - S.lastFrameAt > IDLE_MS;
+    const idle = !S.ended && !S.reconnecting && !S.privacyPaused && S.gotFrame && performance.now() - S.lastFrameAt > IDLE_MS;
     const uac = i?.activeDesktop === 'winlogon' && canInput();
     fpsEl.classList.toggle('uac', uac);
     fpsEl.classList.toggle('idle', idle && !uac);
-    setText(fpsEl, S.ended || S.reconnecting ? '' : S.display === 'desktopHeld' ? t('보안 화면') : S.display === 'waitingDisplay' ? t('화면 없음') : i && i.activeDesktop === 'winlogon' ? (uac ? t('UAC 제어') : t('잠금')) : idle ? t('대기') : fpsNow() + 'fps');
+    setText(fpsEl, S.ended || S.reconnecting ? '' : S.privacyPaused ? t('일시 중지') : S.display === 'desktopHeld' ? t('보안 화면') : S.display === 'waitingDisplay' ? t('화면 없음') : i && i.activeDesktop === 'winlogon' ? (uac ? t('UAC 제어') : t('잠금')) : idle ? t('대기') : fpsNow() + 'fps');
     const tip = uac ? t('UAC 보안 화면 제어') : t('화면 변화가 있을 때만 프레임을 전송합니다 · 대기는 정상입니다');
     if (fpsEl.dataset.tip !== tip) fpsEl.dataset.tip = tip;
   }
@@ -1626,6 +1644,9 @@
     for (const p of panes.values()) if (p.h264) { p.h264.close(); p.h264 = null; }
     S.keyAsked.clear();
     setPop(null);
+    hideConfirm();
+    clearTimeout(curtainNote); curtainNote = 0;
+    S.curtain.active = false; S.curtain.busy = false;
     renderToolbar();
     renderChip();
     card(spec);
@@ -1640,6 +1661,7 @@
       if (first) {
         recoverySelection = TD.layout.snapshot(mons(), [S.activeMid]);
         invalidateInput(); invalidateWindowRead(); setPop(null); cancelPaneDrag();
+        dropShieldsForReconnect();
         S.frameGen++;
         S.gotFrame = false;
         for (const p of panes.values()) clearPane(p);
@@ -1657,7 +1679,7 @@
       quick.reload();
       // Clear any already delivered presses before accepting input on the recovered connection.
       releaseAll();
-      if (S.display !== 'ready') applyDisplay(); else if (S.gotFrame) card(null); else waitCard();
+      if (S.display !== 'ready' || S.privacyPaused) applyDisplay(); else if (S.gotFrame) card(null); else waitCard();
       requestKey(true);
       renderChip();
       TD.toast(t('연결이 복구되었습니다'), 'ok', { key: 'recovered' });
@@ -1667,7 +1689,7 @@
   }
 
   const canInput = () => S.info && !S.info.viewOnly && !S.ended && !S.reconnecting && !awaitingSnapshot && !recoverySelection && S.controllable &&
-    !S.uipi && S.gotFrame && S.display === 'ready' && !pendingWinIds && !detaching;
+    !S.uipi && S.gotFrame && S.display === 'ready' && !S.privacyPaused && !pendingWinIds && !detaching;
   function actionBlock() {
     if (S.info?.viewOnly) return '보기 전용';
     if (S.info?.activeDesktop !== 'default' || !canInput() || !activePane()?.gotFrame) return '지금은 빠른 액션을 실행할 수 없습니다';
@@ -1796,12 +1818,21 @@
       actions: (can ? [presetRow, () => h('span', { class: 'vc-break', attrs: { 'aria-hidden': 'true' } }), addVddCardBtn] : []).concat([recheckBtn, discBtn]),
     };
   };
+  /* v1.1 호스트가 화면 공유를 멈춤 — 연결은 살아 있고, 호스트가 다시 시작하면 카드가 스스로 사라짐 */
+  const privacyDiscBtn = () => h('button', { class: 'btn dlg danger', type: 'button', id: 'privacy-disc', text: t('연결 끊기'), on: { click: () => disconnect() } });
+  const privacySpec = () => ({
+    title: t('호스트가 화면 공유를 일시 중지했습니다'),
+    sub: t('연결은 유지되고 있습니다 · 호스트가 다시 시작하면 화면이 자동으로 돌아옵니다'),
+    hint: t('그동안 화면 · 입력 · 클립보드 · 파일 전송은 모두 멈춥니다'),
+    cls: 'full privacy', actions: [privacyDiscBtn],
+  });
   function applyDisplay() {
-    stage.classList.toggle('held', S.display !== 'ready');
+    stage.classList.toggle('held', S.display !== 'ready' || S.privacyPaused);
     if (S.ended || S.reconnecting) return;
-    if (S.display === 'desktopHeld') card(heldSpec);
+    if (S.privacyPaused) card(privacySpec);
+    else if (S.display === 'desktopHeld') card(heldSpec);
     else if (S.display === 'waitingDisplay') card(noDisplaySpec);
-    else if (S.cardSpec === heldSpec || S.cardSpec === noDisplaySpec) { if (S.gotFrame) card(null); else waitCard(); }
+    else if (S.cardSpec === heldSpec || S.cardSpec === noDisplaySpec || S.cardSpec === privacySpec) { if (S.gotFrame) card(null); else waitCard(); }
   }
   /* desktop-state · session-state 공용 — epoch 가 오래된 이벤트는 무시 */
   function setDisplay(ds, o) {
@@ -1855,6 +1886,7 @@
     if (mine.length && (mine.length !== S.winIds.length || mine.some((x) => !S.winIds.includes(x)))) layoutPanes(splitOrder(mine));
     else if (!mons().length) layoutPanes([]);
     setDisplay(info.displayState || (mons().length ? 'ready' : 'waitingDisplay'), { uipi: !!info.uipiBlocked, epoch: info.epoch, controllable: info.controllable });
+    syncShield(info);
     renderToolbar(); setTitle();
     if (announce && S.display === 'waitingDisplay') TD.toast(t('아직 원격 PC에 모니터가 없습니다'), 'warn', { key: 'recheck' });
   }
@@ -1903,6 +1935,477 @@
   });
   $('#b-vadd').addEventListener('click', togglePop('vdd'));
 
+  /* ---------- v1.1 호스트의 화면 공유 일시 중지 (Feature 3) ----------
+   * 켜지면 남은 픽셀을 지우고 입력 · 팝오버 · 미확정 해상도 변경을 모두 내려놓습니다. 연결은 그대로 둡니다. */
+  function setPrivacy(paused, epoch) {
+    if (Number.isFinite(epoch)) { if (epoch < S.privacyEpoch) return; S.privacyEpoch = epoch; }
+    const on = paused === true;
+    if (S.info) S.info.privacyPaused = on;
+    if (on === S.privacyPaused) return;
+    S.privacyPaused = on;
+    stats.privacyPaused = on;
+    S.frameGen += 1;
+    S.gotFrame = false;
+    for (const p of panes.values()) clearPane(p);
+    if (on) {
+      releaseAll();
+      cancelPaneDrag();
+      if (S.pop === 'res' || S.pop === 'clip' || S.pop === 'vdd') setPop(null);
+      hideConfirm();
+      // 호스트는 가리기를 먼저 풀고 멈춥니다. 그 통보를 놓쳤어도 켜진 채로 두지 않음
+      if (S.curtain.active) adoptCurtain({ active: false, reason: 'privacyPaused' }, 'event');
+    } else if (!S.ended && !S.reconnecting) {
+      requestKey(true);
+      TD.toast(t('호스트가 화면 공유를 다시 시작했습니다'), 'ok', { key: 'privacy' });
+    }
+    fileManager.refresh();
+    applyDisplay();
+    renderToolbar(); renderChip(); renderVddBtns();
+    if (!on) for (const p of panes.values()) pullFrame(p);
+  }
+
+  /* ---------- v1.1 호스트 화면 가리기 (Feature 2) ---------- */
+  // 켤 수 없는 이유 / 켜져 있던 가리기가 풀린 이유 (호스트가 보낸 reason)
+  const CURTAIN_BLOCK = {
+    disabledByHost: '호스트가 화면 가리기를 허용하지 않았습니다 · 상대 PC의 설정 › 호스트 › 접속 보안에서 켤 수 있습니다',
+    unsupportedOs: '상대 PC의 Windows 버전에서는 화면 가리기를 지원하지 않습니다',
+    viewOnly: '보기 전용에서는 호스트 화면을 가릴 수 없습니다',
+    secureDesktop: '보안 화면에서는 호스트 화면을 가릴 수 없습니다',
+    privacyPaused: PAUSED_HINT,
+    applyFailed: '원격 PC가 화면을 가리지 못했습니다',
+  };
+  const CURTAIN_LIFT = {
+    localEscape: '호스트가 PC 앞에서 화면 가리기를 해제했습니다 (Ctrl+Alt+Shift+Esc)',
+    secureDesktop: '보안 화면이 열려 호스트 화면 가리기가 해제되었습니다',
+    privacyPaused: '호스트가 화면 공유를 일시 중지해 호스트 화면 가리기가 해제되었습니다',
+    unsupportedOs: '상대 PC의 Windows 버전에서는 화면 가리기를 지원하지 않아 해제되었습니다',
+    disabledByHost: '호스트가 화면 가리기 허용을 꺼서 해제되었습니다',
+    viewOnly: '보기 전용으로 바뀌어 호스트 화면 가리기가 해제되었습니다',
+    applyFailed: '원격 PC가 화면 가리기를 유지하지 못해 해제되었습니다',
+  };
+  const secureNow = () => S.display !== 'ready' || S.info?.activeDesktop !== 'default';
+  function curtainBlock() {
+    const i = S.info;
+    if (!i || S.ended) return t('연결이 끝났습니다');
+    if (!hasCap('hostCurtain')) return t('상대 PC가 호스트 화면 가리기를 지원하지 않습니다. TailnetDesk를 업데이트한 뒤 다시 연결하세요');
+    if (S.reconnecting) return t('재연결 중');
+    if (S.privacyPaused) return t(PAUSED_HINT);
+    if (!S.curtain.allowed) return t(S.curtain.reason === 'unsupportedOs' ? CURTAIN_BLOCK.unsupportedOs : CURTAIN_BLOCK.disabledByHost);
+    if (i.viewOnly) return t(CURTAIN_BLOCK.viewOnly);
+    if (secureNow()) return t(CURTAIN_BLOCK.secureDesktop);
+    return '';
+  }
+  let curtainNote = 0;
+  const announceLift = (reason) => TD.toast(t(Object.hasOwn(CURTAIN_LIFT, reason) ? CURTAIN_LIFT[reason] : '호스트 화면 가리기가 해제되었습니다'), 'warn', { key: 'curtain-lift', ms: 7000 });
+  /* source: 'event'(host-curtain-changed) · 'info'(세션 스냅숏) · 'command'(내 요청의 응답)
+   * 내가 끈 것이 아닌데 풀렸으면 이유를 알립니다. 스냅숏이 먼저 오면 이유가 담긴 이벤트를 잠깐 기다립니다. */
+  function adoptCurtain(next, source) {
+    const was = S.curtain.active;
+    if (typeof next.active === 'boolean') S.curtain.active = next.active;
+    if (typeof next.allowed === 'boolean') S.curtain.allowed = next.allowed;
+    if ('reason' in next) S.curtain.reason = next.reason || null;
+    if (S.info) { S.info.hostCurtainActive = S.curtain.active; S.info.canHostCurtain = S.curtain.allowed; S.info.hostCurtainReason = S.curtain.reason; }
+    const lost = was && !S.curtain.active;
+    if (source === 'event') {
+      const waiting = !!curtainNote;
+      clearTimeout(curtainNote); curtainNote = 0;
+      if ((lost || waiting) && !S.curtain.active && !S.curtain.busy && !S.ended) announceLift(next.reason);
+    } else if (source === 'info' && lost && !S.curtain.busy && !S.ended) {
+      clearTimeout(curtainNote);
+      curtainNote = setTimeout(() => { curtainNote = 0; if (!S.ended && !S.curtain.active) announceLift(S.curtain.reason); }, 400);
+    } else if (source === 'command') { clearTimeout(curtainNote); curtainNote = 0; }
+    renderShield();
+  }
+  /* 세션 스냅숏(get_session_info · session-state)의 v1.1 필드 반영 — 필드가 없는 구버전 백엔드는 건드리지 않음 */
+  function syncShield(info) {
+    if (!info) return;
+    const c = {};
+    if (typeof info.hostCurtainActive === 'boolean') c.active = info.hostCurtainActive;
+    if (typeof info.canHostCurtain === 'boolean') { c.allowed = info.canHostCurtain; c.reason = typeof info.hostCurtainReason === 'string' ? info.hostCurtainReason : null; }
+    if ('active' in c || 'allowed' in c) adoptCurtain(c, 'info');
+    if (typeof info.privacyPaused === 'boolean') setPrivacy(info.privacyPaused);
+  }
+  async function toggleCurtain() {
+    if (!S.info || S.ended || S.curtain.busy) return;
+    const want = !S.curtain.active;
+    S.curtain.busy = true; renderShield();
+    let r = null, err = null;
+    try { r = await ipc.setRemoteHostCurtain(sessionId, want); } catch (e) { err = e; }
+    S.curtain.busy = false;
+    if (S.ended) return;
+    if (err || !r) {
+      TD.toast(t(want ? '호스트 화면을 가리지 못했습니다' : '호스트 화면 가리기를 해제하지 못했습니다') + ' · ' + shieldErr(err), 'err', { key: 'curtain' });
+      renderShield();
+      return;
+    }
+    adoptCurtain({ active: r.active === true, allowed: r.allowed === true, reason: typeof r.reason === 'string' ? r.reason : null }, 'command');
+    if (want && S.curtain.active) TD.toast(t('호스트 화면을 가렸습니다 · 호스트는 Ctrl+Alt+Shift+Esc로 언제든 해제할 수 있습니다'), 'ok', { key: 'curtain' });
+    else if (want) TD.toast(t('호스트 화면을 가리지 못했습니다') + ' · ' + t(Object.hasOwn(CURTAIN_BLOCK, r.reason) ? CURTAIN_BLOCK[r.reason] : CURTAIN_BLOCK.applyFailed), 'warn', { key: 'curtain' });
+    else if (!S.curtain.active) TD.toast(t('호스트 화면 가리기를 해제했습니다'), 'info', { key: 'curtain' });
+  }
+  $('#b-curtain').addEventListener('click', guardDisabled($('#b-curtain'), toggleCurtain));
+  /* 재연결 유예에 들어가면 호스트가 가리기를 풀고 미확정 해상도 변경을 되돌립니다 → 이 창도 바로 같은 상태로 */
+  function dropShieldsForReconnect() {
+    S.privacyEpoch = 0;
+    clearTimeout(curtainNote); curtainNote = 0;
+    if (S.curtain.active) {
+      S.curtain.active = false;
+      if (S.info) S.info.hostCurtainActive = false;
+      TD.toast(t('연결이 끊겨 호스트 화면 가리기가 해제되었습니다'), 'warn', { key: 'curtain-lift', ms: 7000 });
+    }
+    if (R.pending) {
+      hideConfirm();
+      TD.toast(t('연결이 끊겨 확정하지 않은 해상도 변경을 되돌렸습니다'), 'warn', { key: 'res' });
+    }
+  }
+
+  /* ---------- v1.1 원격 해상도 (Feature 1) ---------- */
+  const MODE_CODES = {
+    viewOnly: '보기 전용에서는 해상도를 바꿀 수 없습니다',
+    secureDesktop: '보안 화면에서는 해상도를 바꿀 수 없습니다',
+    privacyPaused: PAUSED_HINT,
+    unknownMonitor: '원격 PC에서 이 모니터를 찾을 수 없습니다',
+    unsupportedMode: '이 모니터가 지원하지 않는 해상도입니다',
+    pendingConfirm: '먼저 해상도 변경을 유지할지 선택하세요',
+    confirmTimeout: '확인하지 않아 이전 해상도로 되돌렸습니다',
+    applyFailed: '원격 PC가 해상도를 적용하지 못했습니다',
+  };
+  const modeCodeText = (code, fallback) => t(Object.hasOwn(MODE_CODES, code) ? MODE_CODES[code] : fallback || '해상도를 바꾸지 못했습니다');
+  /* 커맨드가 던진 오류 — [td:display.<code>] · [td:curtain.<code>] · [td:privacy.paused] 는 위 표의 문장으로 */
+  function shieldErr(e) {
+    const code = TD.i18n.code(ipc.rawErr(e)) || '';
+    const [family, name] = code.split('.');
+    if (family === 'privacy') return t(PAUSED_HINT);
+    if (family === 'display' && Object.hasOwn(MODE_CODES, name)) return t(MODE_CODES[name]);
+    if (family === 'curtain' && Object.hasOwn(CURTAIN_BLOCK, name)) return t(CURTAIN_BLOCK[name]);
+    return ipc.errText(e);
+  }
+  const validMode = (m) => !!m && Number.isInteger(m.width) && Number.isInteger(m.height) && Number.isInteger(m.refreshHz) && m.width > 0 && m.height > 0 && m.refreshHz > 0;
+  const sameMode = (a, b) => !!a && !!b && a.width === b.width && a.height === b.height && a.refreshHz === b.refreshHz;
+  const modeKey = (m) => m.width + 'x' + m.height + '@' + m.refreshHz;
+  const modeText = (m) => m.width + ' × ' + m.height + ' · ' + m.refreshHz + 'Hz';
+  const newRequestId = () => crypto.randomUUID().replaceAll('-', '');
+  function resBlock() {
+    const i = S.info;
+    if (!i || S.ended) return t('연결이 끝났습니다');
+    if (!hasCap('displayMode')) return t('상대 PC가 해상도 변경을 지원하지 않습니다. TailnetDesk를 업데이트한 뒤 다시 연결하세요');
+    if (S.reconnecting) return t('재연결 중');
+    if (S.privacyPaused) return t(PAUSED_HINT);
+    if (i.viewOnly) return t(MODE_CODES.viewOnly);
+    if (!mons().length || S.display === 'waitingDisplay') return t('원격 PC에 연결된 모니터가 없습니다');
+    if (secureNow()) return t(MODE_CODES.secureDesktop);
+    return '';
+  }
+  /* 내 화면에 맞추기 — 목표 크기(물리 픽셀): 전체화면이면 내 모니터, 창이면 활성 패널(최소 640×480 · 내 모니터 이하) */
+  function matchTarget() {
+    const dpr = window.devicePixelRatio || 1;
+    const sw = Math.max(1, Math.round(screen.width * dpr)), sh = Math.max(1, Math.round(screen.height * dpr));
+    if (S.fullscreen || document.fullscreenElement) return { width: sw, height: sh };
+    const p = activePane();
+    const box = p ? p.el.getBoundingClientRect() : { width: innerWidth, height: innerHeight };
+    return { width: Math.min(sw, Math.max(640, Math.round(box.width * dpr))), height: Math.min(sh, Math.max(480, Math.round(box.height * dpr))) };
+  }
+  /* 계약 §3 Feature 1 의 결정적 선택: 1) 크기가 정확히 같은 모드 2) 점수 최소
+   * 점수 = |종횡비 차| × 10000 + (목표보다 크면 500) + (가로 · 세로 상대 오차 합) × 1000 — 동점이면 목록에서 먼저 나온 모드
+   * 같은 크기에 주사율이 여럿이면 60Hz, 없으면 현재 주사율에 가장 가까운 것 */
+  function pickMode(modes, tw, th, current) {
+    const list = (Array.isArray(modes) ? modes : []).filter(validMode);
+    if (!list.length || !(tw > 0) || !(th > 0)) return null;
+    const refresh = (set) => {
+      const sixty = set.find((m) => m.refreshHz === 60);
+      if (sixty) return sixty;
+      const want = validMode(current) ? current.refreshHz : 60;
+      return set.reduce((best, m) => (Math.abs(m.refreshHz - want) < Math.abs(best.refreshHz - want) ? m : best));
+    };
+    const exact = list.filter((m) => m.width === tw && m.height === th);
+    if (exact.length) return refresh(exact);
+    let best = null, bestScore = Infinity;
+    for (const m of list) {
+      const score = Math.abs(m.width / m.height - tw / th) * 10000 + (m.width > tw || m.height > th ? 500 : 0)
+        + (Math.abs(m.width - tw) / tw + Math.abs(m.height - th) / th) * 1000;
+      if (score < bestScore) { best = m; bestScore = score; }
+    }
+    return refresh(list.filter((m) => m.width === best.width && m.height === best.height));
+  }
+  /* 결과(응답 · 이벤트 공용)에서 모니터별 사실만 기록 */
+  const modeSig = (r) => [r.requestId, r.ok === true, r.pendingConfirm === true, r.reverted === true, r.code || ''].join('|');
+  function noteResult(mid, r) {
+    if (!r) return;
+    R.seen.push(modeSig(r));
+    if (R.seen.length > 32) R.seen.shift();
+    if (typeof r.hasOriginal === 'boolean') R.hasOriginal.set(mid, r.hasOriginal);
+    if (r.ok && r.requestId) R.lastRequest.set(mid, r.requestId);
+    if (R.data && R.data.mid === mid && validMode(r.current)) {
+      R.data.current = r.current;
+      if (r.hasOriginal === false) R.data.original = null;
+    }
+    // 가져오는 중이던 목록은 이 결과보다 오래됐을 수 있음 → 버리고 다시 받음
+    if (R.loading && R.mid === mid) loadModes();
+  }
+  async function loadModes() {
+    const mid = S.activeMid, token = ++R.token;
+    if (R.mid !== mid) R.data = null;
+    R.mid = mid; R.loading = true; R.error = '';
+    renderRes();
+    let r = null, err = null;
+    try { r = await ipc.listRemoteDisplayModes(sessionId, mid); } catch (e) { err = e; }
+    if (token !== R.token) return;
+    R.loading = false;
+    if (err) R.error = shieldErr(err);
+    else if (!r || !r.ok) R.error = modeCodeText(r && r.code, '해상도 목록을 가져오지 못했습니다');
+    else {
+      const current = validMode(r.current) ? r.current : null, original = validMode(r.original) ? r.original : null;
+      R.data = { mid, modes: (Array.isArray(r.modes) ? r.modes : []).filter(validMode).slice(0, 64), current, original };
+      R.hasOriginal.set(mid, !!original && !sameMode(original, current));
+    }
+    renderRes();
+    // 키보드로 열었으면 목록이 온 뒤 현재 모드로 포커스
+    const box = $('#res-pop');
+    if (S.pop === 'res' && OV.kb && document.activeElement === popButton('res')) {
+      const first = box.querySelector('[aria-current="true"]:enabled, button:enabled');
+      if (first) first.focus({ preventScroll: true });
+    }
+    const now = box.querySelector('[aria-current="true"]');
+    if (S.pop === 'res' && now) now.scrollIntoView({ block: 'nearest' });
+  }
+  function renderRes() {
+    if (S.pop !== 'res') return;
+    if (R.mid !== S.activeMid && !R.loading) { loadModes(); return; }
+    const box = $('#res-pop');
+    const m = monById(R.mid);
+    const d = R.data && R.data.mid === R.mid ? R.data : null;
+    const cur = d && d.current;
+    const locked = R.busy || !!R.pending;
+    const note = (text, id) => h('p', { class: 'monitor-note', id, text });
+    const rows = [
+      h('div', { class: 'pp-h' }, [h('strong', { text: t('원격 해상도') })]),
+      h('div', { class: 'res-cur', id: 'res-cur' }, [
+        h('span', { class: 'ell', text: m ? monName(m) : t('모니터') }),
+        h('span', { class: 'res-now', id: 'res-now', text: cur ? modeText(cur) : m ? m.width + ' × ' + m.height : '—' }),
+      ]),
+    ];
+    if (R.loading && !d) rows.push(note(t('해상도 목록을 가져오는 중…'), 'res-note'));
+    else if (R.error) rows.push(note(R.error, 'res-note'), h('button', { type: 'button', class: 'btn', id: 'res-retry', data: { v: 'retry' }, text: t('다시 시도'), on: { click: () => loadModes() } }));
+    if (d) {
+      const target = matchTarget();
+      rows.push(h('button', {
+        type: 'button', class: 'btn res-match', id: 'res-match', disabled: locked || !d.modes.length, data: { v: 'match' },
+        attrs: { 'data-tip': t('이 창(전체화면이면 내 모니터) 크기에 가장 가까운 해상도로 바꿉니다') + '\n' + target.width + ' × ' + target.height },
+        on: { click: matchViewer },
+      }, [TD.icon('scale-fit', true), h('span', { text: t('내 화면에 맞추기') })]));
+      rows.push(h('div', { class: 'res-list', id: 'res-list', attrs: { role: 'group', 'aria-label': t('지원 해상도') } }, d.modes.map((mode) => {
+        const on = sameMode(mode, cur), orig = !on && sameMode(mode, d.original);
+        return h('button', {
+          type: 'button', class: 'btn ghost monitor-choice res-mode', disabled: locked, data: { v: modeKey(mode) },
+          attrs: { 'aria-current': on ? 'true' : null },
+          on: { click: () => (on ? TD.toast(t('이미 이 해상도입니다') + ' · ' + modeText(mode), 'info', { key: 'res' }) : changeMode(R.mid, mode)) },
+        }, [h('span', { text: modeText(mode) }), h('span', { class: 'res-tag', text: on ? t('현재') : orig ? t('원본') : '' })]);
+      })));
+      if (R.hasOriginal.get(R.mid)) rows.push(h('div', { class: 'monitor-section' }, [h('button', {
+        type: 'button', class: 'btn', id: 'res-restore', disabled: R.busy, data: { v: 'restore' },
+        attrs: { 'data-tip': d.original ? t('연결하기 전 해상도로 되돌립니다') + '\n' + modeText(d.original) : t('연결하기 전 해상도로 되돌립니다') },
+        on: { click: restoreOriginal },
+      }, [TD.icon('retry', true), h('span', { text: t('원본 해상도 복원') })])]));
+      if (R.pending) rows.push(note(t(MODE_CODES.pendingConfirm), 'res-lock'));
+      else rows.push(note(t('바꾼 뒤 15초 안에 [유지]를 누르지 않으면 자동으로 되돌립니다 · 연결이 끝나면 원본으로 복원됩니다'), 'res-help'));
+    }
+    const old = $('#res-list', box);
+    const top = old ? old.scrollTop : 0;
+    updateChoices(box, rows);
+    const list = $('#res-list', box);
+    if (list && top) list.scrollTop = top;
+  }
+  $('#b-res').addEventListener('click', guardDisabled($('#b-res'), togglePop('res')));
+  function matchViewer() {
+    const d = R.data;
+    if (!d || d.mid !== R.mid) return;
+    const target = matchTarget();
+    const pick = pickMode(d.modes, target.width, target.height, d.current);
+    stats.lastMatch = { target, pick };
+    if (!pick) { TD.toast(t('맞출 수 있는 해상도가 없습니다'), 'warn', { key: 'res' }); return; }
+    if (sameMode(pick, d.current)) { TD.toast(t('이미 내 화면에 가장 잘 맞는 해상도입니다') + ' · ' + modeText(pick), 'info', { key: 'res' }); return; }
+    changeMode(R.mid, pick);
+  }
+  async function changeMode(mid, mode) {
+    if (R.busy) return;
+    const block = resBlock();
+    if (block) { TD.toast(block, 'warn', { key: 'res' }); return; }
+    if (R.pending) { TD.toast(t(MODE_CODES.pendingConfirm), 'warn', { key: 'res' }); return; }
+    const keyboard = OV.kb || !!document.activeElement?.matches(':focus-visible');
+    R.busy = true; renderRes();
+    let r = null, err = null;
+    try { r = await ipc.setRemoteDisplayMode(sessionId, mid, mode.width, mode.height, mode.refreshHz); } catch (e) { err = e; }
+    R.busy = false;
+    if (S.ended) return;
+    if (err || !r) TD.toast(t('해상도를 바꾸지 못했습니다') + ' · ' + shieldErr(err), 'err', { key: 'res' });
+    else {
+      noteResult(mid, r);
+      if (r.ok && r.pendingConfirm && !S.privacyPaused && !S.reconnecting) {
+        if (S.pop === 'res') setPop(null);
+        showConfirm(mid, r, mode, keyboard);
+      } else if (r.ok) TD.toast(t('해상도를 바꿨습니다') + ' · ' + modeText(validMode(r.current) ? r.current : mode), 'ok', { key: 'res' });
+      else TD.toast(t('해상도를 바꾸지 못했습니다') + ' · ' + modeCodeText(r.code), r.code === 'pendingConfirm' ? 'warn' : 'err', { key: 'res' });
+    }
+    flushModeEvents();
+    renderShield();
+  }
+  async function restoreOriginal() {
+    const mid = R.mid;
+    if (R.busy) return;
+    const block = resBlock();
+    if (block) { TD.toast(block, 'warn', { key: 'res' }); return; }
+    const mine = R.pending && R.pending.mid === mid ? R.pending : null;
+    R.busy = true; renderRes();
+    let r = null, err = null;
+    try { r = await ipc.revertRemoteDisplayMode(sessionId, mid, (mine && mine.requestId) || R.lastRequest.get(mid) || newRequestId(), true); } catch (e) { err = e; }
+    R.busy = false;
+    if (S.ended) return;
+    if (err || !r) TD.toast(t('원본 해상도로 복원하지 못했습니다') + ' · ' + shieldErr(err), 'err', { key: 'res' });
+    else {
+      noteResult(mid, r);
+      if (r.ok) {
+        if (mine && R.pending === mine) hideConfirm();
+        TD.toast(t('원본 해상도로 복원했습니다') + (validMode(r.current) ? ' · ' + modeText(r.current) : ''), 'ok', { key: 'res' });
+      } else TD.toast(t('원본 해상도로 복원하지 못했습니다') + ' · ' + modeCodeText(r.code), 'err', { key: 'res' });
+    }
+    flushModeEvents();
+    renderShield();
+  }
+  /* 유지 / 되돌리기 확인 띠 — 요청한 창에만 뜹니다. 0초가 되면 호스트의 되돌림 통보를 기다립니다. */
+  const confirmEl = $('#res-confirm');
+  function showConfirm(mid, r, mode, keyboard) {
+    hideConfirm(false);
+    const secs = Number.isFinite(r.confirmSecs) && r.confirmSecs > 0 ? Math.ceil(r.confirmSecs) : 15;
+    R.pending = { requestId: r.requestId, mid, mode: validMode(r.current) ? r.current : mode, secs, deadline: performance.now() + secs * 1000, acting: false, expired: false };
+    const keep = h('button', { class: 'btn sm primary', type: 'button', id: 'res-keep', on: { click: () => resolveConfirm(true) } });
+    const revert = h('button', { class: 'btn sm', type: 'button', id: 'res-revert', on: { click: () => resolveConfirm(false) } });
+    confirmEl.replaceChildren(
+      h('div', { class: 'rc-msg', attrs: { role: 'status' } }, [h('strong', { id: 'res-confirm-title' }), h('span', { class: 'rc-sub', id: 'res-confirm-sub' })]),
+      h('span', { class: 'rc-count', id: 'res-count', attrs: { 'aria-hidden': 'true' } }),
+      h('div', { class: 'rc-acts' }, [keep, revert]),
+      h('progress', { class: 'rc-bar', id: 'res-bar', attrs: { max: '1000', value: '1000', 'aria-hidden': 'true' } }),
+    );
+    confirmEl.hidden = false;
+    renderConfirm();
+    tickConfirm();
+    R.timer = setInterval(tickConfirm, 200);
+    if (keyboard) keep.focus({ preventScroll: true }); else focusCanvas();
+  }
+  function renderConfirm() {
+    const p = R.pending;
+    if (!p || confirmEl.hidden) return;
+    confirmEl.setAttribute('aria-label', t('해상도 변경 확인'));
+    setText($('#res-confirm-title'), t('이 해상도를 유지할까요?'));
+    setText($('#res-confirm-sub'), p.expired ? t('이전 해상도로 되돌리는 중…')
+      : modeText(p.mode) + ' · ' + t('{n}초 안에 선택하지 않으면 이전 해상도로 되돌립니다', { n: p.secs }));
+    const keep = $('#res-keep'), revert = $('#res-revert');
+    setText(keep, t('유지')); setText(revert, t('되돌리기'));
+    keep.dataset.tip = t('이 해상도를 계속 사용합니다');
+    revert.dataset.tip = t('이전 해상도로 되돌립니다 · Esc');
+    keep.disabled = revert.disabled = p.acting || p.expired;
+    confirmEl.classList.toggle('busy', p.acting || p.expired);
+  }
+  function tickConfirm() {
+    const p = R.pending;
+    if (!p) return;
+    const left = Math.max(0, p.deadline - performance.now());
+    setText($('#res-count'), Math.ceil(left / 1000) + 's');
+    $('#res-bar').value = Math.round((left / (p.secs * 1000)) * 1000);
+    if (left > 0 || p.expired) return;
+    p.expired = true;
+    renderConfirm();
+    // 호스트의 confirmTimeout 통보가 오지 않아도 띠를 남겨 두지 않음
+    R.grace = setTimeout(() => {
+      if (R.pending !== p) return;
+      hideConfirm();
+      TD.toast(t(MODE_CODES.confirmTimeout), 'warn', { key: 'res' });
+      refreshInfo(false);
+    }, 4000);
+  }
+  function hideConfirm(refocus = true) {
+    clearInterval(R.timer); R.timer = 0;
+    clearTimeout(R.grace); R.grace = 0;
+    R.pending = null;
+    if (confirmEl.hidden) return;
+    const focused = confirmEl.contains(document.activeElement);
+    confirmEl.hidden = true;
+    confirmEl.replaceChildren();
+    if (focused && refocus) focusCanvas();
+    if (S.pop === 'res') renderRes();
+  }
+  async function resolveConfirm(keep) {
+    const p = R.pending;
+    if (!p || p.acting || p.expired || R.busy) return;
+    p.acting = true; R.busy = true; renderConfirm();
+    let r = null, err = null;
+    try {
+      r = keep ? await ipc.confirmRemoteDisplayMode(sessionId, p.mid, p.requestId)
+        : await ipc.revertRemoteDisplayMode(sessionId, p.mid, p.requestId, false);
+    } catch (e) { err = e; }
+    R.busy = false;
+    if (S.ended) return;
+    if (R.pending === p && (err || !r)) {
+      p.acting = false; renderConfirm();
+      TD.toast(t(keep ? '해상도를 확정하지 못했습니다' : '해상도를 되돌리지 못했습니다') + ' · ' + shieldErr(err), 'err', { key: 'res' });
+    } else if (r) {
+      noteResult(p.mid, r);
+      if (R.pending === p) {
+        hideConfirm();
+        if (r.ok && keep) TD.toast(t('해상도를 유지합니다') + ' · ' + modeText(validMode(r.current) ? r.current : p.mode), 'ok', { key: 'res' });
+        else if (r.ok) TD.toast(t('이전 해상도로 되돌렸습니다') + (validMode(r.current) ? ' · ' + modeText(r.current) : ''), 'info', { key: 'res' });
+        else TD.toast(modeCodeText(r.code, keep ? '해상도를 확정하지 못했습니다' : '해상도를 되돌리지 못했습니다'), 'warn', { key: 'res' });
+      }
+    }
+    flushModeEvents();
+    renderShield();
+  }
+  /* tailnet://display-mode-changed — 내 요청의 응답과 같은 내용이면 건너뛰고, 호스트가 스스로 되돌린 경우(시간 초과 등)만 알림 */
+  function onModeEvent(ev) {
+    if (!ev || ev.sessionId !== sessionId || S.ended) return;
+    if (ev.monitorId != null && !inWin(ev.monitorId)) return;
+    if (R.busy) { R.queue.push(ev); return; }
+    if (R.seen.includes(modeSig(ev))) return;
+    noteResult(ev.monitorId, ev);
+    const p = R.pending;
+    if (p && p.requestId === ev.requestId && !(ev.ok && ev.pendingConfirm)) {
+      hideConfirm();
+      if (ev.ok && !ev.reverted) TD.toast(t('해상도를 유지합니다') + ' · ' + modeText(validMode(ev.current) ? ev.current : p.mode), 'ok', { key: 'res' });
+      else if (ev.ok) TD.toast(t('이전 해상도로 되돌렸습니다') + (validMode(ev.current) ? ' · ' + modeText(ev.current) : ''), 'info', { key: 'res' });
+      else if (ev.code === 'privacyPaused') TD.toast(t('호스트가 화면 공유를 일시 중지해 해상도 변경을 되돌렸습니다'), 'warn', { key: 'res' });
+      else if (ev.code === 'confirmTimeout' || !ev.code) TD.toast(t(MODE_CODES.confirmTimeout), 'warn', { key: 'res' });
+      else TD.toast(t('이전 해상도로 되돌렸습니다') + ' · ' + modeCodeText(ev.code), 'warn', { key: 'res' });
+    }
+    renderShield();
+  }
+  function flushModeEvents() {
+    for (const ev of R.queue.splice(0)) onModeEvent(ev);
+  }
+  /* 툴바 두 버튼의 이름(언어가 바뀌면 다시) · 상태(비활성 이유 · 눌림) */
+  function labelShield() {
+    $('#b-res').setAttribute('aria-label', t('원격 해상도'));
+    $('#b-curtain').setAttribute('aria-label', t('호스트 화면 가리기'));
+    $('#res-pop').setAttribute('aria-label', t('원격 해상도'));
+    confirmEl.setAttribute('aria-label', t('해상도 변경 확인'));
+    if (!S.info) { $('#b-res').dataset.tip = t('원격 해상도'); $('#b-curtain').dataset.tip = t('호스트 화면 가리기'); }
+  }
+  function renderShield() {
+    if (!S.info) return;
+    const res = $('#b-res'), cur = $('#b-curtain');
+    const m = monById(S.activeMid);
+    const rb = resBlock();
+    setDisabled(res, !!rb, t('원격 해상도') + ' · ' + rb, t('원격 해상도') + (m ? ' · ' + m.width + ' × ' + m.height : ''));
+    if (rb && S.pop === 'res') setPop(null);
+    // 켜져 있는 가리기는 언제든 끌 수 있어야 함
+    const cb = S.curtain.active && !S.ended ? '' : curtainBlock();
+    cur.setAttribute('aria-pressed', String(S.curtain.active));
+    setDisabled(cur, !!cb, t('호스트 화면 가리기') + ' · ' + cb,
+      S.curtain.active ? t('호스트 화면 가리는 중 · 눌러서 해제') : t('호스트 화면 가리기') + ' · ' + t('원격 PC의 실제 모니터를 검게 가립니다'));
+    if (S.curtain.busy) cur.setAttribute('aria-busy', 'true'); else cur.removeAttribute('aria-busy');
+    if (S.pop === 'res') renderRes();
+    renderConfirm();
+  }
+  labelShield();
+
   /* ---------- 프레임 수신 & 디코딩 (패널별) ---------- */
   function sizeCanvas(p, w, hgt) {
     if (p.canvas.width !== w || p.canvas.height !== hgt) {
@@ -1912,7 +2415,7 @@
       p.rect = null;
     }
   }
-  const currentFrame = (p, gen) => gen === S.frameGen && S.display === 'ready' && !S.ended && !S.reconnecting && panes.get(p.mid) === p;
+  const currentFrame = (p, gen) => gen === S.frameGen && S.display === 'ready' && !S.privacyPaused && !S.ended && !S.reconnecting && panes.get(p.mid) === p;
   async function render(p, buf, gen) {
     if (!currentFrame(p, gen)) return;
     let f;
@@ -1954,7 +2457,7 @@
   function markFrame(p) {
     const firstFrame = !p.gotFrame;
     if (firstFrame) { p.gotFrame = true; p.el.classList.remove('waiting'); }
-    if (!S.gotFrame) { S.gotFrame = true; stage.classList.remove('waiting'); if (!S.reconnecting && !S.ended && S.display === 'ready') card(null); }
+    if (!S.gotFrame) { S.gotFrame = true; stage.classList.remove('waiting'); if (!S.reconnecting && !S.ended && S.display === 'ready' && !S.privacyPaused) card(null); }
     if (firstFrame) { renderMoveButton(); renderChip(); }
     const now = performance.now();
     S.ft[S.fti] = now; S.fti = (S.fti + 1) % FT_N;
@@ -2481,6 +2984,7 @@
     if (S.pop === 'custom') renderCustom();
     fileManager.relabel();
     syncSnapBtn(); syncFullscreen(); renderVddBtns(); toolbarTools.refresh();
+    labelShield(); renderShield();
   }
   TD.i18n.onChange(relabel);
 
@@ -2552,6 +3056,7 @@
       } else if (!mons().length && S.winIds.length) layoutPanes([]);
       S.info.activeMonitorId = S.activeMid;
       setDisplay(info.displayState || (mons().length ? 'ready' : 'waitingDisplay'), { uipi: !!info.uipiBlocked, epoch: info.epoch, controllable: info.controllable });
+      syncShield(info);
       applyMode(); renderPanes(); renderToolbar(); renderChip(); setTitle();
       if (S.reconnecting) onSessionState(info);
     } catch (e) {
@@ -2596,6 +3101,7 @@
     quick.connect(info.peerId).catch(() => TD.toast(t('빠른 액션을 불러오지 못했습니다'), 'err'));
     drawCard();
     setDisplay(info.displayState || (mons().length ? 'ready' : 'waitingDisplay'), { uipi: !!info.uipiBlocked, epoch: info.epoch, controllable: info.controllable });
+    syncShield(info);
     setTitle();
     syncFullscreen(!!document.fullscreenElement);
     ipc.win.isFullscreen().then(syncFullscreen).catch(() => {});
@@ -2628,8 +3134,19 @@
         epoch: Number.isFinite(next.epoch) ? next.epoch : undefined,
         controllable: typeof next.controllable === 'boolean' ? next.controllable : undefined,
       });
+      if (connected) syncShield(next);
       applyMode(); renderPanes(); renderToolbar(); renderChip(); setTitle();
       if (!S.ended) onSessionState(next);
+    });
+    // v1.1: 해상도 결과 · 호스트 화면 가리기 · 호스트의 화면 공유 일시 중지
+    await ipc.listen(ipc.EVENTS.displayModeChanged, onModeEvent);
+    await ipc.listen(ipc.EVENTS.hostCurtainChanged, (c) => {
+      if (!c || c.sessionId !== sessionId || S.ended) return;
+      adoptCurtain({ active: c.active === true, allowed: c.allowed === true, reason: typeof c.reason === 'string' ? c.reason : null }, 'event');
+    });
+    await ipc.listen(ipc.EVENTS.hostPrivacyChanged, (p) => {
+      if (!p || p.sessionId !== sessionId || S.ended) return;
+      setPrivacy(p.paused === true, Number.isFinite(p.epoch) ? p.epoch : undefined);
     });
     await ipc.listen(ipc.EVENTS.desktopState, (d) => {
       if (!d || d.sessionId !== sessionId || S.ended || S.reconnecting || (Number.isFinite(d.epoch) && d.epoch < S.epoch)) return;
@@ -2680,5 +3197,18 @@
   }
   /* QA 진단용 읽기 전용 상태 */
   TD.viewerState = () => ({ winIds: S.winIds.slice(), activeMid: S.activeMid, openIds: S.openIds.slice(), reconnecting: S.reconnecting, ended: S.ended, hidden: S.hidden.slice(), clipSync: S.clipSync, clickOnly: S.clickOnly, files: fileManager.size(), fps: fpsNow(), display: S.display, uipi: S.uipi, snap: S.snap, canInput: !!canInput(), title: S.info ? peerTitle() : '', monitors: mons().map((m) => m.id), manual: fileManager.manual() });
+  const baseState = TD.viewerState;
+  TD.viewerState = () => Object.assign(baseState(), {
+    privacyPaused: S.privacyPaused, pop: S.pop,
+    curtain: { active: S.curtain.active, allowed: S.curtain.allowed, reason: S.curtain.reason, busy: S.curtain.busy },
+    displayMode: {
+      monitorId: R.mid, loading: R.loading, error: R.error, busy: R.busy,
+      current: R.data ? R.data.current : null, original: R.data ? R.data.original : null, modes: R.data ? R.data.modes.slice() : [],
+      hasOriginal: Object.fromEntries(R.hasOriginal),
+      pending: R.pending ? { requestId: R.pending.requestId, monitorId: R.pending.mid, secs: R.pending.secs, left: Math.max(0, Math.ceil((R.pending.deadline - performance.now()) / 1000)) } : null,
+    },
+  });
+  /* 내 화면에 맞추기의 순수 계산 (QA · 테스트용 공개) */
+  TD.viewerDisplay = { pick: pickMode, target: matchTarget };
   start();
 })();

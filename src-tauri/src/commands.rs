@@ -384,6 +384,57 @@ pub async fn disconnect_session(
 }
 
 #[tauri::command]
+pub async fn set_host_privacy_paused(
+    app: AppHandle,
+    window: WebviewWindow,
+    paused: bool,
+) -> R<Option<SessionInfoDto>> {
+    main_only(&window)?;
+    blocking(move || host::bridge::privacy(&app, Some(paused))).await
+}
+
+#[tauri::command]
+pub async fn set_allow_host_curtain(
+    app: AppHandle,
+    window: WebviewWindow,
+    enabled: bool,
+) -> R<HostStatusDto> {
+    main_only(&window)?;
+    blocking(move || {
+        let state = app.state::<AppState>();
+        let _gate = state
+            .preferences_gate
+            .lock()
+            .map_err(|_| "Preferences unavailable")?;
+        let dir = storage::directory(&app)?;
+        let (mut prefs, old) = {
+            let inner = state.lock()?;
+            (
+                inner.prefs.clone(),
+                host::bridge::options_for(&inner, &inner.prefs),
+            )
+        };
+        prefs.allow_host_curtain = enabled;
+        prefs.toolbar_defaults_v2 = true;
+        prefs.validate()?;
+        let mut next = old.clone();
+        next.allow_host_curtain = enabled;
+        let public = host::bridge::save_curtain(&state, old, next, || {
+            storage::save_preferences(&dir, &prefs)?;
+            Ok(state.lock()?.commit_preferences(&prefs))
+        })?;
+        let _ = app.emit("tailnet://ui-preferences-changed", &public);
+        if let Some((snapshot, _)) = host::bridge::run(&app, |_| None)? {
+            return Ok(snapshot.config);
+        }
+        host_changed(&app);
+        let config = state.lock()?.config();
+        Ok(config)
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn disconnect_host_session(
     app: AppHandle,
     window: WebviewWindow,
@@ -684,6 +735,7 @@ fn launcher_preferences(inner: &Inner, mut next: UiPreferencesDto) -> UiPreferen
     next.toolbar_click_only = inner.prefs.toolbar_click_only;
     next.auto_start_with_windows = inner.prefs.auto_start_with_windows;
     next.allow_uac_control = inner.prefs.allow_uac_control;
+    next.allow_host_curtain = inner.prefs.allow_host_curtain;
     next
 }
 
@@ -892,9 +944,11 @@ mod tests {
             let stale = inner.prefs.clone();
             inner.prefs.toolbar_click_only = enabled;
             inner.prefs.allow_uac_control = !enabled;
+            inner.prefs.allow_host_curtain = !enabled;
             let merged = launcher_preferences(&inner, stale);
             assert_eq!(merged.toolbar_click_only, enabled);
             assert_eq!(merged.allow_uac_control, !enabled);
+            assert_eq!(merged.allow_host_curtain, !enabled);
         }
     }
 

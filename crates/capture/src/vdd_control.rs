@@ -20,7 +20,7 @@ use windows::Win32::{
 };
 
 pub use crate::vdd_install::install_mtt_vdd;
-static CHANGE: Mutex<()> = Mutex::new(());
+pub(crate) static DISPLAY_MUTATION_LOCK: Mutex<()> = Mutex::new(());
 const MAX_MANAGED: usize = 4;
 type Result<T> = std::result::Result<T, CaptureError>;
 fn error(msg: &str) -> CaptureError {
@@ -319,7 +319,7 @@ pub fn add_virtual_monitor_with_policy(
     allow_winlogon: bool,
 ) -> Result<MonitorInfo> {
     check_preset(width, height, refresh_hz)?;
-    let _change = try_lock_change(&CHANGE)?;
+    let _change = try_lock_change(&DISPLAY_MUTATION_LOCK)?;
     let before = current(allow_winlogon)?;
     if before.count() >= MAX_MANAGED {
         return Err(error("MttVDD four-display limit reached"));
@@ -353,7 +353,7 @@ pub fn remove_virtual_monitor_secure(monitor_id: u32) -> Result<()> {
 }
 
 pub fn remove_virtual_monitor_with_policy(monitor_id: u32, allow_winlogon: bool) -> Result<()> {
-    let _change = try_lock_change(&CHANGE)?;
+    let _change = try_lock_change(&DISPLAY_MUTATION_LOCK)?;
     let before = current(allow_winlogon)?;
     let outputs = monitors()?;
     let monitor = outputs

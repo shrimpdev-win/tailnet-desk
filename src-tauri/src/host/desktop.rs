@@ -248,6 +248,8 @@ fn begin_hold(state: &AppState, id: &str, next: &SessionSnapshot) -> R<()> {
     {
         let mut inner = state.lock()?;
         let s = inner.session(id)?;
+        s.host_display.disable("secureDesktop");
+        s.info.host_curtain_active = false;
         s.desktop_held.set(true);
         s.display_epoch = next.epoch;
         s.info.active_desktop = next.desktop;
@@ -261,7 +263,7 @@ fn begin_hold(state: &AppState, id: &str, next: &SessionSnapshot) -> R<()> {
 }
 
 impl Supervisor<'_> {
-    pub async fn run(self) -> R<()> {
+    pub async fn run(mut self) -> R<()> {
         let state = self.app.state::<AppState>();
         let mut stable = Stability::default();
         let mut tick = tokio::time::interval(Duration::from_millis(100));
@@ -296,10 +298,12 @@ impl Supervisor<'_> {
                 continue;
             }
             let elevated = !held && tailnet_desk_input::is_foreground_elevated();
-            let monitors = if !held && dynamic {
-                self.layouts.borrow().clone()
+            // Refresh-rate-only switches leave the monitor rectangles unchanged.
+            let (monitors, forced) = if !held && dynamic {
+                let layout = self.layouts.borrow_and_update();
+                (layout.clone(), layout.has_changed())
             } else {
-                old.monitors.clone()
+                (old.monitors.clone(), false)
             };
             let allowed = {
                 let inner = state.lock()?;
@@ -311,8 +315,9 @@ impl Supervisor<'_> {
             } else {
                 permissions(self.inventory.borrow().as_ref(), &monitors, allowed)
             };
-            let layout =
-                dynamic && !held && (monitors != old.monitors || previous != policy || transition);
+            let layout = dynamic
+                && !held
+                && (forced || monitors != old.monitors || previous != policy || transition);
             if !transition && !layout && elevated == blocked {
                 // A short desktop switch can overlap the only ACK without spanning two ticks.
                 if !held
@@ -375,6 +380,10 @@ impl Supervisor<'_> {
                     s.subscribed = next.active_ids.clone();
                 }
                 s.info.active_desktop = desktop;
+                if layout {
+                    s.host_display.update_layout(&next.monitors);
+                    s.info.host_curtain_active = s.host_display.active();
+                }
                 s.info.monitors = next.monitors.clone();
                 s.info.open_monitor_ids = next.active_ids.clone();
                 s.info.active_monitor_id = next.active_ids.first().copied().unwrap_or_default();

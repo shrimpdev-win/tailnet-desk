@@ -194,6 +194,8 @@
     const pinOn = modes.includes('unattendedPin') || !!host.unattendedPinConfigured;
     const serviceSystem = !!(app.service && app.service.runningAsSystem);
     const uacOn = serviceSystem && (host.allowUacControl ?? host.uacControlReady) === true;
+    // v1.1: 원격에서 이 PC 모니터를 가리도록 허용 — 기본 꺼짐. 구버전 백엔드(필드 없음)는 설정값으로 대체
+    const curtainOn = (host.allowHostCurtain ?? app.uiPreferences?.allowHostCurtain) === true;
     return [
       group(t('접속 보안'), [
         kv(t('원격 허용'), t('켜면 이 PC의 Tailscale IP(100.x)에서만 연결을 받습니다.\nLAN · 공인 IP에는 열리지 않습니다.'),
@@ -222,6 +224,22 @@
               ? t('기본 켜짐 · 관리자 권한 확인(UAC) 창을 원격으로 보고 조작합니다')
               : t('꺼짐 · UAC 화면이 열리면 원격 화면과 입력을 일시 중지합니다'),
           'allowUacControl'),
+        kv(t('호스트 화면 가리기 허용'),
+          t('켜면 원격 제어 중인 상대가 이 PC의 모니터를 검은 화면으로 가릴 수 있습니다.\n이 PC 앞에서는 Ctrl+Alt+Shift+Esc로 언제든 바로 해제할 수 있고, 연결이 끝나면 자동으로 풀립니다. 보기 전용 연결에서는 사용할 수 없습니다.'),
+          switchRow('allowHostCurtain', t('호스트 화면 가리기 허용'), curtainOn, (on) => ipc.setAllowHostCurtain(on), {
+            ok: (on) => (on ? t('호스트 화면 가리기 허용 켜짐') : t('호스트 화면 가리기 허용 꺼짐')),
+            // 설정 저장 큐가 옛 값으로 덮어쓰지 않도록 설정 스냅숏도 같이 맞춤
+            done: (hc) => {
+              const now = hc ? hc.allowHostCurtain === true : !curtainOn;
+              if (app.uiPreferences) app.uiPreferences.allowHostCurtain = now;
+              if (committedPrefs) committedPrefs.allowHostCurtain = now;
+              if (hc) setHost(hc); else render();
+            },
+          }),
+          curtainOn
+            ? t('켜짐 · 원격 제어 중인 상대가 이 PC 모니터를 가릴 수 있습니다 · Ctrl+Alt+Shift+Esc로 해제')
+            : t('기본 꺼짐 · 상대가 이 PC 모니터를 가릴 수 없습니다'),
+          'allowHostCurtain'),
       ]),
       group(t('연결 받기'), [
         kv(t('수신 주소'), t('Tailscale 인터페이스(100.64.0.0/10)에만 바인딩합니다.'), !host.enabled
@@ -431,6 +449,7 @@
     if (snapRes.status === 'fulfilled' && snapRes.value?.host && app.host) {
       app.host.uacControlReady = snapRes.value.host.uacControlReady;
       app.host.allowUacControl = snapRes.value.host.allowUacControl;
+      if (snapRes.value.host.allowHostCurtain != null) app.host.allowHostCurtain = snapRes.value.host.allowHostCurtain;
     }
     ctx.onChange();
     render();
@@ -441,7 +460,7 @@
   /* ---------- 화면 · 언어 ---------- */
   const DEFAULT_PREFS = {
     theme: 'system', closeToTray: true, defaultQuality: 'auto', showRemoteBanner: false, language: 'system', hiddenToolbarItems: TD.DEFAULT_HIDDEN, toolbarDefaultsV2: true, clipboardAutoSync: true, shareClipboardToViewer: true, peerConnectPresets: {},
-    toolbarClickOnly: false, fileReceiveDir: null, peerAliases: {}, magneticSnap: true, autoCreateVddOnHeadless: false, allowRemoteVddControl: false, cleanupTempVddOnDisconnect: false, autoStartWithWindows: false, allowUacControl: true,
+    toolbarClickOnly: false, fileReceiveDir: null, peerAliases: {}, magneticSnap: true, autoCreateVddOnHeadless: false, allowRemoteVddControl: false, cleanupTempVddOnDisconnect: false, autoStartWithWindows: false, allowUacControl: true, allowHostCurtain: false,
   };
   /* 설정 저장(낙관적 표시 · 단일 직렬 큐) — 실패한 필드만 되돌리고 그 행 아래 오류 + [다시 시도] */
   let prefsTail = Promise.resolve();

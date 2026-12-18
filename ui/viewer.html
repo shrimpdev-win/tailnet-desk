@@ -24,6 +24,7 @@
     <link rel="stylesheet" href="styles/quick-actions.css">
     <link rel="stylesheet" href="styles/viewer-tools.css">
     <link rel="stylesheet" href="styles/shortcuts.css">
+    <script defer src="scripts/i18n/display-privacy.js"></script>
     <script defer src="scripts/dom.js"></script>
     <script defer src="scripts/workspace-layout.js"></script>
     <script defer src="scripts/tooltip.js"></script>
@@ -60,12 +61,14 @@
         <button id="b-move" data-item="move" class="ib" type="button" aria-haspopup="dialog" aria-label="창 옮기기" data-tip="창 옮기기" data-i18n-attr="aria-label data-tip"><span class="ico i-window" aria-hidden="true"></span></button>
         <span class="tsep" aria-hidden="true"></span>
         <button id="b-q" class="ib" type="button" data-item="quality" aria-label="화질 / FPS" data-tip="화질" aria-haspopup="true" aria-expanded="false" aria-controls="pop" data-i18n-attr="aria-label data-tip"><span class="ico i-quality" aria-hidden="true"></span></button>
+        <button id="b-res" class="ib" type="button" data-item="displayMode" aria-label="원격 해상도" data-tip="원격 해상도" aria-haspopup="dialog" aria-expanded="false" aria-controls="res-pop"><span class="ico i-sliders" aria-hidden="true"></span></button>
         <button id="b-scale" class="ib" type="button" data-item="scale" hidden aria-label="배율 전환 (맞춤 / 1:1)" data-tip="창에 맞춤" aria-pressed="false" data-i18n-attr="aria-label data-tip"><span class="ico i-scale-fit" aria-hidden="true"></span></button>
         <button id="b-clip" class="ib" type="button" data-item="clipboard" aria-label="클립보드" data-tip="클립보드" aria-haspopup="true" aria-expanded="false" aria-controls="clpop" data-i18n-attr="aria-label data-tip"><span class="ico i-clipboard" aria-hidden="true"></span></button>
         <button id="b-file" class="ib" type="button" data-item="file" aria-label="파일 관리" data-tip="파일 관리" aria-haspopup="dialog" aria-controls="fcard" aria-expanded="false" data-i18n-attr="aria-label data-tip"><span class="ico i-folder" aria-hidden="true"></span><span id="flist-n" class="tb-badge" aria-hidden="true" hidden></span></button>
         <button id="b-actions" data-item="actions" class="ib" type="button" aria-label="빠른 액션" aria-controls="rail" aria-expanded="false" data-tip="빠른 액션" data-i18n-attr="aria-label data-tip"><span class="ico i-drawer" aria-hidden="true"></span></button>
         <button id="b-snap" class="ib" type="button" data-item="magnet" hidden aria-label="자석 모드" data-tip="자석 모드 · 분리 창 가장자리 자동 붙이기 (드래그 중 Alt로 일시 해제)" aria-pressed="true" data-i18n-attr="aria-label data-tip"><span class="ico i-magnet" aria-hidden="true"></span></button>
         <button id="b-mode" class="ib" type="button" data-item="viewOnly" hidden aria-label="보기 전용" data-tip="보기 전용" aria-pressed="false" data-i18n-attr="aria-label data-tip"><span class="ico i-eye" aria-hidden="true"></span></button>
+        <button id="b-curtain" class="ib" type="button" data-item="hostCurtain" hidden aria-label="호스트 화면 가리기" data-tip="호스트 화면 가리기" aria-pressed="false"><span class="ico i-eye-off" aria-hidden="true"></span></button>
         <button id="b-full" class="ib" type="button" data-item="fullscreen" aria-label="전체화면" data-tip="전체화면" aria-pressed="false" data-i18n-attr="aria-label data-tip"><span class="ico i-fullscreen" aria-hidden="true"></span></button>
         <button id="b-key" class="ib" type="button" data-item="keyframe" hidden aria-label="화면 새로고침" data-tip="화면 새로고침" data-i18n-attr="aria-label data-tip"><span class="ico i-keyframe" aria-hidden="true"></span></button>
         <button id="b-sas" class="ib" type="button" data-item="sas" hidden aria-label="Ctrl+Alt+Del 보내기" data-tip="Ctrl+Alt+Del" data-i18n-attr="aria-label"><span class="ico i-shield" aria-hidden="true"></span></button>
@@ -76,6 +79,7 @@
       <div id="split-pop" class="pop panel-pop split-pop" role="dialog" aria-label="배치 변경" data-i18n-attr="aria-label" hidden></div>
       <div id="popout-pop" class="pop panel-pop monitor-pop" role="dialog" aria-label="새 창으로 분리" data-i18n-attr="aria-label" hidden></div>
       <div id="vdd-pop" class="pop panel-pop monitor-pop" role="dialog" aria-label="가상 모니터" data-i18n-attr="aria-label" hidden></div>
+      <div id="res-pop" class="pop panel-pop monitor-pop res-pop" role="dialog" aria-label="원격 해상도" hidden></div>
       <div id="pop" class="pop" role="group" hidden>
         <span id="pop-lbl" class="pop-lbl"></span>
         <div id="pop-opts" class="pop-opts"></div>
@@ -118,6 +122,7 @@
       <div id="rail" role="toolbar" aria-label="빠른 액션" aria-orientation="vertical" data-i18n-attr="aria-label"></div>
       <div id="rail-pop" class="pop-scroll" role="dialog" aria-label="독 설정" data-i18n-attr="aria-label" hidden></div>
     </aside>
+    <section id="res-confirm" class="res-confirm" role="group" aria-label="해상도 변경 확인" hidden></section>
     <input id="file-pick" class="sr-only" type="file" multiple tabindex="-1" aria-hidden="true">
     <div id="card" class="vcard wait" role="status" aria-live="polite">
       <span id="card-spin" class="ring lg" aria-hidden="true"></span>

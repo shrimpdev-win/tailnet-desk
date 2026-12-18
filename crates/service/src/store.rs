@@ -75,6 +75,7 @@ pub fn default_host_options() -> ServiceHostOptions {
         allow_remote_vdd_control: false,
         cleanup_temp_vdd_on_disconnect: false,
         allow_uac_control: true,
+        allow_host_curtain: false,
     }
 }
 
@@ -950,6 +951,7 @@ mod tests {
         assert!(!default_cfg.options.allow_remote_vdd_control);
         assert!(!default_cfg.options.cleanup_temp_vdd_on_disconnect);
         assert!(default_cfg.options.allow_uac_control);
+        assert!(!default_cfg.options.allow_host_curtain);
 
         let updated = HostConfig {
             enabled: true,
@@ -959,6 +961,7 @@ mod tests {
                 allow_remote_vdd_control: true,
                 cleanup_temp_vdd_on_disconnect: true,
                 allow_uac_control: false,
+                allow_host_curtain: true,
             },
         };
         store.save_config(&updated).unwrap();
@@ -973,6 +976,7 @@ mod tests {
         let upgraded = store.load_config().unwrap();
         assert!(upgraded.enabled);
         assert!(upgraded.options.allow_uac_control);
+        assert!(!upgraded.options.allow_host_curtain);
 
         assert!(!store.has_pin());
         let cred = PinCredential::from_pin("849271").unwrap();

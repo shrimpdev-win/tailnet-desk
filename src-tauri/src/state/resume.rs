@@ -150,6 +150,9 @@ impl Inner {
         {
             return None;
         }
+        s.host_display.detach();
+        s.info.host_curtain_active = false;
+        s.revoke_clipboard();
         s.host_input.take();
         s.sender.take();
         s.clipboard.take();
@@ -281,7 +284,12 @@ impl Inner {
         {
             return Err("Session cancelled".into());
         }
-        if let Some(old) = self.incoming.as_ref() {
+        if let Some(old) = self.incoming.as_mut() {
+            // Move the guard with the waiting slot. Only its final owner restores originals.
+            session.host_display = std::mem::take(&mut old.host_display);
+            session.info.is_host = true;
+            session.info.privacy_paused = old.info.privacy_paused;
+            session.set_curtain_permission(self.prefs.allow_host_curtain);
             session.temporary = old.temporary.clone();
             session.devices = old.devices.clone();
         }
@@ -365,6 +373,40 @@ mod tests {
         assert!(waiting.sender.is_none() && waiting.clipboard.is_none() && waiting.stop.is_none());
         drop(inner);
         (state, peer, info, token, slot)
+    }
+
+    #[test]
+    fn reconnect_moves_the_mode_guard_and_keeps_the_original_privacy_gate() {
+        let (state, peer, info, token, slot) = fixture();
+        let mut inner = state.lock().unwrap();
+        let s = inner.incoming.as_mut().unwrap();
+        s.change_privacy(true);
+        let old = s.host_display.test_modes();
+        assert!(inner
+            .consume_ticket(&slot, &peer, 1, &info, CAPS, Some(&token))
+            .unwrap());
+        inner
+            .replace_waiting(session(&peer, slot.id.clone()), 1, 0)
+            .unwrap();
+        let s = inner.incoming.as_ref().unwrap();
+        assert!(s.info.privacy_paused && s.info.is_host && !s.info.host_curtain_active);
+        assert!(Arc::ptr_eq(&old, &s.host_display.test_modes()));
+        assert!(!s.allows_input());
+        let next = inner.issue_ticket(&slot.id, 1, 0, CAPS).unwrap();
+        let (grace, waiting) = inner.wait_for_resume(&slot.id, 1).unwrap();
+        assert!(waiting.privacy_paused && !waiting.host_curtain_active);
+        assert!(inner
+            .consume_ticket(&grace, &peer, 1, &info, CAPS, Some(&next))
+            .unwrap());
+        inner
+            .replace_waiting(session(&peer, slot.id.clone()), 1, 0)
+            .unwrap();
+        let live = inner.incoming.as_ref().unwrap();
+        assert!(live.info.privacy_paused && !live.host_display.permits(1));
+        assert!(Arc::ptr_eq(&old, &live.host_display.test_modes()));
+        drop(inner);
+        state.disconnect_host().unwrap();
+        assert!(old.lock().unwrap().is_none());
     }
 
     #[test]

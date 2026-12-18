@@ -596,6 +596,12 @@ impl HostManager {
     pub fn get_host_snapshot(&self) -> Response {
         let enabled = self.is_enabled();
         let allow_uac_control = self.allow_uac_control();
+        let allow_host_curtain = self
+            .config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .options
+            .allow_host_curtain;
         // Sample the active user and expiry after any blocking worker exchange.
         let access = || {
             let (devices, reauthorize_devices) = std::time::SystemTime::now()
@@ -630,6 +636,7 @@ impl HostManager {
                     unattended_pin_configured,
                     host_fingerprint_sha256,
                     allow_uac_control,
+                    allow_host_curtain,
                     active_session,
                     pending_approvals,
                     device_access,
@@ -645,6 +652,7 @@ impl HostManager {
             unattended_pin_configured: self.store.has_pin(),
             host_fingerprint_sha256: self.store.load_fingerprint(),
             allow_uac_control,
+            allow_host_curtain,
             active_session: None,
             pending_approvals: Vec::new(),
             device_access,
@@ -945,7 +953,15 @@ impl HostManager {
     }
 
     pub fn disconnect_host_session(&self) -> Response {
-        match self.worker_exchange(&WorkerCommand::Disconnect, Duration::from_secs(3)) {
+        self.session_command(WorkerCommand::Disconnect)
+    }
+
+    pub fn set_host_privacy_paused(&self, paused: bool) -> Response {
+        self.session_command(WorkerCommand::SetPrivacyPaused { paused })
+    }
+
+    fn session_command(&self, command: WorkerCommand) -> Response {
+        match self.worker_exchange(&command, Duration::from_secs(3)) {
             Some(WorkerReply::Ack { ok, detail }) => Response::Ack { ok, detail },
             Some(WorkerReply::Error { message }) => Response::Error {
                 code: ErrorCode::Internal,
@@ -1485,6 +1501,7 @@ mod tests {
             allow_remote_vdd_control: true,
             cleanup_temp_vdd_on_disconnect: true,
             allow_uac_control: false,
+            allow_host_curtain: true,
         };
         assert!(matches!(
             mgr.set_host_options(opts.clone()),
@@ -1495,6 +1512,7 @@ mod tests {
             mgr.get_host_snapshot(),
             Response::HostSnapshot {
                 allow_uac_control: false,
+                allow_host_curtain: true,
                 ..
             }
         ));
@@ -1681,6 +1699,7 @@ mod tests {
             allow_remote_vdd_control: false,
             cleanup_temp_vdd_on_disconnect: true,
             allow_uac_control: false,
+            allow_host_curtain: true,
         };
         let system_probe = HostStore::for_dir(PathBuf::new(), true);
 

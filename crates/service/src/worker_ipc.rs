@@ -99,6 +99,9 @@ pub(crate) enum WorkerCommand {
         remember: bool,
     },
     Disconnect,
+    SetPrivacyPaused {
+        paused: bool,
+    },
     ReloadPin,
     UpdateOptions {
         options: ServiceHostOptions,
@@ -115,6 +118,7 @@ impl fmt::Debug for WorkerCommand {
                 .field("allow", allow)
                 .finish_non_exhaustive(),
             Self::Disconnect => f.write_str("Disconnect"),
+            Self::SetPrivacyPaused { .. } => f.write_str("SetPrivacyPaused(..)"),
             Self::ReloadPin => f.write_str("ReloadPin"),
             Self::UpdateOptions { .. } => f.write_str("UpdateOptions(..)"),
             Self::Shutdown => f.write_str("Shutdown"),
@@ -484,6 +488,8 @@ mod tests {
                         view_only: false,
                         active_desktop: tailnet_desk_protocol::DesktopKind::Winlogon,
                         uac_control_active: true,
+                        privacy_paused: false,
+                        host_curtain_active: false,
                     }),
                     pending_approvals: vec![],
                 };

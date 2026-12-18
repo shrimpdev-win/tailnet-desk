@@ -123,6 +123,7 @@ pub(super) fn dispatch_with_manager(
                 unattended_pin_configured: false,
                 host_fingerprint_sha256: None,
                 allow_uac_control: store::check_uac_control_policy(),
+                allow_host_curtain: false,
                 active_session: None,
                 pending_approvals: Vec::new(),
                 device_access: None,
@@ -181,14 +182,18 @@ pub(super) fn dispatch_with_manager(
             };
             Ok(mgr.respond_approval(request_id, *allow, *remember))
         }
-        Request::DisconnectHostSession => {
+        Request::DisconnectHostSession | Request::SetHostPrivacyPaused { .. } => {
             let Some(mgr) = manager else {
                 return Ok(Response::Error {
                     code: ErrorCode::Unauthorized,
                     message: "service hosting is unavailable".into(),
                 });
             };
-            Ok(mgr.disconnect_host_session())
+            Ok(if let Request::SetHostPrivacyPaused { paused } = req {
+                mgr.set_host_privacy_paused(*paused)
+            } else {
+                mgr.disconnect_host_session()
+            })
         }
         Request::SetHostOptions { options } => {
             let Some(mgr) = manager else {

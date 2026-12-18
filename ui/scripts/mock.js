@@ -10,7 +10,10 @@
  *   UAC 보류(desktopHeld) · uipiBlocked · VDD 설치/추가/제거 · 수신 폴더 선택 · 파일 선택 보내기 · 전송 목록 · 별칭 · 자석 모드.
  * URL 옵션: ?mock=1&scenario=empty|error|stress&approval=1&tofu=1&qadelay=ms&qaconnect=ms&fwfail=unauth|legacy|offline&qabusy=ms
  *          &nostage=1 (단계 이벤트 없는 구버전) &fpfail=1 (지문 탐색 실패 · 불일치 아님) &nomon=1 (MEDIA-HTPC 모니터 0개)
- *          &remotevdd=1 (원격 가상 화면 허용) &vdd=none|ready|restart|enum &pickdir=cancel &dirfail=1 &pickcancel=1 */
+ *          &remotevdd=1 (원격 가상 화면 허용) &vdd=none|ready|restart|enum &pickdir=cancel &dirfail=1 &pickcancel=1
+ * - v1.1.0: 원격 해상도(목록 · 적용 · 15초 확정 · 되돌리기 · 원본 복원) · 호스트 화면 가리기 · 클라이언트 화면 가리기(호스트 일시 중지) ·
+ *   수신 세션(isHost) 끊기/가리기. &confirmMs=ms (확정 대기 단축 · QA) &displayMode=0 (해상도 미지원 호스트) &modefail=1
+ *   &hostCurtain=1|0 (원격 호스트의 가리기 허용 — 생략하면 이 PC 의 설정을 따라감) &curtain=legacy|unsupported &privacyfail=1 */
 (function () {
   'use strict';
   if (typeof window.__TAURI_INTERNALS__?.invoke === 'function') return;
@@ -23,6 +26,8 @@
   const SKEY = 'td.mock.sessions';
   const PKEY = 'td.mock.prefs';
   const UKEY = 'td.mock.uac';
+  const CONFIRM_MS = P.has('confirmMs') ? Math.min(600000, Math.max(100, Number(P.get('confirmMs')) || 0)) : 15000;
+  const CONFIRM_SECS = Math.max(1, Math.ceil(CONFIRM_MS / 1000));
   const WKEY = 'td.mock.wins';
   const ACTION_KEY = 'td.mock.actions.';
   const ACTION_STORE = 'td.mock.clientActions';
@@ -124,12 +129,14 @@
     return out;
   }
 
-  const TOOLBAR_IDS = ['split', 'popout', 'move', 'quality', 'scale', 'clipboard', 'file', 'fileList', 'actions', 'magnet', 'viewOnly', 'fullscreen', 'keyframe', 'sas', 'help'];
+  const TOOLBAR_IDS = TD.TOOLBAR_ITEMS;
   const PRESETS = ['primary', 'split', 'allWindows', 'last'];
   const DEFAULT_PREFS = {
     theme: 'system', closeToTray: true, defaultQuality: 'auto', showRemoteBanner: false, language: 'system', hiddenToolbarItems: TD.DEFAULT_HIDDEN, toolbarDefaultsV2: true, clipboardAutoSync: true, shareClipboardToViewer: true, peerConnectPresets: {},
     // v0.4 (§11.4)
     toolbarClickOnly: false, fileReceiveDir: null, peerAliases: {}, magneticSnap: true, autoCreateVddOnHeadless: false, allowRemoteVddControl: false, cleanupTempVddOnDisconnect: false, autoStartWithWindows: false, allowUacControl: true,
+    // v1.1.0: 호스트 화면 가리기는 opt-in
+    allowHostCurtain: false,
   };
   /* §11.4 별칭: 트림 1..=48자 · 제어문자 금지 */
   const aliasOk = (v) => typeof v === 'string' && v.trim().length >= 1 && v.trim().length <= 48 && !/[\u0000-\u001f\u007f]/.test(v);
@@ -158,6 +165,7 @@
       allowRemoteVddControl: !!o.allowRemoteVddControl,
       cleanupTempVddOnDisconnect: !!o.cleanupTempVddOnDisconnect,
       allowUacControl: o.allowUacControl !== false,
+      allowHostCurtain: o.allowHostCurtain === true,
     };
   }
   function loadPrefs() {
@@ -208,6 +216,7 @@
     host: {
       allowUacControl: initialAllowUac,
       uacControlReady: initialAllowUac,
+      allowHostCurtain: initPrefs.allowHostCurtain === true,
       enabled: scenario !== 'empty', bindIp: '100.94.7.12', port: 41730, requireApprovalPopup: true,
       unattendedPinConfigured: scenario === 'stress', hostFingerprintSha256: '4C:9E:21:B7:0D:5A:E3:11:6F:A0:28:D4:91:0C:7B:E2:44:5A:D8:16:2B:90:4E:11:C7:AF:63:D0:C4:5D:E8:20',
       firewallRuleActive: scenario !== 'empty' && scenario !== 'error',
@@ -258,7 +267,11 @@
         emitClipboardSync(id, info.clipboardAutoSync);
       }
       if (!b || b.state !== info.state || b.viewOnly !== info.viewOnly || b.activeMonitorId !== info.activeMonitorId || b.activeDesktop !== info.activeDesktop || b.reconnectAttempt !== info.reconnectAttempt
-        || b.displayState !== info.displayState || b.uipiBlocked !== info.uipiBlocked || JSON.stringify(b.monitors) !== JSON.stringify(info.monitors)) emit('tailnet://session-state', project(info));
+        || b.displayState !== info.displayState || b.uipiBlocked !== info.uipiBlocked || JSON.stringify(b.monitors) !== JSON.stringify(info.monitors)
+        || !!b.privacyPaused !== !!info.privacyPaused || !!b.hostCurtainActive !== !!info.hostCurtainActive || !!b.canHostCurtain !== !!info.canHostCurtain) emit('tailnet://session-state', project(info));
+      // Another window of this session changed the shields. Mirror the dedicated events here.
+      if (b && (!!b.hostCurtainActive !== !!info.hostCurtainActive || !!b.canHostCurtain !== !!info.canHostCurtain)) emitCurtain(info, info.hostCurtainReason || null);
+      if (b && !!b.privacyPaused !== !!info.privacyPaused) emit('tailnet://host-privacy-changed', { sessionId: id, paused: !!info.privacyPaused, epoch: info.privacyEpoch || 0 });
     }
   });
   function sessionFromParams(sessionId) {
@@ -286,6 +299,11 @@
       if (P.get('windowMove') !== 'legacy') capabilities.push('moveForegroundWindow');
     }
     if (supportsRemember) capabilities.push('rememberDevice');
+    // v1.1.0 (계약 §2.1): displayMode 는 desktopState + multiMonitorStream 이 있어야, 두 가리기는 desktopState 가 있어야 협상
+    if (capabilities.includes('desktopState')) {
+      if (P.get('displayMode') !== '0') capabilities.push('displayMode');
+      if (P.get('curtain') !== 'legacy') capabilities.push('hostCurtain', 'hostPrivacyPause');
+    }
     const reason = P.get('remotevdd') || 'notInstalled';
     const remote = reason === '1' && !viewOnly;
     return {
@@ -295,7 +313,19 @@
       // §11.3 SessionInfoDto 확장
       displayState: mons.length ? 'ready' : 'waitingDisplay', uipiBlocked: false, canAddVirtualDisplay: remote, canRemoveVirtualDisplay: remote, managedVirtualIds: [], epoch: 1,
       vddUnavailableReason: remote ? null : reason,
+      // v1.1.0 SessionInfoDto 확장
+      isHost: false, privacyPaused: false, hostCurtainActive: false, canHostCurtain: curtainAllowed(), hostCurtainReason: curtainAllowed() ? null : curtainBlock(),
     };
+  }
+  /* 원격 호스트의 '호스트 화면 가리기 허용' — ?hostCurtain=1|0 이 없으면 이 PC 의 설정을 그대로 비춤(같은 브라우저의 루프백 미리보기) */
+  function curtainAllowed() {
+    if (P.get('curtain') === 'unsupported') return false;
+    const forced = P.get('hostCurtain');
+    return forced === '1' ? true : forced === '0' ? false : state.prefs.allowHostCurtain === true;
+  }
+  const curtainBlock = () => (P.get('curtain') === 'unsupported' ? 'unsupportedOs' : 'disabledByHost');
+  function emitCurtain(info, reason) {
+    emit('tailnet://host-curtain-changed', { sessionId: info.sessionId, active: !!info.hostCurtainActive, allowed: !!info.canHostCurtain, reason: reason || null });
   }
   function getSession(id) {
     const s = readSessions();
@@ -341,6 +371,7 @@
     if (!info) return null;
     const o = JSON.parse(JSON.stringify(info));
     delete o.clipboardAutoSync;
+    delete o.modeState; delete o.privacyEpoch; // mock 내부 상태
     if (Number.isInteger(monitorId) && o.monitors.some((m) => m.id === monitorId)) o.activeMonitorId = monitorId;
     o.openMonitorIds = openIds(info.sessionId);
     const me = myLabel(info.sessionId);
@@ -363,6 +394,7 @@
     } else if (e.key === PKEY) {
       // 다른 창이 설정을 바꿈 → 실제 백엔드처럼 전 창에 ui-preferences-changed 브로드캐스트
       state.prefs = loadPrefs();
+      state.host.allowHostCurtain = state.prefs.allowHostCurtain === true;
       emit('tailnet://ui-preferences-changed', JSON.parse(JSON.stringify(state.prefs)));
     }
   });
@@ -806,6 +838,7 @@
     },
     async disconnect_session({ sessionId }) {
       offers.delete(sessionId);
+      dropPending(sessionId); // 종료 시 호스트가 원본 해상도 · 가리기를 모두 되돌림
       const info = updateSession(sessionId, { state: 'disconnected', reconnectAttempt: 0, reconnectMax: 0 });
       dropScreens(sessionId);
       saveReg(sessionId, { seq: regOf(readWins(), sessionId).seq, wins: {} });
@@ -823,6 +856,8 @@
         case 'setQuality': updateSession(sessionId, { quality: command.profile, targetFps: command.targetFps }); break;
         case 'setViewOnly':
           if (!command.viewOnly && info.rememberViewOnly) throw '[td:auth.rememberViewOnly]';
+          // 보기 전용으로 바뀌면 호스트가 화면 가리기를 스스로 해제 (계약 §3 Feature 2 해제 트리거 5)
+          if (command.viewOnly && info.hostCurtainActive) emitCurtain(updateSession(sessionId, { hostCurtainActive: false }), 'viewOnly');
           updateSession(sessionId, { viewOnly: command.viewOnly }); screensOf(sessionId).forEach((x) => { x.info.viewOnly = command.viewOnly; x.forceKey = true; }); break;
         case 'requestKeyframe': TD.mock.keyRequests++; screensOf(sessionId).forEach((x) => { x.forceKey = true; notifyFrame(x); }); break;
         case 'sendSas': { TD.mock.sasRequests++; const x = screenFor(sessionId); if (x) x.sas(); screensOf(sessionId).forEach((y) => { if (x && y !== x) { y.desktop = x.desktop; y.forceKey = true; notifyFrame(y); } }); break; }
@@ -833,6 +868,8 @@
     },
     async send_session_input({ sessionId, event }) {
       const info = getSession(sessionId); if (!info || info.state !== 'connected') throw 'Session ended';
+      // 계약 §3 Feature 3: 가림 중에는 ReleaseAllKeys 만 통과
+      if (info.privacyPaused && event.kind !== 'releaseAllKeys') throw '[td:privacy.paused] Host paused screen sharing';
       if (event.kind === 'mouseMove') {
         // §10.5: MouseMove.monitorId 는 호출 창의 window_monitors 소속이어야 함
         const me = myLabel(sessionId); const mine = me ? winsOf(sessionId)[me] : null;
@@ -1030,6 +1067,7 @@
       const info = getSession(sessionId); if (!info || info.state !== 'connected') return new ArrayBuffer(0);
       // 0모니터 대기 · 보안 화면 보류 중에는 프레임 0개 (§11.3)
       if (!info.monitors.length || (info.displayState && info.displayState !== 'ready')) return new ArrayBuffer(0);
+      if (info.privacyPaused) return new ArrayBuffer(0); // 호스트가 가린 동안에는 픽셀 0바이트
       const me = myLabel(sessionId); const mine = me ? winsOf(sessionId)[me] : null;
       if (mine && mine.length > 1 && !Number.isInteger(monitorId)) throw 'Wrong monitor'; // 스플릿에서는 monitorId 필수
       if (mine && Number.isInteger(monitorId) && !mine.includes(monitorId)) throw 'Wrong monitor';
@@ -1176,7 +1214,7 @@
       if (P.get('preffail') === '1') throw '[td:prefs.failed] Settings could not be saved';
       // 절대 경로(fileReceiveDir)는 set_file_receive_dir(60초 1회성 후보 검증)로만 바뀜 — 일반 저장은 무시
       return savePrefs(Object.assign({}, state.prefs, prefs || {}, {
-        toolbarClickOnly: state.prefs.toolbarClickOnly, magneticSnap: state.prefs.magneticSnap, fileReceiveDir: state.prefs.fileReceiveDir, autoStartWithWindows: state.prefs.autoStartWithWindows, allowUacControl: state.prefs.allowUacControl,
+        toolbarClickOnly: state.prefs.toolbarClickOnly, magneticSnap: state.prefs.magneticSnap, fileReceiveDir: state.prefs.fileReceiveDir, autoStartWithWindows: state.prefs.autoStartWithWindows, allowUacControl: state.prefs.allowUacControl, allowHostCurtain: state.prefs.allowHostCurtain,
       }));
     },
     /* ---------- v0.3 (§10) ---------- */
@@ -1186,6 +1224,7 @@
     },
     async clipboard_push({ sessionId }) {
       const info = getSession(sessionId); if (!info || info.state !== 'connected') throw 'Session ended';
+      if (info.privacyPaused) throw '[td:privacy.paused] Host paused screen sharing';
       if (info.viewOnly) throw '[td:clipboard.viewOnly] view only';
       await sleep(180);
       const img = P.get('clipimg') === '1';
@@ -1194,6 +1233,7 @@
     },
     async clipboard_pull({ sessionId }) {
       const info = getSession(sessionId); if (!info || info.state !== 'connected') throw 'Session ended';
+      if (info.privacyPaused) throw '[td:privacy.paused] Host paused screen sharing';
       await sleep(220);
       emitTransfer({ sessionId, direction: 'receive', kind: 'image', bytes: 182344, width: 1280, height: 720 });
       return true;
@@ -1230,7 +1270,222 @@
       TD.mock.pathCopied.push(transferId);
       return true;
     },
+    /* ---------- v1.1.0 (계약 §4.1): 수신 세션 끊기 · 클라이언트 화면 가리기 · 호스트 화면 가리기 허용 ---------- */
+    async disconnect_host_session() {
+      if (P.has('sessionId')) throw 'Main window only';
+      await sleep(Number(P.get('qabusy')) || 0);
+      if (!hostSess) return false;
+      const gone = Object.assign({}, hostSess, { state: 'disconnected', privacyPaused: false, hostCurtainActive: false });
+      hostSess = null;
+      TD.mock.hostDisconnects += 1;
+      emit('tailnet://session-state', gone);
+      return true;
+    },
+    async set_host_privacy_paused({ paused }) {
+      if (P.has('sessionId')) throw 'Main window only';
+      await sleep(Number(P.get('qabusy')) || 0);
+      if (P.get('privacyfail') === '1') throw '[td:service.unavailable] Service unavailable';
+      if (!hostSess) return null;
+      setHostPrivacy(!!paused);
+      return Object.assign({}, hostSess);
+    },
+    async set_allow_host_curtain({ enabled }) {
+      if (P.has('sessionId')) throw 'Main window only';
+      await sleep(Number(P.get('qabusy')) || 0);
+      if (P.get('curtainfail') === 'admin') throw '[td:host.adminRequired] An administrator configured this host';
+      const next = !!enabled;
+      state.host.allowHostCurtain = next;
+      savePrefs(Object.assign({}, state.prefs, { allowHostCurtain: next }));
+      // 정책 OFF = 무조건 해제 트리거 (4) · 재연결 없이 allowed 만 바뀜
+      if (hostSess) {
+        Object.assign(hostSess, { canHostCurtain: next, hostCurtainActive: next && !!hostSess.hostCurtainActive, hostCurtainReason: next ? null : 'disabledByHost' });
+        emit('tailnet://session-state', Object.assign({}, hostSess));
+      }
+      if (!P.has('hostCurtain') && P.get('curtain') !== 'unsupported') {
+        const all = readSessions();
+        for (const info of Object.values(all)) {
+          Object.assign(info, { canHostCurtain: next, hostCurtainActive: next && !!info.hostCurtainActive, hostCurtainReason: next ? null : 'disabledByHost' });
+        }
+        writeSessions(all);
+      }
+      const dto = hostDto();
+      emit('tailnet://host-state-changed', JSON.parse(JSON.stringify(dto)));
+      return dto;
+    },
+    /* ---------- v1.1.0: 원격 해상도 (목록 → 적용 → 15초 안에 유지/되돌리기 → 원본 복원) ---------- */
+    async list_remote_display_modes({ sessionId, monitorId }) {
+      if (!liveViewer(sessionId).capabilities.includes('displayMode')) throw 'Unsupported or unauthorized command';
+      await sleep(Number(P.get('qabusy')) || 60);
+      // 왕복 지연 뒤의 상태로 답함 (그 사이 다른 요청이 해상도를 바꿨을 수 있음)
+      const info = liveViewer(sessionId);
+      const requestId = newRequestId();
+      const fail = (code) => ({ requestId, monitorId, current: null, original: null, modes: [], ok: false, code });
+      if (info.privacyPaused) return fail('privacyPaused');
+      const st = modeState(info, monitorId);
+      if (!st) return fail('unknownMonitor');
+      TD.mock.modeLists += 1;
+      return { requestId, monitorId, current: st.current, original: st.original, modes: modeList(st), ok: true, code: null };
+    },
+    async set_remote_display_mode({ sessionId, monitorId, width, height, refreshHz }) {
+      const info = liveViewer(sessionId);
+      const requestId = newRequestId();
+      if (!info.capabilities.includes('displayMode')) throw 'Unsupported or unauthorized command';
+      const st = modeState(info, monitorId);
+      const block = modeBlock(info) || (!st ? 'unknownMonitor' : null);
+      if (block) return modeResult(info, { requestId, monitorId, ok: false, code: block }, st);
+      if (pendingModes.has(sessionId)) return modeResult(info, { requestId, monitorId, ok: false, code: 'pendingConfirm' }, st);
+      const target = modeList(st).find((m) => m.width === width && m.height === height && m.refreshHz === refreshHz);
+      if (!target) return modeResult(info, { requestId, monitorId, ok: false, code: 'unsupportedMode' }, st);
+      if (P.get('modefail') === '1' || TD.mock.modeFail) return modeResult(info, { requestId, monitorId, ok: false, code: 'applyFailed' }, st);
+      const previous = st.current;
+      if (!st.original) st.original = previous; // 세션 시작 전 원본은 최초 1회만 저장
+      st.current = target;
+      applyMode(info, monitorId);
+      const timer = setTimeout(() => {
+        // 15초(?confirmMs=) 안에 확정하지 않으면 호스트가 직전 해상도로 되돌림
+        const cur = getSession(sessionId), pending = pendingModes.get(sessionId);
+        if (!pending || pending.requestId !== requestId) return;
+        pendingModes.delete(sessionId);
+        if (!cur) return;
+        const now = modeState(cur, monitorId);
+        now.current = pending.previous;
+        applyMode(cur, monitorId);
+        modeResult(cur, { requestId, monitorId, ok: false, reverted: true, code: 'confirmTimeout' }, now);
+      }, CONFIRM_MS);
+      pendingModes.set(sessionId, { requestId, monitorId, previous, timer });
+      TD.mock.modeSets.push({ sessionId, monitorId, width, height, refreshHz });
+      return modeResult(info, { requestId, monitorId, ok: true, pendingConfirm: true, confirmSecs: CONFIRM_SECS }, st);
+    },
+    async confirm_remote_display_mode({ sessionId, monitorId, requestId }) {
+      const info = liveViewer(sessionId);
+      const st = modeState(info, monitorId), pending = pendingModes.get(sessionId);
+      if (!st) return modeResult(info, { requestId, monitorId, ok: false, code: 'unknownMonitor' }, st);
+      if (!pending || pending.requestId !== requestId || pending.monitorId !== monitorId) return modeResult(info, { requestId, monitorId, ok: false, reverted: true, code: 'confirmTimeout' }, st);
+      clearTimeout(pending.timer);
+      pendingModes.delete(sessionId);
+      return modeResult(info, { requestId, monitorId, ok: true }, st);
+    },
+    async revert_remote_display_mode({ sessionId, monitorId, requestId, restoreOriginal }) {
+      const info = liveViewer(sessionId);
+      const st = modeState(info, monitorId), pending = pendingModes.get(sessionId);
+      const block = modeBlock(info) || (!st ? 'unknownMonitor' : null);
+      if (block) return modeResult(info, { requestId, monitorId, ok: false, code: block }, st);
+      if (restoreOriginal) {
+        if (pending && pending.monitorId === monitorId) { clearTimeout(pending.timer); pendingModes.delete(sessionId); }
+        if (st.original) { st.current = st.original; st.original = null; applyMode(info, monitorId); }
+        return modeResult(info, { requestId, monitorId, ok: true, reverted: true }, st);
+      }
+      if (!pending || pending.requestId !== requestId || pending.monitorId !== monitorId) return modeResult(info, { requestId, monitorId, ok: false, code: 'confirmTimeout' }, st);
+      clearTimeout(pending.timer);
+      pendingModes.delete(sessionId);
+      st.current = pending.previous;
+      applyMode(info, monitorId);
+      return modeResult(info, { requestId, monitorId, ok: true, reverted: true }, st);
+    },
+    /* ---------- v1.1.0: 호스트 화면 가리기 (뷰어 → 원격 호스트의 실제 모니터를 검게) ---------- */
+    async set_remote_host_curtain({ sessionId, enabled }) {
+      const info = liveViewer(sessionId);
+      if (!info.capabilities.includes('hostCurtain')) throw 'Unsupported or unauthorized command';
+      await sleep(Number(P.get('qabusy')) || 0);
+      const requestId = newRequestId();
+      const want = !!enabled;
+      const reason = !want ? null
+        : !info.canHostCurtain ? (info.hostCurtainReason || curtainBlock())
+          : info.viewOnly ? 'viewOnly'
+            : info.privacyPaused ? 'privacyPaused'
+              : info.displayState !== 'ready' || info.activeDesktop !== 'default' ? 'secureDesktop'
+                : TD.mock.curtainFail || null;
+      const next = updateSession(sessionId, { hostCurtainActive: want && !reason });
+      TD.mock.curtainSets.push({ sessionId, enabled: want, active: next.hostCurtainActive });
+      emitCurtain(next, reason);
+      return { requestId, active: next.hostCurtainActive, allowed: !!next.canHostCurtain, reason };
+    },
   };
+
+
+  /* ---------- v1.1.0 원격 해상도 · 가리기 공용 ---------- */
+  const pendingModes = new Map(); // sessionId → { requestId, monitorId, previous, timer } (미확정 변경은 세션당 1건)
+  const newRequestId = () => crypto.randomUUID().replaceAll('-', '');
+  const sameMode = (a, b) => !!a && !!b && a.width === b.width && a.height === b.height && a.refreshHz === b.refreshHz;
+  function liveViewer(sessionId) {
+    const info = getSession(sessionId);
+    if (!info || info.state !== 'connected') throw 'Session ended';
+    if (P.get('sessionId') === sessionId && !myLabel(sessionId)) throw 'Wrong viewer';
+    return info;
+  }
+  /* 모니터별 { native, current, original } — native 는 물리 최대, original 은 최초 변경 전 모드(변경 전에는 null) */
+  function modeState(info, monitorId) {
+    const mon = info.monitors.find((m) => m.id === monitorId);
+    if (!mon) return null;
+    info.modeState = info.modeState || {};
+    if (!info.modeState[monitorId]) {
+      const hz = mon.width >= 2560 ? 144 : 60;
+      const mode = { width: mon.width, height: mon.height, refreshHz: hz };
+      info.modeState[monitorId] = { native: mode, current: mode, original: null };
+    }
+    return info.modeState[monitorId];
+  }
+  // 흔한 Windows 모드표 — 물리 해상도 이하만, 면적 → 가로 → 주사율 내림차순, 현재 모드 포함, 최대 64개 (계약 §3 Feature 1)
+  const MODE_TABLE = [[3840, 2160], [2560, 1600], [2560, 1440], [2560, 1080], [1920, 1200], [1920, 1080], [1680, 1050], [1600, 1200], [1600, 900], [1440, 900], [1366, 768], [1280, 1024], [1280, 800], [1280, 720], [1024, 768], [800, 600], [640, 480]];
+  function modeList(st) {
+    const out = new Map();
+    const add = (width, height, refreshHz) => out.set(width + 'x' + height + '@' + refreshHz, { width, height, refreshHz });
+    for (const [w, hh] of [[st.native.width, st.native.height]].concat(MODE_TABLE)) {
+      if (w > st.native.width || hh > st.native.height) continue;
+      if (st.native.refreshHz > 60 && w >= 1920) add(w, hh, st.native.refreshHz);
+      add(w, hh, 60);
+      if (w === 1024) add(w, hh, 75);
+    }
+    add(st.current.width, st.current.height, st.current.refreshHz);
+    return Array.from(out.values())
+      .sort((a, b) => b.width * b.height - a.width * a.height || b.width - a.width || b.refreshHz - a.refreshHz).slice(0, 64);
+  }
+  const modeBlock = (info) => (info.viewOnly ? 'viewOnly' : info.privacyPaused ? 'privacyPaused'
+    : info.displayState !== 'ready' || info.activeDesktop !== 'default' ? 'secureDesktop' : null);
+  /* 새 해상도를 세션(창 간 공유)과 화면 생성기에 반영 → MonitorLayoutChanged 처럼 session-state + 키프레임 */
+  function applyMode(info, monitorId) {
+    const st = info.modeState[monitorId];
+    const monitors = info.monitors.map((m) => (m.id === monitorId ? Object.assign({}, m, { width: st.current.width, height: st.current.height }) : m));
+    const next = updateSession(info.sessionId, { monitors, modeState: info.modeState, epoch: (info.epoch || 1) + 1 });
+    Object.assign(info, { monitors: next.monitors, epoch: next.epoch });
+    for (const scr of screensOf(info.sessionId)) {
+      scr.info.monitors = next.monitors;
+      if (scr.monId === monitorId) { scr.setMonitor(monitorId); notifyFrame(scr); }
+    }
+  }
+  /* DisplayModeResultDto + 같은 내용의 tailnet://display-mode-changed */
+  function modeResult(info, part, st) {
+    if (st && info.modeState) saveSession(Object.assign(getSession(info.sessionId) || info, { modeState: info.modeState }));
+    const result = Object.assign({ ok: false, pendingConfirm: false, confirmSecs: 0, reverted: false, code: null }, part, {
+      hasOriginal: !!(st && st.original && !sameMode(st.original, st.current)), current: st ? st.current : null,
+    });
+    emit('tailnet://display-mode-changed', Object.assign({ sessionId: info.sessionId }, result));
+    return result;
+  }
+  /* 미확정 변경 즉시 롤백 (계약: pending 만 되돌리고 확정된 모드는 유지)
+   * code 없음 = 세션 종료(정리만) · 'silent' = 재연결 유예(연결이 없어 통보 불가) · 그 외 = 되돌리고 그 코드로 통보(가림 등) */
+  function dropPending(sessionId, code) {
+    const pending = pendingModes.get(sessionId);
+    if (!pending) return;
+    clearTimeout(pending.timer);
+    pendingModes.delete(sessionId);
+    const info = getSession(sessionId);
+    if (!info || !code) return;
+    const st = modeState(info, pending.monitorId);
+    if (!st) return;
+    st.current = pending.previous;
+    applyMode(info, pending.monitorId);
+    if (code !== 'silent') modeResult(info, { requestId: pending.requestId, monitorId: pending.monitorId, ok: false, reverted: true, code }, st);
+  }
+  /* 이 PC 로 들어온 수신 세션의 '클라이언트 화면 가리기' — 켜면 Feature 2 커튼을 먼저 해제 */
+  function setHostPrivacy(paused) {
+    if (!hostSess) return null;
+    const lifted = paused && hostSess.hostCurtainActive;
+    Object.assign(hostSess, { privacyPaused: paused, hostCurtainActive: lifted ? false : !!hostSess.hostCurtainActive });
+    if (lifted) hostSess.hostCurtainReason = 'privacyPaused';
+    emit('tailnet://session-state', Object.assign({}, hostSess));
+    return hostSess;
+  }
 
   function savePrefs(next) {
     const wasEnabled = state.prefs.clipboardAutoSync;
@@ -1255,7 +1510,9 @@
       n += 1;
       if (!o.fail && n >= okAt) { updateSession(sid, { state: 'connected', reconnectAttempt: 0, reconnectMax: 0 }); screensOf(sid).forEach((x) => { x.forceKey = true; notifyFrame(x); }); return; }
       if (n > max) { updateSession(sid, { state: 'disconnected', reconnectAttempt: max, reconnectMax: max }); return; }
-      updateSession(sid, { state: 'reconnecting', reconnectAttempt: n, reconnectMax: max });
+      // 유예 진입: 미확정 해상도는 즉시 되돌리고 호스트 화면 가리기는 해제 (계약 §3 Feature 1 · 2)
+      if (n === 1) dropPending(sid, 'silent');
+      updateSession(sid, { state: 'reconnecting', reconnectAttempt: n, reconnectMax: max, hostCurtainActive: false });
       setTimeout(step, ms);
     };
     step();
@@ -1274,6 +1531,8 @@
     get clipboardSync() { return Object.fromEntries(Object.entries(readSessions()).map(([id, info]) => [id, info.clipboardAutoSync])); },
     vddResult: null, waitFrame: P.get('waitFrame') === '1', keyRequests: 0, sasRequests: 0,
     cancels: [], pendingQueries: 0, picks: 0, vddAdds: [],
+    // v1.1.0
+    hostDisconnects: 0, modeLists: 0, modeSets: [], modeFail: false, curtainSets: [], curtainFail: null, confirmMs: CONFIRM_MS,
     simulateFrameReady(monitorId) { emit('tailnet://frame-ready', { sessionId: P.get('sessionId'), monitorId }); },
     /* §11.2: 승인 요청을 이벤트 없이 만료/취소 (respond_approval → false 확인용) */
     expireApproval(requestId) { state.approvals = requestId ? state.approvals.filter((r) => r.requestId !== requestId) : []; },
@@ -1290,7 +1549,10 @@
       const sid = sessionId || P.get('sessionId');
       const info = getSession(sid); if (!info) return null;
       const x = o || {};
-      const next = updateSession(sid, { displayState, activeDesktop: x.desktop || (displayState === 'desktopHeld' ? 'secure' : 'default'), uipiBlocked: !!x.uipiBlocked, epoch: (info.epoch || 1) + 1 });
+      const desktop = x.desktop || (displayState === 'desktopHeld' ? 'secure' : 'default');
+      // 보안 화면(UAC · 잠금 · 화면 보호기)으로 넘어가면 호스트가 화면 가리기를 스스로 해제 (계약 §3 Feature 2 해제 트리거 2)
+      if (info.hostCurtainActive && (displayState !== 'ready' || desktop !== 'default')) emitCurtain(updateSession(sid, { hostCurtainActive: false }), 'secureDesktop');
+      const next = updateSession(sid, { displayState, activeDesktop: desktop, uipiBlocked: !!x.uipiBlocked, epoch: (info.epoch || 1) + 1 });
       emit('tailnet://desktop-state', { sessionId: sid, desktop: next.activeDesktop, displayState, controllable: x.controllable !== false && displayState === 'ready' && !next.viewOnly && !x.uipiBlocked, uipiBlocked: !!x.uipiBlocked, epoch: next.epoch });
       if (displayState === 'ready') screensOf(sid).forEach((s) => { s.forceKey = true; notifyFrame(s); });
       return next;
@@ -1311,12 +1573,58 @@
       setTimeout(() => fileTick(t.transferId), 120);
       return t.transferId;
     },
-    // 수신 세션 시작: 상대 PC 가 이 PC 를 제어(발신 행 · 4대 상한에 섞이면 안 됨)
-    simulateHost(peerId) {
+    // 수신 세션 시작 · 갱신: 상대 PC 가 이 PC 를 제어(발신 행 · 4대 상한에 섞이면 안 됨)
+    // opts: { viewOnly, privacyPaused, hostCurtainActive, state: 'connected' | 'reconnecting' | 'disconnected', legacy(isHost 없는 구버전 DTO) }
+    // 같은 PC 의 수신 세션이 이미 있으면 그 세션을 제자리에서 갱신(재연결 유예 · 보기 전용 전환 등)
+    simulateHost(peerId, opts) {
+      const o = opts || {};
       const p = state.tailnet.peers.find((x) => x.peerId === (peerId || 'pL3x9ACNTRL')) || state.tailnet.peers[0];
-      hostSess = { sessionId: 'host-' + (tSeq++), peerId: p.peerId, peerName: p.hostName, peerIp: p.tailscaleIp, state: 'connected', viewOnly: false, monitors: [], activeMonitorId: 0, openMonitorIds: [], capabilities: [] };
-      emit('tailnet://session-state', Object.assign({}, hostSess));
-      return hostSess.sessionId;
+      const same = hostSess && hostSess.peerId === p.peerId ? hostSess : null;
+      const next = Object.assign(same || {
+        sessionId: 'host-' + (tSeq++), peerId: p.peerId, peerName: p.hostName, peerIp: p.tailscaleIp, monitors: [], activeMonitorId: 0, openMonitorIds: [], capabilities: [],
+        isHost: true, privacyPaused: false, hostCurtainActive: false, canHostCurtain: state.host.allowHostCurtain === true, hostCurtainReason: null,
+      }, {
+        state: o.state || 'connected', viewOnly: o.viewOnly != null ? !!o.viewOnly : !!(same && same.viewOnly),
+        reconnectAttempt: o.state === 'reconnecting' ? 1 : 0, reconnectMax: o.state === 'reconnecting' ? 5 : 0,
+      });
+      if (o.privacyPaused != null) next.privacyPaused = !!o.privacyPaused;
+      if (o.hostCurtainActive != null) next.hostCurtainActive = !!o.hostCurtainActive && !next.privacyPaused && !next.viewOnly;
+      if (o.legacy) delete next.isHost;
+      hostSess = next.state === 'disconnected' ? null : next;
+      emit('tailnet://session-state', Object.assign({}, next));
+      return next.sessionId;
+    },
+    /* 계약 §3 Feature 3 — 호스트가 '화면 가리기'(런처 · 트레이 · Ctrl+Alt+Shift+P)를 누름.
+     * sessionId 가 이 PC 의 수신 세션이면 호스트 쪽 상태를, 뷰어 세션이면 그 뷰어가 받는 통보를 흉내 냅니다. */
+    simulateHostPrivacy(sessionId, paused) {
+      const on = !!paused;
+      if (hostSess && (!sessionId || sessionId === hostSess.sessionId) && !P.has('sessionId')) return setHostPrivacy(on) && Object.assign({}, hostSess);
+      const sid = sessionId || P.get('sessionId');
+      const info = getSession(sid); if (!info) return null;
+      if (!!info.privacyPaused === on) return info;
+      if (on) dropPending(sid, 'privacyPaused');
+      const now = getSession(sid);
+      const epoch = (now.privacyEpoch || 0) + 1;
+      if (on && now.hostCurtainActive) emitCurtain(updateSession(sid, { hostCurtainActive: false }), 'privacyPaused');
+      const next = updateSession(sid, { privacyPaused: on, privacyEpoch: epoch });
+      emit('tailnet://host-privacy-changed', { sessionId: sid, paused: on, epoch });
+      if (!on) screensOf(sid).forEach((s) => { s.forceKey = true; notifyFrame(s); });
+      return next;
+    },
+    /* 계약 §3 Feature 2 — 호스트 쪽 사정으로 가리기가 바뀜. reason: localEscape · secureDesktop · privacyPaused · unsupportedOs · disabledByHost · viewOnly · applyFailed */
+    simulateHostCurtain(sessionId, active, reason) {
+      const on = !!active;
+      if (hostSess && (!sessionId || sessionId === hostSess.sessionId) && !P.has('sessionId')) {
+        Object.assign(hostSess, { hostCurtainActive: on, hostCurtainReason: on ? null : reason || null });
+        emit('tailnet://session-state', Object.assign({}, hostSess));
+        return Object.assign({}, hostSess);
+      }
+      const sid = sessionId || P.get('sessionId');
+      const info = getSession(sid); if (!info) return null;
+      const blocked = reason === 'disabledByHost' || reason === 'unsupportedOs';
+      const next = updateSession(sid, { hostCurtainActive: on, canHostCurtain: blocked ? false : on ? true : !!info.canHostCurtain, hostCurtainReason: blocked ? reason : null });
+      emitCurtain(next, on ? null : reason);
+      return next;
     },
     simulateTofu() { emit('tailnet://tofu-mismatch', { peerId: 'nT7kQ2CNTRL', peerName: 'OFFICE-DESKTOP', peerIp: '100.101.24.17', expectedFingerprint: '4C:9E:21:B7:0D:5A:E3:11:6F:A0:28:D4:91:0C:7B:E2:44:5A:D8:16:2B:90:4E:11:C7:AF:63:D0:C4:5D:E8:20', actualFingerprint: 'A1:07:5F:C2:9B:33:E8:40:12:DD:7A:6C:F0:58:21:9E:B4:0A:73:C9:5E:16:8F:E2:3D:A7:41:BC:09:6E:F2:D5' }); },
     unregisterWindow(sessionId) {

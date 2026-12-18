@@ -483,17 +483,30 @@ mod tests {
         assert!(!defaults.toolbar_click_only);
         let mut legacy = serde_json::to_value(defaults).unwrap();
         legacy.as_object_mut().unwrap().remove("toolbarClickOnly");
+        legacy.as_object_mut().unwrap().remove("allowHostCurtain");
         legacy["autoShowFilePullCard"] = true.into();
         legacy["magneticSnap"] = false.into();
         fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
         let mut prefs = preferences(&dir);
         assert!(!prefs.toolbar_click_only && !prefs.magnetic_snap);
+        assert!(!prefs.allow_host_curtain);
+        prefs.hidden_toolbar_items = vec![
+            "displayMode".into(),
+            "hostCurtain".into(),
+            "displayMode".into(),
+            "unknown".into(),
+        ];
         for enabled in [true, false] {
             prefs.toolbar_click_only = enabled;
+            prefs.allow_host_curtain = enabled;
             save_preferences(&dir, &prefs).unwrap();
             let saved: serde_json::Value =
                 serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
             assert_eq!(saved["toolbarClickOnly"], enabled);
+            assert_eq!(saved["allowHostCurtain"], enabled);
+            let loaded = preferences(&dir);
+            assert_eq!(loaded.allow_host_curtain, enabled);
+            assert_eq!(loaded.hidden_toolbar_items, ["displayMode", "hostCurtain"]);
             assert!(saved.get("autoShowFilePullCard").is_none());
             assert_eq!(preferences(&dir).toolbar_click_only, enabled);
         }
@@ -510,7 +523,16 @@ mod tests {
         assert!(defaults.toolbar_defaults_v2);
         assert_eq!(
             defaults.hidden_toolbar_items,
-            ["scale", "fileList", "magnet", "viewOnly", "keyframe", "sas", "help"]
+            [
+                "scale",
+                "fileList",
+                "magnet",
+                "viewOnly",
+                "hostCurtain",
+                "keyframe",
+                "sas",
+                "help",
+            ]
         );
         for hidden in [vec![], vec!["quality".to_owned()]] {
             let mut legacy = serde_json::to_value(&defaults).unwrap();

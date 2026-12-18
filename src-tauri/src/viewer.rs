@@ -92,7 +92,7 @@ async fn subscribe(app: &AppHandle, id: &str, ids: &[u32]) -> R<()> {
     let (rx, origin) = {
         let mut inner = state.lock()?;
         let s = inner.session(id)?;
-        if s.info.state != "connected" || s.desktop_held.get() {
+        if s.info.state != "connected" || s.info.privacy_paused || s.desktop_held.get() {
             return Err("Viewer unavailable".into());
         }
         s.validate_ids(ids)?;
@@ -503,6 +503,53 @@ pub(crate) async fn change(app: &AppHandle, label: &str, id: &str, change: Chang
     }
 }
 
+pub(crate) fn resume_subscription(app: &AppHandle, id: &str) -> R<()> {
+    let state = app.state::<AppState>();
+    let (gate, origin) = {
+        let inner = state.lock()?;
+        let s = inner.viewer(id)?;
+        if !s.restore_subscription || s.info.privacy_paused || s.desktop_held.get() {
+            return Ok(());
+        }
+        (
+            s.window_gate.clone(),
+            s.sender.clone().ok_or("Session ended")?,
+        )
+    };
+    let app = app.clone();
+    let id = id.to_owned();
+    tauri::async_runtime::spawn(async move {
+        let _guard = gate.lock().await;
+        let state = app.state::<AppState>();
+        let live = |s: &Session| {
+            s.restore_subscription
+                && !s.info.privacy_paused
+                && !s.desktop_held.get()
+                && s.sender.as_ref().is_some_and(|tx| tx.same_channel(&origin))
+        };
+        if !state
+            .lock()
+            .is_ok_and(|inner| inner.viewer(&id).is_ok_and(live))
+        {
+            return;
+        }
+        restore(&app, &id).await;
+        if let Ok(mut inner) = state.lock() {
+            if let Ok(s) = inner.session(&id) {
+                if live(s) && s.subscribed == s.info.open_monitor_ids {
+                    s.restore_subscription = false;
+                    let _ = s.send(WireMessage::SessionControl(ControlCommand::SetQuality {
+                        profile: s.info.quality,
+                        target_fps: s.info.target_fps,
+                    }));
+                    let _ = s.send(WireMessage::SessionControl(ControlCommand::RequestKeyframe));
+                }
+            }
+        };
+    });
+    Ok(())
+}
+
 async fn restore(app: &AppHandle, id: &str) {
     let state = app.state::<AppState>();
     for delay in [0, 1050] {
@@ -512,7 +559,7 @@ async fn restore(app: &AppHandle, id: &str) {
         let Ok(Some(info)) = state.info(id) else {
             return;
         };
-        if info.state != "connected" {
+        if info.state != "connected" || info.privacy_paused {
             return;
         }
         if info.open_monitor_ids.is_empty() {
@@ -533,6 +580,7 @@ async fn restore(app: &AppHandle, id: &str) {
     if state.lock().is_ok_and(|inner| {
         inner.viewer(id).is_ok_and(|s| {
             s.info.state == "connected"
+                && !s.info.privacy_paused
                 && (s.window_monitors.is_empty()
                     || (!s.desktop_held.get()
                         && !s.info.open_monitor_ids.is_empty()
@@ -777,7 +825,7 @@ fn viewer_snapshot(
     };
     let mut info = session.info.clone();
     let epoch = session.display_epoch;
-    let controllable = !session.desktop_held.get();
+    let controllable = !session.info.privacy_paused && !session.desktop_held.get();
     if label != "main" {
         let ids = inner.check_viewer(label, session_id)?;
         if !ids.is_empty() && monitor_id.is_some_and(|mid| !ids.contains(&mid)) {
@@ -826,6 +874,11 @@ mod tests {
     fn session() -> Session {
         use tailnet_desk_protocol::{DesktopKind, MonitorInfo, QualityProfile};
         let info = SessionInfoDto {
+            is_host: false,
+            privacy_paused: false,
+            host_curtain_active: false,
+            can_host_curtain: false,
+            host_curtain_reason: None,
             session_id: "s".into(),
             peer_id: "peer".into(),
             peer_name: "name".into(),

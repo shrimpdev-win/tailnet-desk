@@ -25,6 +25,10 @@
     'cancel_connect', 'get_pending_approvals', 'install_virtual_display', 'add_virtual_monitor', 'remove_virtual_monitor',
     'pick_file_receive_dir', 'set_file_receive_dir', 'pick_and_send_files', 'request_host_file', 'list_session_transfers', 'viewer_inbox', 'open_viewer_inbox', 'set_peer_alias', 'set_magnetic_snap',
     'set_auto_start', 'set_toolbar_click_only', 'set_allow_uac_control',
+    // v1.1.0: 호스트 라이브 세션 · 화면 가리기(호스트/클라이언트) · 원격 해상도
+    'disconnect_host_session', 'set_host_privacy_paused', 'set_allow_host_curtain',
+    'list_remote_display_modes', 'set_remote_display_mode', 'confirm_remote_display_mode', 'revert_remote_display_mode',
+    'set_remote_host_curtain',
   ]);
   const EVENTS = Object.freeze({
     peersUpdated: 'tailnet://peers-updated',
@@ -47,10 +51,18 @@
     hostStateChanged: 'tailnet://host-state-changed',
     connectStage: 'tailnet://connect-stage',
     desktopState: 'tailnet://desktop-state',
+    // v1.1.0
+    displayModeChanged: 'tailnet://display-mode-changed',
+    hostCurtainChanged: 'tailnet://host-curtain-changed',
+    hostPrivacyChanged: 'tailnet://host-privacy-changed',
   });
   const EVENT_NAMES = new Set(Object.values(EVENTS));
   // Rust emits these once per window (emit_to). An Any listener would also receive every other window's copy.
-  const WINDOW_EVENTS = new Set([EVENTS.fileProgress, EVENTS.fileTransferUpdated, EVENTS.frameReady, EVENTS.sessionState, EVENTS.desktopState]);
+  const WINDOW_EVENTS = new Set([
+    EVENTS.fileProgress, EVENTS.fileTransferUpdated, EVENTS.frameReady, EVENTS.sessionState,
+    EVENTS.desktopState, EVENTS.activeMonitors, EVENTS.displayModeChanged, EVENTS.hostCurtainChanged,
+    EVENTS.hostPrivacyChanged,
+  ]);
 
   function invoke(cmd, args) {
     if (!COMMANDS.includes(cmd)) return Promise.reject(new Error('unknown command: ' + cmd));
@@ -223,6 +235,16 @@
     setToolbarClickOnly: (enabled) => invoke('set_toolbar_click_only', { enabled: !!enabled }),
     setAutoStart: (enabled) => invoke('set_auto_start', { enabled }),
     setAllowUacControl: (enabled) => invoke('set_allow_uac_control', { enabled: !!enabled }),
+    // v1.1.0 — 이 PC 로 들어온 수신 세션(main 전용)
+    disconnectHostSession: () => invoke('disconnect_host_session'),
+    setHostPrivacyPaused: (paused) => invoke('set_host_privacy_paused', { paused: !!paused }),
+    setAllowHostCurtain: (enabled) => invoke('set_allow_host_curtain', { enabled: !!enabled }),
+    // v1.1.0 — 뷰어 창(세션 소유 창) 전용
+    listRemoteDisplayModes: (sessionId, monitorId) => invoke('list_remote_display_modes', { sessionId, monitorId }),
+    setRemoteDisplayMode: (sessionId, monitorId, width, height, refreshHz) => invoke('set_remote_display_mode', { sessionId, monitorId, width, height, refreshHz }),
+    confirmRemoteDisplayMode: (sessionId, monitorId, requestId) => invoke('confirm_remote_display_mode', { sessionId, monitorId, requestId }),
+    revertRemoteDisplayMode: (sessionId, monitorId, requestId, restoreOriginal) => invoke('revert_remote_display_mode', { sessionId, monitorId, requestId, restoreOriginal: !!restoreOriginal }),
+    setRemoteHostCurtain: (sessionId, enabled) => invoke('set_remote_host_curtain', { sessionId, enabled: !!enabled }),
   };
 
   /* R-05: WebCodecs H.264 디코드 가능 여부를 1회만 확인(1080p Level 4.0 기준 · HW → SW → no-preference 폴백) */

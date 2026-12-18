@@ -464,6 +464,7 @@ impl ClipboardThread {
 }
 
 pub(super) struct ClipboardWorker {
+    privacy: Arc<super::display::PrivacyGate>,
     outbound: mpsc::Sender<OutboundClipBatch>,
     latest: Arc<LatestClipboard>,
     tx: mpsc::Sender<ClipJob>,
@@ -481,7 +482,7 @@ impl ClipboardWorker {
         let counters = Arc::<Counters>::default();
         let latest = Arc::<LatestClipboard>::default();
         let worker = ClipboardThread {
-            shared,
+            shared: shared.clone(),
             snapshot,
             latest: latest.clone(),
             counters: counters.clone(),
@@ -492,6 +493,7 @@ impl ClipboardWorker {
             .spawn(move || worker.run(rx))
             .map_err(|_| "Clipboard thread unavailable".to_owned())?;
         Ok(Self {
+            privacy: shared.privacy.clone(),
             tx,
             latest,
             outbound,
@@ -530,6 +532,9 @@ impl ClipboardWorker {
         allow_images: bool,
         payload: ClipboardPayload,
     ) -> Result<(), QueueError> {
+        if self.privacy.paused() {
+            return Ok(());
+        }
         self.enqueue(ClipJob::Receive {
             clip_epoch,
             allow_images,
@@ -543,6 +548,9 @@ impl ClipboardWorker {
         display_epoch: u64,
         allow_images: bool,
     ) -> Result<(), QueueError> {
+        if self.privacy.paused() {
+            return Ok(());
+        }
         // Explicit pulls are never overwritten. Report pressure at admission.
         let permit = self
             .outbound
@@ -837,6 +845,13 @@ mod tests {
         assert!(revoked.next_on_desktop(&shared, true).is_none());
         assert!(!revoked.has_more());
 
+        let mut private = make_batch(true);
+        assert!(private.next_on_desktop(&shared, true).is_some());
+        shared.privacy.set(true);
+        assert!(private.next_on_desktop(&shared, true).is_none());
+        shared.privacy.set(false);
+        assert!(!private.has_more());
+
         let mut locked = make_batch(true);
         assert!(locked.next_on_desktop(&shared, true).is_some());
         shared.apply_transition(
@@ -1007,6 +1022,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(8);
         let (outbound, _receiver) = mpsc::channel(8);
         let worker = ClipboardWorker {
+            privacy: Arc::default(),
             tx,
             outbound,
             latest: Arc::default(),

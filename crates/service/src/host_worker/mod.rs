@@ -1,6 +1,8 @@
 //! Active-console headless `SYSTEM` host engine (`tailnet-desk-svc --host-worker <nonce>`).
 mod clipboard;
+mod display;
 mod files;
+mod hotkey;
 pub use files::serve_local_selection;
 mod session;
 mod video;
@@ -34,9 +36,10 @@ use tailnet_desk_capture::{CaptureError, MultiMonitorCaptureManager};
 use tailnet_desk_protocol::{
     ApprovalDecision, AuthMode, AuthStatus, Capability, DesktopKind, ErrorCode, MonitorInfo,
     ServiceApprovalItem, ServiceHostOptions, ServiceHostSession, WireMessage, DEFAULT_PORT,
-    EXT_CLIPBOARD_IMAGE, EXT_CLIPBOARD_SYNC, EXT_DESKTOP_STATE, EXT_FILE_TRANSFER,
-    EXT_MULTI_MONITOR_STREAM, EXT_QUICK_ACTION_CHORD, EXT_REMEMBER_DEVICE, EXT_SESSION_RESUME,
-    EXT_VIRTUAL_DISPLAY, PROTOCOL_VERSION,
+    EXT_CLIPBOARD_IMAGE, EXT_CLIPBOARD_SYNC, EXT_DESKTOP_STATE, EXT_DISPLAY_MODE,
+    EXT_FILE_TRANSFER, EXT_HOST_CURTAIN, EXT_HOST_PRIVACY_PAUSE, EXT_MULTI_MONITOR_STREAM,
+    EXT_QUICK_ACTION_CHORD, EXT_REMEMBER_DEVICE, EXT_SESSION_RESUME, EXT_VIRTUAL_DISPLAY,
+    PROTOCOL_VERSION,
 };
 use tailnet_desk_tailnet::{
     validate_tailscale_ip, AuthRateLimiter, CliTailscaleClient, PinCredential, TailnetStatus,
@@ -56,6 +59,9 @@ const CONSOLE_GRACE: Duration = Duration::from_secs(2);
 
 const SUPPORTED_EXTRA_EXTENSIONS: &[&str] = &[
     EXT_REMEMBER_DEVICE,
+    EXT_DISPLAY_MODE,
+    EXT_HOST_CURTAIN,
+    EXT_HOST_PRIVACY_PAUSE,
     tailnet_desk_protocol::EXT_MOVE_WINDOW,
     tailnet_desk_protocol::EXT_MOVE_FOREGROUND_WINDOW,
     tailnet_desk_protocol::EXT_HOST_FILE_PICKER,
@@ -85,6 +91,25 @@ pub(crate) fn negotiate_extensions(offered: &[String]) -> Vec<String> {
         selected.retain(|e| e != EXT_VIRTUAL_DISPLAY);
     }
     selected
+}
+
+fn negotiate_extra(selected: &[String], extra_extensions: &[String]) -> Vec<String> {
+    let mut extra: Vec<String> = SUPPORTED_EXTRA_EXTENSIONS
+        .iter()
+        .filter(|&&ext| extra_extensions.iter().any(|e| e == ext))
+        .map(|&ext| ext.to_owned())
+        .collect();
+    tailnet_desk_protocol::restrict_window_move_extensions(selected, &mut extra);
+    tailnet_desk_protocol::restrict_file_extensions(selected, &mut extra);
+    let has = |name: &str| selected.iter().any(|e| e == name);
+    extra.retain(|e| match e.as_str() {
+        EXT_DISPLAY_MODE => {
+            has(EXT_DESKTOP_STATE) && has(EXT_MULTI_MONITOR_STREAM) && has(EXT_VIRTUAL_DISPLAY)
+        }
+        EXT_HOST_CURTAIN | EXT_HOST_PRIVACY_PAUSE => has(EXT_DESKTOP_STATE),
+        _ => true,
+    });
+    extra
 }
 
 fn random_hex_128() -> String {
@@ -178,12 +203,14 @@ struct PendingApproval {
 #[derive(Default)]
 pub(super) struct TemporaryDisplays {
     closed: bool,
+    display: display::DisplayControls,
     ids: Vec<u32>,
 }
 
 impl TemporaryDisplays {
     fn close(&mut self) -> Vec<u32> {
         self.closed = true;
+        self.display.close();
         std::mem::take(&mut self.ids)
     }
 
@@ -315,12 +342,24 @@ struct ResumeSlot {
 }
 
 struct ActiveSlot {
+    privacy: Arc<display::PrivacyGate>,
+    paused_at: u32,
     scope: SettingsScope,
     scope_held: Arc<AtomicBool>,
     missing_since: Option<Instant>,
     summary: ServiceHostSession,
     cancel: Option<oneshot::Sender<()>>,
     temporary_vdd: TempVddList,
+}
+
+impl ActiveSlot {
+    fn summary(&self) -> ServiceHostSession {
+        let mut summary = self.summary.clone();
+        let displays = self.temporary_vdd.lock().unwrap_or_else(|p| p.into_inner());
+        summary.privacy_paused = self.privacy.paused();
+        summary.host_curtain_active = displays.display.active();
+        summary
+    }
 }
 
 struct WorkerInner {
@@ -386,6 +425,7 @@ impl WorkerState {
                 .filter(|a| {
                     a.summary.session_id == session_id
                         && !a.scope_held.load(Ordering::Acquire)
+                        && !a.privacy.paused()
                         && a.summary.state == "connected"
                         && a.summary.active_desktop == DesktopKind::Default
                         && !a.summary.view_only
@@ -447,7 +487,45 @@ impl WorkerState {
     }
 
     pub(crate) fn set_options(&self, options: ServiceHostOptions) {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).options = options;
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(active) = &inner.active {
+            active
+                .temporary_vdd
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .display
+                .set_allowed(options.allow_host_curtain);
+        }
+        inner.options = options;
+    }
+
+    fn set_privacy(&self, paused: Option<bool>, hotkey: Option<(&TempVddList, u32)>) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(active) = inner.active.as_mut() else {
+            return false;
+        };
+        if let Some((list, time)) = hotkey {
+            if !Arc::ptr_eq(list, &active.temporary_vdd) {
+                return false;
+            }
+            // A key already queued when the host paused cannot resume sharing.
+            if active.privacy.paused() && !hotkey::after(time, active.paused_at) {
+                return true;
+            }
+        }
+        let paused = paused.unwrap_or_else(|| !active.privacy.paused());
+        active.privacy.set(paused);
+        if paused {
+            active.paused_at = hotkey::ticks();
+            self.files.cancel_session(&active.summary.session_id);
+            active
+                .temporary_vdd
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .display
+                .pause();
+        }
+        true
     }
 
     pub(crate) fn reload_pin(&self) -> bool {
@@ -590,7 +668,7 @@ impl WorkerState {
             unattended_pin_configured: has_pin,
             host_fingerprint_sha256: inner.fingerprint.clone(),
             allow_uac_control,
-            active_session: inner.active.as_ref().map(|a| a.summary.clone()),
+            active_session: inner.active.as_ref().map(ActiveSlot::summary),
             pending_approvals: inner.pending.iter().map(|p| p.item.clone()).collect(),
         }
     }
@@ -740,7 +818,9 @@ impl WorkerState {
                 .as_ref()
                 .is_some_and(|t| Arc::ptr_eq(&slot.marker, &t.marker))
                 && inner.active.as_ref().is_some_and(|a| {
-                    a.summary.state == "reconnecting" && a.summary.session_id == slot.session_id
+                    a.summary.state == "reconnecting"
+                        && a.summary.session_id == slot.session_id
+                        && !a.privacy.paused()
                 })
             {
                 Self::invalidate_resume_locked(&mut inner);
@@ -779,7 +859,16 @@ impl WorkerState {
         }
         inner.attempt_in_flight = None;
         let scope_held = Arc::new(AtomicBool::new(false));
+        let privacy = {
+            let mut session = temporary_vdd.lock().unwrap_or_else(|p| p.into_inner());
+            session
+                .display
+                .set_allowed(inner.options.allow_host_curtain);
+            session.display.privacy.clone()
+        };
         inner.active = Some(ActiveSlot {
+            privacy,
+            paused_at: hotkey::ticks(),
             scope,
             scope_held: scope_held.clone(),
             missing_since: None,
@@ -865,7 +954,16 @@ impl WorkerState {
             return Err("Resume cancelled".into());
         }
         let scope_held = Arc::new(AtomicBool::new(false));
+        let privacy = {
+            let mut session = temporary_vdd.lock().unwrap_or_else(|p| p.into_inner());
+            session
+                .display
+                .set_allowed(inner.options.allow_host_curtain);
+            session.display.privacy.clone()
+        };
         inner.active = Some(ActiveSlot {
+            privacy,
+            paused_at: hotkey::ticks(),
             scope,
             scope_held: scope_held.clone(),
             missing_since: None,
@@ -1024,6 +1122,21 @@ impl WorkerState {
                         } else {
                             "no pending approval".into()
                         },
+                    },
+                    false,
+                )
+            }
+            WorkerCommand::SetPrivacyPaused { paused } => {
+                let ok = self.set_privacy(Some(paused), None);
+                (
+                    WorkerReply::Ack {
+                        ok,
+                        detail: if ok {
+                            "privacy updated"
+                        } else {
+                            "no active session"
+                        }
+                        .into(),
                     },
                     false,
                 )
@@ -1314,13 +1427,7 @@ async fn handle_incoming(
     }
 
     let mut selected = negotiate_extensions(&offered);
-    let mut extra: Vec<String> = SUPPORTED_EXTRA_EXTENSIONS
-        .iter()
-        .filter(|&&ext| extra_extensions.iter().any(|e| e == ext))
-        .map(|&ext| ext.to_owned())
-        .collect();
-    tailnet_desk_protocol::restrict_window_move_extensions(&selected, &mut extra);
-    tailnet_desk_protocol::restrict_file_extensions(&selected, &mut extra);
+    let extra = negotiate_extra(&selected, &extra_extensions);
     let can_resume = selected.iter().any(|e| e == EXT_SESSION_RESUME);
     let resume_offer = state.offer_resume(&peer)?;
     let host_scope = state.host_scope().ok_or("Host disabled")?;
@@ -1984,6 +2091,29 @@ mod tests {
     }
 
     #[test]
+    fn new_features_are_extra_only_and_require_their_dependencies() {
+        let extra = [EXT_DISPLAY_MODE, EXT_HOST_CURTAIN, EXT_HOST_PRIVACY_PAUSE].map(str::to_owned);
+        assert!(SUPPORTED_EXTRA_EXTENSIONS.len() <= 16);
+        assert!(negotiate_extensions(&extra).is_empty());
+        for mask in 0..8 {
+            let offered = [
+                EXT_DESKTOP_STATE,
+                EXT_MULTI_MONITOR_STREAM,
+                EXT_VIRTUAL_DISPLAY,
+            ]
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| mask & (1 << i) != 0)
+            .map(|(_, name)| name.to_string())
+            .collect::<Vec<_>>();
+            let selected = negotiate_extra(&negotiate_extensions(&offered), &extra);
+            assert_eq!(selected.contains(&extra[0]), mask == 7);
+            assert_eq!(selected.contains(&extra[1]), mask & 1 != 0);
+            assert_eq!(selected.contains(&extra[2]), mask & 1 != 0);
+        }
+    }
+
+    #[test]
     fn extension_negotiation_requires_desktop_state_and_multi_monitor_for_vdd() {
         assert_eq!(SUPPORTED_EXTENSIONS.len(), 8);
         assert!(SUPPORTED_EXTRA_EXTENSIONS.contains(&EXT_REMEMBER_DEVICE));
@@ -2175,6 +2305,8 @@ mod tests {
                 view_only,
                 active_desktop: DesktopKind::Default,
                 uac_control_active: false,
+                privacy_paused: false,
+                host_curtain_active: false,
             };
             state
                 .activate_new_session(&attempt, console_a, 0, summary, cancel_tx, vdd.clone())
@@ -2299,6 +2431,8 @@ mod tests {
             view_only: false,
             active_desktop: DesktopKind::Winlogon,
             uac_control_active: true,
+            privacy_paused: false,
+            host_curtain_active: false,
         };
         state
             .activate_new_session(
@@ -2323,6 +2457,8 @@ mod tests {
             view_only: true,
             active_desktop: DesktopKind::Default,
             uac_control_active: false,
+            privacy_paused: false,
+            host_curtain_active: false,
         });
         assert!(!state.can_attach_file_stream(&attempt, &peer));
 
@@ -2336,6 +2472,8 @@ mod tests {
             view_only: false,
             active_desktop: DesktopKind::Default,
             uac_control_active: false,
+            privacy_paused: false,
+            host_curtain_active: false,
         });
         let mut wrong = peer.clone();
         wrong.peer_id = "other-peer".into();
@@ -2433,6 +2571,8 @@ mod tests {
                 view_only: false,
                 active_desktop: DesktopKind::Winlogon,
                 uac_control_active: true,
+                privacy_paused: false,
+                host_curtain_active: false,
             };
             state
                 .activate_new_session(&id, SettingsScope::Admin, 0, summary, tx, Arc::clone(&vdd))
@@ -2485,6 +2625,122 @@ mod tests {
         exercise_ticket(false, SettingsScope::Console([1; 32]));
     }
 
+    #[test]
+    fn worker_pause_cancels_files_and_survives_ticket_rotation_until_explicit_resume() {
+        let (dir, state) = temp_worker_state("privacy");
+        let peer = sample_peer();
+        let id = state.reserve_attempt(None).unwrap();
+        let (cancel, _rx) = oneshot::channel();
+        let displays = TempVddList::default();
+        let exts = vec![
+            EXT_SESSION_RESUME.into(),
+            EXT_DESKTOP_STATE.into(),
+            EXT_HOST_PRIVACY_PAUSE.into(),
+        ];
+        let shared = SessionShared::new(
+            id.clone(),
+            peer.clone(),
+            exts.clone(),
+            false,
+            state.clone(),
+            displays.clone(),
+        );
+        let pause = |paused| {
+            state
+                .handle_command(WorkerCommand::SetPrivacyPaused { paused })
+                .0
+        };
+        assert!(matches!(pause(true), WorkerReply::Ack { ok: false, .. }));
+        state
+            .activate_new_session(
+                &id,
+                SettingsScope::Admin,
+                0,
+                shared.summary(),
+                cancel,
+                displays.clone(),
+            )
+            .unwrap();
+        let mut notices = displays.lock().unwrap().display.connect();
+        let mut opts = state.options();
+        for allowed in [true, false] {
+            opts.allow_host_curtain = allowed;
+            state.set_options(opts.clone());
+            assert!(notices.has_changed().unwrap());
+            assert!(matches!(notices.borrow_and_update().as_ref(),
+                Some(WireMessage::HostCurtainState{allowed:flag,active:false,reason,..})
+                    if *flag==allowed && (allowed || reason.as_deref()==Some("disabledByHost"))));
+        }
+        let transfer = state
+            .files
+            .register(&id, &peer, "file1".into(), Zeroizing::new("x".repeat(64)))
+            .unwrap();
+        let proof = state
+            .issue_resume_ticket(
+                &id,
+                &peer,
+                0,
+                false,
+                exts.clone(),
+                &[],
+                displays.clone(),
+                DeviceSession::default(),
+            )
+            .unwrap();
+        assert!(matches!(pause(true), WorkerReply::Ack { ok: true, .. }));
+        assert!(*transfer.cancel_rx.borrow());
+        assert!(!state.can_attach_file_stream(&id, &peer));
+        assert!(
+            matches!(state.snapshot(),WorkerReply::Snapshot{active_session:Some(s),..} if s.privacy_paused && !s.host_curtain_active)
+        );
+        let at = state
+            .inner
+            .lock()
+            .unwrap()
+            .active
+            .as_ref()
+            .unwrap()
+            .paused_at;
+        assert!(state.set_privacy(None, Some((&displays, at))));
+        assert!(shared.privacy.paused());
+        // Same transition as grace entry, independent of the test runner's desktop.
+        {
+            let mut inner = state.inner.lock().unwrap();
+            inner.active.as_mut().unwrap().summary.state = "reconnecting".into();
+            inner.resume.as_mut().unwrap().expires_at = Some(Instant::now() + RESUME_GRACE);
+        }
+        let slot = state.offer_resume(&peer).unwrap().unwrap();
+        assert!(state.reserve_attempt(Some(&slot)).is_err());
+        let (ok, list, _) = state
+            .consume_resume_ticket(
+                &slot,
+                &peer,
+                false,
+                &exts,
+                &[],
+                (DesktopKind::Default, None),
+                Some(&proof),
+            )
+            .unwrap();
+        assert!(ok);
+        let resumed =
+            SessionShared::new(id.clone(), peer, exts, false, state.clone(), list.clone());
+        let (cancel, _rx) = oneshot::channel();
+        state
+            .activate_resumed_session(SettingsScope::Admin, resumed.summary(), cancel, list, 0)
+            .unwrap();
+        assert!(resumed.privacy.paused());
+        assert!(matches!(
+            resumed.privacy_message(&session::SessionSnapshot::initial(vec![], false)),
+            Some(WireMessage::HostPrivacyState { paused: true, .. })
+        ));
+        assert!(matches!(pause(false), WorkerReply::Ack { ok: true, .. }));
+        assert!(!resumed.privacy.paused());
+        state.finish_session(&id);
+        assert!(displays.lock().unwrap().closed);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     fn exercise_ticket(revoke: bool, scope: SettingsScope) {
         let (dir, state) = temp_worker_state("resume");
         if revoke {
@@ -2506,6 +2762,8 @@ mod tests {
             view_only: false,
             active_desktop: DesktopKind::Default,
             uac_control_active: false,
+            privacy_paused: false,
+            host_curtain_active: false,
         };
         state
             .activate_new_session(&attempt, scope, 0, summary, cancel_tx, vdd.clone())

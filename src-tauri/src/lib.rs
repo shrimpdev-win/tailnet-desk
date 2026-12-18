@@ -32,10 +32,12 @@ pub(crate) fn apply_window_icon(window: &tauri::WebviewWindow) {
 
 struct HostStatus {
     item: MenuItem<Wry>,
+    menu: Menu<Wry>,
+    privacy: MenuItem<Wry>,
     icon: TrayIcon<Wry>,
 }
 
-fn tray_text(peer: Option<&str>, enabled: bool, waiting: bool) -> (String, String) {
+fn tray_text(peer: Option<&str>, enabled: bool, waiting: bool, paused: bool) -> (String, String) {
     if let Some(name) = peer {
         // Windows treats '&' as a menu accelerator and limits tooltip length.
         let name: String = name.chars().filter(|c| !c.is_control()).take(50).collect();
@@ -44,7 +46,8 @@ fn tray_text(peer: Option<&str>, enabled: bool, waiting: bool) -> (String, Strin
         } else {
             "원격 제어 중"
         };
-        let label = format!("{status} ({name})");
+        let shield = if paused { " · 화면 가림" } else { "" };
+        let label = format!("{status} ({name}{shield})");
         return (
             format!("TailnetDesk · {label}"),
             format!("{} · 끊기", label.replace('&', "&&")),
@@ -67,25 +70,25 @@ fn update_tray(app: &AppHandle) {
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
         let state = handle.state::<AppState>();
-        let (mut tooltip, label, hosting) = match state.lock() {
+        let (mut tooltip, label, hosting, paused) = match state.lock() {
             Ok(s) => {
-                let (peer, waiting, enabled) = if let Some(snapshot) = &s.service_host {
-                    let session = snapshot.session.as_ref();
-                    (
-                        session.map(|v| v.peer_name.as_str()),
-                        session.is_some_and(|v| v.state == "reconnecting"),
-                        snapshot.config.enabled,
-                    )
+                let session = s
+                    .service_host
+                    .as_ref()
+                    .and_then(host::bridge::Snapshot::session_info);
+                let session = if s.service_host.is_some() {
+                    session.as_ref()
                 } else {
-                    let session = s.host_session();
-                    (
-                        session.map(|v| v.peer_name.as_str()),
-                        session.is_some_and(|v| v.state == "reconnecting"),
-                        s.host.is_some(),
-                    )
+                    s.host_session()
                 };
-                let (tooltip, label) = tray_text(peer, enabled, waiting);
-                (tooltip, label, peer.is_some())
+                let paused = session.is_some_and(|v| v.privacy_paused);
+                let (tooltip, label) = tray_text(
+                    session.map(|v| v.peer_name.as_str()),
+                    s.config().enabled,
+                    session.is_some_and(|v| v.state == "reconnecting"),
+                    paused,
+                );
+                (tooltip, label, session.is_some(), paused)
             }
             Err(_) => return,
         };
@@ -93,6 +96,19 @@ fn update_tray(app: &AppHandle) {
             tooltip.push_str(" · 파일 수신 중");
         }
         if let Some(status) = handle.try_state::<HostStatus>() {
+            let visible = status.menu.get("privacy").is_some();
+            if hosting {
+                let _ = status.privacy.set_text(if paused {
+                    "클라이언트 화면 다시 보이기"
+                } else {
+                    "클라이언트 화면 가리기"
+                });
+                if !visible {
+                    let _ = status.menu.insert(&status.privacy, 1);
+                }
+            } else if visible {
+                let _ = status.menu.remove(&status.privacy);
+            }
             let _ = status.item.set_text(label);
             let _ = status.icon.set_tooltip(Some(tooltip));
         }
@@ -101,6 +117,7 @@ fn update_tray(app: &AppHandle) {
 
 fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
     let open = MenuItem::with_id(app, "open", "창 열기", true, None::<&str>)?;
+    let privacy = MenuItem::with_id(app, "privacy", "클라이언트 화면 가리기", true, None::<&str>)?;
     let status = MenuItem::with_id(app, "host", "원격 허용 꺼짐", true, None::<&str>)?;
     let exit = MenuItem::with_id(app, "exit", "종료", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&open, &status, &exit])?;
@@ -117,6 +134,10 @@ fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
                     let _ = window.set_focus();
                 }
             }
+            "privacy" => {
+                let handle = app.clone();
+                tauri::async_runtime::spawn_blocking(move || host::bridge::privacy(&handle, None));
+            }
             "host" => {
                 let handle = app.clone();
                 tauri::async_runtime::spawn_blocking(move || host::bridge::tray_action(&handle));
@@ -125,7 +146,12 @@ fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
             _ => {}
         })
         .build(app)?;
-    app.manage(HostStatus { item: status, icon });
+    app.manage(HostStatus {
+        item: status,
+        icon,
+        privacy,
+        menu,
+    });
     Ok(())
 }
 
@@ -216,6 +242,13 @@ pub fn run() {
             commands::connect_peer,
             commands::disconnect_session,
             commands::disconnect_host_session,
+            commands::set_host_privacy_paused,
+            commands::set_allow_host_curtain,
+            display::list_remote_display_modes,
+            display::set_remote_display_mode,
+            display::confirm_remote_display_mode,
+            display::revert_remote_display_mode,
+            display::set_remote_host_curtain,
             commands::send_session_control,
             commands::send_session_input,
             commands::sync_clipboard,

@@ -1527,3 +1527,145 @@ body.launcher:has(.dlg.connect, .dlg.approval) .toasts > .toast:not(:last-child)
     min-height: 30px;
   }
 }
+
+/* ---------- v1.1 "내 PC에 연결 중" 라이브 띠 (#host-live) ----------
+ * 목록 위에 한 줄로 얹는 수신 세션 상태. 좁아지면 버튼 줄이 아래로 내려가고 가로로는 넘치지 않습니다. */
+.host-live {
+  flex: none;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  min-width: 0;
+  min-height: 44px;
+  padding: 8px 14px 8px 18px;
+  background: color-mix(in srgb, var(--ok) 7%, var(--list-bg));
+  box-shadow: inset 0 -1px 0 var(--row-div), inset 3px 0 0 var(--dot-ok);
+  font-size: 12.5px;
+}
+.host-live[hidden] {
+  display: none;
+}
+.host-live.paused {
+  background: color-mix(in srgb, var(--warn) 8%, var(--list-bg));
+  box-shadow: inset 0 -1px 0 var(--row-div), inset 3px 0 0 var(--dot-warn);
+}
+.host-live .hl-main {
+  flex: 1 1 260px;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  min-width: 0;
+}
+.host-live .hl-dot {
+  width: 8px;
+  height: 8px;
+}
+.host-live .hl-dot.ok {
+  animation: td-breathe 2.4s ease-in-out infinite;
+}
+.host-live .hl-who {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+.host-live .hl-label {
+  flex: none;
+  color: var(--fg2);
+  font-weight: 500;
+}
+.host-live .hl-name {
+  min-width: 0;
+  color: var(--fg);
+  font-weight: 600;
+}
+.host-live .hl-ip {
+  flex: none;
+  color: var(--fg3);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.host-live .hl-ip:empty {
+  display: none;
+}
+.host-live .hl-tags {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+  min-width: 0;
+}
+.host-live .hl-pill {
+  flex: none;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 10px;
+  background: var(--fill);
+  box-shadow: inset 0 0 0 0.5px var(--edge-c);
+  color: var(--fg);
+  font: 500 11.5px/20px var(--font);
+  white-space: nowrap;
+}
+.host-live .hl-pill.view {
+  color: var(--fg2);
+}
+.host-live .hl-badges {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0 12px;
+  min-width: 0;
+}
+.host-live .hl-badges:empty {
+  display: none;
+}
+.host-live .hl-acts {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+.host-live .hl-acts .btn {
+  height: 26px;
+}
+.host-live #host-privacy-btn[aria-pressed="true"] {
+  background: var(--fill-hi);
+  box-shadow: inset 0 0 0 1px var(--line-2);
+}
+
+/* 상태 열의 수신 세션 배지 — 색은 아이콘만 (색 배지 0) */
+.state.host {
+  color: var(--fg);
+}
+.state.host.t-ok .ico {
+  color: var(--ok);
+}
+.state.host.t-vio .ico {
+  color: var(--vio);
+}
+.state.host.t-warn .ico {
+  color: var(--warn);
+}
+@media (max-width: 719px) {
+  .host-live {
+    padding: 8px 10px 8px 14px;
+  }
+}
+@media (max-width: 520px) {
+  .host-live .hl-acts {
+    flex: 1 1 100%;
+    margin-left: 0;
+  }
+  .host-live .hl-acts .btn {
+    flex: 1 1 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .host-live .hl-dot.ok {
+    animation: none;
+  }
+}

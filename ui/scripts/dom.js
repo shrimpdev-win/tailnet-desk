@@ -19,7 +19,10 @@
     map[peer] = value;
     try { localStorage.setItem(key, JSON.stringify(map)); } catch { /* Storage can be disabled. */ }
   };
-  TD.DEFAULT_HIDDEN = Object.freeze(['scale', 'magnet', 'viewOnly', 'keyframe', 'sas']);
+  // Every toolbar id the preferences may name. 'fileList' and 'help' are legacy ids without a button.
+  TD.TOOLBAR_ITEMS = Object.freeze(['split', 'popout', 'move', 'quality', 'displayMode', 'scale', 'clipboard', 'file', 'fileList', 'actions', 'magnet', 'viewOnly', 'hostCurtain', 'fullscreen', 'keyframe', 'sas', 'help']);
+  // 'hostCurtain' starts hidden: it only works after the host opts in, and the default toolbar must stay on one row at 720px.
+  TD.DEFAULT_HIDDEN = Object.freeze(['scale', 'magnet', 'viewOnly', 'hostCurtain', 'keyframe', 'sas']);
   TD.toolbarHidden = (p) => {
     const list = p && p.hiddenToolbarItems;
     return Array.isArray(list) && (list.length || p.toolbarDefaultsV2) ? list : TD.DEFAULT_HIDDEN;
