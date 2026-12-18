@@ -333,6 +333,11 @@ pub(crate) fn info(
         .map_or(0, |m| m.id);
     let waiting = monitors.is_empty();
     Ok(SessionInfoDto {
+        is_host: false,
+        privacy_paused: false,
+        host_curtain_active: false,
+        can_host_curtain: false,
+        host_curtain_reason: None,
         display_state: if waiting { "waitingDisplay" } else { "ready" }.into(),
         uipi_blocked: false,
         can_add_virtual_display: false,
@@ -410,6 +415,9 @@ pub(crate) fn extra_extensions() -> Vec<String> {
         EXT_MOVE_FOREGROUND_WINDOW.into(),
         EXT_HOST_FILE_PICKER.into(),
         EXT_REMOTE_FILE_REVEAL.into(),
+        EXT_DISPLAY_MODE.into(),
+        EXT_HOST_CURTAIN.into(),
+        EXT_HOST_PRIVACY_PAUSE.into(),
     ]
 }
 
@@ -428,6 +436,15 @@ pub(crate) fn negotiate(offered: &[String], extra: &[String]) -> Vec<String> {
     extras.retain(|e| extra.contains(e));
     restrict_window_move_extensions(&selected, &mut extras);
     restrict_file_extensions(&selected, &mut extras);
+
+    let has = |name: &str| selected.iter().any(|e| e == name);
+    extras.retain(|e| match e.as_str() {
+        EXT_DISPLAY_MODE => {
+            has(EXT_DESKTOP_STATE) && has(EXT_MULTI_MONITOR_STREAM) && has(EXT_VIRTUAL_DISPLAY)
+        }
+        EXT_HOST_CURTAIN | EXT_HOST_PRIVACY_PAUSE => has(EXT_DESKTOP_STATE),
+        _ => true,
+    });
     selected.extend(extras);
     selected
 }
@@ -910,6 +927,7 @@ async fn read_packets(
             session.desktop_held.clone(),
         )
     };
+    let mut paused = state.lock()?.viewer(id)?.info.privacy_paused;
     let mut clipboard_images = images.then(ClipboardImageAssembler::new);
     loop {
         let next = viewer_packet(reader, MAX_FRAME_PAYLOAD_BYTES, video_limit(multi));
@@ -939,7 +957,7 @@ async fn read_packets(
             continue;
         }
         if bytes[6] == FrameKind::Video as u8 {
-            if desktop_held.get() {
+            if paused || desktop_held.get() {
                 continue;
             }
             let received = tokio::time::Instant::now();
@@ -984,6 +1002,21 @@ async fn read_packets(
             continue;
         };
         match message {
+            msg @ (WireMessage::DisplayModes { .. }
+            | WireMessage::DisplayModeResult { .. }
+            | WireMessage::HostCurtainState { .. }
+            | WireMessage::HostPrivacyState { .. }) => {
+                if let WireMessage::HostPrivacyState { paused: value, .. } = &msg {
+                    paused = *value;
+                }
+                if display::feature(app, id, msg)? {
+                    assembler = FrameChunkAssembler::new(MAX_ASSEMBLED_BYTES);
+                    tagged = MultiMonitorChunkAssembler::default();
+                    if let Some(images) = clipboard_images.as_mut() {
+                        images.clear();
+                    }
+                }
+            }
             msg @ (WireMessage::DesktopStateChanged { .. }
             | WireMessage::MonitorLayoutChanged { .. }
             | WireMessage::StateBarrier { .. }
@@ -1018,7 +1051,11 @@ async fn read_packets(
                     if s.info.state == "reconnecting" {
                         return Err(crate::viewer::SUBSCRIPTION_TIMEOUT.into());
                     }
-                    if s.desktop_held.get()
+                    if s.info.privacy_paused
+                        || s.desktop_held.get()
+                        || (s.restore_subscription
+                            && s.change.is_none()
+                            && cause == MonitorChangeCause::Applied)
                         || (s.change.is_none() && cause == MonitorChangeCause::Rejected)
                     {
                         continue;
@@ -1052,7 +1089,9 @@ async fn read_packets(
                         crate::viewer::removed(app, id, mid);
                     }
                 }
-                let _ = app.emit(
+                display::emit_viewers(
+                    app,
+                    id,
                     "tailnet://active-monitors",
                     serde_json::json!({"sessionId":id,"monitorIds":monitor_ids,"cause":cause}),
                 );
@@ -1102,6 +1141,18 @@ fn video_target<'a>(
     let s = inner.viewers.get_mut(id).ok_or("Session unavailable")?;
     let mid = frame.monitor_id;
     if !s.subscribed.contains(&mid) {
+        // A pause can retire an in-flight subscription before its ACK. The
+        // host may resume the previous stream first. Discard that keyframe
+        // only during replay, and keep rejecting unknown outputs or sizes.
+        if s.restore_subscription
+            && s.subscribed.is_empty()
+            && s.info
+                .monitors
+                .iter()
+                .any(|m| m.id == mid && m.width == frame.width && m.height == frame.height)
+        {
+            return Ok(None);
+        }
         if multi {
             return Err("Unsubscribed monitor".into());
         }
@@ -1251,6 +1302,33 @@ mod video_receive_tests {
             rects: vec![],
             payload: vec![7; payload],
         }
+    }
+
+    #[test]
+    fn early_keyframe_during_privacy_replay_is_discarded_until_ack() {
+        let state = AppState::default();
+        let mut inner = state.lock().unwrap();
+        let mut s = test_session();
+        s.subscribed.clear();
+        s.restore_subscription = true;
+        inner.viewers.insert("viewer".into(), s);
+        let mut early = frame(1, 1, true);
+        assert!(video_target(&mut inner, "viewer", &early, true)
+            .unwrap()
+            .is_none());
+        early.monitor_id = 7;
+        assert!(video_target(&mut inner, "viewer", &early, true).is_err());
+        early.monitor_id = 0;
+        inner.session("viewer").unwrap().restore_subscription = false;
+        assert!(video_target(&mut inner, "viewer", &early, true).is_err());
+        inner
+            .session("viewer")
+            .unwrap()
+            .apply_subscription(vec![0])
+            .unwrap();
+        assert!(video_target(&mut inner, "viewer", &early, true)
+            .unwrap()
+            .is_some());
     }
 
     fn declared(size: usize) -> Vec<u8> {
@@ -1549,5 +1627,36 @@ mod handshake_tests {
             );
         }
         assert_eq!(start.elapsed(), Duration::from_secs(8));
+    }
+}
+
+#[test]
+fn privacy_and_mode_extensions_use_only_extra_slots_and_require_their_parents() {
+    let base = extensions();
+    let extra = extra_extensions();
+    assert!(base.len() <= 8 && extra.len() <= 16);
+    for name in [EXT_HOST_PRIVACY_PAUSE, EXT_HOST_CURTAIN, EXT_DISPLAY_MODE] {
+        assert!(!base.iter().any(|v| v == name));
+        assert!(extra.iter().any(|v| v == name));
+    }
+    assert_eq!(
+        split_extensions(&negotiate(&base, &extra)),
+        (base.clone(), extra.clone())
+    );
+    for parent in [
+        EXT_DESKTOP_STATE,
+        EXT_MULTI_MONITOR_STREAM,
+        EXT_VIRTUAL_DISPLAY,
+    ] {
+        let mut offered = base.clone();
+        offered.retain(|v| v != parent);
+        let selected = negotiate(&offered, &extra);
+        assert!(!selected.iter().any(|v| v == EXT_DISPLAY_MODE));
+        for name in [EXT_HOST_CURTAIN, EXT_HOST_PRIVACY_PAUSE] {
+            assert_eq!(
+                selected.iter().any(|v| v == name),
+                parent != EXT_DESKTOP_STATE
+            );
+        }
     }
 }

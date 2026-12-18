@@ -387,6 +387,10 @@ async fn resume(
         }
         let requested_screens = fresh.monitors.clone();
         let mut staged = Session::new(fresh, None, oneshot::channel().0);
+        // With no subscription ACK the normal reader owns the first privacy notice.
+        if !staged.multi() || ids.is_empty() {
+            staged.info.privacy_paused = old.privacy_paused;
+        }
         write(
             &mut stream,
             WireMessage::SessionControl(ControlCommand::SetQuality {
@@ -445,6 +449,10 @@ async fn resume(
             // credential and retry the remaining layout without Disconnect.
             return Err("Connection closed".into());
         }
+        s.info.privacy_paused = staged.info.privacy_paused;
+        s.info.host_curtain_active = staged.info.host_curtain_active;
+        s.info.can_host_curtain = staged.info.can_host_curtain;
+        s.info.host_curtain_reason = staged.info.host_curtain_reason;
         s.info.monitors = staged.info.monitors;
         s.info.active_desktop = staged.info.active_desktop;
         s.info.display_state = staged.info.display_state;
@@ -469,6 +477,10 @@ async fn resume(
                 .collect();
         }
         let closed = crate::viewer::reconcile_layout(s, &ids);
+        if s.info.privacy_paused && !ids.is_empty() {
+            s.restore_subscription = true;
+            s.subscribed = staged.subscribed;
+        }
         s.peer = Some(verified.clone());
         s.sender = Some(tx);
         s.clipboard = Some(clip_tx);
@@ -481,6 +493,22 @@ async fn resume(
         crate::viewer::destroy(app, &label);
     }
     session_changed(app, &updated);
+    if updated.privacy_paused || old.privacy_paused {
+        display::emit_privacy(app, id, updated.privacy_paused, staged.display_epoch);
+    }
+    if updated.can_host_curtain || updated.host_curtain_reason.is_some() {
+        display::emit_viewers(
+            app,
+            id,
+            "tailnet://host-curtain-changed",
+            crate::display::HostCurtainStateDto {
+                session_id: id.into(),
+                active: updated.host_curtain_active,
+                allowed: updated.can_host_curtain,
+                reason: updated.host_curtain_reason.clone(),
+            },
+        );
+    }
     Ok(ViewerLink {
         stream,
         rx,
@@ -523,6 +551,24 @@ async fn await_subscription(
             .0
         {
             WireMessage::Pong { .. } => continue,
+            WireMessage::HostCurtainState {
+                active,
+                allowed,
+                reason,
+                ..
+            } => {
+                display::curtain(staged, active, allowed, reason)?;
+            }
+            WireMessage::HostPrivacyState { paused, epoch } => {
+                display::privacy(staged, paused)?;
+                if paused {
+                    // Paused hosts intentionally discard SetActiveMonitors. Commit the
+                    // authenticated socket now and replay after the shield is lifted.
+                    *tagged = MultiMonitorChunkAssembler::default();
+                    staged.display_epoch = staged.display_epoch.max(epoch);
+                    return Ok(());
+                }
+            }
             msg @ (WireMessage::DesktopStateChanged { .. }
             | WireMessage::MonitorLayoutChanged { .. }
             | WireMessage::StateBarrier { .. }) => {
@@ -739,6 +785,39 @@ mod tests {
             assert!(error.starts_with("[td:desktop.unavailable]") && !error.contains("private"));
             assert!(!transient(&error));
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn paused_multi_monitor_restore_finishes_before_any_ack_or_frame() {
+        let (mut host, mut viewer) = tokio::io::duplex(4096);
+        let mut staged = test_session();
+        staged.info.capabilities = negotiate(&extensions(), &extra_extensions());
+        for msg in [
+            WireMessage::HostCurtainState {
+                request_id: None,
+                active: false,
+                allowed: true,
+                reason: None,
+            },
+            WireMessage::HostPrivacyState {
+                paused: true,
+                epoch: 4,
+            },
+        ] {
+            write(&mut host, msg).await.unwrap();
+        }
+        let mut tagged = MultiMonitorChunkAssembler::default();
+        timeout(
+            Duration::from_millis(10),
+            await_subscription(&mut viewer, &[0, 1], &mut tagged, &mut staged),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            staged.info.privacy_paused && staged.info.can_host_curtain && !staged.allows_input()
+        );
+        assert_eq!(staged.display_epoch, 4);
     }
 
     #[tokio::test]

@@ -164,6 +164,11 @@ fn concurrent_roles_share_remote_writes_but_not_local_transmissions() {
 
 fn session() -> (Session, Frames) {
     let info = SessionInfoDto {
+        is_host: false,
+        privacy_paused: false,
+        host_curtain_active: false,
+        can_host_curtain: false,
+        host_curtain_reason: None,
         session_id: "s".into(),
         peer_id: "p".into(),
         peer_name: "peer".into(),
@@ -687,4 +692,21 @@ fn file_drop_suppresses_the_shared_auto_push_and_request_payload_before_text_rea
     );
     assert!(matches!(ordinary_payload(true, read), Err(e) if e == EMPTY));
     assert!(ordinary_payload(false, read).is_ok());
+}
+
+#[test]
+fn privacy_blocks_both_directions_and_retires_previously_issued_permits() {
+    let state = AppState::default();
+    let mut inner = state.lock().unwrap();
+    let (host, _rx) = session();
+    inner.incoming = Some(host);
+    let old = Link::bind(&inner, "s", true, Operation::Auto).unwrap();
+    inner.session("s").unwrap().change_privacy(true);
+    for op in [Operation::Auto, Operation::Push, Operation::Receive] {
+        assert!(Link::bind(&inner, "s", true, op).is_err());
+    }
+    assert!(Pull::bind(&inner, "s", 1).is_err());
+    inner.session("s").unwrap().change_privacy(false);
+    assert!(old.authorize(&inner).is_err());
+    assert!(Link::bind(&inner, "s", true, Operation::Auto).is_ok());
 }

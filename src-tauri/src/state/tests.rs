@@ -233,6 +233,11 @@ async fn saturated_session_still_cancels_and_unwinds_host_input() {
     let (tx, _rx) = mpsc::channel(1);
     let (stop, stopped) = oneshot::channel();
     let info = SessionInfoDto {
+        is_host: false,
+        privacy_paused: false,
+        host_curtain_active: false,
+        can_host_curtain: false,
+        host_curtain_reason: None,
         session_id: id.clone(),
         peer_id: "test".into(),
         peer_name: "test".into(),
@@ -501,9 +506,9 @@ fn tray_disconnect_is_host_only_and_keeps_host_enabled() {
     {
         let s = state.lock().unwrap();
         let peer = &s.host_session().unwrap().peer_name;
-        let (tip, menu) = crate::tray_text(Some(peer), true, false);
+        let (tip, menu) = crate::tray_text(Some(peer), true, false, false);
         assert_eq!(
-            crate::tray_text(Some(peer), true, true).0,
+            crate::tray_text(Some(peer), true, true, false).0,
             "TailnetDesk · 재연결 대기 (test)"
         );
         assert_eq!(tip, "TailnetDesk · 원격 제어 중 (test)");
@@ -518,7 +523,7 @@ fn tray_disconnect_is_host_only_and_keeps_host_enabled() {
     );
     assert!(state.lock().unwrap().config().enabled);
     assert!(state.disconnect_host().unwrap().is_none());
-    assert_eq!(crate::tray_text(None, true, false).0, "TailnetDesk");
+    assert_eq!(crate::tray_text(None, true, false, false).0, "TailnetDesk");
 
     let slot = state.reserve_viewer("node").unwrap();
     let viewer_id = slot.id.clone();
@@ -1433,6 +1438,7 @@ fn legacy_preferences_default_to_opt_in_and_restrict_paths_and_aliases() {
             .unwrap();
     assert!(!prefs.toolbar_click_only && prefs.magnetic_snap && !prefs.auto_create_vdd_on_headless);
     assert!(!prefs.auto_start_with_windows);
+    assert!(!prefs.allow_host_curtain);
     assert!(!prefs.allow_remote_vdd_control && !prefs.cleanup_temp_vdd_on_disconnect);
     assert_eq!(prefs.file_receive_dir, None);
     prefs.hidden_toolbar_items = vec!["magnet".into(), "fileList".into(), "fileList".into()];
@@ -1661,6 +1667,7 @@ fn display_requests_require_a_live_acknowledged_epoch_even_before_probing() {
     let mut session = Session::new(info, Some(origin.clone()), stop);
     for change in [Change::Add(1920, 1080, 60), Change::Remove(7)] {
         let req = Request {
+            generation: 0,
             request_id: "r".into(),
             epoch: 5,
             change,
@@ -1677,6 +1684,18 @@ fn display_requests_require_a_live_acknowledged_epoch_even_before_probing() {
         session.display_epoch = 6;
         assert!(!eligible(&session, &origin, true, Some(&req)));
     }
+    session.display_epoch = 5;
+    let stale = Request {
+        generation: 0,
+        request_id: "old".into(),
+        epoch: 5,
+        change: Change::Remove(7),
+    };
+    session.change_privacy(true);
+    assert!(!eligible(&session, &origin, true, None));
+    session.change_privacy(false);
+    assert!(!eligible(&session, &origin, true, Some(&stale)));
+    assert!(eligible(&session, &origin, true, None));
 }
 
 #[test]
@@ -1795,4 +1814,39 @@ fn large_discarded_frames_survive_the_hand_off() {
     }
     drop(inner);
     assert_eq!(state.poll(&label, &id, None).unwrap(), large);
+}
+
+#[test]
+fn privacy_fields_default_safely_for_legacy_snapshots() {
+    let state = AppState::default();
+    let mut config = serde_json::to_value(state.lock().unwrap().config()).unwrap();
+    assert_eq!(config["allowHostCurtain"], false);
+    config.as_object_mut().unwrap().remove("allowHostCurtain");
+    assert!(
+        !serde_json::from_value::<HostStatusDto>(config)
+            .unwrap()
+            .allow_host_curtain
+    );
+    let mut data = serde_json::to_value(sample_session("test".into())).unwrap();
+    assert!(data.get("hostCurtainReason").is_none());
+    for key in [
+        "isHost",
+        "privacyPaused",
+        "hostCurtainActive",
+        "canHostCurtain",
+    ] {
+        assert_eq!(data.as_object_mut().unwrap().remove(key).unwrap(), false);
+    }
+    let info: SessionInfoDto = serde_json::from_value(data).unwrap();
+    assert!(
+        !info.is_host
+            && !info.privacy_paused
+            && !info.host_curtain_active
+            && !info.can_host_curtain
+    );
+    assert_eq!(info.host_curtain_reason, None);
+    assert_eq!(
+        crate::tray_text(Some("PC"), true, false, true).1,
+        "원격 제어 중 (PC · 화면 가림) · 끊기"
+    );
 }

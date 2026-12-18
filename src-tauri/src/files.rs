@@ -220,6 +220,7 @@ struct Job {
 
 fn permitted(session: &Session) -> bool {
     session.info.state == "connected"
+        && !session.info.privacy_paused
         && !session.desktop_held.get()
         && !session.info.view_only
         && session.info.active_desktop == DesktopKind::Default
@@ -1576,6 +1577,11 @@ mod tests {
 
     fn transfer_info(id: &str) -> SessionInfoDto {
         SessionInfoDto {
+            is_host: false,
+            privacy_paused: false,
+            host_curtain_active: false,
+            can_host_curtain: false,
+            host_curtain_reason: None,
             session_id: id.into(),
             peer_id: "p".into(),
             peer_name: "peer".into(),
@@ -1631,7 +1637,12 @@ mod tests {
         let change = |edit: fn(&mut Session)| {
             edit(state.lock().unwrap().session(&gate.session_id).unwrap());
         };
-        change(|s| s.desktop_held.set(true));
+        change(|s| s.info.privacy_paused = true);
+        assert!(gate.check_on(true).is_err());
+        change(|s| {
+            s.info.privacy_paused = false;
+            s.desktop_held.set(true)
+        });
         assert!(gate.check_on(true).is_err());
         change(|s| {
             s.desktop_held.set(false);

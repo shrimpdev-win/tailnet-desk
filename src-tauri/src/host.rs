@@ -35,6 +35,8 @@ use zeroize::Zeroizing;
 
 pub(crate) mod bridge;
 mod desktop;
+mod hotkey;
+pub(crate) mod privacy;
 mod video;
 use desktop::{apply_subscription, SessionSnapshot};
 
@@ -401,6 +403,7 @@ async fn incoming(
         viewer_only,
         QualityProfile::Auto,
     )?;
+    info.is_host = true;
     info.capabilities = selected;
     if !info.monitors.is_empty() {
         info.open_monitor_ids = vec![info.active_monitor_id];
@@ -549,14 +552,21 @@ async fn incoming(
     if state.info(&id)?.is_none() || peer.is_expired(now_unix()?) {
         return Err("Session cancelled".into());
     }
-    let devices = state
-        .lock()?
-        .incoming
-        .as_ref()
-        .filter(|s| s.info.session_id == id)
-        .ok_or("Session cancelled")?
-        .devices
-        .clone();
+    let (devices, info, privacy, curtain) = {
+        let mut inner = state.lock()?;
+        let s = inner
+            .incoming
+            .as_mut()
+            .filter(|s| s.info.session_id == id)
+            .ok_or("Session cancelled")?;
+        (
+            s.devices.clone(),
+            s.info.clone(),
+            s.host_display.privacy.clone(),
+            s.host_display.connect(),
+        )
+    };
+    let _hotkey = hotkey::Hotkey::start(app.clone(), id.clone());
     let mut token = can_resume
         .then(|| {
             state
@@ -591,6 +601,7 @@ async fn incoming(
     let (vdd, changes) = mpsc::channel(1);
     let refresh = Arc::new(AtomicBool::new(false));
     let bridge = video::Bridge {
+        privacy: privacy.clone(),
         refresh: refresh.clone(),
         snapshot: snapshot.clone(),
         layouts,
@@ -602,6 +613,8 @@ async fn incoming(
         video::capture(source, capture_info, commands, tx, video, capture_bridge)
     });
     let connection = ControlContext {
+        privacy,
+        refresh: refresh.clone(),
         app,
         devices,
         remember_offer,
@@ -629,10 +642,11 @@ async fn incoming(
             if wait_for_restore {
                 let _=timeout(Duration::from_secs(3),restored.changed()).await;
             }
-            desktop::manage(app,&info,changes,inventory,responses,refresh.clone()).await
+            desktop::manage(app,&info,changes,inventory,responses.clone(),refresh.clone()).await
         },if negotiated(&info,EXT_VIRTUAL_DISPLAY)=>r,
         r = read_session_controls(&mut reader, &info, ctl, input,
             || query_active_input_desktop().ok() == Some(DesktopKind::Default), Some(connection), &refresh) => r,
+        r = privacy::notices(curtain, responses.clone()), if negotiated(&info, EXT_HOST_CURTAIN) => r,
         r = video::host_write(&mut writer, rx, messages, bridge, app, &info, frames) => r,
         _ = clipboard_requests(app, requests) => Ok(()),
         _ = watch_clipboard(app, &id), if negotiated(&info, EXT_CLIPBOARD_SYNC) => Ok(()),
@@ -803,6 +817,8 @@ async fn pong(responses: &mpsc::Sender<WireMessage>, timestamp_ms: u64) -> R<()>
 }
 
 struct ControlContext<'a> {
+    privacy: Arc<privacy::PrivacyGate>,
+    refresh: Arc<AtomicBool>,
     app: &'a AppHandle,
     devices: DeviceSession,
     remember_offer: Option<RememberOffer>,
@@ -887,6 +903,10 @@ impl ControlContext<'_> {
             if session.info.view_only != view_only {
                 session.revoke_clipboard();
             }
+            if view_only {
+                session.host_display.disable("viewOnly");
+                session.info.host_curtain_active = false;
+            }
             session.info.view_only = view_only;
             session.info.clone()
         };
@@ -943,6 +963,18 @@ pub(crate) async fn read_controls(
     .await
 }
 
+fn allowed_during_pause(message: &WireMessage) -> bool {
+    matches!(
+        message,
+        WireMessage::Ping { .. }
+            | WireMessage::AckState { .. }
+            | WireMessage::Input(InputEvent::ReleaseAllKeys)
+            | WireMessage::SessionControl(
+                ControlCommand::Disconnect { .. } | ControlCommand::SetViewOnly { view_only: true }
+            )
+    )
+}
+
 async fn read_session_controls(
     reader: &mut (impl AsyncRead + Unpin),
     info: &SessionInfoDto,
@@ -965,6 +997,11 @@ async fn read_session_controls(
     let mut images = negotiated(info, EXT_CLIPBOARD_IMAGE).then(ClipboardImageAssembler::new);
     let mut last = Instant::now();
     let mut released = false;
+    let privacy = context
+        .as_ref()
+        .map(|cx| cx.privacy.clone())
+        .unwrap_or_default();
+    let mut changes = privacy.subscribe();
     let mut pending = PendingControls::default();
     loop {
         let Some(bytes) = ({
@@ -974,6 +1011,11 @@ async fn read_session_controls(
             loop {
                 tokio::select! {
                     biased;
+                    _ = changes.changed() => {
+                        window_moves.revoke();
+                        if let Some(images) = images.as_mut() { images.clear(); }
+                        pending.0.clear();
+                    }
                     result = &mut worker => return result,
                     result = pending.drain(&ctl), if !pending.0.is_empty() => result?,
                     packet = &mut packet => break packet?,
@@ -982,6 +1024,7 @@ async fn read_session_controls(
         }) else {
             continue;
         };
+        let generation = privacy.generation();
         let default = interactive();
         if !default && !desktop_state {
             break;
@@ -1008,14 +1051,14 @@ async fn read_session_controls(
             elevated = session.info.uipi_blocked;
         }
         let monitors = &current.monitors;
-        if held || view || elevated {
+        if privacy.paused() || held || view || elevated {
             window_moves.revoke();
         }
         if is_clipboard_image_frame(&bytes) {
             let Some(assembler) = images.as_mut() else {
                 continue;
             };
-            if view || held {
+            if privacy.paused() || view || held {
                 assembler.clear();
                 continue;
             }
@@ -1047,6 +1090,35 @@ async fn read_session_controls(
         };
         last = Instant::now();
         released = false;
+        let display_command = match &message {
+            WireMessage::ListDisplayModes { .. }
+            | WireMessage::SetDisplayMode { .. }
+            | WireMessage::ConfirmDisplayMode { .. }
+            | WireMessage::RevertDisplayMode { .. } => negotiated(info, EXT_DISPLAY_MODE),
+            WireMessage::SetHostCurtain { .. } => negotiated(info, EXT_HOST_CURTAIN),
+            _ => false,
+        };
+        if display_command {
+            let cx = context.as_ref().ok_or("Missing session")?;
+            let state = cx.app.state::<AppState>().inner().clone();
+            let op = privacy::Operation {
+                current: current.clone(),
+                held,
+                generation,
+                refresh: cx.refresh.clone(),
+                responses: cx.responses.clone(),
+            };
+            let id = info.session_id.clone();
+            let reply = blocking(move || op.execute(&state, &id, message)).await?;
+            cx.responses
+                .send(reply)
+                .await
+                .map_err(|_| "Session ended")?;
+            continue;
+        }
+        if !privacy.permits(generation) && !allowed_during_pause(&message) {
+            continue;
+        }
         match message {
             WireMessage::WindowMove { request } if can_move => {
                 let cx = context.as_ref().ok_or("Missing session")?;
@@ -1066,9 +1138,11 @@ async fn read_session_controls(
                 let live = cx.current.clone();
                 let app = cx.app.clone();
                 let id = info.session_id.clone();
+                let gate = privacy.clone();
                 window_moves.submit(request, scope, &cx.responses, move || {
                     let latest = live.borrow().clone();
-                    if latest.epoch != snapshot.epoch
+                    if !gate.permits(generation)
+                        || latest.epoch != snapshot.epoch
                         || latest.active_ids != snapshot.active_ids
                         || latest.desktop != DesktopKind::Default
                         || latest.monitors != snapshot.monitors
@@ -1136,6 +1210,7 @@ async fn read_session_controls(
                         &info.session_id,
                         held,
                         crate::display::Request {
+                            generation,
                             request_id,
                             epoch: expected_epoch,
                             change: crate::display::Change::Add(width, height, refresh_hz),
@@ -1155,6 +1230,7 @@ async fn read_session_controls(
                         &info.session_id,
                         held,
                         crate::display::Request {
+                            generation,
                             request_id,
                             epoch: expected_epoch,
                             change: crate::display::Change::Remove(monitor_id),
@@ -1229,10 +1305,10 @@ async fn read_session_controls(
                         .map_err(|_| "Session ended")?;
                 }
             }
-            _ if held => continue,
             WireMessage::Input(InputEvent::ReleaseAllKeys) => {
                 input.release_or_defer(desktop_state, &interactive)?;
             }
+            _ if held => continue,
             WireMessage::Input(_) if elevated || bounds.is_none() || view => continue,
             WireMessage::Input(InputEvent::KeyChord { steps }) => {
                 let cx = context.as_ref().ok_or("Missing session")?;
@@ -1257,7 +1333,13 @@ async fn read_session_controls(
                 let chord = InputEvent::KeyChord { steps };
                 let Some(bounds) = &bounds else { continue };
                 if input
-                    .with_input(|i| i.inject(&chord, monitors, bounds))
+                    .with_input(|i| {
+                        if privacy.permits(generation) {
+                            i.inject(&chord, monitors, bounds)
+                        } else {
+                            Ok(())
+                        }
+                    })
                     .is_err()
                 {
                     cx.reject_action(ErrorCode::Internal)?;
@@ -1280,12 +1362,18 @@ async fn read_session_controls(
                     }
                 }
                 let Some(bounds) = &bounds else { continue };
-                if let Err(e) = input.with_input(|i| match i.inject(&event, monitors, bounds) {
-                    Err(InputError::InvalidBounds | InputError::MonitorNotFound(_)) => {
-                        refresh.store(true, Ordering::Release);
+                if let Err(e) = input.with_input(|i| {
+                    if !privacy.permits(generation) {
                         Ok(())
+                    } else {
+                        match i.inject(&event, monitors, bounds) {
+                            Err(InputError::InvalidBounds | InputError::MonitorNotFound(_)) => {
+                                refresh.store(true, Ordering::Release);
+                                Ok(())
+                            }
+                            result => result,
+                        }
                     }
-                    result => result,
                 }) {
                     if !desktop_state
                         || (interactive()
@@ -1593,6 +1681,11 @@ mod tests {
     pub(super) fn sample_info() -> SessionInfoDto {
         use tailnet_desk_capture::{FrameSource, MockFrameSource};
         SessionInfoDto {
+            is_host: false,
+            privacy_paused: false,
+            host_curtain_active: false,
+            can_host_curtain: false,
+            host_curtain_reason: None,
             session_id: "host".into(),
             peer_id: "viewer".into(),
             peer_name: "viewer".into(),

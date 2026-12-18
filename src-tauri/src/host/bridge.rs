@@ -68,6 +68,7 @@ impl Snapshot {
             unattended_pin_configured,
             host_fingerprint_sha256,
             allow_uac_control,
+            allow_host_curtain,
             active_session,
             pending_approvals,
             device_access,
@@ -92,6 +93,7 @@ impl Snapshot {
                 firewall_rule_active: firewall,
                 uac_control_ready: system && allow_uac_control,
                 allow_uac_control: system && allow_uac_control,
+                allow_host_curtain,
                 recovery,
             },
             session: active_session,
@@ -127,6 +129,11 @@ impl Snapshot {
                 && self.config.uac_control_ready
                 && s.uac_control_active);
         Some(SessionInfoDto {
+            is_host: true,
+            privacy_paused: s.privacy_paused,
+            host_curtain_active: s.host_curtain_active,
+            can_host_curtain: self.config.allow_host_curtain,
+            host_curtain_reason: (!self.config.allow_host_curtain).then(|| "disabledByHost".into()),
             session_id: s.session_id.clone(),
             peer_id: s.peer_id.clone(),
             peer_name: s.peer_name.clone(),
@@ -160,6 +167,7 @@ pub fn options(prefs: &UiPreferencesDto) -> ServiceHostOptions {
         allow_remote_vdd_control: prefs.allow_remote_vdd_control,
         cleanup_temp_vdd_on_disconnect: prefs.cleanup_temp_vdd_on_disconnect,
         allow_uac_control: prefs.allow_uac_control,
+        allow_host_curtain: prefs.allow_host_curtain,
     }
 }
 
@@ -167,6 +175,7 @@ pub(crate) fn options_for(inner: &Inner, prefs: &UiPreferencesDto) -> ServiceHos
     let mut opts = options(prefs);
     if let Some(snapshot) = &inner.service_host {
         opts.allow_uac_control = snapshot.config.allow_uac_control;
+        opts.allow_host_curtain = snapshot.config.allow_host_curtain;
     }
     opts
 }
@@ -203,7 +212,9 @@ fn change(pipe: Pipe<'_>, mut req: Request) -> R<bool> {
         Response::Ack { ok: false, .. }
             if matches!(
                 req,
-                Request::RespondApproval { .. } | Request::DisconnectHostSession
+                Request::RespondApproval { .. }
+                    | Request::DisconnectHostSession
+                    | Request::SetHostPrivacyPaused { .. }
             ) =>
         {
             Ok(false)
@@ -237,18 +248,47 @@ fn change(pipe: Pipe<'_>, mut req: Request) -> R<bool> {
 // commit with snapshot reads and host activation.
 pub fn save_options<T>(
     state: &AppState,
-    mut old: ServiceHostOptions,
-    mut next: ServiceHostOptions,
+    old: ServiceHostOptions,
+    next: ServiceHostOptions,
     save: impl FnOnce() -> R<T>,
 ) -> R<T> {
     if old == next {
         return save();
     }
+    save_options_inner(state, old, next, false, save)
+}
+
+pub fn save_curtain<T>(
+    state: &AppState,
+    old: ServiceHostOptions,
+    next: ServiceHostOptions,
+    save: impl FnOnce() -> R<T>,
+) -> R<T> {
+    save_options_inner(state, old, next, true, save)
+}
+
+fn save_options_inner<T>(
+    state: &AppState,
+    mut old: ServiceHostOptions,
+    mut next: ServiceHostOptions,
+    curtain: bool,
+    save: impl FnOnce() -> R<T>,
+) -> R<T> {
     let _gate = state.service_gate.lock().map_err(|_| UNAVAILABLE)?;
     if !service_running()? {
         return save();
     }
     let service_allow_uac = authenticate(&mut request)?;
+    let Response::HostSnapshot {
+        allow_host_curtain, ..
+    } = request(&Request::GetHostSnapshot)?
+    else {
+        return Err(UNAVAILABLE.into());
+    };
+    old.allow_host_curtain = allow_host_curtain;
+    if !curtain {
+        next.allow_host_curtain = allow_host_curtain;
+    }
     if old.allow_uac_control == next.allow_uac_control {
         // Preserve authoritative service UAC policy during unrelated preference saves.
         old.allow_uac_control = service_allow_uac;
@@ -344,7 +384,9 @@ fn publish(app: &AppHandle, old: Option<&Snapshot>, next: Option<&Snapshot>) {
             let _ = app.emit_to("main", "tailnet://approval-requested", p);
         }
     }
-    if old.and_then(|s| s.session.as_ref()) != next.and_then(|s| s.session.as_ref()) {
+    if old.and_then(|s| s.session.as_ref()) != next.and_then(|s| s.session.as_ref())
+        || old.map(|s| s.config.allow_host_curtain) != next.map(|s| s.config.allow_host_curtain)
+    {
         if let Some(mut ended) = old.and_then(Snapshot::session_info) {
             if next
                 .and_then(|s| s.session.as_ref())
@@ -359,6 +401,32 @@ fn publish(app: &AppHandle, old: Option<&Snapshot>, next: Option<&Snapshot>) {
         }
     }
     commands::host_changed(app);
+}
+
+pub fn privacy(app: &AppHandle, paused: Option<bool>) -> R<Option<SessionInfoDto>> {
+    if let Some((snapshot, ok)) = run(app, |inner| {
+        let paused = paused.or_else(|| {
+            Some(
+                !inner
+                    .service_host
+                    .as_ref()?
+                    .session
+                    .as_ref()?
+                    .privacy_paused,
+            )
+        })?;
+        Some(Request::SetHostPrivacyPaused { paused })
+    })? {
+        let info = snapshot.session_info();
+        if let Some(live) = &info {
+            commands::session_changed(app, live);
+            if !ok {
+                return Err("Privacy change rejected".into());
+            }
+        }
+        return Ok(info);
+    }
+    super::privacy::set_local(app, paused, None)
 }
 
 pub fn tray_action(app: &AppHandle) -> R<()> {
@@ -433,7 +501,10 @@ mod tests {
             unattended_pin_configured: true,
             host_fingerprint_sha256: Some("f".repeat(64)),
             allow_uac_control: policy,
+            allow_host_curtain: false,
             active_session: Some(ServiceHostSession {
+                privacy_paused: false,
+                host_curtain_active: false,
                 session_id: "remote".into(),
                 peer_id: "peer".into(),
                 peer_name: "Remote".into(),
@@ -477,6 +548,42 @@ mod tests {
         assert_eq!(poll_delay(true, Some(&s)), fast);
         s.config.enabled = false;
         assert_eq!(poll_delay(true, Some(&s)), slow);
+    }
+
+    #[test]
+    fn service_privacy_and_curtain_are_not_inferred_from_uac() {
+        let mut value = response(false, &[]);
+        let Response::HostSnapshot {
+            allow_host_curtain,
+            active_session: Some(session),
+            ..
+        } = &mut value
+        else {
+            panic!()
+        };
+        *allow_host_curtain = true;
+        session.privacy_paused = true;
+        let snapshot = Snapshot::parse(value, false, true).unwrap();
+        let info = snapshot.session_info().unwrap();
+        assert!(
+            snapshot.config.allow_host_curtain
+                && info.is_host
+                && info.privacy_paused
+                && info.can_host_curtain
+        );
+        assert!(!info.host_curtain_active && !snapshot.config.allow_uac_control);
+        let state = AppState::default();
+        let mut inner = state.lock().unwrap();
+        inner.service_host = Some(snapshot);
+        assert!(options_for(&inner, &inner.prefs).allow_host_curtain);
+        assert!(!change(
+            &mut |_| Ok(Response::Ack {
+                ok: false,
+                detail: String::new()
+            }),
+            Request::SetHostPrivacyPaused { paused: true }
+        )
+        .unwrap());
     }
 
     #[test]

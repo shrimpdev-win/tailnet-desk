@@ -8,9 +8,192 @@ fn desktop_targets(session: &Session) -> Vec<String> {
         .collect()
 }
 
+use crate::display::{
+    resolve, DisplayModeResultDto, DisplayModesDto, Expected, HostCurtainStateDto, Reply,
+};
+
+pub(super) fn curtain(
+    s: &mut Session,
+    active: bool,
+    allowed: bool,
+    reason: Option<String>,
+) -> R<HostCurtainStateDto> {
+    if !s.info.capabilities.iter().any(|c| c == EXT_HOST_CURTAIN) {
+        return Err("Unnegotiated curtain".into());
+    }
+    s.info.host_curtain_active = active;
+    s.info.can_host_curtain = allowed;
+    s.info.host_curtain_reason = reason.clone();
+    Ok(HostCurtainStateDto {
+        session_id: s.info.session_id.clone(),
+        active,
+        allowed,
+        reason,
+    })
+}
+
+pub(super) fn privacy(s: &mut Session, paused: bool) -> R<()> {
+    if !s
+        .info
+        .capabilities
+        .iter()
+        .any(|c| c == EXT_HOST_PRIVACY_PAUSE)
+    {
+        return Err("Unnegotiated privacy".into());
+    }
+    s.info.privacy_paused = paused;
+    if paused {
+        s.info.host_curtain_active = false;
+        // A SelectMonitor sent before the first pause notice has no ACK.
+        // Retain window ownership but replay it when sharing resumes.
+        if s.change.is_some() || (!s.multi() && !s.info.open_monitor_ids.is_empty()) {
+            s.restore_subscription = true;
+            s.subscribed.clear();
+        }
+        s.vdd_request.take();
+        s.display_requests.clear();
+        s.reset_display();
+        s.revoke_clipboard();
+    }
+    Ok(())
+}
+
+pub(super) fn emit_viewers(
+    app: &AppHandle,
+    id: &str,
+    name: &str,
+    value: impl serde::Serialize + Clone,
+) {
+    let state = app.state::<AppState>();
+    let labels: Vec<_> = state
+        .lock()
+        .ok()
+        .and_then(|inner| {
+            inner
+                .viewer(id)
+                .ok()
+                .map(|s| s.window_monitors.keys().cloned().collect())
+        })
+        .unwrap_or_default();
+    for label in labels {
+        let _ = app.emit_to(label, name, &value);
+    }
+}
+
+pub(super) fn emit_privacy(app: &AppHandle, id: &str, paused: bool, epoch: u64) {
+    emit_viewers(
+        app,
+        id,
+        "tailnet://host-privacy-changed",
+        serde_json::json!({"sessionId":id,"paused":paused,"epoch":epoch}),
+    );
+}
+
+pub(super) fn feature(app: &AppHandle, id: &str, message: WireMessage) -> R<bool> {
+    let state = app.state::<AppState>();
+    let mut inner = state.lock()?;
+    let s = inner.session(id)?;
+    let modes = s.info.capabilities.iter().any(|c| c == EXT_DISPLAY_MODE);
+    match message {
+        WireMessage::DisplayModes {
+            request_id,
+            monitor_id,
+            current,
+            original,
+            modes: options,
+            ok,
+            code,
+        } if modes => {
+            let value = DisplayModesDto {
+                session_id: id.into(),
+                request_id: request_id.clone(),
+                monitor_id,
+                current,
+                original,
+                modes: options,
+                ok,
+                code,
+            };
+            resolve(
+                s,
+                &request_id,
+                Expected::List(monitor_id),
+                Reply::List(value),
+            );
+        }
+        WireMessage::DisplayModeResult {
+            request_id,
+            monitor_id,
+            ok,
+            pending_confirm,
+            confirm_secs,
+            reverted,
+            has_original,
+            current,
+            code,
+        } if modes => {
+            let value = DisplayModeResultDto {
+                session_id: id.into(),
+                request_id: request_id.clone(),
+                monitor_id,
+                ok,
+                pending_confirm,
+                confirm_secs,
+                reverted,
+                has_original,
+                current,
+                code,
+            };
+            resolve(
+                s,
+                &request_id,
+                Expected::Mode(monitor_id),
+                Reply::Mode(value.clone()),
+            );
+            let owner = s.owner(monitor_id).map(str::to_owned);
+            drop(inner);
+            if let Some(label) = owner {
+                let _ = app.emit_to(label, "tailnet://display-mode-changed", value);
+            }
+        }
+        WireMessage::HostCurtainState {
+            request_id,
+            active,
+            allowed,
+            reason,
+        } => {
+            let value = curtain(s, active, allowed, reason)?;
+            if let Some(key) = request_id {
+                resolve(s, &key, Expected::Curtain, Reply::Curtain(value.clone()));
+            }
+            let info = s.info.clone();
+            drop(inner);
+            emit_viewers(app, id, "tailnet://host-curtain-changed", value);
+            session_changed(app, &info);
+        }
+        WireMessage::HostPrivacyState { paused, epoch } => {
+            privacy(s, paused)?;
+            let info = s.info.clone();
+            drop(inner);
+            if paused {
+                state.transfers.stop_session(id);
+            }
+            emit_privacy(app, id, paused, epoch);
+            session_changed(app, &info);
+            if !paused {
+                crate::viewer::resume_subscription(app, id)?;
+            }
+            return Ok(true);
+        }
+        _ => return Err("Unnegotiated display response".into()),
+    }
+    Ok(false)
+}
+
 pub(super) async fn apply(app: &AppHandle, id: &str, msg: WireMessage) -> R<bool> {
     let state = app.state::<AppState>();
-    let permit = if matches!(msg, WireMessage::StateBarrier { .. }) {
+    let permit_barrier = matches!(msg, WireMessage::StateBarrier { .. });
+    let permit = if permit_barrier {
         let tx = state
             .lock()?
             .viewer(id)?
@@ -45,8 +228,11 @@ pub(super) async fn apply(app: &AppHandle, id: &str, msg: WireMessage) -> R<bool
     for label in closed {
         crate::viewer::destroy(app, &label);
     }
-    let can_control =
-        !held && !info.view_only && !info.uipi_blocked && info.display_state == "ready";
+    let can_control = !held
+        && !info.privacy_paused
+        && !info.view_only
+        && !info.uipi_blocked
+        && info.display_state == "ready";
     let event = serde_json::json!({
         "sessionId": id, "desktop":info.active_desktop, "displayState":info.display_state,
         "controllable":can_control,"uipiBlocked":info.uipi_blocked,"epoch":epoch
@@ -55,6 +241,9 @@ pub(super) async fn apply(app: &AppHandle, id: &str, msg: WireMessage) -> R<bool
         let _ = app.emit_to(label, "tailnet://desktop-state", &event);
     }
     session_changed(app, &info);
+    if permit_barrier {
+        crate::viewer::resume_subscription(app, id)?;
+    }
     Ok(reset)
 }
 
@@ -136,7 +325,21 @@ pub(super) fn transition(s: &mut Session, msg: WireMessage) -> R<Option<Update>>
             s.info.vdd_unavailable_reason = vdd_unavailable_reason.filter(|_| !can_add_virtual);
             s.info.can_remove_virtual_display =
                 can_remove_virtual && s.info.active_desktop == DesktopKind::Default;
-            closed = crate::viewer::reconcile_layout(s, &active_ids);
+            // During a paused reconnect the host only knows the default output.
+            // Preserve surviving local owners until their subscription can be replayed.
+            let desired: Vec<_> = s
+                .info
+                .open_monitor_ids
+                .iter()
+                .copied()
+                .filter(|mid| s.info.monitors.iter().any(|m| m.id == *mid))
+                .collect();
+            if s.restore_subscription && !desired.is_empty() {
+                closed = crate::viewer::reconcile_layout(s, &desired);
+                s.subscribed = active_ids;
+            } else {
+                closed = crate::viewer::reconcile_layout(s, &active_ids);
+            }
         }
         WireMessage::StateBarrier { epoch } if desktop_state => {
             if epoch != s.display_epoch
@@ -172,6 +375,37 @@ pub(super) fn transition(s: &mut Session, msg: WireMessage) -> R<Option<Update>>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pause_during_restore_retains_owners_and_retires_unacknowledged_work() {
+        for multi in [true, false] {
+            let mut s = test_session();
+            assert!(privacy(&mut s, true).is_err());
+            assert!(curtain(&mut s, true, true, None).is_err());
+            if !multi {
+                s.info
+                    .capabilities
+                    .retain(|c| c != EXT_MULTI_MONITOR_STREAM);
+            }
+            s.info.capabilities.extend(extra_extensions());
+            let mid = s.info.active_monitor_id;
+            s.info.open_monitor_ids = vec![mid];
+            s.window_monitors.insert("owner".into(), vec![mid]);
+            let (tx, mut rx) = oneshot::channel();
+            if multi {
+                s.change = Some(tx);
+            }
+            privacy(&mut s, true).unwrap();
+            assert!(s.restore_subscription && s.subscribed.is_empty() && !s.allows_input());
+            assert_eq!(s.owner(mid), Some("owner"));
+            if multi {
+                assert!(rx.try_recv().unwrap().is_err());
+            }
+            privacy(&mut s, false).unwrap();
+            assert!(s.restore_subscription && s.allows_input());
+            assert_eq!(s.info.open_monitor_ids, [mid]);
+        }
+    }
 
     #[test]
     fn desktop_event_targets_only_launcher_and_current_owners() {

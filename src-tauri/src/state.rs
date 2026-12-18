@@ -29,7 +29,9 @@ pub(crate) mod resume;
 #[cfg(test)]
 mod tests;
 
-#[derive(Clone, Serialize, PartialEq)]
+pub type HostStatusDto = HostConfigDto;
+
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct HostConfigDto {
     pub enabled: bool,
@@ -45,7 +47,12 @@ pub struct HostConfigDto {
     pub uac_control_ready: bool,
     #[serde(default)]
     pub allow_uac_control: bool,
-    #[serde(skip_serializing_if = "tailnet_desk_protocol::HostRecovery::is_empty")]
+    #[serde(default)]
+    pub allow_host_curtain: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "tailnet_desk_protocol::HostRecovery::is_empty"
+    )]
     pub recovery: tailnet_desk_protocol::HostRecovery,
 }
 
@@ -78,6 +85,16 @@ pub struct ConnectRequestDto {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionInfoDto {
+    #[serde(default)]
+    pub is_host: bool,
+    #[serde(default)]
+    pub privacy_paused: bool,
+    #[serde(default)]
+    pub host_curtain_active: bool,
+    #[serde(default)]
+    pub can_host_curtain: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_curtain_reason: Option<String>,
     pub session_id: String,
     pub peer_id: String,
     pub peer_name: String,
@@ -194,6 +211,8 @@ pub struct UiPreferencesDto {
     pub cleanup_temp_vdd_on_disconnect: bool,
     #[serde(default = "enabled_by_default")]
     pub allow_uac_control: bool,
+    #[serde(default)]
+    pub allow_host_curtain: bool,
 }
 fn ready() -> String {
     "ready".into()
@@ -204,6 +223,26 @@ fn system_language() -> String {
 fn enabled_by_default() -> bool {
     true
 }
+
+const TOOLBAR_ITEMS: &[&str] = &[
+    "split",
+    "popout",
+    "move",
+    "quality",
+    "scale",
+    "clipboard",
+    "file",
+    "fileList",
+    "actions",
+    "magnet",
+    "viewOnly",
+    "fullscreen",
+    "keyframe",
+    "sas",
+    "help",
+    "displayMode",
+    "hostCurtain",
+];
 
 impl UiPreferencesDto {
     pub fn validate(&mut self) -> R<()> {
@@ -238,26 +277,8 @@ impl UiPreferencesDto {
             return Err("Invalid peer preset".into());
         }
         let mut seen = std::collections::HashSet::new();
-        self.hidden_toolbar_items.retain(|item| {
-            matches!(
-                item.as_str(),
-                "split"
-                    | "popout"
-                    | "move"
-                    | "quality"
-                    | "scale"
-                    | "clipboard"
-                    | "file"
-                    | "fileList"
-                    | "actions"
-                    | "magnet"
-                    | "viewOnly"
-                    | "fullscreen"
-                    | "keyframe"
-                    | "sas"
-                    | "help"
-            ) && seen.insert(item.clone())
-        });
+        self.hidden_toolbar_items
+            .retain(|item| TOOLBAR_ITEMS.contains(&item.as_str()) && seen.insert(item.clone()));
         Ok(())
     }
 }
@@ -287,6 +308,7 @@ impl Default for UiPreferencesDto {
             allow_remote_vdd_control: false,
             cleanup_temp_vdd_on_disconnect: false,
             allow_uac_control: enabled_by_default(),
+            allow_host_curtain: false,
         }
     }
 }
@@ -504,6 +526,10 @@ pub(crate) struct Session {
     pub info: SessionInfoDto,
     pub desktop_held: DesktopHold,
     pub(crate) winlogon_control: bool,
+    // Restore display modes before removing temporary virtual outputs.
+    pub host_display: crate::host::privacy::DisplayControls,
+    pub display_requests: crate::display::Pending,
+    pub restore_subscription: bool,
     pub temporary: Arc<crate::display::Temporary>,
     pub display_epoch: u64,
     pub vdd_request: Option<(String, VddReply)>,
@@ -546,6 +572,9 @@ impl Session {
             } else {
                 vec![info.active_monitor_id]
             },
+            host_display: Default::default(),
+            display_requests: Default::default(),
+            restore_subscription: false,
             temporary: Arc::default(),
             devices: Default::default(),
             remember: Default::default(),
@@ -618,7 +647,8 @@ impl Session {
     }
 
     pub fn allows_input(&self) -> bool {
-        !self.desktop_held.get()
+        !self.info.privacy_paused
+            && !self.desktop_held.get()
             && !self.info.uipi_blocked
             && self.info.display_state == "ready"
             && (self.info.active_desktop == DesktopKind::Default
@@ -783,6 +813,8 @@ impl Session {
 
     pub(crate) fn suspend_viewer(&mut self, attempt: u8) {
         self.window_moves.revoke();
+        self.display_requests.clear();
+        self.restore_subscription = false;
         self.remember.cancel_offer();
         self.info.state = if attempt == 0 {
             "disconnected"
@@ -992,6 +1024,9 @@ impl Inner {
                 viewer.revoke_clipboard();
             }
         }
+        if let Some(host) = self.incoming.as_mut() {
+            host.set_curtain_permission(prefs.allow_host_curtain);
+        }
         self.prefs.clone_from(prefs);
         // Any listeners must only see global settings. Paths stay on main IPC.
         let mut public = prefs.clone();
@@ -1099,6 +1134,7 @@ impl Inner {
             firewall_rule_active: self.firewall.is_some(),
             uac_control_ready: false,
             allow_uac_control: false,
+            allow_host_curtain: self.prefs.allow_host_curtain,
             recovery: Default::default(),
         }
     }
@@ -1268,7 +1304,7 @@ impl Reservation {
         s.viewers.insert(self.id.clone(), session);
         Ok(())
     }
-    pub fn activate_host(self, session: Session, host: u64, pin: Option<u64>) -> R<()> {
+    pub fn activate_host(self, mut session: Session, host: u64, pin: Option<u64>) -> R<()> {
         let mut s = self.state.lock()?;
         if s.shutting_down
             || s.attempt.as_ref() != Some(&self.id)
@@ -1280,6 +1316,8 @@ impl Reservation {
             return Err("Connection cancelled".into());
         }
         s.attempt = None;
+        session.info.is_host = true;
+        session.set_curtain_permission(s.prefs.allow_host_curtain);
         s.incoming = Some(session);
         Ok(())
     }
@@ -1600,7 +1638,7 @@ impl AppState {
         if session.info.state != "connected" {
             return Err("Session unavailable".into());
         }
-        if session.desktop_held.get()
+        if (session.info.privacy_paused || session.desktop_held.get())
             && !matches!(command, ControlCommand::SetViewOnly { view_only: true })
         {
             return Err("Interactive desktop unavailable".into());

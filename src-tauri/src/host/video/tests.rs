@@ -109,6 +109,7 @@ fn changed_mode_retires_snapshot_and_requires_new_key_even_with_the_same_id() {
     };
     let retired = capture.queues[&0].retired.clone();
     let mut old = PacketBatch {
+        generation: 0,
         sample: FrameSample::default(),
         epoch: 0,
         retired: retired.clone(),
@@ -188,12 +189,14 @@ async fn encoder_discards_old_queue_and_starts_each_epoch_with_a_fresh_key() {
         // The obsolete work item has no pixels. Trying to encode it would fail.
         assert!(tx
             .try_send(Snapshot {
+                generation: 0,
                 epoch: epoch - 1,
                 slot: Arc::default(),
                 retired: Arc::default(),
             })
             .is_ok());
         let mut queue = FrameQueue {
+            generation: 0,
             epoch,
             pending: None,
             retired: Arc::default(),
@@ -211,7 +214,7 @@ async fn encoder_discards_old_queue_and_starts_each_epoch_with_a_fresh_key() {
             )
             .unwrap();
         let mut batch = encoders
-            .next(&mut rx, true, state_tx.subscribe())
+            .next(&mut rx, true, state_tx.subscribe(), &Arc::default())
             .await
             .unwrap();
         let mut assembler = MultiMonitorChunkAssembler::default();
@@ -223,4 +226,31 @@ async fn encoder_discards_old_queue_and_starts_each_epoch_with_a_fresh_key() {
         assert_eq!(frame.sequence, 1);
         assert!(frame.is_keyframe);
     }
+}
+
+#[tokio::test]
+async fn pause_stops_a_blocked_frame_and_discards_previous_generation() {
+    use tokio::io::AsyncReadExt;
+    let gate = PrivacyGate::default();
+    let (mut writer, mut reader) = tokio::io::duplex(1);
+    writer.write_all(b"a").await.unwrap();
+    let (sent, ()) = tokio::join!(biased;
+        write_private_frame(&mut writer,b"b",&gate,0,false),
+        async{gate.set(true);}
+    );
+    assert_eq!(sent, Ok(false));
+    gate.set(false);
+    assert!(!write_private_frame(&mut writer, b"x", &gate, 0, false)
+        .await
+        .unwrap());
+    drop(writer);
+    let mut received = vec![];
+    reader.read_to_end(&mut received).await.unwrap();
+    assert_eq!(received, b"a");
+    let (mut writer, _reader) = tokio::io::duplex(1);
+    let (partial, ()) = tokio::join!(biased;
+        write_private_frame(&mut writer,b"ab",&gate,gate.generation(),false),
+        async{gate.set(true);}
+    );
+    assert!(crate::transport::transient(&partial.unwrap_err()));
 }
