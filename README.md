@@ -86,9 +86,9 @@ The default is **Ask every time**. To remember a connection for up to 24 hours, 
 
 The original deadline stays fixed across restarts and reconnects. View-only approval stays view-only. The host can revoke one device or clear all grants by returning to the default policy, turning off remote access, or changing or removing the PIN. The viewer can forget its local copy. Disconnect separately to end a live session.
 
-The Windows service runs a LocalSystem worker for the active console. With unattended access configured, you can connect after a restart. Control of the sign-in or lock screen (Winlogon) and UAC prompts requires permission during installation. Clipboard and file transfers stop on secure desktops.
+The Windows service runs a LocalSystem worker for the active console. With unattended access configured, you can connect after a restart. When the Windows service is installed, remote control of UAC prompts is enabled by default for authorized control sessions and can be turned ON or OFF anytime under **Settings → Host security → UAC secure desktop remote control**. Turning it off hides the screen and pauses input whenever a UAC prompt opens. View-only sessions, clipboard sync and file transfers always stay blocked on secure desktops.
 
-**Review the service permissions before enabling them.** The optional Windows policy for **Ctrl+Alt+Del** allows all services on the PC to request that key sequence, including services from other apps.
+**Review optional Windows policies before enabling them.** Enabling the optional **Ctrl+Alt+Del** policy during installation allows all services on the PC to request that key sequence, including services from other apps.
 
 ![Host access, authentication and security settings](docs/screenshots/tailnet-desk-settings.png)
 
