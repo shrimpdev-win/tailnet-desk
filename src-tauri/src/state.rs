@@ -291,7 +291,14 @@ impl Default for UiPreferencesDto {
             show_remote_banner: false,
             language: system_language(),
             hidden_toolbar_items: [
-                "scale", "fileList", "magnet", "viewOnly", "keyframe", "sas", "help",
+                "scale",
+                "fileList",
+                "magnet",
+                "viewOnly",
+                "hostCurtain",
+                "keyframe",
+                "sas",
+                "help",
             ]
             .map(str::to_owned)
             .to_vec(),

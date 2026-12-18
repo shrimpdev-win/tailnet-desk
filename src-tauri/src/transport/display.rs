@@ -58,12 +58,23 @@ pub(super) fn privacy(s: &mut Session, paused: bool) -> R<()> {
     Ok(())
 }
 
-pub(super) fn emit_viewers(
-    app: &AppHandle,
-    id: &str,
-    name: &str,
-    value: impl serde::Serialize + Clone,
-) {
+fn emit_targets(app: &AppHandle, labels: Vec<String>, name: &str, value: impl serde::Serialize) {
+    for label in labels {
+        let _ = app.emit_to(label, name, &value);
+    }
+}
+
+pub(super) fn emit_desktop(app: &AppHandle, id: &str, name: &str, value: impl serde::Serialize) {
+    let state = app.state::<AppState>();
+    let labels = state
+        .lock()
+        .ok()
+        .and_then(|inner| inner.viewer(id).ok().map(desktop_targets))
+        .unwrap_or_default();
+    emit_targets(app, labels, name, value);
+}
+
+pub(super) fn emit_viewers(app: &AppHandle, id: &str, name: &str, value: impl serde::Serialize) {
     let state = app.state::<AppState>();
     let labels: Vec<_> = state
         .lock()
@@ -75,9 +86,7 @@ pub(super) fn emit_viewers(
                 .map(|s| s.window_monitors.keys().cloned().collect())
         })
         .unwrap_or_default();
-    for label in labels {
-        let _ = app.emit_to(label, name, &value);
-    }
+    emit_targets(app, labels, name, value);
 }
 
 pub(super) fn emit_privacy(app: &AppHandle, id: &str, paused: bool, epoch: u64) {

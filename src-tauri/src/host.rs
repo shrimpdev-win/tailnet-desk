@@ -927,6 +927,11 @@ pub(crate) fn valid_action(steps: &[KeyChordStep]) -> bool {
         return false;
     }
     let down = &steps[..steps.len() / 2];
+    // Reserve the local pause shortcut for the console operator.
+    let has_scan = |code: u16| down.iter().any(|key| key.scancode == code);
+    if has_scan(0x1d) && has_scan(0x38) && (has_scan(0x2a) || has_scan(0x36)) && has_scan(0x19) {
+        return false;
+    }
     let win = down.iter().any(|s| {
         matches!(s.scancode & 0xff, 0x5b | 0x5c) || matches!(s.virtual_key, Some(0x5b | 0x5c))
     });
@@ -1878,5 +1883,16 @@ mod tests {
         steps[2] = step(0x26, false);
         steps[1] = step(0x26, true);
         assert!(!valid_action(&steps));
+        let pause = vec![
+            step(0x1d, true),
+            step(0x38, true),
+            step(0x2a, true),
+            step(0x19, true),
+            step(0x19, false),
+            step(0x2a, false),
+            step(0x38, false),
+            step(0x1d, false),
+        ];
+        assert!(!valid_action(&pause));
     }
 }

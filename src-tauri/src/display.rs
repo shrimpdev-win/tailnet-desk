@@ -91,14 +91,18 @@ fn authorize(inner: &Inner, label: &str, id: &str, expected: Expected) -> R<()> 
     if s.info.state != "connected" || !s.info.capabilities.iter().any(|c| c == feature) {
         return Err("Feature unavailable".into());
     }
+    let family = match expected {
+        Expected::Curtain => "curtain",
+        Expected::List(_) | Expected::Mode(_) => "display",
+    };
     if s.info.privacy_paused {
-        return Err("privacyPaused".into());
+        return Err("[td:privacy.paused] Host paused screen sharing".into());
     }
     if s.desktop_held.get() || s.info.active_desktop != DesktopKind::Default {
-        return Err("secureDesktop".into());
+        return Err(format!("[td:{family}.secureDesktop] Secure desktop active"));
     }
     if s.info.view_only && !matches!(expected, Expected::List(_)) {
-        return Err("viewOnly".into());
+        return Err(format!("[td:{family}.viewOnly] Session is view-only"));
     }
     Ok(())
 }
@@ -666,15 +670,34 @@ fn viewer_requests_require_owner_capability_and_live_desktop() {
     }
     assert!(!check(&inner, "owner", Expected::Mode(1)));
     inner.session("viewer").unwrap().info.view_only = true;
-    assert!(!check(&inner, "owner", Expected::Mode(0)));
-    assert!(!check(&inner, "owner", Expected::Curtain));
+    assert_eq!(
+        authorize(&inner, "owner", "viewer", Expected::Mode(0)),
+        Err("[td:display.viewOnly] Session is view-only".into())
+    );
+    assert_eq!(
+        authorize(&inner, "owner", "viewer", Expected::Curtain),
+        Err("[td:curtain.viewOnly] Session is view-only".into())
+    );
     inner.session("viewer").unwrap().info.view_only = false;
     inner.session("viewer").unwrap().desktop_held.set(true);
-    assert!(!check(&inner, "owner", Expected::Mode(0)));
+    assert_eq!(
+        authorize(&inner, "owner", "viewer", Expected::Mode(0)),
+        Err("[td:display.secureDesktop] Secure desktop active".into())
+    );
+    assert_eq!(
+        authorize(&inner, "owner", "viewer", Expected::Curtain),
+        Err("[td:curtain.secureDesktop] Secure desktop active".into())
+    );
     inner.session("viewer").unwrap().desktop_held.set(false);
     inner.session("viewer").unwrap().info.privacy_paused = true;
-    assert!(!check(&inner, "owner", Expected::List(0)));
-    assert!(!check(&inner, "owner", Expected::Curtain));
+    assert_eq!(
+        authorize(&inner, "owner", "viewer", Expected::List(0)),
+        Err("[td:privacy.paused] Host paused screen sharing".into())
+    );
+    assert_eq!(
+        authorize(&inner, "owner", "viewer", Expected::Curtain),
+        Err("[td:privacy.paused] Host paused screen sharing".into())
+    );
 }
 
 #[test]

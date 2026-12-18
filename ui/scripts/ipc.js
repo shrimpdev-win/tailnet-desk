@@ -58,7 +58,11 @@
   });
   const EVENT_NAMES = new Set(Object.values(EVENTS));
   // Rust emits these once per window (emit_to). An Any listener would also receive every other window's copy.
-  const WINDOW_EVENTS = new Set([EVENTS.fileProgress, EVENTS.fileTransferUpdated, EVENTS.frameReady, EVENTS.sessionState, EVENTS.desktopState]);
+  const WINDOW_EVENTS = new Set([
+    EVENTS.fileProgress, EVENTS.fileTransferUpdated, EVENTS.frameReady, EVENTS.sessionState,
+    EVENTS.desktopState, EVENTS.activeMonitors, EVENTS.displayModeChanged, EVENTS.hostCurtainChanged,
+    EVENTS.hostPrivacyChanged,
+  ]);
 
   function invoke(cmd, args) {
     if (!COMMANDS.includes(cmd)) return Promise.reject(new Error('unknown command: ' + cmd));

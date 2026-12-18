@@ -2362,6 +2362,7 @@
   /* tailnet://display-mode-changed — 내 요청의 응답과 같은 내용이면 건너뛰고, 호스트가 스스로 되돌린 경우(시간 초과 등)만 알림 */
   function onModeEvent(ev) {
     if (!ev || ev.sessionId !== sessionId || S.ended) return;
+    if (ev.monitorId != null && !inWin(ev.monitorId)) return;
     if (R.busy) { R.queue.push(ev); return; }
     if (R.seen.includes(modeSig(ev))) return;
     noteResult(ev.monitorId, ev);

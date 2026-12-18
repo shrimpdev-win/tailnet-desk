@@ -406,6 +406,7 @@ impl DisplayModeSession {
                         return;
                     };
                     let request_id = p.request_id.clone();
+                    let device_name = p.device_name.clone();
                     let (current, code) = match s.rollback(gen) {
                         Ok(Some(current)) => (Some(current), "confirmTimeout"),
                         Ok(None) => return,
@@ -418,6 +419,10 @@ impl DisplayModeSession {
                             (None, "applyFailed")
                         }
                     };
+                    let has_original = s
+                        .originals
+                        .get(&device_name)
+                        .is_some_and(|orig| current.as_ref() != Some(&orig.option()));
                     drop(s);
                     on_timeout(WireMessage::DisplayModeResult {
                         request_id,
@@ -426,7 +431,7 @@ impl DisplayModeSession {
                         pending_confirm: false,
                         confirm_secs: 0,
                         reverted: current.is_some(),
-                        has_original: true,
+                        has_original,
                         current,
                         code: Some(code.into()),
                     });
@@ -479,15 +484,17 @@ impl DisplayModeSession {
         let name = s
             .devices
             .get(&monitor_id)
+            .cloned()
             .ok_or(DisplayModeError::UnknownMonitor)?;
-        let original = s
+        let original = *s
             .originals
-            .get(name)
+            .get(&name)
             .ok_or(DisplayModeError::UnknownMonitor)?;
-        s.backend.restore(name, original)?;
-        let current = original.option();
+        s.backend.restore(&name, &original)?;
+        s.originals.remove(&name);
+        s.devices.retain(|_, device| device != &name);
         s.pending = None;
-        Ok(current)
+        Ok(original.option())
     }
 
     pub fn rollback_pending_if_matching(&self, gen: u64) -> Result<Option<DisplayModeOption>> {
@@ -607,6 +614,9 @@ mod tests {
         s.confirm("four", 0).unwrap();
         assert_eq!(s.revert("restore", 0, true).unwrap(), mode(1920));
         assert_eq!(fake.get("a"), mode(1920));
+        assert_eq!(s.original("a"), None);
+        s.set("five", 0, "a", mode(1280), |_| {}).unwrap();
+        assert_eq!(s.original("a"), Some(mode(1920)));
     }
 
     #[test]
@@ -621,13 +631,19 @@ mod tests {
         s.set("second", 0, "a", mode(1440), move |m| tx.send(m).unwrap())
             .unwrap();
         assert!(matches!(rx.recv_timeout(Duration::from_secs(3)).unwrap(),
-            WireMessage::DisplayModeResult{request_id,monitor_id:0,ok:false,reverted:true,code:Some(reason),..}
+            WireMessage::DisplayModeResult{request_id,monitor_id:0,ok:false,reverted:true,has_original:true,code:Some(reason),..}
                 if request_id=="second" && reason=="confirmTimeout"));
         assert_eq!(s.pending_generation(), None);
         assert_eq!(fake.get("a"), mode(1280));
         s.restore_all_originals().unwrap();
         assert_eq!(fake.get("a"), mode(1920));
         assert_eq!(s.original("a"), None);
+        let (tx, rx) = mpsc::channel();
+        s.set("third", 0, "a", mode(1440), move |m| tx.send(m).unwrap())
+            .unwrap();
+        assert!(matches!(rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+            WireMessage::DisplayModeResult{request_id,monitor_id:0,ok:false,reverted:true,has_original:false,code:Some(reason),..}
+                if request_id=="third" && reason=="confirmTimeout"));
     }
 
     #[test]

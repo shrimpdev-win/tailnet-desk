@@ -523,7 +523,16 @@ mod tests {
         assert!(defaults.toolbar_defaults_v2);
         assert_eq!(
             defaults.hidden_toolbar_items,
-            ["scale", "fileList", "magnet", "viewOnly", "keyframe", "sas", "help"]
+            [
+                "scale",
+                "fileList",
+                "magnet",
+                "viewOnly",
+                "hostCurtain",
+                "keyframe",
+                "sas",
+                "help",
+            ]
         );
         for hidden in [vec![], vec!["quality".to_owned()]] {
             let mut legacy = serde_json::to_value(&defaults).unwrap();

@@ -552,7 +552,7 @@ impl Operation {
                 0
             },
             reverted: ok && reverting,
-            has_original: original().is_some(),
+            has_original: original().is_some_and(|orig| current.as_ref() != Some(&orig)),
             current,
             code,
         })

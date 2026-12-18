@@ -1089,7 +1089,7 @@ async fn read_packets(
                         crate::viewer::removed(app, id, mid);
                     }
                 }
-                display::emit_viewers(
+                display::emit_desktop(
                     app,
                     id,
                     "tailnet://active-monitors",
