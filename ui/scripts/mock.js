@@ -254,7 +254,7 @@
     }
     const capabilities = ['dirtyRectBgra', 'dirtyRectZlib', 'clipboardText', 'multiMonitor', 'multiMonitorStream', 'fileTransfer'].concat(P.get('sas') === '1' ? ['sendSas'] : []);
     if (P.get('desktopState') !== '0') capabilities.push('desktopState');
-    if (P.get('oldFiles') !== '1' && capabilities.includes('desktopState')) capabilities.push('hostFilePicker');
+    if (P.get('oldFiles') !== '1' && capabilities.includes('desktopState')) capabilities.push('hostFilePicker', 'remoteFileReveal');
     if (P.get('actions') !== '0') capabilities.push('quickActionChord');
     if (P.get('windowMove') !== '0' && capabilities.includes('desktopState')) {
       capabilities.push('moveWindow');
@@ -1171,6 +1171,21 @@
       TD.mock.folderOpened.push(transferId);
       return true;
     },
+    async reveal_remote_transfer({ sessionId, transferId }) {
+      const check = () => {
+        const info = getSession(sessionId);
+        if (!myLabel(sessionId) || info?.state !== 'connected') throw 'Session unavailable';
+        if (!info.capabilities.includes('remoteFileReveal')) throw 'Remote folder reveal requires host update';
+        if (info.viewOnly || info.displayState !== 'ready' || info.activeDesktop !== 'default') throw 'File receive requires control';
+        const x = transfers.get(transferId);
+        if (!x || x.isHost || x.sessionId !== sessionId || x.direction !== 'send' || x.state !== 'done') throw 'Unknown transfer';
+      };
+      check();
+      if (TD.mock.revealDelay) { await sleep(TD.mock.revealDelay); check(); }
+      if (TD.mock.revealError) throw TD.mock.revealError;
+      TD.mock.remoteRevealed.push({ sessionId, transferId });
+      return true;
+    },
     async copy_transfer_path({ transferId }) {
       if (!transfers.get(transferId)) throw '[td:transfer.notFound] Download no longer exists';
       TD.mock.pathCopied.push(transferId);
@@ -1216,7 +1231,7 @@
 
   TD.mock = {
     invoke, listen, runs: [], windowMoves: [], scenario, simulateApproval, simulateReconnect, pendingWindow: null, downloadsOpened: 0, lastOpen: null,
-    folderOpened: [], pathCopied: [], _label: null,
+    folderOpened: [], pathCopied: [], remoteRevealed: [], revealDelay: 0, revealError: null, _label: null,
     get clipboardSync() { return Object.fromEntries(Object.entries(readSessions()).map(([id, info]) => [id, info.clipboardAutoSync])); },
     vddResult: null, waitFrame: P.get('waitFrame') === '1', keyRequests: 0, sasRequests: 0,
     cancels: [], pendingQueries: 0, picks: 0, vddAdds: [],

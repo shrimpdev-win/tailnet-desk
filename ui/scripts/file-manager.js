@@ -5,11 +5,12 @@
   const stages = ['queued', 'selecting', 'hashing', 'offered', 'transferring'];
   const activeState = state => stages.includes(state);
 
-  function create({ sessionId, peerName, canRequest, canFile, sendBlock, acceptsDrops, fmtSize, focusCanvas, open, close }) {
+  function create({ sessionId, peerName, canRequest, canFile, sendBlock, acceptsDrops, fmtSize, focusCanvas, open, close,
+    canRemoteReveal = () => false, revealBlock = () => '' }) {
     const fcard = $('#fcard'), drop = $('#drop'), badge = $('#flist-n'), manager = $('#b-file');
     const send = $('#file-send'), input = $('#file-pick'), request = $('#file-request');
     const sendTab = $('#file-received'), receiveTab = $('#file-sent');
-    const records = new Map(), dismissed = new Set();
+    const records = new Map(), dismissed = new Set(), revealing = new Set();
     let snapshot = 0, picking = false, requesting = false, manual = false, reading = false, readError = false, dragError = false;
     const receiving = () => !$('#sent-panel').hidden;
     const direction = () => receiving() ? 'receive' : 'send';
@@ -43,6 +44,30 @@
       $('#file-refresh').disabled = reading;
       for (const pane of [$('#sent-panel'), $('#received-panel')]) pane.setAttribute('aria-busy', String(reading));
       for (const button of fcard.querySelectorAll('.file-retry')) button.disabled = receiving() ? request.disabled : send.disabled;
+      const tip = revealLabel();
+      for (const button of fcard.querySelectorAll('.file-remote-reveal')) {
+        syncReveal(button);
+        button.setAttribute('aria-label', tip);
+        button.dataset.tip = tip;
+      }
+    }
+
+    const revealLabel = () => (!canRemoteReveal() && revealBlock()) || t('원격 PC에서 파일 위치 열기');
+    function syncReveal(button) {
+      const busy = revealing.has(button.dataset.tid);
+      button.disabled = !canRemoteReveal() || busy;
+      button.setAttribute('aria-busy', String(busy));
+    }
+    async function revealRemote(id) {
+      if (!canRemoteReveal() || revealing.has(id)) return;
+      revealing.add(id);
+      refresh();
+      try {
+        await ipc.revealRemoteTransfer(sessionId, id);
+        focusCanvas();
+        TD.toast(t('원격 PC에서 폴더를 열었습니다'), 'ok', { key: 'remote-reveal' });
+      } catch (e) { TD.toast(t('폴더를 열 수 없습니다') + ' · ' + ipc.errText(e), 'err'); }
+      finally { revealing.delete(id); refresh(); }
     }
 
     // A picker result or a second event channel may trail a more recent progress notification.
@@ -103,9 +128,13 @@
     function rowEl(r) {
       const btns = [];
       if (activeState(r.state)) btns.push(TD.ib('close', t(r.direction === 'receive' ? '{file} 받기 취소' : '{file} 전송 취소', { file: r.name }), () => ipc.cancelFileTransfer(r.id).catch((e) => TD.toast(ipc.errText(e), 'err')), { sm: true, tip: t('취소') }));
-      else if (r.state === 'done') {
-        btns.push(TD.ib('folder', t('파일 위치 열기'), () => ipc.openTransferFolder(r.id).catch((e) => TD.toast(t('폴더를 열 수 없습니다') + ' · ' + ipc.errText(e), 'err')), { sm: true }));
-        btns.push(TD.ib('copy', t('경로 복사'), () => ipc.copyTransferPath(r.id).then(() => TD.toast(t('경로를 복사했습니다'), 'ok', { key: 'copy-path' })).catch((e) => TD.toast(ipc.errText(e), 'err')), { sm: true }));
+      else if (r.state === 'done' && r.direction === 'send') {
+        const btn = TD.ib('folder', revealLabel(), () => revealRemote(r.id), { sm: true, cls: 'file-remote-reveal', data: { tid: r.id } });
+        syncReveal(btn);
+        btns.push(btn);
+      } else if (r.state === 'done') {
+        btns.push(TD.ib('folder', t('내 PC에서 파일 위치 열기'), () => ipc.openTransferFolder(r.id).catch((e) => TD.toast(t('폴더를 열 수 없습니다') + ' · ' + ipc.errText(e), 'err')), { sm: true }));
+        btns.push(TD.ib('copy', t('내 PC 경로 복사'), () => ipc.copyTransferPath(r.id).then(() => TD.toast(t('경로를 복사했습니다'), 'ok', { key: 'copy-path' })).catch((e) => TD.toast(ipc.errText(e), 'err')), { sm: true }));
       } else if (r.state === 'failed') {
         // Drop authorization is single-use. A retry starts a new selection and keeps the failed row.
         const isReceive = r.direction === 'receive';

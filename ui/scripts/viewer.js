@@ -1849,15 +1849,23 @@
 
   // Keep file browsing available even when this session cannot send.
   const acceptsDrops = () => !TD.dialogOpen() && !picker.active() && !TD.monitorMenu.active();
+  const hasCap = name => !!S.info?.capabilities?.includes(name);
+  const canFile = () => !!S.info && !S.ended && !S.reconnecting && !S.info.viewOnly && canTransfer() && hasCap('fileTransfer');
   const fileManager = TD.fileManager.create({
     focusCanvas,
     sessionId, acceptsDrops, fmtSize, peerName: peerTitle,
-    canRequest: () => S.info?.capabilities?.includes('hostFilePicker'),
-    canFile: () => S.info && !S.ended && !S.reconnecting && !S.info.viewOnly && canTransfer() &&
-      S.info.capabilities?.includes('fileTransfer'),
+    canRequest: () => hasCap('hostFilePicker'),
+    canFile,
     sendBlock: () => S.info?.viewOnly ? t('파일 보내기 · 보기 전용') :
       S.ended || S.reconnecting || !canTransfer() ? transferHint('파일 보내기 · 원격 화면 대기 중') :
         t('파일 보내기 · 이 PC 미지원'),
+    canRemoteReveal: () => canFile() && hasCap('remoteFileReveal'),
+    revealBlock: () => {
+      if (!S.info || S.ended || S.reconnecting || S.display === 'waitingDisplay') return transferHint('파일 보내기 · 원격 화면 대기 중');
+      if (S.info.viewOnly) return t('보기 전용에서는 원격 폴더를 열 수 없습니다');
+      if (!canFile()) return t('원격 PC가 잠금/보안 화면입니다');
+      return hasCap('remoteFileReveal') ? '' : t('원격 PC 폴더 열기 · 상대 PC 앱을 업데이트하세요');
+    },
     open: () => openFiles(false),
     close: closeFiles,
   });
@@ -2132,7 +2140,7 @@
       }
       return changed;
     }
-    cv.addEventListener('pointermove', (e) => {
+    const onMove = (e) => {
       if (!canInput() || paneDrag || !acceptsDrops() || (e.buttons && !S.buttons.size)) return;
       const n = norm(e, p);
       if (n.inside) picker.point(p.mid, e);
@@ -2142,6 +2150,17 @@
       if (since >= MOVE_INTERVAL_MS) { clearTimeout(S.move.timer); S.move.timer = null; sendMove(n); return; }
       S.move.queued = n;
       if (!S.move.timer) S.move.timer = setTimeout(() => { S.move.timer = null; if (S.move.queued && canInput()) sendMove(S.move.queued); }, Math.ceil(MOVE_INTERVAL_MS - since));
+    };
+    // Raw updates skip frame alignment. The aligned pointermove that follows repeats the last raw
+    // sample, so drop only that echo: chorded buttons arrive as pointermove alone.
+    let raw = null;
+    if ('onpointerrawupdate' in window) cv.addEventListener('pointerrawupdate', (e) => {
+      raw = { id: e.pointerId, buttons: e.buttons, at: e.timeStamp };
+      onMove(e);
+    });
+    cv.addEventListener('pointermove', (e) => {
+      if (raw && e.isTrusted && raw.id === e.pointerId && raw.buttons === e.buttons && e.timeStamp <= raw.at) return;
+      onMove(e);
     });
     cv.addEventListener('pointerdown', (e) => {
       if (paneDrag || !acceptsDrops()) return;
