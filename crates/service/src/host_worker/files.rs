@@ -10,7 +10,10 @@
 //!   with `FILE_FLAG_OPEN_REPARSE_POINT`, verifies full SHA-256 before atomic `FileRenameInfo`
 //!   publication (never overwriting existing files), and removes `.part` on any failure/cancel.
 mod console;
+mod reveal;
 mod selection;
+pub(super) use reveal::handle_reveal_received_file;
+use reveal::CompletedReceive;
 pub use selection::serve_local_selection;
 
 use super::{
@@ -20,7 +23,7 @@ use super::{
 use crate::console_desktop;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fs::{self, File, OpenOptions},
     io::{ErrorKind, Write},
     net::Ipv4Addr,
@@ -976,6 +979,7 @@ struct PendingTransfer {
     attach_tx: Option<oneshot::Sender<TailnetTlsStream>>,
     cancel_tx: watch::Sender<bool>,
     sealed: bool,
+    session_ended: bool,
 }
 
 impl PendingTransfer {
@@ -996,6 +1000,8 @@ pub(crate) struct FileTransferRegistry {
 struct RegistryState {
     last_instance: u64,
     active: HashMap<String, PendingTransfer>,
+    completed: VecDeque<CompletedReceive>,
+    reveal_times: HashMap<String, VecDeque<Instant>>,
 }
 
 pub(crate) struct RegisteredTransfer {
@@ -1068,6 +1074,7 @@ impl FileTransferRegistry {
                 attach_tx: Some(attach_tx),
                 cancel_tx,
                 sealed: false,
+                session_ended: false,
             },
         );
         Ok(RegisteredTransfer {
@@ -1156,15 +1163,25 @@ impl FileTransferRegistry {
     }
 
     pub(crate) fn cancel_session(&self, session_id: &str) {
-        let active = &mut self.lock().active;
-        for entry in active.values_mut().filter(|e| e.session_id == session_id) {
+        let mut state = self.lock();
+        state.completed.retain(|e| e.session_id != session_id);
+        state.reveal_times.remove(session_id);
+        for entry in state
+            .active
+            .values_mut()
+            .filter(|e| e.session_id == session_id)
+        {
+            entry.session_ended = true;
             entry.request_cancel();
         }
     }
 
     pub(crate) fn cancel_all(&self) {
-        let active = &mut self.lock().active;
-        for entry in active.values_mut() {
+        let mut state = self.lock();
+        state.completed.clear();
+        state.reveal_times.clear();
+        for entry in state.active.values_mut() {
+            entry.session_ended = true;
             entry.request_cancel();
         }
     }
@@ -1558,7 +1575,7 @@ async fn run_receive_transfer(
     let desktop = snapshot.clone();
     let transfers = registry.clone();
     let id = transfer_id.to_owned();
-    let worker = tokio::task::spawn_blocking(move || -> Result<String, FileError> {
+    let worker = tokio::task::spawn_blocking(move || -> Result<_, FileError> {
         let check = || -> Result<(), FileError> {
             if receive_permitted(&owner, &desktop) && !transfers.is_cancelled(&id, instance_id) {
                 Ok(())
@@ -1576,12 +1593,16 @@ async fn run_receive_transfer(
         })?;
         check()?;
         partial.verify(&hash)?;
-        partial.publish(&name, || {
+        let dir = &partial.downloads;
+        let user_sid = dir.actor.user_sid()?;
+        let (path, final_path) = (dir.dir_path.clone(), dir.final_dir_path.clone());
+        let saved = partial.publish(&name, || {
             check()?;
             transfers
                 .begin_commit(&owner.session_id, &id, instance_id)
                 .map_err(FileError::from)
-        })
+        })?;
+        Ok((path, final_path, saved, user_sid))
     });
 
     let feed = async {
@@ -1609,11 +1630,21 @@ async fn run_receive_transfer(
         let _ = tx.send(DiskWrite::Finish).await;
         Ok(())
     };
-    let ((), saved) = tokio::try_join!(feed, async {
+    let ((), (dir_path, final_dir_path, saved, user_sid)) = tokio::try_join!(feed, async {
         worker
             .await
             .map_err(|_| FileError::new("File worker stopped"))?
     })?;
+    registry.record_completed(CompletedReceive {
+        session_id: shared.session_id.clone(),
+        peer_id: shared.peer.peer_id.clone(),
+        transfer_id: transfer_id.clone(),
+        instance_id,
+        dir_path,
+        final_dir_path,
+        saved_name: saved.clone(),
+        user_sid,
+    });
     Ok(saved)
 }
 
@@ -1650,7 +1681,7 @@ mod tests {
         }
     }
 
-    fn temp_actor(tag: &str) -> (PathBuf, FileActor) {
+    pub(super) fn temp_actor(tag: &str) -> (PathBuf, FileActor) {
         let dir = std::env::temp_dir().join(format!(
             "tnd-svc-files-{tag}-{:016x}",
             rand::random::<u64>()
@@ -1659,7 +1690,7 @@ mod tests {
         (dir.clone(), FileActor::CurrentProcessForTest(dir))
     }
 
-    fn sample_peer() -> VerifiedPeer {
+    pub(super) fn sample_peer() -> VerifiedPeer {
         VerifiedPeer {
             peer_id: "viewer-peer".into(),
             tailnet_name: "office.ts.net".into(),

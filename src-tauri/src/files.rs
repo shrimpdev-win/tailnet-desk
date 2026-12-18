@@ -4,6 +4,8 @@ mod history;
 pub(crate) mod host_pick;
 pub(crate) mod inbox;
 mod picker;
+mod reveal;
+pub(crate) use reveal::handle_remote_reveal;
 
 use crate::{
     state::{now_unix, AppState, Session, UiPreferencesDto, R},
@@ -95,6 +97,8 @@ struct Registry {
     send_slots: HashMap<String, Weak<Semaphore>>,
     drops: HashMap<String, Vec<(Instant, Vec<PathBuf>)>>,
     history: TransferHistory,
+    remote_reveals: HashMap<(String, String), oneshot::Sender<Result<(), &'static str>>>,
+    reveal_times: HashMap<String, std::collections::VecDeque<Instant>>,
     candidate: Option<picker::Candidate>,
 }
 
@@ -141,6 +145,9 @@ impl Transfers {
         for transfer in registry.active.values().filter(|p| p.dto.session_id == id) {
             transfer.request_cancel();
         }
+        registry
+            .remote_reveals
+            .retain(|(session, _), _| session != id);
         let prefix = format!("viewer-{id}-w");
         registry
             .drops
@@ -294,7 +301,12 @@ struct Offer {
 }
 
 async fn send_control(tx: &mpsc::Sender<WireMessage>, control: WireMessage) -> R<()> {
-    timeout(CONTROL_TIMEOUT, tx.send(control))
+    reserve_control(tx).await?.send(control);
+    Ok(())
+}
+
+async fn reserve_control(tx: &mpsc::Sender<WireMessage>) -> R<mpsc::Permit<'_, WireMessage>> {
+    timeout(CONTROL_TIMEOUT, tx.reserve())
         .await
         .map_err(|_| "File control queue timed out")?
         .map_err(|_| "File control channel closed".into())
@@ -636,18 +648,23 @@ impl Job {
             }
         };
         // A cancelled waiter has no remote transfer to cancel.
+        let mut reserved = None;
         if let Some(notice) = notice.filter(|_| receive || self.offer_sent) {
-            if let Err(error) = send_control(&self.tx, notice).await {
-                tracing::warn!("File transfer status could not be delivered");
-                if self.dto.state == "done" {
-                    self.dto.state = "failed";
-                    self.dto.error = Some(format!("File saved, completion unconfirmed: {error}"));
-                } else if self.dto.error.is_none() {
-                    self.dto.error = Some(error);
+            match reserve_control(&self.tx).await {
+                Ok(permit) => reserved = Some((permit, notice)),
+                Err(error) => {
+                    tracing::warn!("File transfer status could not be delivered");
+                    if self.dto.state == "done" {
+                        self.dto.state = "failed";
+                        self.dto.error =
+                            Some(format!("File saved, completion unconfirmed: {error}"));
+                    } else if self.dto.error.is_none() {
+                        self.dto.error = Some(error);
+                    }
                 }
             }
         }
-        // Make the record available before notifying a window that can reveal it.
+        // Publish history before either the peer or a local window can request a reveal.
         {
             let state = self.app.state::<AppState>();
             let mut registry = state.transfers.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -657,6 +674,9 @@ impl Job {
                 self.local_path.take(),
                 self.root_dir.take(),
             );
+        }
+        if let Some((permit, notice)) = reserved {
+            permit.send(notice);
         }
         self.emit();
     }
@@ -1069,6 +1089,15 @@ fn spawn_receive(mut job: Job, source: Incoming) {
 pub(crate) fn handle(app: &AppHandle, id: &str, msg: WireMessage) -> R<()> {
     let state = app.state::<AppState>();
     let (transfer_id, reply) = match msg {
+        WireMessage::RevealReceivedFileResult {
+            transfer_id,
+            ok,
+            reason,
+        } => {
+            return state
+                .transfers
+                .resolve_reveal(id, transfer_id, ok, reason.as_deref());
+        }
         WireMessage::HostFilePick { transfer_id, token } => {
             return host_pick::admit(app, id, transfer_id, Zeroizing::new(token));
         }
@@ -1416,6 +1445,22 @@ fn copy_local_text(text: &str) -> R<bool> {
             .map_err(|_| "Cannot copy transfer path")?;
         Ok(clipboard_sequence())
     })
+}
+
+#[tauri::command]
+pub(crate) async fn reveal_remote_transfer(
+    app: AppHandle,
+    window: WebviewWindow,
+    session_id: String,
+    transfer_id: String,
+) -> R<bool> {
+    reveal::request(
+        &app.state::<AppState>(),
+        window.label(),
+        session_id,
+        transfer_id,
+    )
+    .await
 }
 
 #[tauri::command]

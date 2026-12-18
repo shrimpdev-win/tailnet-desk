@@ -8,6 +8,15 @@ use bytes::{Buf, BufMut};
 pub const MAX_FILE_CHUNK_BYTES: usize = 256 * 1024;
 const OFFSET_LEN: usize = 8;
 
+/// Both host actions depend on transfer support and live desktop state.
+pub fn restrict_file_extensions(base: &[String], extra: &mut Vec<String>) {
+    if !base.iter().any(|e| e == crate::EXT_FILE_TRANSFER)
+        || !base.iter().any(|e| e == crate::EXT_DESKTOP_STATE)
+    {
+        extra.retain(|e| e != crate::EXT_HOST_FILE_PICKER && e != crate::EXT_REMOTE_FILE_REVEAL);
+    }
+}
+
 /// Safe, stable values for the existing FileAccept/FileComplete reason field.
 /// Never pass arbitrary peer text, local paths or OS details to the other side.
 pub mod transfer_reason {
@@ -19,6 +28,39 @@ pub mod transfer_reason {
     pub const VERIFY: &str = "Remote file verification failed";
     pub const WRITE: &str = "Download failed";
     pub const DECLINED: &str = "File offer declined";
+
+    pub const UNKNOWN: &str = "Unknown transfer";
+    pub const RATE_LIMITED: &str = "Too many folder open requests";
+    pub const OPEN_FAILED: &str = "Cannot open transfer folder";
+
+    pub fn reveal_from_wire(reason: Option<&str>) -> &'static str {
+        [
+            DESKTOP,
+            USER,
+            BUSY,
+            DESTINATION,
+            UNKNOWN,
+            RATE_LIMITED,
+            OPEN_FAILED,
+        ]
+        .into_iter()
+        .find(|code| Some(*code) == reason)
+        .unwrap_or(OPEN_FAILED)
+    }
+
+    pub fn reveal_from_local(error: &str) -> &'static str {
+        match error {
+            "Non-elevated console user unavailable" | "Console user impersonation unavailable" => {
+                USER
+            }
+            "Transfer permission revoked"
+            | "File transfer is unavailable"
+            | "Receive not permitted"
+            | "Receive cancelled" => DESKTOP,
+            "Unsafe file name" | "Cannot open destination directory" => DESTINATION,
+            _ => reveal_from_wire(Some(error)),
+        }
+    }
 
     pub fn from_wire(reason: Option<&str>, accepted: bool) -> &'static str {
         [BUSY, DESKTOP, USER, DESTINATION, METADATA, VERIFY, WRITE]
