@@ -192,6 +192,8 @@
     const setHost = (hc) => { app.host = hc; ctx.onChange(); render(); };
     const modes = Array.isArray(host.authModes) ? host.authModes : ['hostApprovalPopup'].concat(host.unattendedPinConfigured ? ['unattendedPin'] : []);
     const pinOn = modes.includes('unattendedPin') || !!host.unattendedPinConfigured;
+    const serviceSystem = !!(app.service && app.service.runningAsSystem);
+    const uacOn = serviceSystem && (host.allowUacControl ?? host.uacControlReady) === true;
     return [
       group(t('접속 보안'), [
         kv(t('원격 허용'), t('켜면 이 PC의 Tailscale IP(100.x)에서만 연결을 받습니다.\nLAN · 공인 IP에는 열리지 않습니다.'),
@@ -207,6 +209,19 @@
             ? [TD.badge(t('설정됨'), 'ok'), h('button', { class: 'btn sm', type: 'button', text: t('변경'), attrs: { 'aria-label': t('무인 PIN 변경') }, on: { click: () => pinDialog(setHost) } }), h('button', { class: 'btn sm danger', type: 'button', text: t('해제'), attrs: { 'aria-label': t('무인 PIN 해제') }, on: { click: async () => { const r = await guard(() => ipc.setUnattendedPin(false, null), t('무인 PIN 해제')); if (r) setHost(r); } } })]
             : [TD.badge(t('꺼짐'), ''), h('button', { class: 'btn sm', type: 'button', text: t('설정'), attrs: { 'aria-label': t('무인 PIN 설정') }, on: { click: () => pinDialog(setHost) } })]),
           !pinOn && host.recovery?.resetPin ? t('이전 PIN은 비활성화되었습니다. 무인 접속을 사용하려면 새 PIN을 설정하세요.') : t('기본은 꺼짐 · 승인 팝업만 사용')),
+        kv(t('UAC 보안 화면 원격 제어'),
+          t('켜면 원격 제어 중 관리자 권한 확인(UAC) 화면을 그대로 보고 조작할 수 있습니다.\n끄면 UAC 화면이 열릴 때 화면을 가리고 입력을 멈춥니다. 보기 전용 · 클립보드 · 파일 전송은 항상 차단됩니다.'),
+          switchRow('allowUacControl', t('UAC 보안 화면 원격 제어'), uacOn, (on) => ipc.setAllowUacControl(on), {
+            ok: (on) => (on ? t('UAC 보안 화면 원격 제어 켜짐') : t('UAC 보안 화면 원격 제어 꺼짐')),
+            done: setHost,
+            disabled: !serviceSystem,
+          }),
+          !serviceSystem
+            ? t('Windows 시스템 서비스(TailnetDeskSvc)가 설치·실행 중일 때만 사용할 수 있습니다')
+            : uacOn
+              ? t('기본 켜짐 · 관리자 권한 확인(UAC) 창을 원격으로 보고 조작합니다')
+              : t('꺼짐 · UAC 화면이 열리면 원격 화면과 입력을 일시 중지합니다'),
+          'allowUacControl'),
       ]),
       group(t('연결 받기'), [
         kv(t('수신 주소'), t('Tailscale 인터페이스(100.64.0.0/10)에만 바인딩합니다.'), !host.enabled
@@ -266,12 +281,19 @@
   /* ---------- 시스템 · VDD ---------- */
   function systemPanel(app) {
     const s = app.service, v = app.virtualDisplay, enc = app.hardwareEncoder;
-    const uac = app.host?.uacControlReady === true;
+    const serviceSystem = !!(s && s.runningAsSystem);
+    const uacOn = serviceSystem && (app.host?.allowUacControl ?? app.host?.uacControlReady) === true;
     const desk = { default: [t('사용자 데스크톱'), 'ok'], winlogon: [t('잠금 · 로그인'), 'warn'], screenSaver: [t('화면 보호기'), 'warn'] }[s && s.activeDesktop] || [t('알 수 없음'), ''];
     return [
       group(t('서비스'), [
         kv('TailnetDeskSvc', null, s ? TD.badge(s.runningAsSystem ? t('실행 중') : t('사용자 권한'), s.runningAsSystem ? 'ok' : 'warn', 'v' + s.version + ' · ' + s.pipeName) : TD.badge(t('중지됨'), 'err')),
-        kv(t('UAC 보안 화면 제어'), null, TD.badge(uac ? t('활성') : t('미허용 — 설치 시 허용 필요'), uac ? 'ok' : 'warn'), null, 'uacControl'),
+        kv(
+          t('UAC 보안 화면 제어'),
+          null,
+          !serviceSystem ? TD.badge(t('서비스 필요'), 'warn') : uacOn ? TD.badge(t('활성'), 'ok') : TD.badge(t('꺼짐'), ''),
+          !serviceSystem ? t('Windows 시스템 서비스(TailnetDeskSvc)가 필요합니다') : uacOn ? null : t('설정 › 호스트 보안에서 켤 수 있습니다'),
+          'uacControl'
+        ),
         kv(t('활성 데스크톱'), t('현재 콘솔 세션의 입력 데스크톱입니다.'), TD.badge(desk[0], desk[1])),
         kv('Ctrl+Alt+Del', t('원격에서 SAS(Ctrl+Alt+Del)를 보내려면 설치 시 "SoftwareSASGeneration" 정책 옵션을 켜야 합니다.'), TD.badge(s && s.sasPolicyEnabled ? t('허용') : t('꺼짐'), s && s.sasPolicyEnabled ? 'ok' : '')),
       ]),
@@ -408,6 +430,7 @@
     else if (!failed) failed = vRes.reason;
     if (snapRes.status === 'fulfilled' && snapRes.value?.host && app.host) {
       app.host.uacControlReady = snapRes.value.host.uacControlReady;
+      app.host.allowUacControl = snapRes.value.host.allowUacControl;
     }
     ctx.onChange();
     render();
@@ -418,7 +441,7 @@
   /* ---------- 화면 · 언어 ---------- */
   const DEFAULT_PREFS = {
     theme: 'system', closeToTray: true, defaultQuality: 'auto', showRemoteBanner: false, language: 'system', hiddenToolbarItems: TD.DEFAULT_HIDDEN, toolbarDefaultsV2: true, clipboardAutoSync: true, shareClipboardToViewer: true, peerConnectPresets: {},
-    toolbarClickOnly: false, fileReceiveDir: null, peerAliases: {}, magneticSnap: true, autoCreateVddOnHeadless: false, allowRemoteVddControl: false, cleanupTempVddOnDisconnect: false, autoStartWithWindows: false,
+    toolbarClickOnly: false, fileReceiveDir: null, peerAliases: {}, magneticSnap: true, autoCreateVddOnHeadless: false, allowRemoteVddControl: false, cleanupTempVddOnDisconnect: false, autoStartWithWindows: false, allowUacControl: true,
   };
   /* 설정 저장(낙관적 표시 · 단일 직렬 큐) — 실패한 필드만 되돌리고 그 행 아래 오류 + [다시 시도] */
   let prefsTail = Promise.resolve();

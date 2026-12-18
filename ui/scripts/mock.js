@@ -22,6 +22,7 @@
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const SKEY = 'td.mock.sessions';
   const PKEY = 'td.mock.prefs';
+  const UKEY = 'td.mock.uac';
   const WKEY = 'td.mock.wins';
   const ACTION_KEY = 'td.mock.actions.';
   const ACTION_STORE = 'td.mock.clientActions';
@@ -128,7 +129,7 @@
   const DEFAULT_PREFS = {
     theme: 'system', closeToTray: true, defaultQuality: 'auto', showRemoteBanner: false, language: 'system', hiddenToolbarItems: TD.DEFAULT_HIDDEN, toolbarDefaultsV2: true, clipboardAutoSync: true, shareClipboardToViewer: true, peerConnectPresets: {},
     // v0.4 (§11.4)
-    toolbarClickOnly: false, fileReceiveDir: null, peerAliases: {}, magneticSnap: true, autoCreateVddOnHeadless: false, allowRemoteVddControl: false, cleanupTempVddOnDisconnect: false, autoStartWithWindows: false,
+    toolbarClickOnly: false, fileReceiveDir: null, peerAliases: {}, magneticSnap: true, autoCreateVddOnHeadless: false, allowRemoteVddControl: false, cleanupTempVddOnDisconnect: false, autoStartWithWindows: false, allowUacControl: true,
   };
   /* §11.4 별칭: 트림 1..=48자 · 제어문자 금지 */
   const aliasOk = (v) => typeof v === 'string' && v.trim().length >= 1 && v.trim().length <= 48 && !/[\u0000-\u001f\u007f]/.test(v);
@@ -156,6 +157,7 @@
       autoStartWithWindows: !!o.autoStartWithWindows,
       allowRemoteVddControl: !!o.allowRemoteVddControl,
       cleanupTempVddOnDisconnect: !!o.cleanupTempVddOnDisconnect,
+      allowUacControl: o.allowUacControl !== false,
     };
   }
   function loadPrefs() {
@@ -175,6 +177,28 @@
       presets: ['1280x720@60', '1920x1080@60', '2560x1440@60', '3840x2160@60'], canManage: driverState === 'ready',
     };
   }
+  function readStoredUac() {
+    try {
+      const raw = localStorage.getItem(UKEY);
+      if (raw === '0') return false;
+      if (raw === '1') return true;
+    } catch (e) { /* 무시 */ }
+    return null;
+  }
+  function writeStoredUac(enabled) {
+    try { localStorage.setItem(UKEY, enabled ? '1' : '0'); } catch (e) { /* 무시 */ }
+  }
+  const serviceSystem = P.get('noservice') !== '1' && P.get('service') !== 'user';
+  const initPrefs = loadPrefs();
+  const uacParam = P.get('uac');
+  const storedUac = readStoredUac();
+  const initialAllowUac = serviceSystem && (
+    uacParam === '0' ? false
+      : uacParam === '1' ? true
+        : storedUac !== null ? storedUac
+          : initPrefs.allowUacControl !== false
+  );
+  if (serviceSystem) initPrefs.allowUacControl = initialAllowUac;
   const state = {
     tailnet: {
       installed: true, running: scenario !== 'error', tailnetName: 'shrimp-home.ts.net', selfIp: '100.94.7.12', selfHostName: 'MY-DESKTOP',
@@ -182,15 +206,16 @@
       warning: scenario === 'error' ? 'tailscale.exe status 응답 없음 (exit 1). 12분 전 목록을 표시합니다.' : null,
     },
     host: {
-      uacControlReady: P.get('uac') === '1',
+      allowUacControl: initialAllowUac,
+      uacControlReady: initialAllowUac,
       enabled: scenario !== 'empty', bindIp: '100.94.7.12', port: 41730, requireApprovalPopup: true,
       unattendedPinConfigured: scenario === 'stress', hostFingerprintSha256: '4C:9E:21:B7:0D:5A:E3:11:6F:A0:28:D4:91:0C:7B:E2:44:5A:D8:16:2B:90:4E:11:C7:AF:63:D0:C4:5D:E8:20',
       firewallRuleActive: scenario !== 'empty' && scenario !== 'error',
     },
-    service: { runningAsSystem: true, activeSessionId: 1, activeDesktop: 'default', sasPolicyEnabled: false, pipeName: '\\\\.\\pipe\\TailnetDeskSvcV1', version: '1.0.0' },
+    service: { runningAsSystem: serviceSystem, activeSessionId: 1, activeDesktop: 'default', sasPolicyEnabled: false, pipeName: '\\\\.\\pipe\\TailnetDeskSvcV1', version: '1.0.0' },
     virtualDisplay: vddStatus(),
     hardwareEncoder: { mfH264Available: true, preferredVendor: 'NVIDIA', fallbackReason: null },
-    prefs: loadPrefs(),
+    prefs: initPrefs,
     approvals: [],
   };
   /* B2: 승인 팝업은 항상 켜짐 · PIN 이 있으면 무인 PIN 추가 (HostConfigDto.authModes) */
@@ -1121,6 +1146,20 @@
       if (enabled && P.get('autostart') === 'disabled') throw '[td:autostart.disabled] Enable TailnetDesk in Windows Startup apps';
       return savePrefs(Object.assign({}, state.prefs, { autoStartWithWindows: !!enabled }));
     },
+    async set_allow_uac_control({ enabled }) {
+      if (P.has('sessionId')) throw 'Main window only';
+      await sleep(Number(P.get('qabusy')) || 0);
+      if (!state.service || !state.service.runningAsSystem) throw '[td:service.unavailable] Service unavailable';
+      if (P.get('uacfail') === 'admin') throw '[td:host.adminRequired] An administrator configured this host';
+      const next = !!enabled;
+      state.host.allowUacControl = next;
+      state.host.uacControlReady = next;
+      writeStoredUac(next);
+      savePrefs(Object.assign({}, state.prefs, { allowUacControl: next }));
+      const dto = hostDto();
+      emit('tailnet://host-state-changed', JSON.parse(JSON.stringify(dto)));
+      return dto;
+    },
     async trust_peer_fingerprint({ peerId, fingerprintSha256 }) {
       const hex = String(fingerprintSha256 || '').replace(/:/g, '');
       if (!/^[0-9A-Fa-f]{64}$/.test(hex)) throw 'invalid fingerprint';
@@ -1137,7 +1176,7 @@
       if (P.get('preffail') === '1') throw '[td:prefs.failed] Settings could not be saved';
       // 절대 경로(fileReceiveDir)는 set_file_receive_dir(60초 1회성 후보 검증)로만 바뀜 — 일반 저장은 무시
       return savePrefs(Object.assign({}, state.prefs, prefs || {}, {
-        toolbarClickOnly: state.prefs.toolbarClickOnly, magneticSnap: state.prefs.magneticSnap, fileReceiveDir: state.prefs.fileReceiveDir, autoStartWithWindows: state.prefs.autoStartWithWindows,
+        toolbarClickOnly: state.prefs.toolbarClickOnly, magneticSnap: state.prefs.magneticSnap, fileReceiveDir: state.prefs.fileReceiveDir, autoStartWithWindows: state.prefs.autoStartWithWindows, allowUacControl: state.prefs.allowUacControl,
       }));
     },
     /* ---------- v0.3 (§10) ---------- */
