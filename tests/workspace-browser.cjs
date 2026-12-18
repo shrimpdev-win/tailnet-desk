@@ -1543,10 +1543,206 @@ async function frontendPerfRegressions(ctx) {
   console.log('Frontend perf regressions: chorded mouse buttons, 0x0 norm, GPU CSS, savePrefs serialization, refreshSystem, RX cleanup, refreshSeq, and IME guard passed.');
 }
 
+// A viewer whose frames, key requests, pings and session teardown are scripted by the test.
+async function scripted(ctx, params = '') {
+  const p = await viewer(ctx, params);
+  await p.waitForFunction(() => TD.viewerState().canInput);
+  await p.evaluate(() => {
+    const q = window.q = { mode: 'empty', polls: 0, keys: 0, pings: 0, disconnects: 0, closes: 0, frames: [], hung: null };
+    q.frame = ({ codec = 1, key = true } = {}) => {
+      const buf = new ArrayBuffer(62), view = new DataView(buf);
+      for (const k of [8, 12, 16, 30, 42, 46]) view.setUint32(k, 1);
+      view.setUint8(28, codec); view.setUint8(29, key ? 1 : 0); view.setUint32(54, 4);
+      return buf;
+    };
+    TD.ipc.pollViewerFrame = async () => {
+      q.polls++;
+      if (q.mode === 'fail') throw Error('poll failed');
+      if (q.mode === 'hang') { q.mode = 'empty'; return new Promise(resolve => { q.hung = resolve; }); }
+      if (q.mode === 'array') return Array.from(new Uint8Array(q.frame()));
+      return q.frames.shift() || new ArrayBuffer(0);
+    };
+    TD.ipc.sendSessionControl = async (_id, c) => { if (c.kind === 'requestKeyframe') q.keys++; };
+    TD.ipc.pingPeer = async () => { q.pings++; return { connectionKind: 'direct', latencyMs: 1 }; };
+    TD.ipc.disconnectSession = async () => { q.disconnects++; };
+    TD.ipc.closeViewerWindow = async () => { q.closes++; };
+    q.signal = () => TD.mock.simulateFrameReady(1);
+    q.wait = ms => new Promise(r => setTimeout(r, ms));
+  });
+  return p;
+}
+
+async function recovery(ctx) {
+  let p = await scripted(ctx);
+  // Half a second of failures at 60Hz must not end the session.
+  const burst = await p.evaluate(async () => {
+    q.mode = 'fail';
+    q.polls = 0;
+    for (let i = 0; i < 40; i++) { q.signal(); await q.wait(16); }
+    const polls = q.polls, ended = TD.viewerState().ended, drawn = TD.viewerStats.framesDrawn;
+    q.mode = 'empty';
+    q.frames.push(q.frame());
+    await q.wait(1500);
+    return { polls, ended, drawn: TD.viewerStats.framesDrawn - drawn };
+  });
+  assert.equal(burst.ended, false);
+  assert(burst.polls >= 1 && burst.polls < 15, 'failures must back off: ' + burst.polls);
+  assert.equal(burst.drawn, 1);
+
+  // Ten seconds without one good reply ends the view, then closes this window only.
+  await p.evaluate(async () => {
+    const real = performance.now.bind(performance);
+    let skew = 0;
+    performance.now = () => real() + skew;
+    q.mode = 'fail';
+    await q.wait(700);
+    skew = 11000;
+  });
+  await p.waitForFunction(() => TD.viewerState().ended);
+  assert.equal(await p.locator('#card-actions button').count(), 2);
+  assert.equal(await p.evaluate(() => q.closes), 0, 'the card stays readable first');
+  await p.waitForFunction(() => q.closes === 1, null, { timeout: 15000 });
+  assert.equal(await p.evaluate(() => q.disconnects), 0, 'the backend decides whether the session ends');
+  await p.close();
+
+  // A reply that never arrives times out; the stream restarts from a keyframe.
+  p = await scripted(ctx);
+  await p.evaluate(() => { q.keys = 0; q.mode = 'hang'; q.signal(); });
+  await p.waitForFunction(() => q.hung && q.keys > 0, null, { timeout: 8000 });
+  const hung = await p.evaluate(async () => {
+    const drawn = () => TD.viewerStats.framesDrawn;
+    const start = drawn();
+    q.hung(q.frame());
+    await q.wait(50);
+    const late = drawn() - start;
+    q.frames.push(q.frame({ key: false }));
+    await q.wait(400);
+    const delta = drawn() - start;
+    q.frames.push(q.frame());
+    await q.wait(400);
+    return { late, delta, key: drawn() - start, ended: TD.viewerState().ended };
+  });
+  assert.deepEqual(hung, { late: 0, delta: 0, key: 1, ended: false });
+
+  // A broken tile frame blocks deltas until a full keyframe is applied.
+  const baseline = await p.evaluate(async () => {
+    const drawn = () => TD.viewerStats.framesDrawn;
+    const feed = async frame => { q.frames.push(frame); q.signal(); await q.wait(100); };
+    const start = drawn();
+    await feed(q.frame({ codec: 2 })); // Not a zlib stream.
+    await q.wait(500);
+    q.keys = 0;
+    await q.wait(1500);
+    const asked = q.keys > 0;
+    await feed(q.frame({ key: false }));
+    const delta = drawn() - start;
+    await feed(q.frame());
+    await feed(q.frame({ key: false }));
+    return { asked, delta, after: drawn() - start };
+  });
+  assert.deepEqual(baseline, { asked: true, delta: 0, after: 2 });
+
+  // The H.264 sink tracks its own keyframe wait, so it takes over from the tile baseline.
+  const takeover = await p.evaluate(async () => {
+    const frame = TD.frame;
+    TD.frame = { ...frame, H264Sink: class { waitKey = false; held() { return false; } feed() { return true; } close() {} } };
+    const feed = async buf => { q.frames.push(buf); q.signal(); await q.wait(100); };
+    await feed(q.frame({ codec: 2 }));
+    await feed(q.frame({ codec: 3 }));
+    q.keys = 0;
+    await q.wait(1500);
+    const keys = q.keys;
+    TD.frame = frame;
+    await feed(q.frame());
+    return keys;
+  });
+  assert.equal(takeover, 0, 'a healthy H.264 pane must stop asking for keyframes');
+
+  // A decoder in error backoff drops keyframes, so the viewer must not keep asking for them.
+  const cooling = await p.evaluate(async () => {
+    const frame = TD.frame;
+    let held = true;
+    TD.frame = { ...frame, H264Sink: class { waitKey = true; held() { return held; } feed() { return false; } close() {} } };
+    const feed = async () => { q.frames.push(q.frame({ codec: 3 })); q.signal(); await q.wait(100); };
+    await feed();
+    q.keys = 0;
+    await feed();
+    await q.wait(700);
+    const during = q.keys;
+    held = false;
+    await q.wait(700);
+    const after = q.keys > during;
+    TD.frame = frame;
+    await feed(); // Parsed by the real module again; the tile keyframe below replaces the sink.
+    q.frames.push(q.frame());
+    q.signal();
+    await q.wait(100);
+    return { during, after };
+  });
+  assert.deepEqual(cooling, { during: 0, after: true });
+
+  // Hidden windows neither poll nor ping; showing them again asks for one keyframe per pane.
+  await p.evaluate(() => {
+    q.hidden = false;
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => q.hidden });
+    q.hidden = true;
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  const quiet = await p.evaluate(async () => {
+    await q.wait(100);
+    q.polls = q.pings = q.keys = 0;
+    q.signal();
+    await q.wait(5400);
+    const hidden = [q.polls, q.pings, q.keys];
+    q.hidden = false;
+    document.dispatchEvent(new Event('visibilitychange'));
+    // Read now: the 5s ping interval may tick again during the wait.
+    const keys = q.keys, pings = q.pings;
+    await q.wait(100);
+    return { hidden, keys, resumed: q.polls > 0 && pings === 1 };
+  });
+  assert.deepEqual(quiet, { hidden: [0, 0, 0], keys: 1, resumed: true });
+
+  // The number-array IPC fallback reloads the window once, then shows the error card.
+  await Promise.all([p.waitForEvent('load'), p.evaluate(() => { setTimeout(() => { q.mode = 'array'; q.signal(); }, 0); })]);
+  await ready(p);
+  assert.equal(await p.evaluate(() => sessionStorage.getItem('td.ipcFallbackReload')), '1');
+  await p.evaluate(async () => {
+    // Let startup reads finish, so only the fallback reply is counted below.
+    TD.ipc.pollViewerFrame = async () => new ArrayBuffer(0);
+    await new Promise(r => setTimeout(r, 300));
+    window.polls = 0;
+    window.drawn = TD.viewerStats.framesDrawn;
+    TD.ipc.pollViewerFrame = async () => { polls++; return [0, 0, 0]; };
+    TD.mock.simulateFrameReady(1);
+  });
+  await p.waitForFunction(() => TD.viewerState().ended);
+  await p.waitForTimeout(600);
+  assert.deepEqual(await p.evaluate(() => [polls, TD.viewerStats.framesDrawn - drawn]), [1, 0]);
+  await p.close();
+
+  // A removed pane hands its canvas memory back; a remaining pane keeps its own.
+  p = await viewer(ctx, 'monitors=2');
+  await toolbar(p);
+  await p.click('#b-split');
+  await untilOrder(p, [1, 2]);
+  await ready(p);
+  await p.evaluate(() => { window.canvases = [1, 2].map(id => document.querySelector('.pane[data-mon="' + id + '"] canvas')); });
+  await toolbar(p);
+  await p.keyboard.press('Escape');
+  await toolbar(p);
+  await p.click('#mseg button[data-mid="2"]');
+  await p.waitForFunction(() => TD.viewerState().winIds.length === 1);
+  const sizes = await p.evaluate(() => canvases.map(c => [c.isConnected, c.width > 0 && c.height > 0]));
+  assert.deepEqual(sizes.sort(), [[false, false], [true, true]]);
+  await p.close();
+  console.log('Recovery: timed failure limit, window cleanup, poll timeout, IPC fallback, tile baseline, decoder backoff, hidden pause and canvas release passed.');
+}
+
 async function run() {
   const browser = await launch();
   try {
-    const scenarios = [moving, foreground, guard, splitEditor, arrange, tools, limits, delivery, interruptions, reconciliation, delays, editor, launchLayouts, fallback, h264AndSession, frontendPerfRegressions, matrix];
+    const scenarios = [moving, foreground, guard, splitEditor, arrange, tools, limits, delivery, interruptions, reconciliation, delays, editor, launchLayouts, fallback, h264AndSession, frontendPerfRegressions, recovery, matrix];
     assert(!process.env.TND_CASE || scenarios.some(s => s.name === process.env.TND_CASE), 'Unknown TND_CASE');
     for (const scenario of scenarios) {
       if (process.env.TND_CASE && scenario.name !== process.env.TND_CASE) continue;

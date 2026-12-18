@@ -40,6 +40,9 @@
   const IDLE_MS = 1200; // 새 프레임이 없으면 "대기"
   const FT_N = 64; // FPS 링 버퍼
   const RECONNECT_KEY = 'td.reconnect';
+  // Poll recovery. A failing stream ends only after FAIL_LIMIT_MS without one good reply.
+  const FAIL_LIMIT_MS = 10000, RETRY_MIN_MS = 50, RETRY_MAX_MS = 1000, POLL_TIMEOUT_MS = 4000;
+  const CLOSE_FAILED_MS = 10000, IPC_RELOAD_KEY = 'td.ipcFallbackReload';
   const S = {
     info: null, winIds: [], activeMid: midParam != null && /^\d+$/.test(midParam) ? Number(midParam) : null, openIds: [],
     scale: 'fit', fullscreen: false, ended: false, reconnecting: false, gotFrame: false,
@@ -50,6 +53,7 @@
     clickOnly: false, clickOnlyBusy: false,
     // v0.4
     desktop: null, frameGen: 0, controllable: true,
+    ipcFallback: false,
     display: 'ready', uipi: false, epoch: 0, aliases: {}, snap: true, snapBusy: false, vddBusy: false, vddPreset: '1080p',
   };
   /* §11.4 별칭 우선 제목 (원래 이름은 툴팁) */
@@ -545,12 +549,20 @@
     el.append(badge);
     el.dataset.mon = String(mid);
     el.classList.add('waiting');
-    const pane = { mid, el, canvas: cv, ctx: cv.getContext('2d', { alpha: false }), tag, more, badge, h264: null, gotFrame: false, pulling: false, pendingPull: 0, lastRead: 0, failures: 0 };
+    const pane = { mid, el, canvas: cv, ctx: cv.getContext('2d', { alpha: false }), tag, more, badge, h264: null, gotFrame: false, pulling: false, pendingPull: 0, lastRead: 0, failures: 0, failSince: 0, failGen: 0, retryAt: 0, needsBaseline: false };
     canvasBounds.observe(cv);
     syncActualSize(pane);
     bindPane(pane);
     bindPaneTag(pane);
     return pane;
+  }
+  function removePane(p) {
+    if (p.h264) { p.h264.close(); p.h264 = null; }
+    canvasBounds.unobserve(p.canvas);
+    p.el.remove();
+    // Only for panes that are gone: a rearranged pane keeps its canvas and pixels.
+    p.canvas.width = 0;
+    p.canvas.height = 0;
   }
   function layoutPanes(ids) {
     TD.monitorMenu.close(false);
@@ -561,12 +573,12 @@
     if (!want.length) {
       // 0모니터(§11.3): 창은 유지하고 화면만 비움 → waitingDisplay 카드
       if (!mons().length) {
-        for (const p of panes.values()) { clearPane(p); canvasBounds.unobserve(p.canvas); p.el.remove(); }
+        for (const p of panes.values()) { clearPane(p); removePane(p); }
         panes.clear(); S.keyAsked.clear(); S.winIds = []; S.gotFrame = false; installLayout(); stage.classList.remove('split');
       }
       return;
     }
-    for (const [mid, p] of panes) if (!want.includes(mid)) { if (p.h264) { p.h264.close(); p.h264 = null; } S.keyAsked.delete(mid); canvasBounds.unobserve(p.canvas); p.el.remove(); panes.delete(mid); }
+    for (const [mid, p] of panes) if (!want.includes(mid)) { S.keyAsked.delete(mid); removePane(p); panes.delete(mid); }
     const added = want.filter(mid => !panes.has(mid));
     for (const mid of added) panes.set(mid, makePane(mid));
     // A keyframe request refreshes the whole subscription, including new panes.
@@ -1903,10 +1915,13 @@
   const currentFrame = (p, gen) => gen === S.frameGen && S.display === 'ready' && !S.ended && !S.reconnecting && panes.get(p.mid) === p;
   async function render(p, buf, gen) {
     if (!currentFrame(p, gen)) return;
-    const f = TD.frame.parseFrame(buf);
+    let f;
+    try { f = TD.frame.parseFrame(buf); }
+    catch (e) { if (!p.h264) p.needsBaseline = true; throw e; }
     if (f.monitorId !== p.mid) return; // 다른 모니터 프레임은 절대 이 패널에 그리지 않음
     if (f.codec === TD.frame.CODEC.H264) {
       p.h264Gen = gen;
+      p.needsBaseline = false; // The sink drops deltas itself until it gets a keyframe.
       if (!p.h264) p.h264 = new TD.frame.H264Sink((frame) => {
         if (!currentFrame(p, p.h264Gen)) return;
         sizeCanvas(p, frame.displayWidth, frame.displayHeight);
@@ -1921,12 +1936,19 @@
       return;
     }
     if (p.h264) { p.h264.close(); p.h264 = null; }
-    if (!p.gotFrame && !f.isKeyframe) { requestKey(false, p.mid); return; }
-    const rects = await TD.frame.decodeRects(f, { inPlace: true });
-    if (!currentFrame(p, gen)) return;
-    if (f.isKeyframe) sizeCanvas(p, f.width, f.height);
-    else if (p.canvas.width !== f.width || p.canvas.height !== f.height) { requestKey(false, p.mid); return; }
-    for (const r of rects) p.ctx.putImageData(new ImageData(r.rgba, r.width, r.height), r.x, r.y);
+    // After a lost or broken tile frame the canvas is stale, so deltas wait for a full keyframe.
+    if ((!p.gotFrame || p.needsBaseline) && !f.isKeyframe) { requestKey(false, p.mid); return; }
+    try {
+      const rects = await TD.frame.decodeRects(f, { inPlace: true });
+      if (!currentFrame(p, gen)) return;
+      if (f.isKeyframe) sizeCanvas(p, f.width, f.height);
+      else if (p.canvas.width !== f.width || p.canvas.height !== f.height) { requestKey(false, p.mid); return; }
+      for (const r of rects) p.ctx.putImageData(new ImageData(r.rgba, r.width, r.height), r.x, r.y);
+    } catch (e) {
+      if (currentFrame(p, gen)) p.needsBaseline = true;
+      throw e;
+    }
+    if (f.isKeyframe) p.needsBaseline = false;
     markFrame(p);
   }
   function markFrame(p) {
@@ -1940,6 +1962,8 @@
     stats.framesDrawn += 1;
   }
   function requestKey(force, mid = null) {
+    // A decoder in error backoff drops every frame, keyframes included.
+    if (!force && panes.get(mid)?.h264?.held()) return;
     const key = mid != null ? mid : 'all';
     const now = performance.now();
     const last = S.keyAsked.has(key) ? S.keyAsked.get(key) : -Infinity;
@@ -1951,41 +1975,87 @@
   }
 
   const toArrayBuffer = (buf) => (buf instanceof ArrayBuffer ? buf
-    : buf && buf.buffer instanceof ArrayBuffer ? buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength)
-      : Array.isArray(buf) ? new Uint8Array(buf).buffer : null);
+    : buf && buf.buffer instanceof ArrayBuffer ? buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) : null);
+
+  // A reply can be lost for good. Give up on it so the pane does not stay busy.
+  // Polling consumes the queue, so a late reply is dropped and never drawn.
+  const pollLost = new Error('frame: poll timed out');
+  function pollFrame(mid) {
+    let timer;
+    const limit = new Promise((_, reject) => { timer = setTimeout(() => reject(pollLost), POLL_TIMEOUT_MS); });
+    return Promise.race([ipc.pollViewerFrame(sessionId, mid), limit]).finally(() => clearTimeout(timer));
+  }
+  function recovered(p) { p.failures = 0; p.failSince = 0; p.retryAt = 0; }
+
+  // A window that cannot show frames must not keep its native stream alive. Closing it is
+  // the only per-window release: the backend ends the session when the last window goes
+  // and leaves other windows alone. The delay keeps the card readable.
+  function failFrames(sub) {
+    if (S.ended) return;
+    ended(() => ({ title: t('화면을 받을 수 없습니다'), sub: sub(), actions: [againBtn, closeBtn] }));
+    setTimeout(closeWindow, CLOSE_FAILED_MS);
+  }
+  /* Tauri's JSON fallback sends each frame as a number array, many times its size,
+     until the page reloads. Stop at once and reload this window a single time. */
+  function onIpcFallback() {
+    if (S.ipcFallback || S.ended) return;
+    S.ipcFallback = true;
+    console.warn('frame: IPC fallback');
+    let reload = false;
+    try {
+      reload = !sessionStorage.getItem(IPC_RELOAD_KEY);
+      if (reload) sessionStorage.setItem(IPC_RELOAD_KEY, '1');
+    } catch (e) { reload = false; }
+    if (reload) { releaseAll(); location.reload(); }
+    else failFrames(() => '');
+  }
 
   // A single notification can cover a full native FIFO.
   async function pullFrame(p) {
-    if (!p || !currentFrame(p, S.frameGen)) return;
+    if (!p || document.hidden || S.ipcFallback || !currentFrame(p, S.frameGen)) return;
     if (p.pulling) { p.pendingPull = 1; return; }
+    if (performance.now() < p.retryAt) return; // The watchdog retries after the backoff.
     p.pulling = true;
+    let gen = S.frameGen;
     try {
       // Collapse synchronous signals before polling. A signal during IPC may
       // arrive after the native queue was sampled, even if this read is empty.
       await Promise.resolve();
-      const gen = S.frameGen;
+      gen = S.frameGen;
       p.pendingPull = 0;
-      for (let reads = 0; reads < TD.frame.MAX_DECODE_QUEUE && currentFrame(p, gen); ++reads) {
+      for (let reads = 0; reads < TD.frame.MAX_DECODE_QUEUE && !document.hidden && currentFrame(p, gen); ++reads) {
         const signaled = p.pendingPull;
         p.pendingPull = 0;
-        const ab = toArrayBuffer(await ipc.pollViewerFrame(sessionId, p.mid));
+        const reply = await pollFrame(p.mid);
+        if (Array.isArray(reply)) { onIpcFallback(); return; }
+        const ab = toArrayBuffer(reply);
         p.lastRead = performance.now();
         if (!ab?.byteLength) {
-          p.failures = 0;
+          recovered(p);
           break;
         }
         await render(p, ab, gen);
         // Keep signals from earlier reads until an empty poll confirms the tail.
         p.pendingPull ||= signaled;
-        p.failures = 0;
+        recovered(p);
       }
       if (p.pendingPull) setTimeout(() => { if (p.pendingPull && !p.pulling) pullFrame(p); }, 0);
     } catch (e) {
       if (panes.get(p.mid) !== p || detaching || !targetIds().includes(p.mid)) return;
+      const now = performance.now();
+      // Failures from before a desktop or connection change do not count.
+      if (p.failGen !== gen) { recovered(p); p.failGen = gen; }
+      if (e === pollLost) {
+        // The lost reply may have carried a frame that later deltas depend on.
+        p.needsBaseline = true;
+        if (p.h264) { p.h264.close(); p.h264 = null; }
+      }
       p.failures += 1;
+      p.failSince ||= now;
+      p.retryAt = now + Math.min(RETRY_MAX_MS, RETRY_MIN_MS * 2 ** Math.min(p.failures - 1, 5));
       if (p.failures % 10 === 1) console.warn('frame', TD.i18n.code(ipc.rawErr(e)) || 'error');
-      requestKey(p.failures === 1, p.mid);
-      if (p.failures > 30 && !S.reconnecting) ended(() => ({ title: t('화면을 받을 수 없습니다'), sub: ipc.errText(e), actions: [againBtn, closeBtn] }));
+      requestKey(p.failures === 1 || e === pollLost, p.mid);
+      if (now - p.failSince >= FAIL_LIMIT_MS && !S.reconnecting) failFrames(() => ipc.errText(e));
     } finally { p.pulling = false; }
   }
   function frameWatchdog() {
@@ -1993,9 +2063,9 @@
     if (S.ended) return;
     const now = performance.now();
     for (const p of panes.values()) {
-      if (!currentFrame(p, S.frameGen) || p.pulling || now - p.lastRead < 200) continue;
+      if (document.hidden || !currentFrame(p, S.frameGen) || p.pulling || now - p.lastRead < 200) continue;
       // A dropped final delta may leave no further events to retry recovery.
-      if (p.h264?.waitKey) requestKey(false, p.mid);
+      if (p.h264?.waitKey || p.needsBaseline) requestKey(false, p.mid);
       stats.backupPulls++;
       pullFrame(p);
     }
@@ -2353,7 +2423,17 @@
   });
   // 키 고착 방지: 포커스 상실 · 숨김 · 창 닫힘 시 즉시 ReleaseAllKeys
   window.addEventListener('blur', releaseAll);
-  document.addEventListener('visibilitychange', () => { if (document.hidden) releaseAll(); });
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) { releaseAll(); return; }
+    if (S.ended) return;
+    // Frames were left unread while hidden: restart each stream from a keyframe.
+    for (const p of panes.values()) {
+      recovered(p);
+      requestKey(true, p.mid);
+      pullFrame(p);
+    }
+    pingLoop();
+  });
   window.addEventListener('pagehide', () => {
     stopTimers();
     if (dprQuery) { dprQuery.removeEventListener('change', onDprChange); dprQuery = null; }
@@ -2407,7 +2487,7 @@
   /* ---------- 시작 ---------- */
   let pinging = false;
   async function pingLoop() {
-    if (S.ended || !S.info || pinging) return;
+    if (S.ended || !S.info || pinging || document.hidden) return;
     pinging = true;
     try {
       const p = await ipc.pingPeer(S.info.peerIp);
