@@ -75,6 +75,64 @@ pub struct RawFrame {
     pub cursor: Option<CursorState>,
 }
 
+const MIN_BGRA: usize = 512 * 1024;
+const MAX_BGRA: usize = 64 * 1024 * 1024;
+const POOL_BYTES: usize = 128 * 1024 * 1024;
+const POOL_COUNT: usize = 8;
+
+#[derive(Default)]
+struct BgraPool(Vec<Vec<u8>>);
+
+impl BgraPool {
+    fn take(&mut self, len: usize) -> Option<Vec<u8>> {
+        let range = len..=len.saturating_add(len / 4);
+        if let Some(i) = self.0.iter().rposition(|b| range.contains(&b.capacity())) {
+            Some(self.0.swap_remove(i))
+        } else {
+            // No compatible buffer after a resolution change.
+            self.0.clear();
+            None
+        }
+    }
+
+    fn recycle(&mut self, buf: Vec<u8>) {
+        if (MIN_BGRA..=MAX_BGRA).contains(&buf.capacity())
+            && self.0.len() < POOL_COUNT
+            && self.0.iter().map(Vec::capacity).sum::<usize>() + buf.capacity() <= POOL_BYTES
+        {
+            self.0.push(buf);
+        }
+    }
+}
+
+static BGRA_POOL: std::sync::Mutex<BgraPool> = std::sync::Mutex::new(BgraPool(Vec::new()));
+
+fn take_bgra_copy(src: &[u8]) -> Vec<u8> {
+    let cached = BGRA_POOL
+        .lock()
+        .ok()
+        .and_then(|mut pool| pool.take(src.len()));
+    // Allocate and copy outside the lock, without zeroing the destination first.
+    let mut buf = cached.unwrap_or_else(|| Vec::with_capacity(src.len()));
+    buf.clear();
+    buf.extend_from_slice(src);
+    buf
+}
+
+fn recycle_bgra_buffer(buf: Vec<u8>) {
+    if (MIN_BGRA..=MAX_BGRA).contains(&buf.capacity()) {
+        if let Ok(mut pool) = BGRA_POOL.lock() {
+            pool.recycle(buf);
+        }
+    }
+}
+
+impl Drop for RawFrame {
+    fn drop(&mut self) {
+        recycle_bgra_buffer(std::mem::take(&mut self.bgra));
+    }
+}
+
 impl RawFrame {
     /// Keep damage relative to the last encoded image when replacing a queued
     /// delta. An empty list requests a full comparison, also bounding backlog.
@@ -94,7 +152,121 @@ impl RawFrame {
 /// Shared pacing and wire measurements for the interactive and service hosts.
 pub mod pipeline {
     use super::QualityProfile;
-    use std::time::{Duration, Instant};
+    #[cfg(windows)]
+    use std::{
+        os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        sync::Arc,
+    };
+    use std::{
+        thread,
+        time::{Duration, Instant},
+    };
+    #[cfg(windows)]
+    use windows::{
+        core::PCWSTR,
+        Win32::{
+            Foundation::{HANDLE, WAIT_FAILED},
+            System::Threading::{
+                CreateEventW, CreateWaitableTimerExW, SetEvent, SetWaitableTimer,
+                WaitForMultipleObjects, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS,
+            },
+        },
+    };
+
+    /// Create and wait on the capture thread so the park fallback targets it.
+    pub struct FramePacer {
+        waker: PacerWaker,
+        #[cfg(windows)]
+        timer: Option<OwnedHandle>,
+    }
+
+    #[derive(Clone)]
+    pub struct PacerWaker {
+        thread: thread::Thread,
+        #[cfg(windows)]
+        event: Option<Arc<OwnedHandle>>,
+    }
+
+    impl PacerWaker {
+        pub fn wake(&self) {
+            #[cfg(windows)]
+            if let Some(event) = &self.event {
+                // SAFETY: This Arc keeps the auto-reset event alive.
+                let _ = unsafe { SetEvent(HANDLE(event.as_raw_handle())) };
+            }
+            self.thread.unpark();
+        }
+    }
+
+    impl Default for FramePacer {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl FramePacer {
+        #[cfg(windows)]
+        fn handles() -> Option<(OwnedHandle, Arc<OwnedHandle>)> {
+            // SAFETY: Unnamed kernel objects with default security. Each successful
+            // creation transfers its unique handle to exactly one OwnedHandle.
+            unsafe {
+                let timer = [CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, 0]
+                    .into_iter()
+                    .find_map(|flags| {
+                        CreateWaitableTimerExW(None, PCWSTR::null(), flags, TIMER_ALL_ACCESS.0).ok()
+                    })?;
+                let timer = OwnedHandle::from_raw_handle(timer.0);
+                let event = CreateEventW(None, false, false, PCWSTR::null()).ok()?;
+                Some((timer, Arc::new(OwnedHandle::from_raw_handle(event.0))))
+            }
+        }
+
+        pub fn new() -> Self {
+            #[cfg(windows)]
+            let (timer, event) = Self::handles().unzip();
+            Self {
+                waker: PacerWaker {
+                    thread: thread::current(),
+                    #[cfg(windows)]
+                    event,
+                },
+                #[cfg(windows)]
+                timer,
+            }
+        }
+
+        pub fn waker(&self) -> PacerWaker {
+            self.waker.clone()
+        }
+
+        pub fn wait(&self, delay: Duration) {
+            if delay.is_zero() {
+                return;
+            }
+            #[cfg(windows)]
+            if let (Some(timer), Some(event)) = (&self.timer, &self.waker.event) {
+                let timer = HANDLE(timer.as_raw_handle());
+                let handles = [HANDLE(event.as_raw_handle()), timer];
+                let due = -((delay.as_nanos() / 100).clamp(1, i64::MAX as u128) as i64);
+                let timeout = delay
+                    .as_nanos()
+                    .div_ceil(1_000_000)
+                    // Leave a clock tick of slack for the coarse backup timeout.
+                    .saturating_add(16)
+                    .min(u128::from(u32::MAX - 1)) as u32;
+                // SAFETY: Both handles outlive the wait. The timer is one-shot
+                // with a relative due time and no callback or retained pointer.
+                unsafe {
+                    if SetWaitableTimer(timer, &due, 0, None, None, false).is_ok()
+                        && WaitForMultipleObjects(&handles, false, timeout) != WAIT_FAILED
+                    {
+                        return;
+                    }
+                }
+            }
+            thread::park_timeout(delay);
+        }
+    }
 
     pub fn profile(h264: bool, requested: QualityProfile) -> QualityProfile {
         if h264 {
@@ -171,6 +343,46 @@ pub mod pipeline {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn zero_delay_preserves_pending_wake_and_timed_wait_expires() {
+            let pacer = FramePacer::new();
+            pacer.waker().wake();
+            let start = Instant::now();
+            pacer.wait(Duration::ZERO);
+            pacer.wait(Duration::from_secs(1));
+            assert!(start.elapsed() < Duration::from_millis(50));
+            let start = Instant::now();
+            pacer.wait(Duration::from_millis(10));
+            let elapsed = start.elapsed();
+            assert!(
+                elapsed >= Duration::from_millis(5) && elapsed < Duration::from_millis(200),
+                "{elapsed:?}"
+            );
+        }
+
+        #[test]
+        fn wake_interrupts_long_wait() {
+            fn send_sync<T: Send + Sync>() {}
+            send_sync::<FramePacer>();
+            send_sync::<PacerWaker>();
+            let pacer = FramePacer::new();
+            let waker = pacer.waker();
+            let sender = thread::spawn(move || {
+                thread::sleep(Duration::from_millis(10));
+                let sent = Instant::now();
+                waker.wake();
+                sent
+            });
+            pacer.wait(Duration::from_secs(2));
+            let end = Instant::now();
+            let sent = sender.join().unwrap();
+            let latency = end
+                .checked_duration_since(sent)
+                .expect("wait ended before wake");
+            eprintln!("Wake latency: {latency:?}");
+            assert!(latency < Duration::from_millis(50), "{latency:?}");
+        }
 
         #[test]
         fn only_idle_multi_monitor_polls_shorten_the_budget() {

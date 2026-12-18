@@ -1,8 +1,7 @@
 use super::{failure, Result};
 use crate::RawFrame;
 
-/// BT.709 limited range. Round once per 2x2 chroma block and extend odd edges.
-pub(super) fn nv12(frame: &RawFrame, out: &mut Vec<u8>) -> Result<(u32, u32)> {
+fn extent(frame: &RawFrame) -> Result<(usize, usize)> {
     let (w, h, stride) = (
         frame.width as usize,
         frame.height as usize,
@@ -25,13 +24,115 @@ pub(super) fn nv12(frame: &RawFrame, out: &mut Vec<u8>) -> Result<(u32, u32)> {
     if pixels > 8192 * 4320 {
         return Err(failure("NV12 image too large"));
     }
+    Ok((width, height))
+}
+
+#[derive(Clone, Copy)]
+struct Region {
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+}
+
+impl Region {
+    fn clipped(r: &crate::RectHint, frame: &RawFrame) -> Option<Self> {
+        let right = r.x.saturating_add(r.width).min(frame.width);
+        let bottom = r.y.saturating_add(r.height).min(frame.height);
+        // Reject empty intersections before rounding out to chroma boundaries.
+        (r.x < right && r.y < bottom).then(|| Self {
+            x0: r.x as usize & !1,
+            y0: r.y as usize & !1,
+            x1: (right as usize).next_multiple_of(2),
+            y1: (bottom as usize).next_multiple_of(2),
+        })
+    }
+}
+
+fn has_avx2() -> bool {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    return std::is_x86_feature_detected!("avx2");
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    false
+}
+
+/// BT.709 limited range. Round once per 2x2 chroma block and extend odd edges.
+pub(super) fn nv12(frame: &RawFrame, out: &mut Vec<u8>) -> Result<(u32, u32)> {
+    let (width, height) = extent(frame)?;
+    let pixels = width * height;
     out.resize(pixels + pixels / 2, 0);
-    let (luma, uv) = out.split_at_mut(pixels);
-    let mut convert_rows = |y: usize, bottom: usize| {
+    let region = Region {
+        x0: 0,
+        y0: 0,
+        x1: width,
+        y1: height,
+    };
+    convert(frame, out, width, region, true);
+    Ok((width as u32, height as u32))
+}
+
+pub(super) fn nv12_incremental(
+    frame: &RawFrame,
+    out: &mut Vec<u8>,
+    full: bool,
+) -> Result<(u32, u32)> {
+    if full || frame.dirty_rects.is_empty() || frame.dirty_rects.len() > 64 {
+        return nv12(frame, out);
+    }
+    let (width, height) = extent(frame)?;
+    let pixels = width * height;
+    let expected_len = pixels + pixels / 2;
+    if out.len() != expected_len {
+        return nv12(frame, out);
+    }
+    let regions = frame
+        .dirty_rects
+        .iter()
+        .filter_map(|r| Region::clipped(r, frame));
+    let area: usize = regions.clone().map(|r| (r.x1 - r.x0) * (r.y1 - r.y0)).sum();
+    if area > pixels * 65 / 100 {
+        return nv12(frame, out);
+    }
+    for region in regions {
+        convert(frame, out, width, region, true);
+    }
+    Ok((width as u32, height as u32))
+}
+
+fn convert(frame: &RawFrame, out: &mut [u8], width: usize, region: Region, allow_simd: bool) {
+    let (w, h, stride) = (
+        frame.width as usize,
+        frame.height as usize,
+        frame.stride as usize,
+    );
+    let vector_end = if allow_simd && has_avx2() {
+        region.x0 + (region.x1.min(w) - region.x0) / 8 * 8
+    } else {
+        region.x0
+    };
+    let (luma, uv) = out.split_at_mut(width * h.next_multiple_of(2));
+    for y in (region.y0..region.y1).step_by(2) {
+        let bottom = (y + 1).min(h - 1);
         let rows = [y, bottom].map(|row| &frame.bgra[row * stride..][..w * 4]);
         let ys = &mut luma[y * width..][..width * 2];
         let chroma = &mut uv[y / 2 * width..][..width];
-        let mut block = |x: usize, right: usize| {
+        let start = region.x0;
+        let end = if y == bottom { start } else { vector_end };
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if end > start {
+            let (top_y, bottom_y) = ys.split_at_mut(width);
+            // SAFETY: Runtime AVX2 detection, complete groups of eight real pixels only.
+            unsafe {
+                avx2::span(
+                    rows.map(|row| &row[start * 4..end * 4]),
+                    &mut top_y[start..end],
+                    &mut bottom_y[start..end],
+                    &mut chroma[start..end],
+                );
+            }
+        }
+        for x in (end..region.x1).step_by(2) {
+            let right = (x + 1).min(w - 1);
             let (mut red, mut green, mut blue) = (0i32, 0i32, 0i32);
             for (dy, row) in rows.iter().enumerate() {
                 for (dx, pixel) in [x, right].into_iter().enumerate() {
@@ -49,21 +150,92 @@ pub(super) fn nv12(frame: &RawFrame, out: &mut Vec<u8>) -> Result<(u32, u32)> {
             chroma[x] = (128 + ((-6596 * red - 22188 * green + 28784 * blue + 131072) >> 18)) as u8;
             chroma[x + 1] =
                 (128 + ((28784 * red - 26145 * green - 2639 * blue + 131072) >> 18)) as u8;
-        };
-        for x in (0..w - 1).step_by(2) {
-            block(x, x + 1);
         }
-        if w != width {
-            block(w - 1, w - 1);
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod avx2 {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn rgb(src: &[u8; 32]) -> [__m256i; 3] {
+        // SAFETY: Exactly eight BGRA pixels, no alignment requirement.
+        let p = unsafe { _mm256_loadu_si256(src.as_ptr().cast()) };
+        let mask = _mm256_set1_epi32(255);
+        [
+            _mm256_and_si256(_mm256_srli_epi32::<16>(p), mask),
+            _mm256_and_si256(_mm256_srli_epi32::<8>(p), mask),
+            _mm256_and_si256(p, mask),
+        ]
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn store(dst: &mut [u8; 8], values: __m256i) {
+        // Narrow only after rounding, when every lane is in the limited range.
+        let words = _mm_packus_epi32(
+            _mm256_castsi256_si128(values),
+            _mm256_extracti128_si256::<1>(values),
+        );
+        let bytes = _mm_packus_epi16(words, words);
+        // SAFETY: The unaligned store writes exactly eight bytes.
+        unsafe { _mm_storel_epi64(dst.as_mut_ptr().cast(), bytes) };
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn luma([r, g, b]: [__m256i; 3]) -> __m256i {
+        let rg = _mm256_add_epi32(
+            _mm256_mullo_epi32(r, _mm256_set1_epi32(11966)),
+            _mm256_mullo_epi32(g, _mm256_set1_epi32(40254)),
+        );
+        let bias_b = _mm256_add_epi32(
+            _mm256_set1_epi32((16 << 16) + 32768),
+            _mm256_mullo_epi32(b, _mm256_set1_epi32(4064)),
+        );
+        _mm256_srli_epi32::<16>(_mm256_add_epi32(rg, bias_b))
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn blocks(top: __m256i, bottom: __m256i) -> __m256i {
+        let sum = _mm256_add_epi32(top, bottom);
+        // Duplicate each 2x2 sum into adjacent lanes for alternating U/V weights.
+        _mm256_add_epi32(sum, _mm256_shuffle_epi32::<0xb1>(sum))
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn span(rows: [&[u8]; 2], top: &mut [u8], bottom: &mut [u8], uv: &mut [u8]) {
+        let [a, b] = rows.map(|row| row.as_chunks::<32>().0);
+        let (top, _) = top.as_chunks_mut::<8>();
+        let (bottom, _) = bottom.as_chunks_mut::<8>();
+        let (uv, _) = uv.as_chunks_mut::<8>();
+        let red = _mm256_setr_epi32(-6596, 28784, -6596, 28784, -6596, 28784, -6596, 28784);
+        let green = _mm256_setr_epi32(
+            -22188, -26145, -22188, -26145, -22188, -26145, -22188, -26145,
+        );
+        let blue = _mm256_setr_epi32(28784, -2639, 28784, -2639, 28784, -2639, 28784, -2639);
+        for i in 0..uv.len() {
+            // SAFETY: All helpers have the same AVX2 requirement as this function.
+            unsafe {
+                let first = rgb(&a[i]);
+                let second = rgb(&b[i]);
+                store(&mut top[i], luma(first));
+                store(&mut bottom[i], luma(second));
+                let r = _mm256_mullo_epi32(blocks(first[0], second[0]), red);
+                let g = _mm256_mullo_epi32(blocks(first[1], second[1]), green);
+                let b = _mm256_mullo_epi32(blocks(first[2], second[2]), blue);
+                let bias = _mm256_set1_epi32((128 << 18) + 131072);
+                let sum = _mm256_add_epi32(_mm256_add_epi32(r, g), _mm256_add_epi32(b, bias));
+                store(&mut uv[i], _mm256_srli_epi32::<18>(sum));
+            }
         }
-    };
-    for y in (0..h - 1).step_by(2) {
-        convert_rows(y, y + 1);
     }
-    if h != height {
-        convert_rows(h - 1, h - 1);
-    }
-    Ok((width as u32, height as u32))
 }
 
 const START: [u8; 4] = [0, 0, 0, 1];
@@ -254,6 +426,124 @@ mod tests {
         nv12(&frame, &mut data).unwrap();
         assert_eq!(data, odd);
         assert_eq!(ptr, data.as_ptr());
+    }
+
+    fn patterned(w: u32, h: u32, padding: u32) -> RawFrame {
+        let mut frame = image([0; 4]);
+        frame.width = w;
+        frame.height = h;
+        frame.stride = w * 4 + padding;
+        let mut seed = 0x70_90_12u32;
+        frame.bgra = (0..frame.stride * h)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed >> 24) as u8
+            })
+            .collect();
+        frame
+    }
+
+    #[test]
+    fn avx2_dispatch_matches_scalar_byte_for_byte() {
+        eprintln!("AVX2 available: {}", has_avx2());
+        for (w, h, padding) in [
+            (1, 1, 0),
+            (7, 2, 3),
+            (8, 2, 0),
+            (9, 3, 5),
+            (16, 5, 0),
+            (17, 6, 1),
+            (23, 7, 11),
+            (127, 65, 19),
+            (1920, 1080, 0),
+        ] {
+            let frame = patterned(w, h, padding);
+            let (width, height) = extent(&frame).unwrap();
+            let mut scalar = vec![0; width * height * 3 / 2];
+            let region = Region {
+                x0: 0,
+                y0: 0,
+                x1: width,
+                y1: height,
+            };
+            convert(&frame, &mut scalar, width, region, false);
+            let mut actual = Vec::new();
+            assert_eq!(
+                nv12(&frame, &mut actual).unwrap(),
+                (width as u32, height as u32)
+            );
+            assert!(actual == scalar, "mismatch at {w}x{h}, padding {padding}");
+        }
+    }
+
+    fn rect(x: u32, y: u32, width: u32, height: u32) -> crate::RectHint {
+        crate::RectHint {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn incremental_matches_full_for_clipped_overlapping_and_odd_damage() {
+        let mut frame = patterned(35, 17, 9);
+        let mut cached = Vec::new();
+        nv12(&frame, &mut cached).unwrap();
+        for hints in [
+            vec![rect(3, 5, 1, 1)],
+            vec![rect(3, 1, 17, 5), rect(23, 11, 12, 6)],
+            vec![rect(7, 3, 12, 7), rect(11, 5, 14, 6)],
+            vec![rect(34, 16, u32::MAX, u32::MAX), rect(0, 16, 35, 1)],
+            vec![rect(5, 5, 0, 4), rect(u32::MAX, 0, 1, 1), rect(0, 17, 1, 2)],
+        ] {
+            for r in &hints {
+                for y in r.y..r.y.saturating_add(r.height).min(frame.height) {
+                    for x in r.x..r.x.saturating_add(r.width).min(frame.width) {
+                        let i = (y * frame.stride + x * 4) as usize;
+                        frame.bgra[i..i + 3].fill(255);
+                    }
+                }
+            }
+            frame.dirty_rects = hints;
+            let mut expected = Vec::new();
+            let dims = nv12(&frame, &mut expected).unwrap();
+            assert_eq!(nv12_incremental(&frame, &mut cached, false).unwrap(), dims);
+            assert_eq!(cached, expected);
+        }
+    }
+
+    #[test]
+    fn incremental_writes_only_expanded_blocks_and_rebuilds_invalid_history() {
+        let mut frame = patterned(20, 10, 3);
+        let mut full = Vec::new();
+        nv12(&frame, &mut full).unwrap();
+        let small = rect(3, 3, 9, 1);
+        frame.dirty_rects = vec![small, rect(13, 1, 0, 1), rect(21, 1, 1, 1)];
+        let mut cached = vec![0; full.len()];
+        nv12_incremental(&frame, &mut cached, false).unwrap();
+        let mut expected = vec![0; full.len()];
+        for row in [2, 3, 11] {
+            let span = row * 20 + 2..row * 20 + 12;
+            expected[span.clone()].copy_from_slice(&full[span]);
+        }
+        assert_eq!(cached, expected);
+        for (hints, force, len) in [
+            (vec![], false, full.len()),
+            (vec![small], true, full.len()),
+            (vec![small], false, 6),
+            (vec![rect(20, 0, 1, 1); 65], false, full.len()),
+            (vec![rect(0, 0, 13, 10)], false, full.len()),
+            (vec![rect(0, 0, 10, 8); 2], false, full.len()),
+        ] {
+            frame.dirty_rects = hints;
+            cached = vec![0; len];
+            nv12_incremental(&frame, &mut cached, force).unwrap();
+            assert_eq!(cached, full);
+        }
+        frame.stride = 79;
+        assert!(nv12_incremental(&frame, &mut cached, false).is_err());
+        assert_eq!(cached, full);
     }
 
     #[test]
