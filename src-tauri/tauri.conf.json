@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "TailnetDesk",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "identifier": "win.shrimpdev.tailnetdesk",
   "build": {
     "beforeBuildCommand": "cargo build --release --locked -p tailnet-desk-service --bin tailnet-desk-svc",

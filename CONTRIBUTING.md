@@ -19,12 +19,12 @@ Run `npm run dev` for the desktop app. Use only machines you own or have explici
 
 ## Verify changes locally
 
-Run the same checks as [Checks](.github/workflows/check.yml) from the repository root. Both installer tests use mocks. Run hardware tests that change the active display configuration only on a dedicated test PC.
+Run the same checks as [Checks](.github/workflows/check.yml) from the repository root, along with the local installer hook verification. Run hardware tests that change the active display configuration only on a dedicated test PC.
 
 ```powershell
 python -B src-tauri/ci/check-policy.py
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File src-tauri/nsis/test-service.ps1
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File src-tauri/nsis/test-rollback.ps1
+cargo test -p tailnet-desk-service --locked --lib manage::
+powershell -ExecutionPolicy Bypass -File src-tauri/nsis/check-hooks.ps1
 cargo fmt --all -- --check
 cargo check --workspace --locked
 cargo clippy --workspace --all-targets -- -D warnings

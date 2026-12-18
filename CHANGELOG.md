@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.0.1] - 2026-12-18
+
+### Native Windows service installer and uninstaller
+
+- Replaced the PowerShell service installation, upgrade and uninstall scripts with a native Rust GUI-subsystem manager built into `tailnet-desk-svc.exe` (`--manage-service`), compiled with `windows_subsystem = "windows"` and `LOAD_LIBRARY_SEARCH_SYSTEM32` (`DependentLoadFlags = 0x800`).
+- Eliminated PowerShell window popups and runtime C# (`Add-Type`) compilation during installation, upgrades and uninstallation, reducing install time and improving compatibility with Windows Defender and third-party antivirus software.
+- Preserved full security and reliability parity in pure Win32/COM: Program Files staging with reparse-point checks and SDDL verification, zero-TOCTOU SHA-256 verified binary copy, protected two-phase `SYSTEM`/`Administrators` ACLs on `%ProgramData%\TailnetDesk\host`, SCM lifecycle management with automatic rollback and `3010` reboot propagation, 64-bit UAC/SAS policy preservation, and COM Windows Firewall rule ownership checks.
+
+[Windows download](https://shrimpdev.win/en/programs/tailnet-desk/) · [한국어 다운로드](https://shrimpdev.win/ko/programs/tailnet-desk/)
+
 ## v1.0.0 — 2026-12-18
 
 First public release of TailnetDesk for Windows 10 and 11 x64.
