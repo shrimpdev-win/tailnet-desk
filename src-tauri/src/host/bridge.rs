@@ -91,6 +91,7 @@ impl Snapshot {
                 require_approval_popup: !unattended_pin_configured,
                 firewall_rule_active: firewall,
                 uac_control_ready: system && allow_uac_control,
+                allow_uac_control: system && allow_uac_control,
                 recovery,
             },
             session: active_session,
@@ -158,7 +159,16 @@ pub fn options(prefs: &UiPreferencesDto) -> ServiceHostOptions {
         auto_create_vdd_on_headless: prefs.auto_create_vdd_on_headless,
         allow_remote_vdd_control: prefs.allow_remote_vdd_control,
         cleanup_temp_vdd_on_disconnect: prefs.cleanup_temp_vdd_on_disconnect,
+        allow_uac_control: prefs.allow_uac_control,
     }
+}
+
+pub(crate) fn options_for(inner: &Inner, prefs: &UiPreferencesDto) -> ServiceHostOptions {
+    let mut opts = options(prefs);
+    if let Some(snapshot) = &inner.service_host {
+        opts.allow_uac_control = snapshot.config.allow_uac_control;
+    }
+    opts
 }
 
 fn request(req: &Request) -> R<Response> {
@@ -169,12 +179,13 @@ fn request(req: &Request) -> R<Response> {
 
 type Pipe<'a> = &'a mut dyn FnMut(&Request) -> R<Response>;
 
-fn authenticate(pipe: Pipe<'_>) -> R<()> {
+fn authenticate(pipe: Pipe<'_>) -> R<bool> {
     match pipe(&Request::GetStatus)? {
         Response::Status {
             running_as_system: true,
+            allow_uac_control,
             ..
-        } => Ok(()),
+        } => Ok(allow_uac_control),
         _ => Err(UNAVAILABLE.into()),
     }
 }
@@ -226,8 +237,8 @@ fn change(pipe: Pipe<'_>, mut req: Request) -> R<bool> {
 // commit with snapshot reads and host activation.
 pub fn save_options<T>(
     state: &AppState,
-    old: ServiceHostOptions,
-    next: ServiceHostOptions,
+    mut old: ServiceHostOptions,
+    mut next: ServiceHostOptions,
     save: impl FnOnce() -> R<T>,
 ) -> R<T> {
     if old == next {
@@ -237,7 +248,12 @@ pub fn save_options<T>(
     if !service_running()? {
         return save();
     }
-    authenticate(&mut request)?;
+    let service_allow_uac = authenticate(&mut request)?;
+    if old.allow_uac_control == next.allow_uac_control {
+        // Preserve authoritative service UAC policy during unrelated preference saves.
+        old.allow_uac_control = service_allow_uac;
+        next.allow_uac_control = service_allow_uac;
+    }
     change(&mut request, Request::SetHostOptions { options: next })?;
     let result = save();
     if result.is_err() {
@@ -622,6 +638,7 @@ mod tests {
         for (system, policy) in [(false, true), (true, false), (true, true)] {
             let snapshot = Snapshot::parse(response(policy, &[]), true, system).unwrap();
             assert_eq!(snapshot.config.uac_control_ready, system && policy);
+            assert_eq!(snapshot.config.allow_uac_control, system && policy);
             assert_eq!(
                 snapshot.session_info().unwrap().display_state == "ready",
                 system && policy
@@ -654,9 +671,24 @@ mod tests {
         prefs.auto_create_vdd_on_headless = true;
         prefs.allow_remote_vdd_control = true;
         prefs.cleanup_temp_vdd_on_disconnect = true;
+        prefs.allow_uac_control = false;
         let after = options(&prefs);
         assert!(!after.share_clipboard_to_viewer && after.auto_create_vdd_on_headless);
         assert!(after.allow_remote_vdd_control && after.cleanup_temp_vdd_on_disconnect);
+        assert!(!after.allow_uac_control);
         assert_ne!(before, after);
+
+        // options_for preserves authoritative service_host UAC state over local prefs.
+        let state = AppState::default();
+        let mut inner = state.lock().unwrap();
+        assert!(!options_for(&inner, &prefs).allow_uac_control);
+        inner.service_host = Some(Snapshot::parse(response(true, &[]), false, true).unwrap());
+        assert!(options_for(&inner, &prefs).allow_uac_control);
+        inner.service_host = Some(Snapshot::parse(response(false, &[]), false, true).unwrap());
+        let prefs_on = UiPreferencesDto {
+            allow_uac_control: true,
+            ..Default::default()
+        };
+        assert!(!options_for(&inner, &prefs_on).allow_uac_control);
     }
 }

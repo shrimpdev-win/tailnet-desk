@@ -340,7 +340,7 @@ fn service_host_ipc_compatibility_and_redaction() {
         json!({"op":"setHostEnabled","enabled":true}),
         json!({"op":"respondApproval","requestId":"r","allow":false}),
         json!({"op":"disconnectHostSession"}),
-        json!({"op":"setHostOptions","options":{"shareClipboardToViewer":true,"autoCreateVddOnHeadless":false,"allowRemoteVddControl":true,"cleanupTempVddOnDisconnect":true}}),
+        json!({"op":"setHostOptions","options":{"shareClipboardToViewer":true,"autoCreateVddOnHeadless":false,"allowRemoteVddControl":true,"cleanupTempVddOnDisconnect":true,"allowUacControl":true}}),
         json!({"op":"setUnattendedPin","enabled":true,"pin":"987654"}),
         json!({"op":"sendSas","sessionId":987654}),
     ] {
@@ -353,6 +353,33 @@ fn service_host_ipc_compatibility_and_redaction() {
         }
         ipc(msg);
     }
+    // Legacy SetHostOptions JSON lacking allowUacControl defaults to true.
+    let legacy_opts: ServiceIpcRequest = serde_json::from_value(json!({
+        "op":"setHostOptions",
+        "options":{"shareClipboardToViewer":true,"autoCreateVddOnHeadless":false,"allowRemoteVddControl":false,"cleanupTempVddOnDisconnect":false}
+    })).unwrap();
+    assert!(matches!(
+        legacy_opts,
+        ServiceIpcRequest::SetHostOptions {
+            options: ServiceHostOptions {
+                allow_uac_control: true,
+                ..
+            }
+        }
+    ));
+    let explicit_off: ServiceIpcRequest = serde_json::from_value(json!({
+        "op":"setHostOptions",
+        "options":{"shareClipboardToViewer":true,"autoCreateVddOnHeadless":false,"allowRemoteVddControl":false,"cleanupTempVddOnDisconnect":false,"allowUacControl":false}
+    })).unwrap();
+    assert!(matches!(
+        explicit_off,
+        ServiceIpcRequest::SetHostOptions {
+            options: ServiceHostOptions {
+                allow_uac_control: false,
+                ..
+            }
+        }
+    ));
     let status: ServiceIpcResponse = serde_json::from_value(json!({"op":"status","runningAsSystem":true,"activeSessionId":987654,"activeDesktop":"default","sasPolicyEnabled":false,"version":"0.5.0"})).unwrap();
     assert!(matches!(
         status,

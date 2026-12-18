@@ -137,27 +137,46 @@ function Enable-ServicePolicy {
         $prior = $key.GetValue($value)
         if ($prior -notin 0,1,2,3) { throw 'Unknown policy value' }
     }
+    $hasMarker = Test-Path -LiteralPath $marker
+    $saved = if ($hasMarker) { Get-ItemProperty -LiteralPath $marker } else { $null }
+    $hasPriorMarker = $hasMarker -and ($saved.PSObject.Properties['Prior'] -or $saved.PSObject.Properties['Present'])
+    $hasExplicitUac = $hasMarker -and [bool]$saved.PSObject.Properties['AllowUacControl']
     if ($prior -band 1) {
         # SAS may already be enabled by an administrator or a prior installation.
-        $newMarker = !(Test-Path -LiteralPath $marker)
-        if ($newMarker) { New-Item -Path $marker -Force | Out-Null }
+        if (!$hasMarker) { New-Item -Path $marker -Force | Out-Null }
         try {
-            New-ItemProperty -LiteralPath $marker -Name AllowUacControl -PropertyType DWord -Value 1 -Force | Out-Null
+            if (!$hasExplicitUac) {
+                New-ItemProperty -LiteralPath $marker -Name AllowUacControl -PropertyType DWord -Value 1 -Force | Out-Null
+            }
         } catch {
-            if ($newMarker) { Remove-Item -LiteralPath $marker }
+            if (!$hasMarker) { Remove-Item -LiteralPath $marker }
             throw
         }
         return
     }
-    if (Test-Path -LiteralPath $marker) { throw 'Policy changed externally' }
-    New-Item -Path $marker -Force | Out-Null
+    if ($hasPriorMarker) { throw 'Policy changed externally' }
+    if (!$hasMarker) { New-Item -Path $marker -Force | Out-Null }
+    $wrotePresent = $false
+    $wrotePrior = $false
+    $wroteUac = $false
     try {
         New-ItemProperty -LiteralPath $marker -Name Present -PropertyType DWord -Value ([int]$present) | Out-Null
+        $wrotePresent = $true
         New-ItemProperty -LiteralPath $marker -Name Prior -PropertyType DWord -Value $prior | Out-Null
-        New-ItemProperty -LiteralPath $marker -Name AllowUacControl -PropertyType DWord -Value 1 -Force | Out-Null
+        $wrotePrior = $true
+        if (!$hasExplicitUac) {
+            New-ItemProperty -LiteralPath $marker -Name AllowUacControl -PropertyType DWord -Value 1 -Force | Out-Null
+            $wroteUac = $true
+        }
         New-ItemProperty -LiteralPath $policy -Name $value -PropertyType DWord -Value ($prior -bor 1) -Force | Out-Null
     } catch {
-        Remove-Item -LiteralPath $marker
+        if (!$hasMarker) {
+            Remove-Item -LiteralPath $marker
+        } else {
+            if ($wrotePresent) { Remove-ItemProperty -LiteralPath $marker -Name Present }
+            if ($wrotePrior) { Remove-ItemProperty -LiteralPath $marker -Name Prior }
+            if ($wroteUac) { Remove-ItemProperty -LiteralPath $marker -Name AllowUacControl }
+        }
         throw
     }
 }

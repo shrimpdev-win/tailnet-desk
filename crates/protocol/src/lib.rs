@@ -579,6 +579,10 @@ pub struct ServiceHostSession {
     pub uac_control_active: bool,
 }
 
+fn default_allow_uac_control() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceHostOptions {
@@ -586,6 +590,8 @@ pub struct ServiceHostOptions {
     pub auto_create_vdd_on_headless: bool,
     pub allow_remote_vdd_control: bool,
     pub cleanup_temp_vdd_on_disconnect: bool,
+    #[serde(default = "default_allow_uac_control")]
+    pub allow_uac_control: bool,
 }
 
 /// Informational upgrade prompts. No identities or credentials cross the pipe.

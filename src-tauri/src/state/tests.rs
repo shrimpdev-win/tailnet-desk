@@ -545,6 +545,7 @@ fn legacy_prefs_preserve_user_choices_and_validate_v03_values() {
     assert!(!prefs.close_to_tray && !prefs.show_remote_banner);
     assert_eq!(prefs.language, "system");
     assert!(prefs.clipboard_auto_sync && prefs.share_clipboard_to_viewer);
+    assert!(prefs.allow_uac_control);
     assert!(prefs.hidden_toolbar_items.is_empty() && prefs.peer_connect_presets.is_empty());
     prefs.hidden_toolbar_items = [
         "sas",
