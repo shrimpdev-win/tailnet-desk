@@ -1,5 +1,7 @@
+#![cfg_attr(not(test), windows_subsystem = "windows")]
+
 use std::{
-    ffi::c_void,
+    ffi::{c_void, OsString},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -7,15 +9,20 @@ use std::{
 };
 use tailnet_desk_service::{
     check_software_sas_policy, check_uac_control_policy, collect_local_service_snapshot,
-    install_global_manager, notify_power_resume, notify_session_change, run_desktop_observer,
-    run_host_worker, secure_dll_search, set_uac_control_policy, HostManager, ServiceError,
-    ServiceIpcServer, SessionHelperLauncher, SERVICE_NAME,
+    install_global_manager, manage::run_manage_cli, notify_power_resume, notify_session_change,
+    run_desktop_observer, run_host_worker, secure_dll_search, set_uac_control_policy, HostManager,
+    ServiceError, ServiceIpcServer, SessionHelperLauncher, SERVICE_NAME,
 };
 use windows::{
     core::{HSTRING, PWSTR},
     Win32::{
         Foundation::{ERROR_CALL_NOT_IMPLEMENTED, ERROR_SERVICE_SPECIFIC_ERROR},
-        System::{EventLog::*, Services::*},
+        Storage::FileSystem::{GetFileType, FILE_TYPE_UNKNOWN},
+        System::{
+            Console::{AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE},
+            EventLog::*,
+            Services::*,
+        },
         UI::HiDpi::{
             AreDpiAwarenessContextsEqual, GetThreadDpiAwarenessContext,
             SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -137,9 +144,28 @@ fn enable_physical_coordinates() {
     }
 }
 
+fn attach_parent_console_if_needed() {
+    // Only attach for interactive diagnostic CLI invocations when stdout is not
+    // redirected to a pipe or file. Never allocate a new console window.
+    // SAFETY: GetStdHandle, GetFileType, and AttachConsole operate on process handles.
+    unsafe {
+        let should_attach = match GetStdHandle(STD_OUTPUT_HANDLE) {
+            Ok(handle) if !handle.is_invalid() => GetFileType(handle) == FILE_TYPE_UNKNOWN,
+            _ => true,
+        };
+        if should_attach {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     secure_dll_search()?;
     match std::env::args().nth(1).as_deref() {
+        Some("--manage-service") => {
+            let args: Vec<OsString> = std::env::args_os().skip(2).collect();
+            std::process::exit(run_manage_cli(&args));
+        }
         Some("--helper") => {
             run_desktop_observer(&std::env::args().nth(2).ok_or("missing observer ID")?)?
         }
@@ -159,6 +185,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             run_host_worker(&std::env::args().nth(2).ok_or("missing worker nonce")?)?
         }
         Some("--set-uac-control") => {
+            attach_parent_console_if_needed();
             let enabled = match std::env::args().nth(2).as_deref() {
                 Some("on") => true,
                 Some("off") => false,
@@ -167,14 +194,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             set_uac_control_policy(enabled)?;
             println!("AllowUacControl updated: {}", check_uac_control_policy());
         }
-        Some("--status") => println!(
-            "{}",
-            serde_json::to_string(&collect_local_service_snapshot())?
-        ),
-        Some("--check-sas") => println!(
-            "SoftwareSASGeneration enabled: {}",
-            check_software_sas_policy()?
-        ),
+        Some("--status") => {
+            attach_parent_console_if_needed();
+            println!(
+                "{}",
+                serde_json::to_string(&collect_local_service_snapshot())?
+            );
+        }
+        Some("--check-sas") => {
+            attach_parent_console_if_needed();
+            println!(
+                "SoftwareSASGeneration enabled: {}",
+                check_software_sas_policy()?
+            );
+        }
         Some("--service") => {
             let mut name: Vec<u16> = SERVICE_NAME.encode_utf16().chain([0]).collect();
             let table = [

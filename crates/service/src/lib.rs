@@ -5,6 +5,7 @@ mod desktop;
 mod helper;
 mod host_manager;
 mod host_worker;
+pub mod manage;
 pub use helper::{
     notify_power_resume, notify_session_change, run_desktop_observer, SessionHelperLauncher,
 };

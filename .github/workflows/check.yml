@@ -24,10 +24,6 @@ jobs:
       - name: Test the viewer and launcher with isolated peers
         if: matrix.rust == 'stable'
         run: npm run test:workspace
-      - name: Test service configuration with mocks
-        run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File src-tauri/nsis/test-service.ps1
-      - name: Test upgrade rollback with mocks
-        run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File src-tauri/nsis/test-rollback.ps1
       - run: cargo fmt --all -- --check
       - run: cargo check --workspace --locked
       - run: cargo clippy --workspace --all-targets -- -D warnings
