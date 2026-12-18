@@ -5,7 +5,9 @@
  * v0.4: #filters 제거(검색 중심) · PC 별칭(peerAliases: 목록 · 검색 · 팔레트 · 대화상자 · 토스트 · 뷰어 제목) ·
  *       승인 재동기화(get_pending_approvals · 창 복귀) · respond_approval=false 는 만료 안내 · host-state-changed 즉시 반영 ·
  *       지문 불일치는 [td:tofu.mismatch] 만 · 창을 하나도 못 열면 live 로 표시하지 않고 세션을 정리.
- * v1.1: 수신 세션(SessionInfoDto.isHost) = "내 PC에 연결 중" 라이브 띠(#host-live: 화면 가리기 · 연결 끊기) + 상태 열 배지. */
+ * v1.1: 수신 세션(SessionInfoDto.isHost) = "내 PC에 연결 중" 라이브 띠(#host-live: 화면 가리기 · 연결 끊기) + 상태 열 배지.
+ *       PC 숨기기(hiddenPeerIds): 행 우클릭 [목록에서 숨기기] · [오프라인 PC 일괄 숨기기](팔레트에도) + [실행 취소] 토스트 ·
+ *       목록 아래 조용한 #hidden-bar(숨긴 PC 가 없으면 숨김 → 화면 변화 0) · 펼치면 흐린 행 + [다시 표시]. */
 (function () {
   'use strict';
   const TD = window.TD;
@@ -22,7 +24,7 @@
   const RECONNECT_KEY = 'td.reconnect';
   const MAX_VIEWER_PCS = 4; // 다중 PC 동시 발신 최대 4대
   const APPROVAL_MS = 30000;
-  const S = { app: null, peers: [], q: '', rows: new Map(), approvals: [], approvalOpen: null, approvalReq: null, answered: new Set(), notice: null, tofuOpen: null, loaded: false };
+  const S = { app: null, peers: [], q: '', rows: new Map(), approvals: [], approvalOpen: null, approvalReq: null, answered: new Set(), notice: null, tofuOpen: null, loaded: false, hiddenOpen: false };
   const liveRows = () => Array.from(S.rows.values()).filter((r) => r.phase === 'live');
   const row = (id) => { if (!S.rows.has(id)) S.rows.set(id, { phase: 'idle' }); return S.rows.get(id); };
   const prefs = () => (S.app && S.app.uiPreferences) || {};
@@ -30,6 +32,12 @@
   const aliasOf = (peerId) => { const a = (prefs().peerAliases || {})[peerId]; return typeof a === 'string' && a.trim() ? a.trim() : null; };
   const nameOf = (p) => TD.safeDisplay(p ? aliasOf(p.peerId) || p.hostName : '');
   const nameById = (peerId, fallback) => { const p = S.peers.find((x) => x.peerId === peerId); return TD.safeDisplay(aliasOf(peerId) || (p ? p.hostName : fallback || '')); };
+  /* 숨긴 PC (preferences.hiddenPeerIds). 연결 중 · 연결됨(발신)이거나 내 PC 에 들어와 있는(수신) PC 는
+   * 숨김 목록에 있어도 본 목록에 그대로 보입니다 — 진행 중인 연결을 끊을 길이 사라지지 않게. */
+  const hiddenIds = () => { const list = prefs().hiddenPeerIds; return Array.isArray(list) ? list : []; };
+  const peerBusy = (p) => { const r = S.rows.get(p.peerId); return !!(r && (r.phase === 'connecting' || r.phase === 'live')) || !!hostFor(p); };
+  const isHidden = (p, ids) => (ids || hiddenIds()).includes(p.peerId) && !peerBusy(p);
+  const offlineVisible = () => { const ids = hiddenIds(); return S.peers.filter((p) => !p.online && !ids.includes(p.peerId) && !peerBusy(p)); };
 
   /* ---------- 셀 ---------- */
   function pathEl(p) {
@@ -153,13 +161,13 @@
     const origin = li.contains(document.activeElement) ? document.activeElement : li;
     const menu = h('div', { id: 'row-ctx', attrs: { role: 'menu', 'aria-label': nameOf(p) } });
     const separator = () => menu.append(h('div', { attrs: { role: 'separator' } }));
-    const item = ({ icon, label, run, cls }) => {
+    const item = ({ icon, label, vars, run, cls }) => {
       menu.append(h('button', { type: 'button', class: cls, attrs: { role: 'menuitem', tabindex: '-1' },
         on: { click: async () => {
           closeRowMenu();
           try { await run(); } catch (err) { TD.toast(ipc.errText(err), 'err'); }
         } },
-      }, [TD.icon(icon, true), t(label)]));
+      }, [TD.icon(icon, true), t(label, vars)]));
     };
     const actions = rowActions(p, row(p.peerId)).filter((a) => !a.disabled);
     actions.forEach(item);
@@ -172,6 +180,18 @@
       try { await navigator.clipboard.writeText(p.tailscaleIp); TD.toast(t('IP를 복사했습니다'), 'ok'); }
       catch { TD.toast(t('클립보드에 쓸 수 없습니다'), 'err'); }
     } });
+    // 숨기기: 숨김 목록에 있는 PC 는 [목록에 다시 표시], 그 외에는 연결 중이 아닐 때만 [목록에서 숨기기]
+    const listed = hiddenIds().includes(p.peerId);
+    if (listed || !peerBusy(p)) {
+      separator();
+      if (listed) item({ icon: 'eye', label: '목록에 다시 표시', run: () => showPeer(p) });
+      else item({ icon: 'eye-off', label: '목록에서 숨기기', run: () => hidePeer(p) });
+    }
+    const offline = offlineVisible().length;
+    if (offline) {
+      separator();
+      item({ icon: 'eye-off', label: '오프라인 PC 일괄 숨기기 ({n}대)', vars: { n: offline }, run: hideOffline });
+    }
     const items = TD.$$('button', menu);
     menu.addEventListener('keydown', (key) => {
       const i = items.indexOf(document.activeElement);
@@ -224,55 +244,157 @@
       h('small', { class: 'ell sub-ip', text: pre + p.tailscaleIp }),
     ];
   }
+  /* 한 행. tucked = 펼친 숨김 구역의 흐린 행: 상태 칸 없이 [다시 표시] 하나만 (우클릭 메뉴 · 더블클릭 연결은 그대로) */
+  function peerRow(p, tucked) {
+    const r = row(p.peerId);
+    const tone = !p.online ? '' : r.phase === 'live' ? 'ok' : r.phase === 'failed' ? 'err' : p.screenLocked ? 'warn' : 'ok';
+    const busy = r.phase === 'connecting';
+    const title = nameOf(p);
+    const label = aliasOf(p.peerId) ? title + ' (' + p.hostName + ')' : title;
+    return h('li', {
+      class: 'prow' + (p.online ? '' : ' off') + (r.phase === 'live' ? ' live' : '') + (busy ? ' busy' : '') + (aliasOf(p.peerId) ? ' aliased' : '') + (hostFor(p) ? ' hosting' : '') + (tucked ? ' is-hidden' : ''),
+      attrs: { tabindex: '0', 'aria-haspopup': 'menu', 'aria-label': tucked ? label + ' · ' + t('숨김') : label, 'aria-busy': busy ? 'true' : null },
+      data: { peer: p.peerId, fk: p.peerId + ':row' },
+      on: {
+        dblclick: (e) => { if (!e.target.closest('button')) rowPrimary(p); },
+        contextmenu: (e) => openRowMenu(e, p),
+        keydown: (e) => {
+          if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) openRowMenu(e, p);
+          else if (e.target === e.currentTarget && e.key === 'Enter') rowPrimary(p);
+        },
+      },
+    }, [
+      h('span', { class: 'cell-name' }, [
+        h('span', { class: 'dot ' + tone, attrs: { 'aria-hidden': 'true' } }),
+        h('span', { class: 'pname' }, [h('strong', { class: 'ell', text: title, attrs: title.length > 18 ? { 'data-tip': title } : null })].concat(subLine(p))),
+      ]),
+      h('span', { class: 'pip ell', text: p.tailscaleIp }),
+      pathEl(p),
+      tucked ? null : stateEl(p, r),
+      h('span', { class: 'acts' }, tucked
+        ? [h('button', { class: 'btn ghost sm', type: 'button', text: t('다시 표시'), data: { fk: p.peerId + ':unhide' }, attrs: { 'aria-label': t('{name} 목록에 다시 표시', { name: title }) }, on: { click: () => showPeer(p) } })]
+        : actButtons(p, r)),
+      busy && r.stage === 'approval' ? progEl(r) : null,
+    ]);
+  }
+  /* 모든 PC 를 숨겨 본 목록이 비었을 때 — 빈 표 대신 되돌릴 길 두 가지 */
+  function hiddenEmpty(n) {
+    return h('li', { class: 'hidden-empty', id: 'hidden-empty' }, [
+      TD.icon('eye-off', 'lg empty-ico'),
+      h('strong', { class: 'empty-title', text: t('모든 PC를 숨겼습니다') }),
+      h('span', { class: 'hidden-empty-acts' }, [
+        h('button', { class: 'btn', type: 'button', id: 'hidden-empty-show', text: t('숨긴 PC {n}대 보기', { n }), data: { fk: 'hidden:show' }, on: { click: () => toggleHidden(true) } }),
+        h('button', { class: 'btn', type: 'button', id: 'hidden-empty-restore', text: t('모두 다시 표시'), data: { fk: 'hidden:restore' }, on: { click: showAllHidden } }),
+      ]),
+    ]);
+  }
   function renderList() {
     if (!S.loaded) return; // 첫 응답 전에는 정적 스켈레톤 유지
     closeRowMenu();
     const fk = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.fk : null;
+    const ids = hiddenIds();
     const list = filtered();
-    $('#list').replaceChildren(...list.map((p) => {
-      const r = row(p.peerId);
-      const tone = !p.online ? '' : r.phase === 'live' ? 'ok' : r.phase === 'failed' ? 'err' : p.screenLocked ? 'warn' : 'ok';
-      const busy = r.phase === 'connecting';
-      const title = nameOf(p);
-      return h('li', {
-        class: 'prow' + (p.online ? '' : ' off') + (r.phase === 'live' ? ' live' : '') + (busy ? ' busy' : '') + (aliasOf(p.peerId) ? ' aliased' : '') + (hostFor(p) ? ' hosting' : ''),
-        attrs: { tabindex: '0', 'aria-haspopup': 'menu', 'aria-label': aliasOf(p.peerId) ? title + ' (' + p.hostName + ')' : title, 'aria-busy': busy ? 'true' : null },
-        data: { peer: p.peerId, fk: p.peerId + ':row' },
-        on: {
-          dblclick: (e) => { if (!e.target.closest('button')) rowPrimary(p); },
-          contextmenu: (e) => openRowMenu(e, p),
-          keydown: (e) => {
-            if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) openRowMenu(e, p);
-            else if (e.target === e.currentTarget && e.key === 'Enter') rowPrimary(p);
-          },
-        },
-      }, [
-        h('span', { class: 'cell-name' }, [
-          h('span', { class: 'dot ' + tone, attrs: { 'aria-hidden': 'true' } }),
-          h('span', { class: 'pname' }, [h('strong', { class: 'ell', text: title, attrs: title.length > 18 ? { 'data-tip': title } : null })].concat(subLine(p))),
-        ]),
-        h('span', { class: 'pip ell', text: p.tailscaleIp }),
-        pathEl(p),
-        stateEl(p, r),
-        h('span', { class: 'acts' }, actButtons(p, r)),
-        busy && r.stage === 'approval' ? progEl(r) : null,
-      ]);
-    }));
+    const shown = list.filter((p) => !isHidden(p, ids));
+    const tucked = list.filter((p) => isHidden(p, ids)); // 숨긴 PC 중 검색어와 일치하는 것
+    const hiddenTotal = S.peers.filter((p) => isHidden(p, ids)).length;
+    if (!hiddenTotal) S.hiddenOpen = false;
+    const open = S.hiddenOpen, searching = !!S.q.trim();
+    const allHidden = !open && !searching && hiddenTotal > 0 && hiddenTotal === S.peers.length;
+    const nodes = shown.map((p) => peerRow(p, false));
+    if (open && tucked.length) nodes.push(h('li', { class: 'hidden-cap', id: 'hidden-cap', text: t('숨긴 PC {n}대', { n: tucked.length }) }), ...tucked.map((p) => peerRow(p, true)));
+    if (allHidden) nodes.push(hiddenEmpty(hiddenTotal));
+    $('#list').replaceChildren(...nodes);
     $('#list').setAttribute('aria-busy', 'false');
     if (fk) { const el = Array.from(document.querySelectorAll('[data-fk]')).find((x) => x.dataset.fk === fk); if (el && !el.disabled) el.focus(); }
-    $('#count').textContent = t('{n} / {total}대', { n: list.length, total: S.peers.length });
-    const none = !S.peers.length || !list.length;
+    // 숨긴 PC 가 없으면 이전과 같은 "보이는 수 / 전체" · 접혀 있으면 숨긴 PC 는 양쪽에서 모두 빠짐
+    const rows = shown.length + (open ? tucked.length : 0);
+    $('#count').textContent = t('{n} / {total}대', { n: rows, total: S.peers.length - (open ? 0 : hiddenTotal) });
+    const none = !S.peers.length || (!rows && !allHidden);
     $('#empty').hidden = !none;
     $('#list').hidden = none;
-    $('.thead').hidden = none;
+    $('.thead').hidden = none || allHidden;
     if (none) {
       const noPeers = !S.peers.length;
       $('#empty-title').textContent = noPeers ? t('연결할 PC가 없습니다') : t('검색 결과 없음');
       $('#empty-steps').hidden = !noPeers;
       $('#empty-refresh').textContent = noPeers ? t('새로고침') : t('검색 지우기');
     }
+    // 바닥 줄: 숨긴 PC 가 없으면 숨김 · 모두 숨긴 안내가 떠 있으면 같은 버튼이 거기 있으므로 숨김
+    const bar = $('#hidden-bar'), toggle = $('#hidden-toggle'), restoreAll = $('#hidden-restore-all');
+    const setText = (el, text) => { if (el.textContent !== text) el.textContent = text; };
+    bar.hidden = !hiddenTotal || allHidden;
+    setText(toggle, open ? t('숨긴 PC 접기') : searching && tucked.length ? t('검색어와 일치하는 숨긴 PC {n}대 보기', { n: tucked.length }) : t('숨긴 PC {n}대 보기', { n: hiddenTotal }));
+    toggle.setAttribute('aria-expanded', String(open));
+    setText(restoreAll, t('모두 다시 표시'));
+    restoreAll.hidden = !open;
     syncBusyTimer();
   }
+  /* ---------- 목록에서 PC 숨기기 ---------- */
+  function adoptPrefs(next) {
+    if (next && S.app) S.app.uiPreferences = next;
+    renderList();
+  }
+  const lost = () => { const el = document.activeElement; return !el || el === document.body || !!el.closest('[hidden]'); };
+  function toggleHidden(open) {
+    S.hiddenOpen = open == null ? !S.hiddenOpen : !!open;
+    renderList();
+    // 눌렀던 버튼이 사라졌으면(안내 ↔ 바닥 줄) 같은 일을 하는 버튼으로 포커스를 옮김
+    if (lost()) ($('#hidden-bar').hidden ? $('#hidden-empty-show') : $('#hidden-toggle'))?.focus({ preventScroll: true });
+    if (!S.hiddenOpen) return;
+    const rows = TD.$$('#list > .prow.is-hidden');
+    (rows[Math.min(rows.length, 3) - 1] || $('#hidden-cap'))?.scrollIntoView({ block: 'nearest' });
+  }
+  // 숨기기 계열은 한 번에 하나만 (실행 취소가 다른 저장과 엇갈리지 않게) · 실패는 토스트로
+  let hideBusy = false;
+  const guarded = (fn) => async (...args) => {
+    if (hideBusy) return;
+    hideBusy = true;
+    try { await fn(...args); } catch (e) { TD.toast(ipc.errText(e), 'err', { key: 'peer-hide' }); } finally { hideBusy = false; }
+  };
+  // [실행 취소]는 늘 마지막 숨기기 작업 하나만 가리킴 — 새 작업이 생기면 이전 토스트의 버튼은 닫음
+  let undoToast = null;
+  function hideNote(msg, undo) {
+    if (undoToast) undoToast.close();
+    undoToast = TD.toast(msg, 'ok', undo ? {
+      key: 'peer-hide', ms: 8000,
+      action: { label: t('실행 취소'), run: guarded(async () => { undoToast = null; await undo(); TD.toast(t('실행 취소했습니다'), 'info', { key: 'peer-hide' }); }) },
+    } : { key: 'peer-show' });
+  }
+  const hideFull = () => TD.toast(t('숨긴 PC가 너무 많아 더 숨길 수 없습니다 · 일부를 다시 표시한 뒤 시도하세요'), 'warn', { key: 'peer-hide' });
+  const hidePeer = guarded(async (p) => {
+    const rows = () => TD.$$('#list > .prow:not(.is-hidden)');
+    const at = rows().findIndex((li) => li.dataset.peer === p.peerId);
+    adoptPrefs(await ipc.setPeerHidden(p.peerId, true));
+    if (!hiddenIds().includes(p.peerId)) { hideFull(); return; }
+    if (at >= 0 && lost()) { const left = rows(); (left[at] || left[at - 1] || $('#hidden-empty-show') || $('#hidden-toggle'))?.focus({ preventScroll: true }); }
+    hideNote(t('{name}을(를) 목록에서 숨겼습니다', { name: nameOf(p) }), async () => adoptPrefs(await ipc.setPeerHidden(p.peerId, false)));
+  });
+  const showPeer = guarded(async (p) => {
+    const buttons = () => TD.$$('#list > .prow.is-hidden .acts .btn');
+    const at = buttons().findIndex((b) => b.dataset.fk === p.peerId + ':unhide');
+    adoptPrefs(await ipc.setPeerHidden(p.peerId, false));
+    if (lost()) { const left = buttons(); (left[at] || left[at - 1] || $('#list li[data-peer="' + CSS.escape(p.peerId) + '"]'))?.focus({ preventScroll: true }); }
+    hideNote(t('{name}을(를) 목록에 다시 표시합니다', { name: nameOf(p) }));
+  });
+  /* 지금 보이는 오프라인 PC 를 한 번에 숨김 — [실행 취소]는 누르기 직전의 숨김 목록으로 되돌림 */
+  const hideOffline = guarded(async () => {
+    const before = hiddenIds().slice();
+    const ids = offlineVisible().map((p) => p.peerId);
+    if (!ids.length) return;
+    adoptPrefs(await ipc.setHiddenPeers(before.concat(ids)));
+    const now = hiddenIds();
+    const n = ids.filter((id) => now.includes(id)).length;
+    if (!n) { hideFull(); return; }
+    hideNote(t('오프라인 PC {n}대를 숨겼습니다', { n }), async () => adoptPrefs(await ipc.setHiddenPeers(before)));
+  });
+  const showAllHidden = guarded(async () => {
+    const before = hiddenIds().slice();
+    const n = S.peers.filter((p) => isHidden(p, before)).length;
+    if (!before.length) return;
+    adoptPrefs(await ipc.setHiddenPeers([]));
+    if (lost()) $('#list > .prow')?.focus({ preventScroll: true });
+    hideNote(t('숨긴 PC {n}대를 모두 다시 표시합니다', { n }), async () => adoptPrefs(await ipc.setHiddenPeers(before)));
+  });
   /* 연결 대기 행: 목록을 다시 그리지 않고 단계 문구 · 막대만 제자리 갱신(포커스 · 버튼 유지) */
   let busyTimer = 0;
   function hasConnecting() {
@@ -1199,9 +1321,11 @@
   /* ---------- 팔레트 ---------- */
   function paletteItems(q) {
     const qq = q.trim().toLowerCase();
-    const pcs = S.peers.filter((p) => !qq || hay(p).includes(qq))
-      .sort((a, b) => b.online - a.online)
-      .map((p) => ({ label: nameOf(p), sub: (aliasOf(p.peerId) ? p.hostName + ' · ' : '') + p.tailscaleIp + ' · ' + (p.dnsName || p.os), dot: !p.online ? '' : p.screenLocked ? 'warn' : p.connectionKind === 'derp' ? 'vio' : 'ok', badge: pathEl(p), run: (shift) => (p.online ? begin(p, shift) : TD.toast(t('{name} 오프라인', { name: nameOf(p) }), 'warn')) }));
+    // 숨긴 PC 는 검색어를 넣었을 때만 (보이는 PC 뒤에 · "숨김" 표시)
+    const ids = hiddenIds();
+    const pcs = S.peers.filter((p) => (qq ? hay(p).includes(qq) : !isHidden(p, ids)))
+      .sort((a, b) => (isHidden(a, ids) - isHidden(b, ids)) || (b.online - a.online))
+      .map((p) => ({ label: nameOf(p), sub: (isHidden(p, ids) ? t('숨김') + ' · ' : '') + (aliasOf(p.peerId) ? p.hostName + ' · ' : '') + p.tailscaleIp + ' · ' + (p.dnsName || p.os), dot: !p.online ? '' : p.screenLocked ? 'warn' : p.connectionKind === 'derp' ? 'vio' : 'ok', badge: pathEl(p), run: (shift) => (p.online ? begin(p, shift) : TD.toast(t('{name} 오프라인', { name: nameOf(p) }), 'warn')) }));
     const cmds = [
       { label: t('설정 · 호스트 보안'), sub: t('원격 허용 · 24시간 인증 유지 · 무인 PIN · 방화벽'), run: () => TD.settings.open('host') },
       { label: t('설정 · 시스템 · VDD'), sub: t('TailnetDeskSvc · Ctrl+Alt+Del 정책 · 가상 모니터'), run: () => TD.settings.open('system') },
@@ -1210,6 +1334,8 @@
       { label: t('도움말'), sub: t('상태 아이콘 · 연결 방식 · 단축키'), run: () => TD.guide.openSheet() },
       { label: t('목록 새로고침'), sub: 'tailscale status', run: () => retry() },
     ];
+    const offline = offlineVisible().length;
+    if (offline) cmds.push({ label: t('오프라인 PC 일괄 숨기기 ({n}대)', { n: offline }), sub: t('오프라인인 PC를 목록에서 한 번에 숨깁니다 · 목록 아래에서 다시 표시할 수 있습니다'), run: () => hideOffline() });
     const hs = hostSession();
     if (hs) {
       const who = nameById(hs.peerId, hs.peerName);
@@ -1276,6 +1402,8 @@
   q.addEventListener('keydown', (e) => { if (e.key === 'Escape' && e.target.value) { e.preventDefault(); e.stopPropagation(); e.target.value = ''; S.q = ''; syncFind(); renderList(); } });
   $('#refresh').addEventListener('click', () => refresh(false));
   $('#empty-refresh').addEventListener('click', () => { if (S.peers.length) { S.q = ''; q.value = ''; syncFind(); renderList(); q.focus(); } else retry(); });
+  $('#hidden-toggle').addEventListener('click', () => toggleHidden());
+  $('#hidden-restore-all').addEventListener('click', () => showAllHidden());
   $('#settings-btn').addEventListener('click', () => TD.settings.open());
   $('#help-btn').addEventListener('click', () => TD.guide.openSheet());
   document.addEventListener('keydown', (e) => {
@@ -1340,5 +1468,5 @@
   ipc.detectH264();
   Promise.all(subs).then(load);
   /* QA 진단용 읽기 전용 상태 */
-  TD.launcherState = () => ({ rows: Array.from(S.rows.entries()).map(([id, r]) => ({ id, phase: r.phase, stage: r.stage, sessionId: r.sessionId || null, error: r.error || null })), approvals: S.approvals.map((a) => a.requestId), approvalOpen: S.approvalReq ? S.approvalReq.requestId : null, rxActive: RX.size, rxDismissed: RX_DISMISSED.size, hostSession: hostSession() ? Object.assign({}, hostSession()) : null });
+  TD.launcherState = () => ({ rows: Array.from(S.rows.entries()).map(([id, r]) => ({ id, phase: r.phase, stage: r.stage, sessionId: r.sessionId || null, error: r.error || null })), approvals: S.approvals.map((a) => a.requestId), approvalOpen: S.approvalReq ? S.approvalReq.requestId : null, rxActive: RX.size, rxDismissed: RX_DISMISSED.size, hostSession: hostSession() ? Object.assign({}, hostSession()) : null, hidden: { ids: hiddenIds().slice(), open: S.hiddenOpen } });
 })();

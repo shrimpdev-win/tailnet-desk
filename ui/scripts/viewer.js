@@ -2082,8 +2082,21 @@
   }
   const validMode = (m) => !!m && Number.isInteger(m.width) && Number.isInteger(m.height) && Number.isInteger(m.refreshHz) && m.width > 0 && m.height > 0 && m.refreshHz > 0;
   const sameMode = (a, b) => !!a && !!b && a.width === b.width && a.height === b.height && a.refreshHz === b.refreshHz;
+  /* 화면에는 크기만 보입니다(주사율 표기 없음) → [현재] · [원본] · "이미 이 해상도" 는 크기로 비교하고, 주사율은 호스트에 보낼 때만 씁니다 */
+  const sameSize = (a, b) => !!a && !!b && a.width === b.width && a.height === b.height;
   const modeKey = (m) => m.width + 'x' + m.height + '@' + m.refreshHz;
-  const modeText = (m) => m.width + ' × ' + m.height + ' · ' + m.refreshHz + 'Hz';
+  const modeText = (m) => m.width + ' × ' + m.height;
+  /* 크기마다 한 줄 (호스트가 이미 정리해 보내지만 구버전 호스트 대비): 현재 모드 > 원본 모드 > 60Hz > 60 초과 중 가장 낮은 것 > 60 미만 중 가장 높은 것.
+   * 줄 순서는 호스트 목록에서 그 크기가 처음 나온 자리 그대로 */
+  function uniqueModes(modes, current, original) {
+    const rank = (m) => (sameMode(m, current) ? -2 : sameMode(m, original) ? -1 : m.refreshHz === 60 ? 0 : m.refreshHz > 60 ? m.refreshHz : 100000 - m.refreshHz);
+    const best = new Map();
+    for (const m of (Array.isArray(modes) ? modes : []).filter(validMode)) {
+      const key = m.width + 'x' + m.height, kept = best.get(key);
+      if (!kept || rank(m) < rank(kept)) best.set(key, m);
+    }
+    return Array.from(best.values());
+  }
   const newRequestId = () => crypto.randomUUID().replaceAll('-', '');
   function resBlock() {
     const i = S.info;
@@ -2155,7 +2168,7 @@
     else if (!r || !r.ok) R.error = modeCodeText(r && r.code, '해상도 목록을 가져오지 못했습니다');
     else {
       const current = validMode(r.current) ? r.current : null, original = validMode(r.original) ? r.original : null;
-      R.data = { mid, modes: (Array.isArray(r.modes) ? r.modes : []).filter(validMode).slice(0, 64), current, original };
+      R.data = { mid, modes: uniqueModes(r.modes, current, original).slice(0, 64), current, original };
       R.hasOriginal.set(mid, !!original && !sameMode(original, current));
     }
     renderRes();
@@ -2194,7 +2207,7 @@
         on: { click: matchViewer },
       }, [TD.icon('scale-fit', true), h('span', { text: t('내 화면에 맞추기') })]));
       rows.push(h('div', { class: 'res-list', id: 'res-list', attrs: { role: 'group', 'aria-label': t('지원 해상도') } }, d.modes.map((mode) => {
-        const on = sameMode(mode, cur), orig = !on && sameMode(mode, d.original);
+        const on = sameSize(mode, cur), orig = !on && sameSize(mode, d.original);
         return h('button', {
           type: 'button', class: 'btn ghost monitor-choice res-mode', disabled: locked, data: { v: modeKey(mode) },
           attrs: { 'aria-current': on ? 'true' : null },
@@ -2223,7 +2236,7 @@
     const pick = pickMode(d.modes, target.width, target.height, d.current);
     stats.lastMatch = { target, pick };
     if (!pick) { TD.toast(t('맞출 수 있는 해상도가 없습니다'), 'warn', { key: 'res' }); return; }
-    if (sameMode(pick, d.current)) { TD.toast(t('이미 내 화면에 가장 잘 맞는 해상도입니다') + ' · ' + modeText(pick), 'info', { key: 'res' }); return; }
+    if (sameSize(pick, d.current)) { TD.toast(t('이미 내 화면에 가장 잘 맞는 해상도입니다') + ' · ' + modeText(pick), 'info', { key: 'res' }); return; }
     changeMode(R.mid, pick);
   }
   async function changeMode(mid, mode) {
@@ -2333,9 +2346,17 @@
     if (focused && refocus) focusCanvas();
     if (S.pop === 'res') renderRes();
   }
+  /* 유지 / 되돌리기가 거절됐지만 호스트의 미확정 변경은 살아 있는 응답: 끝난 것으로 보는 코드는 confirmTimeout(이미 되돌림) · unknownMonitor(모니터 사라짐)뿐 */
+  const softReject = (r) => !!r && !r.ok && !r.reverted && r.code !== 'confirmTimeout' && r.code !== 'unknownMonitor';
   async function resolveConfirm(keep) {
     const p = R.pending;
     if (!p || p.acting || p.expired || R.busy) return;
+    // 누른 버튼은 요청 동안 비활성이 되어 포커스를 잃음 → 띠가 남으면 그 버튼으로 되돌려 Enter · Esc 로 다시 시도할 수 있게 함
+    const pressed = confirmEl.contains(document.activeElement) ? document.activeElement : null;
+    const retry = () => {
+      p.acting = false; renderConfirm();
+      if (pressed && pressed.isConnected && (document.activeElement === document.body || confirmEl.contains(document.activeElement))) pressed.focus({ preventScroll: true });
+    };
     p.acting = true; R.busy = true; renderConfirm();
     let r = null, err = null;
     try {
@@ -2345,11 +2366,15 @@
     R.busy = false;
     if (S.ended) return;
     if (R.pending === p && (err || !r)) {
-      p.acting = false; renderConfirm();
+      retry();
       TD.toast(t(keep ? '해상도를 확정하지 못했습니다' : '해상도를 되돌리지 못했습니다') + ' · ' + shieldErr(err), 'err', { key: 'res' });
     } else if (r) {
       noteResult(p.mid, r);
-      if (R.pending === p) {
+      if (R.pending === p && softReject(r)) {
+        // 호스트가 이번 요청만 거절함(잠깐의 보안 화면 등) — 미확정 변경과 15초 타이머는 그대로이므로 띠를 남겨 다시 누를 수 있게 함
+        retry();
+        TD.toast(modeCodeText(r.code, keep ? '해상도를 확정하지 못했습니다' : '해상도를 되돌리지 못했습니다'), 'warn', { key: 'res' });
+      } else if (R.pending === p) {
         hideConfirm();
         if (r.ok && keep) TD.toast(t('해상도를 유지합니다') + ' · ' + modeText(validMode(r.current) ? r.current : p.mode), 'ok', { key: 'res' });
         else if (r.ok) TD.toast(t('이전 해상도로 되돌렸습니다') + (validMode(r.current) ? ' · ' + modeText(r.current) : ''), 'info', { key: 'res' });
@@ -2367,7 +2392,8 @@
     if (R.seen.includes(modeSig(ev))) return;
     noteResult(ev.monitorId, ev);
     const p = R.pending;
-    if (p && p.requestId === ev.requestId && !(ev.ok && ev.pendingConfirm)) {
+    // 코드가 붙은 일시 거절의 메아리는 띠를 닫지 않음 (코드 없는 실패 통보는 이전처럼 시간 초과로 처리)
+    if (p && p.requestId === ev.requestId && !(ev.ok && ev.pendingConfirm) && !(ev.code && softReject(ev))) {
       hideConfirm();
       if (ev.ok && !ev.reverted) TD.toast(t('해상도를 유지합니다') + ' · ' + modeText(validMode(ev.current) ? ev.current : p.mode), 'ok', { key: 'res' });
       else if (ev.ok) TD.toast(t('이전 해상도로 되돌렸습니다') + (validMode(ev.current) ? ' · ' + modeText(ev.current) : ''), 'info', { key: 'res' });
@@ -3209,6 +3235,6 @@
     },
   });
   /* 내 화면에 맞추기의 순수 계산 (QA · 테스트용 공개) */
-  TD.viewerDisplay = { pick: pickMode, target: matchTarget };
+  TD.viewerDisplay = { pick: pickMode, target: matchTarget, unique: uniqueModes, text: modeText };
   start();
 })();

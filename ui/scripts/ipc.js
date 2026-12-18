@@ -29,6 +29,8 @@
     'disconnect_host_session', 'set_host_privacy_paused', 'set_allow_host_curtain',
     'list_remote_display_modes', 'set_remote_display_mode', 'confirm_remote_display_mode', 'revert_remote_display_mode',
     'set_remote_host_curtain',
+    // v1.1.0 polish: 런처 목록에서 PC 숨기기 (main 전용)
+    'set_peer_hidden', 'set_hidden_peers',
   ]);
   const EVENTS = Object.freeze({
     peersUpdated: 'tailnet://peers-updated',
@@ -245,6 +247,9 @@
     confirmRemoteDisplayMode: (sessionId, monitorId, requestId) => invoke('confirm_remote_display_mode', { sessionId, monitorId, requestId }),
     revertRemoteDisplayMode: (sessionId, monitorId, requestId, restoreOriginal) => invoke('revert_remote_display_mode', { sessionId, monitorId, requestId, restoreOriginal: !!restoreOriginal }),
     setRemoteHostCurtain: (sessionId, enabled) => invoke('set_remote_host_curtain', { sessionId, enabled: !!enabled }),
+    // v1.1.0 polish — 런처 목록에서 PC 숨기기 (main 전용 · 갱신된 UiPreferences 반환)
+    setPeerHidden: (peerId, hidden) => invoke('set_peer_hidden', { peerId, hidden: !!hidden }),
+    setHiddenPeers: (peerIds) => invoke('set_hidden_peers', { peerIds: Array.isArray(peerIds) ? peerIds : [] }),
   };
 
   /* R-05: WebCodecs H.264 디코드 가능 여부를 1회만 확인(1080p Level 4.0 기준 · HW → SW → no-preference 폴백) */

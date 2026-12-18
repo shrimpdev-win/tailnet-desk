@@ -1,4 +1,4 @@
-/* v1.1 원격 해상도 · 호스트 화면 가리기 · 화면 공유 일시 중지 · "내 PC에 연결 중" 띠.
+/* v1.1 원격 해상도 · 호스트 화면 가리기 · 화면 공유 일시 중지 · "내 PC에 연결 중" 띠 · 런처 PC 숨기기.
  * Korean source followed by en, zh, ja. */
 (() => {
   'use strict';
@@ -116,6 +116,25 @@
     ['이전 해상도로 되돌렸습니다', 'Reverted to the previous resolution', '已还原为之前的分辨率', '前の解像度に戻しました'],
     ['해상도를 확정하지 못했습니다', 'Couldn’t confirm the resolution', '无法确认分辨率', '解像度を確定できませんでした'],
     ['해상도를 되돌리지 못했습니다', 'Couldn’t revert the resolution', '无法还原分辨率', '解像度を元に戻せませんでした'],
+    // 런처: 목록에서 PC 숨기기 · 오프라인 PC 일괄 숨기기 · 숨긴 PC 바닥 줄 (#hidden-bar)
+    ['목록에서 숨기기', 'Hide from list', '从列表中隐藏', '一覧から非表示'],
+    ['목록에 다시 표시', 'Show in list again', '在列表中重新显示', '一覧に再表示'],
+    ['오프라인 PC 일괄 숨기기 ({n}대)', 'Hide all offline PCs ({n})', '批量隐藏离线电脑({n} 台)', 'オフラインのPCをまとめて非表示({n} 台)'],
+    ['오프라인인 PC를 목록에서 한 번에 숨깁니다 · 목록 아래에서 다시 표시할 수 있습니다', 'Hides every offline PC from the list at once · Show them again from below the list', '一次隐藏列表中所有离线的电脑 · 可在列表下方重新显示', 'オフラインのPCを一覧からまとめて隠します · 一覧の下から再表示できます'],
+    ['오프라인 PC {n}대를 숨겼습니다', 'Offline PCs hidden ({n})', '已隐藏 {n} 台离线电脑', 'オフラインのPC {n} 台を非表示にしました'],
+    ['{name}을(를) 목록에서 숨겼습니다', 'Hid {name} from the list', '已从列表中隐藏 {name}', '{name} を一覧から非表示にしました'],
+    ['{name}을(를) 목록에 다시 표시합니다', '{name} is back in the list', '已在列表中重新显示 {name}', '{name} を一覧に再表示しました'],
+    ['숨긴 PC {n}대를 모두 다시 표시합니다', 'All hidden PCs are back in the list ({n})', '已重新显示全部 {n} 台隐藏的电脑', '非表示のPC {n} 台をすべて再表示しました'],
+    ['실행 취소했습니다', 'Undone', '已撤销', '元に戻しました'],
+    ['숨긴 PC {n}대 보기', 'Show hidden PCs ({n})', '查看已隐藏的电脑({n} 台)', '非表示のPCを表示({n} 台)'],
+    ['검색어와 일치하는 숨긴 PC {n}대 보기', 'Show hidden PCs matching your search ({n})', '查看与搜索匹配的已隐藏电脑({n} 台)', '検索に一致する非表示のPCを表示({n} 台)'],
+    ['숨긴 PC 접기', 'Collapse hidden PCs', '收起已隐藏的电脑', '非表示のPCを折りたたむ'],
+    ['모두 다시 표시', 'Show all again', '全部重新显示', 'すべて再表示'],
+    ['다시 표시', 'Unhide', '重新显示', '再表示'],
+    ['{name} 목록에 다시 표시', 'Show {name} in the list again', '在列表中重新显示 {name}', '{name} を一覧に再表示'],
+    ['숨긴 PC {n}대', 'Hidden PCs ({n})', '已隐藏的电脑({n} 台)', '非表示のPC({n} 台)'],
+    ['모든 PC를 숨겼습니다', 'All PCs are hidden', '所有电脑均已隐藏', 'すべてのPCが非表示です'],
+    ['숨긴 PC가 너무 많아 더 숨길 수 없습니다 · 일부를 다시 표시한 뒤 시도하세요', 'Too many hidden PCs · Unhide some and try again', '已隐藏的电脑过多,无法继续隐藏 · 请先重新显示一部分再试', '非表示のPCが多すぎます · 一部を再表示してからお試しください'],
   ];
   window.TD.i18n.LANGS.forEach((lang, i) => {
     window.TD.i18n.add(lang, Object.fromEntries(rows.map((row) => [row[0], row[i]])));
