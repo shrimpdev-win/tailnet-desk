@@ -17,6 +17,7 @@
     <link rel="stylesheet" href="styles/base.css">
     <link rel="stylesheet" href="styles/icons.css">
     <link rel="stylesheet" href="styles/launcher.css">
+    <script defer src="scripts/i18n/display-privacy.js"></script>
     <script defer src="scripts/dom.js"></script>
     <script defer src="scripts/workspace-layout.js"></script>
     <script defer src="scripts/tooltip.js"></script>
@@ -46,6 +47,7 @@
       </div>
     </header>
     <main class="main" id="main">
+      <section id="host-live" class="host-live" hidden aria-live="polite"></section>
       <div class="table">
         <div class="thead" aria-hidden="true">
           <span data-i18n>이름</span><span>Tailscale IP</span><span data-i18n>경로</span><span data-i18n>상태</span><span id="count" class="count" aria-live="polite">— / —</span>

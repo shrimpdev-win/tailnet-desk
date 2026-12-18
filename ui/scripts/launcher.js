@@ -4,7 +4,8 @@
  *            → 승인 대기 · 0:27 / PIN 확인 중 → 화면 여는 중) + 승인 축소 막대 + [취소](Esc = cancel_connect).
  * v0.4: #filters 제거(검색 중심) · PC 별칭(peerAliases: 목록 · 검색 · 팔레트 · 대화상자 · 토스트 · 뷰어 제목) ·
  *       승인 재동기화(get_pending_approvals · 창 복귀) · respond_approval=false 는 만료 안내 · host-state-changed 즉시 반영 ·
- *       지문 불일치는 [td:tofu.mismatch] 만 · 창을 하나도 못 열면 live 로 표시하지 않고 세션을 정리. */
+ *       지문 불일치는 [td:tofu.mismatch] 만 · 창을 하나도 못 열면 live 로 표시하지 않고 세션을 정리.
+ * v1.1: 수신 세션(SessionInfoDto.isHost) = "내 PC에 연결 중" 라이브 띠(#host-live: 화면 가리기 · 연결 끊기) + 상태 열 배지. */
 (function () {
   'use strict';
   const TD = window.TD;
@@ -64,16 +65,31 @@
     syncBusyTimer();
     tickBusy();
   }
+  /* 이 PC 로 들어온 수신 세션(최대 1개) — 끊긴 세션은 없는 것으로 봄 */
+  const hostSession = () => { const hs = S.app && S.app.hostSession; return hs && hs.state !== 'disconnected' ? hs : null; };
+  const hostFor = (p) => { const hs = hostSession(); return hs && hs.peerId === p.peerId ? hs : null; };
+  /* 수신 세션의 한 줄 상태: [톤, 아이콘, 배지 글자, 풀이] — 재연결 > 가림 > 보기 전용 > 제어 */
+  function hostStatus(hs) {
+    if (hs.state === 'reconnecting') return ['warn', 'sync', t('재연결 대기'), t('연결이 잠시 끊겨 이 PC가 다시 연결되기를 기다리고 있습니다')];
+    if (hs.privacyPaused) return ['warn', 'eye-off', t('화면 가림 중'), t('이 PC에 내 화면을 보여 주지 않고 입력도 받지 않습니다')];
+    if (hs.viewOnly) return ['vio', 'eye', t('내 PC 보는 중'), t('이 PC가 내 PC 화면을 보고 있습니다 (보기 전용)')];
+    return ['ok', 'desktop', t('내 PC 제어 중'), t('이 PC가 내 PC를 원격 제어하고 있습니다')];
+  }
   function stateEl(p, r) {
     const st = (cls, iconName, text, tip) => h('span', { class: 'state ' + cls, attrs: tip ? { 'data-tip': tip } : null }, [iconName ? TD.icon(iconName, true) : null, h('span', { class: 'ell st-t', text })]);
     if (r.phase === 'connecting') {
       return h('span', { class: 'state busy', attrs: { role: 'status' } }, [h('span', { class: 'ring', attrs: { 'aria-hidden': 'true' } }), h('span', { class: 'ell st-t', text: stageText(r) })]);
     }
+    const hs = hostFor(p);
+    const incoming = hs ? hostStatus(hs) : null;
+    // 같은 PC 와 발신 · 수신이 함께 있으면 발신 상태를 보이고 풀이에 수신 상태를 덧붙임
+    const both = (tip) => (incoming ? tip + '\n' + incoming[2] + ' · ' + incoming[3] : tip);
     if (r.phase === 'live') {
       const n = (r.openIds || []).length;
-      return st('live', n > 1 ? 'window' : 'check', n > 1 ? t('모니터 {n}개', { n }) : t('연결됨'), n > 1 ? t('모니터 {n}개를 보는 중', { n }) : t('뷰어 창에서 원격 제어 중'));
+      return st('live', n > 1 ? 'window' : 'check', n > 1 ? t('모니터 {n}개', { n }) : t('연결됨'), both(n > 1 ? t('모니터 {n}개를 보는 중', { n }) : t('뷰어 창에서 원격 제어 중')));
     }
-    if (r.phase === 'failed') return st('fail', 'warn', t('실패'), r.error || t('연결 실패'));
+    if (r.phase === 'failed') return st('fail', 'warn', t('실패'), both(r.error || t('연결 실패')));
+    if (incoming) return st('host t-' + incoming[0], incoming[1], incoming[2], incoming[3]);
     if (!p.online) return st('', null, '');
     if (p.screenLocked) return st('lock', 'lock', t('잠금'), t('잠금 · 로그인 화면') + (p.unattendedReady ? ' · ' + t('무인 PIN 연결 가능') : ''));
     const remembered = savedFor(p);
@@ -219,7 +235,7 @@
       const busy = r.phase === 'connecting';
       const title = nameOf(p);
       return h('li', {
-        class: 'prow' + (p.online ? '' : ' off') + (r.phase === 'live' ? ' live' : '') + (busy ? ' busy' : '') + (aliasOf(p.peerId) ? ' aliased' : ''),
+        class: 'prow' + (p.online ? '' : ' off') + (r.phase === 'live' ? ' live' : '') + (busy ? ' busy' : '') + (aliasOf(p.peerId) ? ' aliased' : '') + (hostFor(p) ? ' hosting' : ''),
         attrs: { tabindex: '0', 'aria-haspopup': 'menu', 'aria-label': aliasOf(p.peerId) ? title + ' (' + p.hostName + ')' : title, 'aria-busy': busy ? 'true' : null },
         data: { peer: p.peerId, fk: p.peerId + ':row' },
         on: {
@@ -316,6 +332,124 @@
     if (!msg) return;
     b.replaceChildren(TD.icon('warn'), h('span', { class: 'n-msg grow' }, [h('strong', { class: 'ell', text: msg }), detail ? h('span', { text: detail }) : null]),
       h('button', { class: 'btn ghost sm', type: 'button', on: { click: retry } }, [TD.icon('retry', true), t('다시 시도')]));
+  }
+
+
+  /* ---------- v1.1 "내 PC에 연결 중" 라이브 띠 (#host-live) ----------
+   * 노드는 한 번만 만들고 글자 · 속성만 바꿉니다 → 버튼 포커스 유지 · aria-live 는 바뀐 글자만 읽음. */
+  const HL = { el: null, busy: new Set() };
+  function buildHostLive() {
+    const box = $('#host-live');
+    const privacy = h('button', { class: 'btn sm', type: 'button', id: 'host-privacy-btn', attrs: { 'aria-pressed': 'false' }, on: { click: toggleHostPrivacy } }, [TD.icon('eye-off', true), h('span', { class: 'hl-btn-t' })]);
+    const disc = h('button', { class: 'btn sm danger', type: 'button', id: 'host-disconnect-btn', on: { click: disconnectHost } }, [TD.icon('disconnect', true), h('span', { class: 'hl-btn-t' })]);
+    HL.el = {
+      box, privacy, disc,
+      dot: h('span', { class: 'dot hl-dot', attrs: { 'aria-hidden': 'true' } }),
+      label: h('span', { class: 'hl-label' }),
+      name: h('strong', { class: 'hl-name ell' }),
+      ip: h('span', { class: 'hl-ip mono' }),
+      mode: h('span', { class: 'hl-pill', id: 'host-live-mode' }),
+      badges: h('span', { class: 'hl-badges', id: 'host-live-badges' }),
+    };
+    const e = HL.el;
+    box.replaceChildren(
+      h('div', { class: 'hl-main' }, [e.dot, h('span', { class: 'hl-who' }, [e.label, e.name, e.ip]), h('span', { class: 'hl-tags' }, [e.mode, e.badges])]),
+      h('div', { class: 'hl-acts' }, [privacy, disc]),
+    );
+  }
+  function renderHostLive() {
+    const hs = hostSession();
+    const box = $('#host-live');
+    if (!hs || !S.loaded) { box.hidden = true; document.body.classList.remove('has-host'); return; }
+    if (!HL.el) buildHostLive();
+    const e = HL.el;
+    const name = nameById(hs.peerId, hs.peerName);
+    const reconnecting = hs.state === 'reconnecting', paused = !!hs.privacyPaused;
+    const set = (el, text) => { if (el.textContent !== text) el.textContent = text; };
+    box.hidden = false;
+    document.body.classList.add('has-host');
+    box.classList.toggle('paused', paused);
+    box.setAttribute('aria-label', t('내 PC에 연결 중') + ' · ' + name);
+    e.dot.className = 'dot hl-dot ' + (reconnecting || paused ? 'warn' : 'ok');
+    set(e.label, t('내 PC에 연결 중'));
+    set(e.name, name);
+    e.name.dataset.tip = name !== TD.safeDisplay(hs.peerName) ? name + ' (' + TD.safeDisplay(hs.peerName) + ')' : name;
+    set(e.ip, TD.safeDisplay(hs.peerIp || ''));
+    set(e.mode, hs.viewOnly ? t('보기 전용') : t('원격 제어'));
+    e.mode.className = 'hl-pill ' + (hs.viewOnly ? 'view' : 'ctl');
+    e.mode.dataset.tip = hs.viewOnly ? t('이 PC가 내 PC 화면을 보고 있습니다 (보기 전용)') : t('이 PC가 내 PC를 원격 제어하고 있습니다');
+    // 상태 배지: 달라졌을 때만 다시 만듦
+    const badges = [
+      paused ? ['paused', t('화면 가림 중'), 'warn', t('이 PC에 내 화면을 보여 주지 않고 입력도 받지 않습니다')] : null,
+      hs.hostCurtainActive ? ['curtain', t('내 화면 가려짐'), 'vio', t('상대가 이 PC의 모니터를 가렸습니다 · Ctrl+Alt+Shift+Esc로 바로 해제할 수 있습니다')] : null,
+      reconnecting ? ['reconnecting', t('재연결 중'), 'warn', t('연결이 잠시 끊겨 이 PC가 다시 연결되기를 기다리고 있습니다')] : null,
+    ].filter(Boolean);
+    const sig = badges.map((b) => b[0] + ':' + b[1]).join('|');
+    if (e.badges.dataset.sig !== sig) {
+      e.badges.dataset.sig = sig;
+      e.badges.replaceChildren(...badges.map(([key, text, tone, tip]) => { const b = TD.badge(text, tone, tip); b.dataset.badge = key; return b; }));
+    }
+    const pBusy = HL.busy.has('privacy'), dBusy = HL.busy.has('disconnect');
+    const pLabel = paused ? t('다시 보이기') : t('화면 가리기');
+    set($('.hl-btn-t', e.privacy), pLabel);
+    TD.setIcon(e.privacy, paused ? 'eye' : 'eye-off');
+    e.privacy.setAttribute('aria-pressed', String(paused));
+    e.privacy.setAttribute('aria-label', paused ? t('{name}에게 내 화면 다시 보이기', { name }) : t('{name}에게 내 화면 가리기', { name }));
+    e.privacy.dataset.tip = paused ? t('상대에게 내 화면을 다시 보여 주고 입력을 받습니다') : t('연결은 유지한 채 상대에게 내 화면을 숨기고 입력을 막습니다 · Ctrl+Alt+Shift+P');
+    e.privacy.disabled = pBusy || dBusy;
+    if (pBusy) e.privacy.setAttribute('aria-busy', 'true'); else e.privacy.removeAttribute('aria-busy');
+    set($('.hl-btn-t', e.disc), t('연결 끊기'));
+    e.disc.setAttribute('aria-label', t('{name} 연결 끊기', { name }));
+    e.disc.dataset.tip = t('내 PC에 들어온 원격 연결을 바로 끊습니다');
+    e.disc.disabled = dBusy;
+    if (dBusy) e.disc.setAttribute('aria-busy', 'true'); else e.disc.removeAttribute('aria-busy');
+  }
+  /* 수신 세션 스냅숏 반영 (이벤트 · 커맨드 응답 · get_app_state 공용) */
+  function adoptHostSession(info, announce) {
+    if (!S.app) return;
+    const prev = hostSession();
+    const next = info && info.state !== 'disconnected' ? Object.assign({}, info, { isHost: true }) : null;
+    S.app.hostSession = next;
+    if (S.app.activeSession && prev && S.app.activeSession.sessionId === prev.sessionId) S.app.activeSession = next;
+    if (announce && prev && !next) TD.toast(t('{name} 연결이 끝났습니다 · 내 PC 원격 제어 종료', { name: nameById(prev.peerId, prev.peerName) }), 'info', { key: 'host-ended' });
+    else if (announce && next && !prev) TD.toast(t('{name}이(가) 내 PC에 연결했습니다', { name: nameById(next.peerId, next.peerName) }), 'info', { key: 'host-started' });
+    renderHostLive(); renderList();
+  }
+  async function toggleHostPrivacy() {
+    const hs = hostSession();
+    if (!hs || HL.busy.size) return;
+    const want = !hs.privacyPaused;
+    HL.busy.add('privacy'); renderHostLive();
+    try {
+      const next = await ipc.setHostPrivacyPaused(want);
+      HL.busy.delete('privacy');
+      // null = 그 사이 세션이 끝남 → 스냅숏으로 다시 맞춤
+      if (next) adoptHostSession(next, false); else await syncSessions();
+      if (next) TD.toast(want ? t('상대에게 내 화면을 가렸습니다 · 입력도 받지 않습니다') : t('상대에게 내 화면을 다시 보여 줍니다'), 'ok', { key: 'host-privacy' });
+    } catch (e) {
+      HL.busy.delete('privacy');
+      TD.toast(t('화면 가리기를 바꾸지 못했습니다') + ' · ' + ipc.errText(e), 'err', { key: 'host-privacy' });
+    }
+    renderHostLive();
+    if (HL.el && !HL.el.box.hidden && document.activeElement === document.body) HL.el.privacy.focus({ preventScroll: true });
+  }
+  async function disconnectHost() {
+    const hs = hostSession();
+    if (!hs || HL.busy.has('disconnect')) return;
+    const name = nameById(hs.peerId, hs.peerName);
+    HL.busy.add('disconnect'); renderHostLive();
+    try {
+      await ipc.disconnectHostSession();
+      HL.busy.delete('disconnect');
+      // false = 이미 끊김. 어느 쪽이든 이 세션은 끝난 것으로 표시하고 스냅숏으로 확인
+      if (hostSession() && hostSession().sessionId === hs.sessionId) adoptHostSession(null, false);
+      TD.toast(t('{name} 연결을 끊었습니다', { name }), 'ok', { key: 'host-ended' });
+      syncSessions();
+    } catch (e) {
+      HL.busy.delete('disconnect');
+      TD.toast(t('연결을 끊지 못했습니다') + ' · ' + ipc.errText(e), 'err', { key: 'host-ended' });
+      renderHostLive();
+    }
   }
 
   /* ---------- 데이터 ---------- */
@@ -417,6 +551,7 @@
       if (S.app) Object.assign(S.app, { hostSession: app.hostSession, viewerSessions: app.viewerSessions, activeSession: app.activeSession, deviceAccess: app.deviceAccess });
       else S.app = app;
       adoptViewerSessions();
+      renderHostLive();
       renderList();
     } catch (e) { /* 다음 이벤트 · 새로고침에서 복구 */ }
   }
@@ -426,7 +561,7 @@
     if (Array.isArray(info.openMonitorIds)) r.openIds = info.openMonitorIds.slice();
     return r;
   }
-  function renderAll() { renderSelf(); renderNotice(); renderList(); }
+  function renderAll() { renderSelf(); renderNotice(); renderHostLive(); renderList(); }
 
   /* ---------- #13 화면 배치 프리셋 ---------- */
   function readLastLayout(peerId) {
@@ -1075,7 +1210,16 @@
       { label: t('도움말'), sub: t('상태 아이콘 · 연결 방식 · 단축키'), run: () => TD.guide.openSheet() },
       { label: t('목록 새로고침'), sub: 'tailscale status', run: () => retry() },
     ];
+    const hs = hostSession();
+    if (hs) {
+      const who = nameById(hs.peerId, hs.peerName);
+      cmds.unshift(
+        { label: hs.privacyPaused ? t('내 화면 다시 보이기') : t('내 화면 가리기'), sub: t('내 PC에 연결 중') + ' · ' + who, run: () => toggleHostPrivacy() },
+        { label: t('내 PC 연결 끊기'), sub: t('내 PC에 연결 중') + ' · ' + who, run: () => disconnectHost() },
+      );
+    }
     if (!ipc.isTauri && TD.mock) {
+      cmds.push({ label: t('미리보기 · 내 PC 연결 시뮬레이션'), sub: 'tailnet://session-state (isHost)', run: () => TD.mock.simulateHost() });
       cmds.push({ label: t('미리보기 · 수신 요청 시뮬레이션'), sub: 'tailnet://approval-requested', run: () => TD.mock.simulateApproval() });
       cmds.push({ label: t('미리보기 · 지문 불일치 시뮬레이션'), sub: 'tailnet://tofu-mismatch', run: () => TD.mock.simulateTofu() });
       cmds.push({ label: t('미리보기 · 파일 받기 시뮬레이션'), sub: 'tailnet://file-progress (receive)', run: () => TD.mock.simulateReceive() });
@@ -1161,10 +1305,11 @@
     renderSelf(); TD.settings.render();
     if (was && !hc.enabled) TD.toast(t('원격 허용이 꺼졌습니다 · 설정 › 호스트 보안에서 다시 켜세요'), 'warn', { key: 'host-stop', action: { label: t('설정'), run: () => TD.settings.open('host') } });
   });
-  on(ipc.EVENTS.uiPreferencesChanged, (p) => { if (p) { applyPrefs(p, true); TD.settings.render(); renderList(); } });
+  on(ipc.EVENTS.uiPreferencesChanged, (p) => { if (p) { applyPrefs(p, true); TD.settings.render(); renderHostLive(); renderList(); } });
   on(ipc.EVENTS.sessionState, (info) => {
     if (!info) return;
-    if (isHostSession(info)) { if (info.state === 'disconnected') S.app.hostSession = null; return; } // 나를 제어 중인 PC — 발신 행과 무관
+    // 나를 제어 중인 PC(수신 세션) — 발신 행과 무관. isHost 가 없는 구버전 백엔드는 알려진 세션 ID 로만 구분
+    if (info.isHost === true || (info.isHost == null && isHostSession(info))) { adoptHostSession(info, !HL.busy.has('disconnect')); return; }
     const r = row(info.peerId);
     if (info.state === 'connected' || info.state === 'reconnecting') {
       if (r.phase !== 'connecting' && r.phase !== 'live' && r.cancelledAt) return;
@@ -1195,5 +1340,5 @@
   ipc.detectH264();
   Promise.all(subs).then(load);
   /* QA 진단용 읽기 전용 상태 */
-  TD.launcherState = () => ({ rows: Array.from(S.rows.entries()).map(([id, r]) => ({ id, phase: r.phase, stage: r.stage, sessionId: r.sessionId || null, error: r.error || null })), approvals: S.approvals.map((a) => a.requestId), approvalOpen: S.approvalReq ? S.approvalReq.requestId : null, rxActive: RX.size, rxDismissed: RX_DISMISSED.size });
+  TD.launcherState = () => ({ rows: Array.from(S.rows.entries()).map(([id, r]) => ({ id, phase: r.phase, stage: r.stage, sessionId: r.sessionId || null, error: r.error || null })), approvals: S.approvals.map((a) => a.requestId), approvalOpen: S.approvalReq ? S.approvalReq.requestId : null, rxActive: RX.size, rxDismissed: RX_DISMISSED.size, hostSession: hostSession() ? Object.assign({}, hostSession()) : null });
 })();
