@@ -10,7 +10,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
     thread,
     time::{Duration, Instant},
@@ -427,6 +427,7 @@ pub(super) struct CaptureParams {
 pub(super) struct CaptureRefresh {
     requested: Arc<AtomicBool>,
     thread: thread::Thread,
+    waker: Arc<OnceLock<pipeline::PacerWaker>>,
 }
 
 impl CaptureRefresh {
@@ -435,11 +436,15 @@ impl CaptureRefresh {
         Self {
             requested: Arc::default(),
             thread: thread::current(),
+            waker: Arc::default(),
         }
     }
 
     pub(super) fn request(&self) {
         self.requested.store(true, Ordering::Release);
+        if let Some(waker) = self.waker.get() {
+            waker.wake();
+        }
         self.thread.unpark();
     }
 }
@@ -455,9 +460,13 @@ pub(super) fn spawn_capture_thread(
 ) -> Result<CaptureRefresh, String> {
     let requested = Arc::new(AtomicBool::new(false));
     let refresh = requested.clone();
+    let waker = Arc::new(OnceLock::new());
+    let capture_waker = waker.clone();
     let handle = thread::Builder::new()
         .name("svc-host-capture".into())
         .spawn(move || {
+            let pacer = pipeline::FramePacer::new();
+            let _ = capture_waker.set(pacer.waker());
             source.set_view_only(params.view_only);
             source.set_allow_secure_desktop(params.allow_uac);
             let initial = bridge.snapshot.borrow().clone();
@@ -555,7 +564,7 @@ pub(super) fn spawn_capture_thread(
                 }
 
                 if held || !cap.ready || cap.active.is_empty() {
-                    thread::park_timeout(Duration::from_millis(50));
+                    pacer.wait(Duration::from_millis(50));
                     continue;
                 }
 
@@ -581,7 +590,7 @@ pub(super) fn spawn_capture_thread(
                 cursor = (cursor + 1) % outputs;
                 let delay = pipeline::capture_delay(outputs, produced, fps, start.elapsed());
                 if !delay.is_zero() {
-                    thread::park_timeout(delay);
+                    pacer.wait(delay);
                 }
             }
         })
@@ -589,6 +598,7 @@ pub(super) fn spawn_capture_thread(
     Ok(CaptureRefresh {
         requested,
         thread: handle.thread().clone(),
+        waker,
     })
 }
 

@@ -48,6 +48,7 @@ pub(super) struct CaptureOutput {
     frames: mpsc::Sender<Snapshot>,
     boundaries: mpsc::Sender<Boundary>,
     thread: Arc<OnceLock<thread::Thread>>,
+    waker: Arc<OnceLock<pipeline::PacerWaker>>,
 }
 
 pub(super) struct WriteInput {
@@ -57,13 +58,22 @@ pub(super) struct WriteInput {
     wake: WakeCapture,
 }
 
-struct WakeCapture(Arc<OnceLock<thread::Thread>>);
+struct WakeCapture {
+    thread: Arc<OnceLock<thread::Thread>>,
+    waker: Arc<OnceLock<pipeline::PacerWaker>>,
+}
+
+fn wake_capture(thread: &OnceLock<thread::Thread>, waker: &OnceLock<pipeline::PacerWaker>) {
+    if let Some(waker) = waker.get() {
+        waker.wake();
+    } else if let Some(thread) = thread.get() {
+        thread.unpark();
+    }
+}
 
 impl Drop for WakeCapture {
     fn drop(&mut self) {
-        if let Some(thread) = self.0.get() {
-            thread.unpark();
-        }
+        wake_capture(&self.thread, &self.waker);
     }
 }
 
@@ -71,16 +81,18 @@ pub(super) fn channel() -> (CaptureOutput, WriteInput) {
     let (frames, frame_rx) = mpsc::channel(MAX_ACTIVE_MONITORS);
     let (boundaries, boundary_rx) = mpsc::channel(16);
     let thread = Arc::new(OnceLock::new());
+    let waker = Arc::new(OnceLock::new());
     (
         CaptureOutput {
             frames,
             boundaries,
             thread: thread.clone(),
+            waker: waker.clone(),
         },
         WriteInput {
             frames: frame_rx,
             boundaries: boundary_rx,
-            wake: WakeCapture(thread),
+            wake: WakeCapture { thread, waker },
         },
     )
 }
@@ -472,6 +484,8 @@ pub(super) fn capture(
     video: bool,
     bridge: Bridge,
 ) -> R<()> {
+    let pacer = pipeline::FramePacer::new();
+    let _ = output.waker.set(pacer.waker());
     let _ = output.thread.set(thread::current());
     source.set_view_only(info.view_only);
     let initial = bridge.snapshot.borrow().clone();
@@ -551,7 +565,7 @@ pub(super) fn capture(
             capture.keys.extend(capture.active.iter().copied());
         }
         if held || !capture.ready || capture.active.is_empty() {
-            thread::park_timeout(Duration::from_millis(50));
+            pacer.wait(Duration::from_millis(50));
             continue;
         }
         let outputs = capture.active.len();
@@ -570,7 +584,7 @@ pub(super) fn capture(
         cursor = (cursor + 1) % outputs;
         let delay = pipeline::capture_delay(outputs, produced, fps, start.elapsed());
         if !delay.is_zero() {
-            thread::park_timeout(delay);
+            pacer.wait(delay);
         }
     }
     Ok(())
@@ -744,7 +758,8 @@ pub(super) async fn host_write(
     clipboard: crate::clipboard::Frames,
 ) -> R<()> {
     let tagged = negotiated(info, EXT_MULTI_MONITOR_STREAM);
-    let thread = input.wake.0.clone();
+    let thread = input.wake.thread.clone();
+    let waker = input.wake.waker.clone();
     let packets = write_packets(
         writer,
         input,
@@ -760,9 +775,7 @@ pub(super) async fn host_write(
     // is pending, without adding a polling timer to the idle session.
     std::future::poll_fn(|cx| {
         if bridge.refresh.load(Ordering::Acquire) {
-            if let Some(thread) = thread.get() {
-                thread.unpark();
-            }
+            wake_capture(&thread, &waker);
         }
         std::future::Future::poll(packets.as_mut(), cx)
     })

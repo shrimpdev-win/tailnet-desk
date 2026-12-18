@@ -21,27 +21,50 @@ fn raw_frame_drop_recycles_storage_and_copy_replaces_all_bytes() {
 }
 
 #[test]
-fn bgra_pool_bounds_count_bytes_and_evicts_stale_sizes() {
+fn bgra_pool_reuses_alternating_resolutions() {
+    let mut pool = BgraPool::default();
+    let sizes = [600 * 1024, 900 * 1024];
+    let pointers = sizes.map(|len| {
+        assert!(pool.take(len).is_none());
+        let buf = Vec::with_capacity(len);
+        let ptr = buf.as_ptr();
+        pool.recycle(buf);
+        ptr
+    });
+    for _ in 0..10 {
+        for (len, ptr) in sizes.into_iter().zip(pointers) {
+            let buf = pool.take(len).unwrap();
+            assert_eq!(buf.as_ptr(), ptr);
+            pool.recycle(buf);
+        }
+        assert_eq!(pool.0.len(), 2);
+        assert!(pool.0.iter().map(Vec::capacity).sum::<usize>() <= POOL_BYTES);
+    }
+}
+
+#[test]
+fn bgra_pool_bounds_count_bytes_and_evicts_oldest() {
     let mut pool = BgraPool::default();
     pool.recycle(Vec::with_capacity(MIN_BGRA - 1));
     pool.recycle(Vec::with_capacity(MAX_BGRA + 1));
-    assert!(pool.0.is_empty());
-    for _ in 0..=POOL_COUNT {
-        pool.recycle(Vec::with_capacity(MIN_BGRA));
-    }
-    assert_eq!(pool.0.len(), POOL_COUNT);
-    assert!(pool.take(MIN_BGRA + 1).is_none());
     assert!(pool.0.is_empty());
     pool.recycle(Vec::with_capacity(MIN_BGRA * 5 / 4));
     assert!(pool.take(MIN_BGRA).is_some());
     pool.recycle(Vec::with_capacity(MIN_BGRA * 5 / 4 + 1));
     assert!(pool.take(MIN_BGRA).is_none());
-    assert!(pool.0.is_empty());
+    assert_eq!(pool.0.len(), 1);
+    for _ in 0..POOL_COUNT {
+        pool.recycle(Vec::with_capacity(MIN_BGRA));
+    }
+    assert_eq!(pool.0.len(), POOL_COUNT);
+    assert!(pool.0.iter().all(|b| b.capacity() == MIN_BGRA));
     pool.recycle(Vec::with_capacity(MAX_BGRA));
     pool.recycle(Vec::with_capacity(MAX_BGRA));
+    assert_eq!(pool.0.iter().map(Vec::capacity).sum::<usize>(), POOL_BYTES);
     pool.recycle(Vec::with_capacity(MIN_BGRA));
     assert_eq!(pool.0.len(), 2);
-    assert_eq!(pool.0.iter().map(Vec::capacity).sum::<usize>(), POOL_BYTES);
+    assert_eq!(pool.0[0].capacity(), MAX_BGRA);
+    assert_eq!(pool.0[1].capacity(), MIN_BGRA);
 }
 
 #[test]

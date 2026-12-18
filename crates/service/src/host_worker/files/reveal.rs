@@ -10,10 +10,15 @@ use windows::{
     Win32::System::{
         Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock},
         Threading::{
-            CreateProcessAsUserW, CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION, STARTUPINFOW,
+            CreateProcessAsUserW, CREATE_BREAKAWAY_FROM_JOB, CREATE_UNICODE_ENVIRONMENT,
+            PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTUPINFOW,
         },
     },
 };
+
+fn explorer_creation_flags() -> PROCESS_CREATION_FLAGS {
+    CREATE_UNICODE_ENVIRONMENT | CREATE_BREAKAWAY_FROM_JOB
+}
 
 #[derive(Clone)]
 pub(super) struct CompletedReceive {
@@ -186,7 +191,7 @@ fn launch(
                 None,
                 None,
                 false,
-                CREATE_UNICODE_ENVIRONMENT,
+                explorer_creation_flags(),
                 Some(env),
                 &HSTRING::from(dir.as_os_str()),
                 &start,
@@ -290,6 +295,13 @@ pub(in crate::host_worker) fn handle_reveal_received_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explorer_breaks_away_with_unicode_environment() {
+        let flags = explorer_creation_flags();
+        assert!(flags.contains(CREATE_BREAKAWAY_FROM_JOB));
+        assert!(flags.contains(CREATE_UNICODE_ENVIRONMENT));
+    }
 
     fn complete(
         reg: &FileTransferRegistry,

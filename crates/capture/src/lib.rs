@@ -17,6 +17,7 @@ pub use gdi::{release_thread_desktop, sync_thread_to_input_desktop};
 pub use mf_h264::{AdaptiveEncoder, MfH264Encoder};
 pub use multi::MultiMonitorCaptureManager;
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use tailnet_desk_protocol::{EncodedFrame, MonitorInfo, QualityProfile, VideoCodec};
 
 #[derive(Debug, thiserror::Error)]
@@ -81,31 +82,29 @@ const POOL_BYTES: usize = 128 * 1024 * 1024;
 const POOL_COUNT: usize = 8;
 
 #[derive(Default)]
-struct BgraPool(Vec<Vec<u8>>);
+struct BgraPool(VecDeque<Vec<u8>>);
 
 impl BgraPool {
     fn take(&mut self, len: usize) -> Option<Vec<u8>> {
         let range = len..=len.saturating_add(len / 4);
-        if let Some(i) = self.0.iter().rposition(|b| range.contains(&b.capacity())) {
-            Some(self.0.swap_remove(i))
-        } else {
-            // No compatible buffer after a resolution change.
-            self.0.clear();
-            None
-        }
+        let i = self.0.iter().rposition(|b| range.contains(&b.capacity()))?;
+        self.0.remove(i)
     }
 
     fn recycle(&mut self, buf: Vec<u8>) {
-        if (MIN_BGRA..=MAX_BGRA).contains(&buf.capacity())
-            && self.0.len() < POOL_COUNT
-            && self.0.iter().map(Vec::capacity).sum::<usize>() + buf.capacity() <= POOL_BYTES
-        {
-            self.0.push(buf);
+        if !(MIN_BGRA..=MAX_BGRA).contains(&buf.capacity()) {
+            return;
         }
+        let mut bytes = self.0.iter().map(Vec::capacity).sum::<usize>() + buf.capacity();
+        while self.0.len() >= POOL_COUNT || bytes > POOL_BYTES {
+            let oldest = self.0.pop_front().expect("a single buffer fits the pool");
+            bytes -= oldest.capacity();
+        }
+        self.0.push_back(buf);
     }
 }
 
-static BGRA_POOL: std::sync::Mutex<BgraPool> = std::sync::Mutex::new(BgraPool(Vec::new()));
+static BGRA_POOL: std::sync::Mutex<BgraPool> = std::sync::Mutex::new(BgraPool(VecDeque::new()));
 
 fn take_bgra_copy(src: &[u8]) -> Vec<u8> {
     let cached = BGRA_POOL

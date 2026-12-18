@@ -1416,12 +1416,22 @@ pub(crate) async fn open_downloads_folder(
 
 const OPEN_FOLDER_ERROR: &str = "Cannot open transfer folder";
 
-fn explorer_command(executable: R<PathBuf>, path: &Path, select: bool) -> R<std::process::Command> {
-    let mut command = std::process::Command::new(executable.map_err(|_| OPEN_FOLDER_ERROR)?);
-    if select {
-        command.arg("/select,");
+fn explorer_argument(path: &Path, select: bool) -> R<String> {
+    let path = path.to_str().ok_or(OPEN_FOLDER_ERROR)?;
+    if path.chars().any(|c| c == '"' || c.is_control()) {
+        return Err(OPEN_FOLDER_ERROR.into());
     }
-    command.arg(path);
+    Ok(if select {
+        format!("/select,\"{path}\"")
+    } else {
+        format!("\"{path}\"")
+    })
+}
+
+fn explorer_command(executable: R<PathBuf>, path: &Path, select: bool) -> R<std::process::Command> {
+    use std::os::windows::process::CommandExt;
+    let mut command = std::process::Command::new(executable.map_err(|_| OPEN_FOLDER_ERROR)?);
+    command.raw_arg(explorer_argument(path, select)?);
     Ok(command)
 }
 
@@ -1488,6 +1498,27 @@ mod tests {
     use super::*;
     use crate::state::SessionInfoDto;
     use tailnet_desk_protocol::QualityProfile;
+
+    #[test]
+    fn explorer_quotes_comma_paths_and_rejects_unsafe_arguments() {
+        assert_eq!(
+            explorer_argument(Path::new(r"C:\Downloads\a,b.txt"), true).unwrap(),
+            r#"/select,"C:\Downloads\a,b.txt""#
+        );
+        assert_eq!(
+            explorer_argument(Path::new(r"C:\Downloads\a,b"), false).unwrap(),
+            r#""C:\Downloads\a,b""#
+        );
+        for path in ["a\"b", "a\nb"] {
+            for select in [true, false] {
+                assert_eq!(
+                    explorer_command(Ok("explorer.exe".into()), Path::new(path), select)
+                        .unwrap_err(),
+                    OPEN_FOLDER_ERROR
+                );
+            }
+        }
+    }
 
     #[tokio::test]
     async fn disk_worker_preserves_order_and_requires_explicit_finish() {
