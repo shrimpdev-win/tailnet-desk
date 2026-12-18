@@ -314,7 +314,14 @@ impl VideoEncoder for MfH264Encoder {
         self.fps = u32::from(target_fps.clamp(1, 120));
     }
     fn encode(&mut self, frame: &RawFrame, force_keyframe: bool) -> Result<EncodedFrame> {
-        let (width, height) = bitstream::nv12(frame, &mut self.nv12)?;
+        let continuous = self.previous.is_some_and(|(seq, id, w, h)| {
+            (seq.wrapping_add(1), id, w, h)
+                == (frame.sequence, frame.monitor_id, frame.width, frame.height)
+        });
+        // Only a successful encode can establish the next incremental baseline.
+        self.previous = None;
+        let force = !continuous || force_keyframe;
+        let (width, height) = bitstream::nv12_incremental(frame, &mut self.nv12, force)?;
         let divisor = if self.profile == QualityProfile::LowBandwidth {
             24
         } else {
@@ -328,12 +335,6 @@ impl VideoEncoder for MfH264Encoder {
             fps: self.fps,
             bitrate,
         };
-        let previous = self.previous.take();
-        let force = force_keyframe
-            || previous.is_none_or(|(seq, id, w, h)| {
-                (seq.wrapping_add(1), id, w, h)
-                    != (frame.sequence, frame.monitor_id, frame.width, frame.height)
-            });
         let (response, rx) = mpsc::channel();
         self.requests
             .try_send(Request {
@@ -592,6 +593,62 @@ mod tests {
         }
         assert!(!failures.cooling_down(format, probe));
         assert_eq!(failures.0.len(), 8);
+    }
+
+    #[test]
+    fn incremental_history_requires_a_successful_contiguous_picture() {
+        let (requests, rx) = mpsc::sync_channel::<Request>(1);
+        let worker = thread::spawn(move || {
+            for (index, mut job) in rx.into_iter().enumerate() {
+                let result = if index == 1 {
+                    assert!(!job.force);
+                    job.nv12.fill(0);
+                    Err(failure("transform failed"))
+                } else {
+                    Ok(Picture {
+                        payload: vec![1],
+                        idr: job.force,
+                        hardware: true,
+                    })
+                };
+                job.response.send((job.nv12, result)).unwrap();
+            }
+        });
+        let mut encoder = mock_video(requests);
+        let mut source = MockFrameSource::new(16, 4);
+        source.select_monitor(0).unwrap();
+        let mut raw = source.capture_frame(0).unwrap().unwrap();
+        raw.dirty_rects[0].width = 1;
+        raw.dirty_rects[0].height = 1;
+        for (sequence, monitor, force, idr) in [
+            (u64::MAX, 1, false, true),
+            (0, 1, false, false),
+            (1, 1, false, true),
+            (2, 1, false, false),
+            (4, 1, false, true),
+            (5, 2, false, true),
+            (6, 2, true, true),
+        ] {
+            raw.sequence = sequence;
+            raw.monitor_id = monitor;
+            if idr {
+                raw.bgra.fill(sequence as u8);
+            } else {
+                raw.bgra[0] ^= 255;
+            }
+            let encoded = encoder.encode(&raw, force);
+            if sequence == 0 {
+                assert!(encoded.is_err());
+                assert!(encoder.previous.is_none());
+                continue;
+            }
+            assert_eq!(encoded.unwrap().is_keyframe, idr);
+            let mut full = Vec::new();
+            bitstream::nv12(&raw, &mut full).unwrap();
+            assert_eq!(encoder.nv12, full);
+        }
+        drop(encoder);
+        worker.join().unwrap();
     }
 
     #[test]

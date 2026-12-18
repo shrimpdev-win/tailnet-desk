@@ -414,8 +414,8 @@ impl GdiCapture {
         self.verify_same_desktop()?;
         validate_monitor(m, self.desktop, &mut self.winlogon_output)?;
         // SAFETY: The selected DIB stays alive through this copy. Its pitch is exactly 4*w.
-        let mut bgra =
-            unsafe { std::slice::from_raw_parts(surface.bits.cast::<u8>(), len) }.to_vec();
+        let pixels = unsafe { std::slice::from_raw_parts(surface.bits.cast::<u8>(), len) };
+        let mut bgra = crate::take_bgra_copy(pixels);
         for pixel in bgra.as_chunks_mut::<4>().0 {
             pixel[3] = 255;
         }

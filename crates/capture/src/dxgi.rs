@@ -237,7 +237,7 @@ impl CachedDesktop<'_> {
             .checked_mul(4)
             .ok_or_else(|| CaptureError::Backend("invalid pitch".into()))?;
         // RawFrame owns a packed image. The clean desktop survives cursor-only updates.
-        let mut bgra = self.pixels.to_vec();
+        let mut bgra = crate::take_bgra_copy(self.pixels);
         let cursor = self
             .pointer
             .apply(capture_cursor, width, height, &mut bgra, &mut dirty_rects);

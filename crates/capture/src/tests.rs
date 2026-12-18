@@ -8,6 +8,43 @@ fn raw(w: u32, h: u32) -> RawFrame {
 }
 
 #[test]
+fn raw_frame_drop_recycles_storage_and_copy_replaces_all_bytes() {
+    let mut frame = raw(1, 1);
+    let mut src = vec![17; MIN_BGRA];
+    frame.bgra = take_bgra_copy(&src);
+    let ptr = frame.bgra.as_ptr();
+    drop(frame);
+    src.fill(42);
+    let reused = take_bgra_copy(&src);
+    assert_eq!(reused.as_ptr(), ptr);
+    assert!(reused == src);
+}
+
+#[test]
+fn bgra_pool_bounds_count_bytes_and_evicts_stale_sizes() {
+    let mut pool = BgraPool::default();
+    pool.recycle(Vec::with_capacity(MIN_BGRA - 1));
+    pool.recycle(Vec::with_capacity(MAX_BGRA + 1));
+    assert!(pool.0.is_empty());
+    for _ in 0..=POOL_COUNT {
+        pool.recycle(Vec::with_capacity(MIN_BGRA));
+    }
+    assert_eq!(pool.0.len(), POOL_COUNT);
+    assert!(pool.take(MIN_BGRA + 1).is_none());
+    assert!(pool.0.is_empty());
+    pool.recycle(Vec::with_capacity(MIN_BGRA * 5 / 4));
+    assert!(pool.take(MIN_BGRA).is_some());
+    pool.recycle(Vec::with_capacity(MIN_BGRA * 5 / 4 + 1));
+    assert!(pool.take(MIN_BGRA).is_none());
+    assert!(pool.0.is_empty());
+    pool.recycle(Vec::with_capacity(MAX_BGRA));
+    pool.recycle(Vec::with_capacity(MAX_BGRA));
+    pool.recycle(Vec::with_capacity(MIN_BGRA));
+    assert_eq!(pool.0.len(), 2);
+    assert_eq!(pool.0.iter().map(Vec::capacity).sum::<usize>(), POOL_BYTES);
+}
+
+#[test]
 fn tiles_only_tagged_streams_interleave_with_the_same_sequence() {
     use tailnet_desk_protocol::MultiMonitorChunkAssembler;
 
@@ -289,6 +326,7 @@ fn over_budget_keyframe_does_not_replace_history() {
         height: 2048,
         stride: 8192,
         bgra: vec![0; 2048 * 2048 * 4],
+        dirty_rects: Vec::new(),
         ..small.clone()
     };
     assert!(matches!(
@@ -364,6 +402,7 @@ fn four_k_raw_and_incompressible_zlib_reassemble_losslessly() {
         height: 2160,
         stride: 3840 * 4,
         bgra: vec![0; 3840 * 2160 * 4],
+        dirty_rects: Vec::new(),
         ..raw(1, 1)
     };
     let mut seed = 0x691a_45acu32;
