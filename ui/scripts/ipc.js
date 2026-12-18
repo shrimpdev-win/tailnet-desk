@@ -20,7 +20,7 @@
     'trust_peer_fingerprint', 'revoke_peer_fingerprint',
     // v0.3 (§10)
     'clipboard_push', 'clipboard_pull', 'set_clipboard_sync', 'set_window_monitors', 'window_move', 'update_viewer_toolbar',
-    'open_transfer_folder', 'copy_transfer_path',
+    'open_transfer_folder', 'copy_transfer_path', 'reveal_remote_transfer',
     // v0.4 (§11)
     'cancel_connect', 'get_pending_approvals', 'install_virtual_display', 'add_virtual_monitor', 'remove_virtual_monitor',
     'pick_file_receive_dir', 'set_file_receive_dir', 'pick_and_send_files', 'request_host_file', 'list_session_transfers', 'viewer_inbox', 'open_viewer_inbox', 'set_peer_alias', 'set_magnetic_snap',
@@ -71,7 +71,18 @@
   const monId = (v) => (Number.isInteger(v) && v >= 0 ? v : null);
   const rawErr = (e) => (typeof e === 'string' ? e : (e && e.message) || '');
   /* [td:<code>] <detail> 접두사 · 알려진 영문 Rust 문구 → 현재 언어 문장 (TD.i18n.err) */
-  const errText = (e, fallback) => (TD.i18n ? TD.i18n.err(e, fallback) : fallback || rawErr(e) || '알 수 없는 오류');
+  const REVEAL_ERRORS = {
+    'Too many folder open requests': '폴더 열기 요청이 너무 많습니다 · 잠시 후 다시 시도하세요',
+    'Remote folder open already pending': '폴더 열기 요청이 너무 많습니다 · 잠시 후 다시 시도하세요',
+    'Remote folder open timed out': '원격 PC가 폴더 열기에 응답하지 않습니다 · 다시 시도하세요',
+    'Remote folder reveal requires host update': '상대 PC의 앱을 업데이트하세요',
+    'Unknown transfer': '전송 기록을 찾을 수 없습니다 · 파일이 옮겨졌거나 삭제되었습니다',
+  };
+  const errText = (e, fallback) => {
+    if (!TD.i18n) return fallback || rawErr(e) || '알 수 없는 오류';
+    const known = REVEAL_ERRORS[rawErr(e)];
+    return known ? TD.i18n.t(known) : TD.i18n.err(e, fallback);
+  };
 
   function currentWindowLabel() {
     if (!isTauri) return 'main';
@@ -190,6 +201,7 @@
     setClipboardSync: (sessionId, enabled) => invoke('set_clipboard_sync', { sessionId, enabled: !!enabled }),
     updateViewerToolbar: (hiddenToolbarItems) => invoke('update_viewer_toolbar', { hiddenToolbarItems }),
     openTransferFolder: (transferId) => invoke('open_transfer_folder', { transferId }),
+    revealRemoteTransfer: (sessionId, transferId) => invoke('reveal_remote_transfer', { sessionId, transferId }),
     copyTransferPath: (transferId) => invoke('copy_transfer_path', { transferId }),
     // v0.4 (§11)
     cancelConnect: (peerId) => invoke('cancel_connect', { peerId }),

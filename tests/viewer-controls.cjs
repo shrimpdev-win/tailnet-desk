@@ -293,6 +293,130 @@ async function files(browser) {
   console.log('Files: host directions, scoped history, delayed replies, legacy capability, distinct errors, selection, cancellation, retry and dismissal passed.');
 }
 
+async function remoteReveal(browser) {
+  const p = await open(browser, { monitors: 1 });
+  const remote = p.locator('#received-list .frow.done .file-remote-reveal');
+  const count = cmd => p.evaluate(name => calls.filter(c => c === name).length, cmd);
+  const sendOne = async page => {
+    await page.click('#b-file');
+    await page.waitForSelector('#received-panel[aria-busy=false]');
+    await page.setInputFiles('#file-pick', { name: '보고서.txt', mimeType: 'text/plain', buffer: Buffer.from('fixture') });
+    await page.waitForSelector('#received-list .frow.done');
+  };
+  await sendOne(p);
+  assert.equal(await remote.getAttribute('aria-label'), '원격 PC에서 파일 위치 열기');
+  assert.equal(await p.locator('#received-list .frow.done .i-copy').count(), 0);
+  assert.equal(await p.locator('#received-list .frow.done .fr-acts button').count(), 2);
+
+  // Two clicks before the first reply, including one that bypasses the disabled state.
+  await p.evaluate(() => {
+    TD.mock.revealDelay = 400;
+    const button = TD.$('.file-remote-reveal');
+    button.click();
+    button.disabled = false;
+    button.click();
+    TD.i18n.setPref('en', { user: true }); // rebuilds the row while the request is pending
+    TD.i18n.setPref('ko', { user: true });
+  });
+  assert.equal(await remote.isDisabled(), true);
+  assert.equal(await remote.getAttribute('aria-busy'), 'true');
+  await p.waitForSelector('.toast:has-text("원격 PC에서 폴더를 열었습니다")');
+  await p.waitForSelector('.file-remote-reveal[aria-busy=false]:enabled');
+  const tid = await remote.getAttribute('data-tid');
+  assert.deepEqual(await p.evaluate(() => TD.mock.remoteRevealed.map(x => x.transferId)), [tid]);
+  assert.equal(await count('reveal_remote_transfer'), 1);
+  assert.equal(await count('open_transfer_folder'), 0);
+
+  // A failure explains itself and leaves the action available.
+  await p.evaluate(() => { TD.mock.revealDelay = 0; TD.mock.revealError = 'Remote folder open timed out'; });
+  await remote.click();
+  await p.waitForSelector('.toast:has-text("원격 PC가 폴더 열기에 응답하지 않습니다")');
+  await p.waitForSelector('.file-remote-reveal:enabled');
+
+  // Received files stay on this PC.
+  await p.click('#file-sent');
+  await p.waitForSelector('#sent-panel[aria-busy=false]');
+  await p.click('#file-request');
+  const received = p.locator('#sent-list .frow.done');
+  await received.waitFor();
+  assert.equal(await received.locator('.file-remote-reveal').count(), 0);
+  await received.locator('[aria-label="내 PC에서 파일 위치 열기"]').click();
+  await received.locator('[aria-label="내 PC 경로 복사"]').click();
+  await p.waitForFunction(() => TD.mock.folderOpened.length === 1 && TD.mock.pathCopied.length === 1);
+  assert.equal(await count('open_transfer_folder'), 1);
+  assert.equal(await count('copy_transfer_path'), 1);
+  assert.equal(await count('reveal_remote_transfer'), 2);
+
+  const blocked = async (page, text) => {
+    await page.waitForFunction(tip => {
+      const button = TD.$('#received-list .file-remote-reveal');
+      return button?.disabled && button.dataset.tip === tip && button.ariaLabel === tip;
+    }, text);
+  };
+  await p.click('#file-received');
+  await p.waitForSelector('.file-remote-reveal:enabled');
+  await p.evaluate(() => TD.mock.simulateDesktop(null, 'desktopHeld'));
+  await blocked(p, '원격 PC가 잠금/보안 화면입니다');
+  await p.evaluate(() => TD.mock.simulateDesktop(null, 'ready', { desktop: 'winlogon' }));
+  await blocked(p, '원격 PC가 잠금/보안 화면입니다');
+  await p.evaluate(() => TD.mock.simulateDesktop(null, 'ready'));
+  await p.waitForSelector('.file-remote-reveal:enabled');
+  await p.evaluate(() => TD.ipc.sendSessionControl(new URLSearchParams(location.search).get('sessionId'),
+    { kind: 'setViewOnly', viewOnly: true }));
+  await blocked(p, '보기 전용에서는 원격 폴더를 열 수 없습니다');
+  await p.context().close();
+
+  const old = await open(browser, { monitors: 1, params: '&oldFiles=1' });
+  await sendOne(old);
+  await blocked(old, '원격 PC 폴더 열기 · 상대 PC 앱을 업데이트하세요');
+  await old.context().close();
+
+  for (const language of ['en', 'ja', 'zh']) {
+    const page = await open(browser, { monitors: 1, language });
+    const result = await page.evaluate(() => [[
+      'Too many folder open requests', 'Remote folder open already pending', 'Remote folder open timed out',
+      'Unknown transfer', 'Remote folder reveal requires host update',
+    ].map(e => TD.ipc.errText(e)).concat([
+      '원격 PC에서 파일 위치 열기', '내 PC에서 파일 위치 열기', '내 PC 경로 복사', '원격 PC에서 폴더를 열었습니다',
+      '원격 PC 폴더 열기 · 상대 PC 앱을 업데이트하세요', '보기 전용에서는 원격 폴더를 열 수 없습니다', '원격 PC가 잠금/보안 화면입니다',
+    ].map(key => TD.t(key))), TD.i18n.missing]);
+    assert.ok(result[0].every(text => text && !/[가-힣]/.test(text)), language + JSON.stringify(result[0]));
+    assert.deepEqual(result[1], [], language);
+    await page.context().close();
+  }
+  console.log('Remote reveal: sent and received targets, one request per click burst, blocked states, errors and translations passed.');
+}
+
+async function rawPointer(browser) {
+  const p = await open(browser, { monitors: 1 });
+  const box = await p.locator('canvas.rc').boundingBox();
+  const x = box.x + box.width / 2, y = box.y + box.height / 2;
+  await p.mouse.move(x, y);
+  await p.waitForTimeout(50);
+  await p.evaluate(() => {
+    window.seen = { raw: 0, aligned: 0 };
+    window.points = [];
+    const canvas = TD.$('canvas.rc');
+    canvas.addEventListener('pointerrawupdate', () => { seen.raw++; });
+    canvas.addEventListener('pointermove', () => { seen.aligned++; });
+    const invoke = TD.mock.invoke;
+    TD.mock.invoke = (cmd, args) => {
+      if (cmd === 'send_session_input') points.push(args.event);
+      return invoke(cmd, args);
+    };
+  });
+  await p.mouse.move(x + 40, y + 20);
+  await p.waitForFunction(() => seen.raw === 1 && seen.aligned === 1 && points.length);
+  await p.waitForTimeout(50);
+  assert.equal(await p.evaluate(() => points.filter(e => e.kind === 'mouseMove').length), 1, 'The aligned echo must not be sent again');
+  // Scripted pointermove still works after raw input was seen.
+  await p.evaluate(([clientX, clientY]) => TD.$('canvas.rc').dispatchEvent(
+    new PointerEvent('pointermove', { pointerId: 1, clientX, clientY, bubbles: true })), [x - 40, y - 20]);
+  await p.waitForFunction(() => points.filter(e => e.kind === 'mouseMove').length === 2);
+  await p.context().close();
+  console.log('Raw pointer: one send per sample and pointermove fallback passed.');
+}
+
 async function fileDrop(browser) {
   const p = await open(browser, { width: 960, height: 640, monitors: 1 });
   const client = await p.context().newCDPSession(p);
@@ -1111,7 +1235,7 @@ async function sprint3Regressions(browser) {
 (async () => {
   const browser = await launch();
   try {
-    for (const run of [commands, files, fileManagerRegressions, fileDrop, deliberateReveal, surfaces, preferences, sprint3Regressions, matrix]) {
+    for (const run of [commands, files, remoteReveal, rawPointer, fileManagerRegressions, fileDrop, deliberateReveal, surfaces, preferences, sprint3Regressions, matrix]) {
       if (!process.env.TND_CONTROLS || process.env.TND_CONTROLS === run.name) await run(browser);
       assert.deepEqual(errors, []);
     }

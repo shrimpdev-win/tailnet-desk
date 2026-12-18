@@ -824,4 +824,13 @@ window.TD.i18n.add("en", {
   "Windows 로그인 상태와 앱 및 서비스 버전을 확인하세요.": "Check your Windows sign-in status and the app and service versions.",
   "허용하면 승인이나 무인 PIN 인증 후 재인증을 건너뛸 수 있습니다. 원격 허용 설정은 바뀌지 않습니다.": "After approval or unattended PIN verification, devices can reconnect without signing in again. This leaves remote access unchanged.",
   "원격 허용 · 24시간 인증 유지 · 무인 PIN · 방화벽": "Remote access · 24-hour sign-in · Unattended PIN · Firewall",
+  "원격 PC에서 파일 위치 열기": "Show in folder on remote PC",
+  "내 PC에서 파일 위치 열기": "Show in folder on this PC",
+  "내 PC 경로 복사": "Copy path on this PC",
+  "원격 PC에서 폴더를 열었습니다": "Opened the folder on the remote PC",
+  "원격 PC 폴더 열기 · 상대 PC 앱을 업데이트하세요": "Show on remote PC · Update the app on the remote PC",
+  "보기 전용에서는 원격 폴더를 열 수 없습니다": "Cannot open remote folders in view-only mode",
+  "원격 PC가 잠금/보안 화면입니다": "Remote PC is on a lock or secure screen",
+  "폴더 열기 요청이 너무 많습니다 · 잠시 후 다시 시도하세요": "Too many requests to open a folder · Try again shortly",
+  "원격 PC가 폴더 열기에 응답하지 않습니다 · 다시 시도하세요": "The remote PC didn’t respond to the folder request · Try again",
 });
