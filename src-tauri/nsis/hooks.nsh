@@ -67,7 +67,7 @@ FunctionEnd
 Function TndConsentLeave
   ${NSD_GetState} $TndCheckbox $0
   ${If} $0 == ${BST_CHECKED}
-    StrCpy $TndOptIn "-OptIn"
+    StrCpy $TndOptIn "--opt-in"
   ${EndIf}
 FunctionEnd
 !macroend
@@ -78,63 +78,78 @@ FunctionEnd
 !delfile "${TND_DIGEST_FILE}"
 
 Var TndStage
-Var TndShell
 
 !macro TND_MANAGE ACTION OPTIONS
   SetRegView 64
   Push $0
   Push $OUTDIR
-  ; Use built-in instructions only. No plugin extracted in the caller's TEMP
-  ; participates in staging or launching the privileged service transaction.
-  StrCpy $TndShell "$SYSDIR\WindowsPowerShell\v1.0\powershell.exe"
-  ${If} ${FileExists} "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
-    StrCpy $TndShell "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
-  ${EndIf}
+  ; Use built-in instructions only. No external script host or caller-writable
+  ; plugin directory participates in staging or launching the service transaction.
   ClearErrors
   SetOutPath "$PROGRAMFILES64"
   GetTempFileName $TndStage "$PROGRAMFILES64"
   ${If} ${Errors}
+    Pop $OUTDIR
+    ${If} ${FileExists} "$OUTDIR"
+      SetOutPath "$OUTDIR"
+    ${EndIf}
+    Pop $0
     SetErrorLevel 1
     Abort "Cannot reserve service staging path"
   ${EndIf}
   ; Reserve the name until the transaction finishes. Program Files is the
   ; trusted parent even when the application directory is being removed.
-  StrCpy $0 1
-  ExecWait `"$TndShell" -NoLogo -NoProfile -NonInteractive -Command "$$ErrorActionPreference='Stop'; $$p='$TndStage.tnd'; if ([IO.Path]::GetDirectoryName($$p) -ne [Environment]::GetFolderPath('ProgramFiles') -or [IO.Directory]::Exists($$p)) { exit 1 }; $$d=[Security.AccessControl.DirectorySecurity]::new(); $$d.SetSecurityDescriptorSddlForm('O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)'); [IO.Directory]::CreateDirectory($$p,$$d) | Out-Null"` $0
-  ${If} ${Errors}
-  ${OrIf} $0 != 0
+  ${If} ${FileExists} "$TndStage.tnd"
     Delete "$TndStage"
+    Pop $OUTDIR
+    ${If} ${FileExists} "$OUTDIR"
+      SetOutPath "$OUTDIR"
+    ${EndIf}
+    Pop $0
+    SetErrorLevel 1
+    Abort "Cannot secure service staging directory"
+  ${EndIf}
+  ClearErrors
+  CreateDirectory "$TndStage.tnd"
+  ${If} ${Errors}
+    Delete "$TndStage"
+    Pop $OUTDIR
+    ${If} ${FileExists} "$OUTDIR"
+      SetOutPath "$OUTDIR"
+    ${EndIf}
+    Pop $0
     SetErrorLevel 1
     Abort "Cannot secure service staging directory"
   ${EndIf}
   ClearErrors
   SetOutPath "$TndStage.tnd"
   ${IfNot} ${Errors}
-    File /oname=tnd-service.ps1 "${TAURIDIR}\nsis\service.ps1"
-    !if "${ACTION}" == "Install"
-      File /oname=tailnet-desk-svc.exe "${TND_SERVICE_SOURCE}"
-    !endif
+    File /oname=tailnet-desk-svc.exe "${TND_SERVICE_SOURCE}"
   ${EndIf}
   StrCpy $0 1
   ${IfNot} ${Errors}
-    ExecWait '"$TndShell" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File "$TndStage.tnd\tnd-service.ps1" -Action ${ACTION} -ExpectedHash ${TND_SERVICE_SHA256} ${OPTIONS}' $0
+    ExecWait '"$TndStage.tnd\tailnet-desk-svc.exe" --manage-service ${ACTION} --expected-hash ${TND_SERVICE_SHA256} ${OPTIONS}' $0
     ${If} ${Errors}
       StrCpy $0 1
     ${EndIf}
   ${EndIf}
-  Pop $OUTDIR
-  SetOutPath "$OUTDIR"
-  Delete "$TndStage.tnd\tnd-service.ps1"
+  SetOutPath "$PROGRAMFILES64"
   Delete "$TndStage.tnd\tailnet-desk-svc.exe"
   RMDir "$TndStage.tnd"
   Delete "$TndStage"
+  Pop $OUTDIR
+  ${If} ${FileExists} "$OUTDIR"
+    SetOutPath "$OUTDIR"
+  ${EndIf}
   ${If} $0 == 3010
+    Pop $0
     SetRebootFlag true
     SetErrorLevel 3010
     Abort "$(tndServiceRestart)"
   ${ElseIf} $0 != 0
+    Pop $0
     SetErrorLevel 1
-    !if "${ACTION}" == "Install"
+    !if "${ACTION}" == "install"
       Abort "$(tndServiceInstallError)"
     !else
       Abort "$(tndServiceRemoveError)"
@@ -154,7 +169,7 @@ Var TndShell
     ${GetParameters} $0
     ${GetOptions} $0 "/TND_OPTIN=" $1
     ${If} $1 == "1"
-      StrCpy $TndOptIn "-OptIn"
+      StrCpy $TndOptIn "--opt-in"
     ${EndIf}
     ${GetOptions} $0 "/TND_DESKTOP=" $1
     ${If} $1 == "1"
@@ -184,7 +199,7 @@ Var TndShell
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
-  !insertmacro TND_MANAGE Install "$TndOptIn"
+  !insertmacro TND_MANAGE install "$TndOptIn"
   ${If} ${Silent}
     StrCpy $NoShortcutMode $TndNoShortcuts
     Call CreateOrUpdateStartMenuShortcut
@@ -221,7 +236,7 @@ Var TndShell
 
 !macro NSIS_HOOK_POSTUNINSTALL
   ${If} $UpdateMode != 1
-    !insertmacro TND_MANAGE Remove ""
+    !insertmacro TND_MANAGE remove ""
     SetRegView 64
     DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "TailnetDesk"
     ClearErrors

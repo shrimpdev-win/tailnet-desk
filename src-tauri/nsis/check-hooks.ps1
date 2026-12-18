@@ -3,12 +3,9 @@ param(
     [string]$Plugins = "$env:LOCALAPPDATA\tauri\NSIS-plugins\nsis_tauri_utils-0.6.1\Plugins\x86-unicode"
 )
 $ErrorActionPreference = 'Stop'
-$tokens = $null
-$errorsFound = $null
-$null = [Management.Automation.Language.Parser]::ParseFile("$PSScriptRoot\service.ps1",[ref]$tokens,[ref]$errorsFound)
-if ($errorsFound.Count) { throw $errorsFound }
 
 $tauri = Split-Path -Parent $PSScriptRoot
+$repo = Split-Path -Parent $tauri
 $config = Get-Content -LiteralPath "$tauri\tauri.conf.json" -Raw -Encoding UTF8 | ConvertFrom-Json
 $version = $config.version
 if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid installer version' }
@@ -66,23 +63,39 @@ $hooks = Get-Content -LiteralPath "$PSScriptRoot\hooks.nsh" -Encoding UTF8 -Raw
 if (!$hooks.Contains('${NSD_Uncheck} $TndCheckbox') -or $hooks.Contains('${NSD_Check} $TndCheckbox')) {
     throw 'Service consent must be unchecked by default'
 }
-$manage = [regex]::Match($hooks, '(?ms)^!macro TND_MANAGE\s+(.*?)^!macroend').Groups[1].Value
-if ($manage -match '\$PLUGINSDIR|\$TEMP|InitPluginsDir|nsExec::' -or
-    !$manage.Contains('GetTempFileName $TndStage "$PROGRAMFILES64"') -or
-    !$manage.Contains('O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)') -or
-    !$manage.Contains('SetOutPath "$TndStage.tnd"') -or
-    !$manage.Contains('-File "$TndStage.tnd\tnd-service.ps1"') -or
-    !$manage.Contains('-ExpectedHash ${TND_SERVICE_SHA256}') -or
-    !$manage.Contains('RMDir "$TndStage.tnd"')) {
-    throw 'Service staging must be protected and independent of user TEMP'
+$consentLeave = [regex]::Match($hooks, '(?ms)^Function TndConsentLeave\s+(.*?)^FunctionEnd').Groups[1].Value
+if (!$consentLeave.Contains('StrCpy $TndOptIn "--opt-in"') -or $hooks.Contains('"-OptIn"')) {
+    throw 'Service consent must pass --opt-in to native service manager'
 }
-$scriptText = [IO.File]::ReadAllText("$PSScriptRoot\service.ps1")
-$helperStart = $scriptText.IndexOf('Add-Type -TypeDefinition')
-if ($helperStart -lt 0 -or !$scriptText.Substring(0,$helperStart).Contains('$env:TEMP = $env:TMP = $PSScriptRoot') -or
-    !$scriptText.Contains('O:SYG:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)') -or
-    !$scriptText.Contains('BackupSemantics | OpenReparsePoint') -or
-    !$scriptText.Contains('SetSecurityInfo(file, FileObject, Owner | Group | Dacl | ProtectedDacl')) {
-    throw 'Missing protected native compilation or host storage ACL'
+$manage = [regex]::Match($hooks, '(?ms)^!macro TND_MANAGE\s+(.*?)^!macroend').Groups[1].Value
+if ($manage -imatch 'powershell|cmd\.exe|\$TndShell|nsExec::|System::|\$PLUGINSDIR|\$TEMP|InitPluginsDir|service\.ps1' -or
+    !$manage.Contains('GetTempFileName $TndStage "$PROGRAMFILES64"') -or
+    !$manage.Contains('${If} ${FileExists} "$TndStage.tnd"') -or
+    !$manage.Contains('CreateDirectory "$TndStage.tnd"') -or
+    !$manage.Contains('SetOutPath "$TndStage.tnd"') -or
+    !$manage.Contains('File /oname=tailnet-desk-svc.exe "${TND_SERVICE_SOURCE}"') -or
+    !$manage.Contains('ExecWait ''"$TndStage.tnd\tailnet-desk-svc.exe" --manage-service ${ACTION} --expected-hash ${TND_SERVICE_SHA256} ${OPTIONS}'' $0') -or
+    !$manage.Contains('Delete "$TndStage.tnd\tailnet-desk-svc.exe"') -or
+    !$manage.Contains('RMDir "$TndStage.tnd"') -or
+    !$manage.Contains('Delete "$TndStage"') -or
+    !$manage.Contains('SetRebootFlag true') -or
+    !$manage.Contains('SetErrorLevel 3010')) {
+    throw 'Service staging must use native GUI executable directly without PowerShell or user TEMP plugins'
+}
+$runtimeBlocks = [regex]::Matches($hooks, '(?ms)^(?:!macro|Function)\s+.*?^(?:!macroend|FunctionEnd)')
+if ($runtimeBlocks.Count -eq 0) { throw 'No runtime NSIS hook blocks found' }
+foreach ($block in $runtimeBlocks) {
+    if ($block.Value -imatch 'powershell|cmd\.exe|nsExec::') {
+        throw 'Runtime NSIS hooks must not invoke PowerShell, cmd.exe, or nsExec'
+    }
+}
+$svcMain = [IO.File]::ReadAllText((Join-Path $repo 'crates\service\src\main.rs'))
+$hostDirRs = [IO.File]::ReadAllText((Join-Path $repo 'crates\service\src\manage\host_dir.rs'))
+if (!$svcMain.Contains('windows_subsystem = "windows"') -or
+    !$hostDirRs.Contains('SYSTEM_DIR_SDDL') -or
+    !$hostDirRs.Contains('FILE_FLAG_OPEN_REPARSE_POINT') -or
+    !$hostDirRs.Contains('PROTECTED_DACL_SECURITY_INFORMATION')) {
+    throw 'Missing GUI subsystem or protected native host storage ACL invariants'
 }
 # The stock template sets OUTDIR before PREINSTALL. Changing INSTDIR alone
 # would still extract the executable under the old directory.
@@ -105,7 +118,7 @@ if (($steps -join '|') -cne ($required -join '|')) {
 }
 $options = [regex]::Match($hooks, '(?ms)^!macro TND_OPTIONS\s+(.*?)^!macroend').Groups[1].Value
 foreach ($flag in @('TND_OPTIN','TND_DESKTOP')) {
-    $assignment = if ($flag -eq 'TND_OPTIN') { 'StrCpy $TndOptIn "-OptIn"' } else { 'StrCpy $TndDesktop 1' }
+    $assignment = if ($flag -eq 'TND_OPTIN') { 'StrCpy $TndOptIn "--opt-in"' } else { 'StrCpy $TndDesktop 1' }
     $match = [regex]::Escape('${GetOptions} $0 "/' + $flag + '=" $1') +
         '\s+' + [regex]::Escape('${If} $1 == "1"') + '\s+' + [regex]::Escape($assignment)
     if ($options -cnotmatch $match) { throw "Missing explicit /$flag=1 check" }
@@ -129,15 +142,22 @@ function Assert-HookOrder([string]$Body, [string[]]$Expected) {
         $cursor = $index + $line.Length
     }
 }
-Assert-HookOrder $scriptText @(
-    'Assert-ServiceStage $PSScriptRoot'
-    '$env:TEMP = $env:TMP = $PSScriptRoot'
-    'Add-Type -TypeDefinition'
-    '$source = Open-ServicePayload $payload $ExpectedHash'
-    '[TailnetDesk.HostDirectory]::Secure('
-    'Install-DeskService $priorService'
-    '$source.Dispose()'
+Assert-HookOrder $manage @(
+    'GetTempFileName $TndStage "$PROGRAMFILES64"'
+    'CreateDirectory "$TndStage.tnd"'
+    'SetOutPath "$TndStage.tnd"'
+    'File /oname=tailnet-desk-svc.exe "${TND_SERVICE_SOURCE}"'
+    'ExecWait'
+    'SetOutPath "$PROGRAMFILES64"'
+    'Delete "$TndStage.tnd\tailnet-desk-svc.exe"'
+    'RMDir "$TndStage.tnd"'
+    'Delete "$TndStage"'
+    'SetRebootFlag true'
 )
+if (!$postInstall.Contains('!insertmacro TND_MANAGE install "$TndOptIn"') -or
+    !$postRemove.Contains('!insertmacro TND_MANAGE remove ""')) {
+    throw 'POSTINSTALL / POSTUNINSTALL must invoke native TND_MANAGE install/remove'
+}
 # Check adjacent instructions so another command cannot clobber the error flag.
 $shortcutUpdate = @(
     'ClearErrors'
@@ -188,7 +208,7 @@ RequestExecutionLevel admin
 !include "MUI2.nsh"
 !addplugindir "@PLUGINS@"
 !define TAURIDIR "@TAURI@"
-!define TND_SERVICE_SOURCE "@TAURI@\nsis\service.ps1"
+!define TND_SERVICE_SOURCE "@TAURI@\tauri.conf.json"
 !include "@TAURI@\nsis\hooks.nsh"
 !define MUI_ICON "@TAURI@\icons\icon.ico"
 !define MUI_UNICON "@TAURI@\icons\icon.ico"
@@ -227,7 +247,7 @@ FunctionEnd
 Section "Main"
 SetOutPath $INSTDIR
 !insertmacro NSIS_HOOK_PREINSTALL
-File /oname=tailnet-desk.exe "@TAURI@\nsis\service.ps1"
+File /oname=tailnet-desk.exe "@TAURI@\tauri.conf.json"
 !insertmacro NSIS_HOOK_POSTINSTALL
 WriteUninstaller "$INSTDIR\uninstall.exe"
 SectionEnd

@@ -40,5 +40,6 @@ fn main() {
         let manifest = concat!(env!("CARGO_MANIFEST_DIR"), "/service.manifest");
         println!("cargo:rustc-link-arg-bin=tailnet-desk-svc=/MANIFEST:EMBED");
         println!("cargo:rustc-link-arg-bin=tailnet-desk-svc=/MANIFESTINPUT:{manifest}");
+        println!("cargo:rustc-link-arg-bin=tailnet-desk-svc=/DEPENDENTLOADFLAG:0x800");
     }
 }
