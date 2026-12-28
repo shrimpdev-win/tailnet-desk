@@ -217,12 +217,18 @@ async function copiedFileGrants(ctx) {
 // 12-1: a magnifier saved by a viewer leaves the clipboard of every other connection alone.
 async function magnifierOnly(ctx) {
   const a = await viewer(ctx), b = await viewer(ctx);
+  // The writer's reply can precede the storage event in the other viewer.
+  await b.evaluate(() => {
+    window.loupeChanges = [];
+    TD.mock.listen('tailnet://ui-preferences-changed', prefs => loupeChanges.push(prefs.loupeShape));
+  });
   const saved = await a.evaluate(async () => {
     await call('set_clipboard_sync', { enabled: false });
     const prefs = await TD.mock.invoke('get_ui_preferences');
     return TD.mock.invoke('update_ui_preferences', { prefs: { ...prefs, loupeShape: 'circle', theme: 'light' } });
   });
   assert.equal(saved.clipboardAutoSync, false); // of this window
+  await b.waitForFunction(() => loupeChanges.includes('circle'));
   const other = await b.evaluate(() => TD.mock.invoke('get_ui_preferences'));
   assert.deepEqual([other.loupeShape, other.clipboardAutoSync, other.theme === 'light'], ['circle', true, false]);
 }

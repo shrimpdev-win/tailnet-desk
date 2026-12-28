@@ -411,8 +411,9 @@ async function viewerSearch(context) {
     assert.equal(await macro.isDisabled(), true);
     await page.evaluate(() => { state.remoteBlock = ''; quick.sync(); });
     await input.press('ArrowDown');
-    await input.press('Enter');
-    assert.equal(await macro.evaluate(b => b.classList.contains('armed')), true);
+    await macro.and(page.locator('.current:enabled')).waitFor();
+    // Observe the short-lived confirmation while the real Enter press is in flight.
+    await Promise.all([macro.and(page.locator('.armed')).waitFor(), input.press('Enter')]);
     await input.press('Escape');
     assert.equal(await input.count(), 0);
     assert.deepEqual(await page.evaluate(() => [state.local.length, state.remote, state.moves]), [1, [], 0]);
