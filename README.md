@@ -9,7 +9,7 @@ Security-first Windows remote desktop over your private Tailscale network—with
 [![Download — shrimpdev.win](https://img.shields.io/badge/Download-shrimpdev.win-087f75)](https://shrimpdev.win/en/programs/tailnet-desk/)
 [![Checks](https://github.com/shrimpdev-win/tailnet-desk/actions/workflows/check.yml/badge.svg)](https://github.com/shrimpdev-win/tailnet-desk/actions/workflows/check.yml)
 [![License — GPL-3.0-only](https://img.shields.io/badge/License-GPL--3.0--only-365a92)](LICENSE)
-[![Version — 1.4.0](https://img.shields.io/badge/Version-1.4.0-365a92)](https://shrimpdev.win/en/programs/tailnet-desk/)
+[![Version — 1.4.1](https://img.shields.io/badge/Version-1.4.1-365a92)](https://shrimpdev.win/en/programs/tailnet-desk/)
 ![Stack — Tauri 2 · Rust](https://img.shields.io/badge/Stack-Tauri_2_%C2%B7_Rust-485260)
 ![Platform — Windows 10/11 x64](https://img.shields.io/badge/Platform-Windows_10%2F11_x64-485260)
 ![Languages — KO · EN · ZH · JA](https://img.shields.io/badge/Languages-KO_%C2%B7_EN_%C2%B7_ZH_%C2%B7_JA-485260)
@@ -26,22 +26,23 @@ Security-first Windows remote desktop over your private Tailscale network—with
 
 </div>
 
-## Security-First Architecture in TailnetDesk 1.4.0
+## What's new in 1.4.1
+
+- **Edit several tags without repeated prompts.** Each change saves immediately. If a save fails after you close Settings, reopen **Devices** to see the error.
+- **Fewer Windows approval prompts.** Clipboard sharing, virtual display settings and revoking a one-time code no longer need administrator approval. Changes to remote access credentials remain protected.
+
+## Security in TailnetDesk
 
 TailnetDesk is designed around local-first trust on your existing Tailscale network. Remote access starts **off by default**, requires no cloud sign-in, and runs on both **Windows 10/11 Home and Pro**.
 
-![TailnetDesk 1.4.0 Security at a Glance — six layers of local-first protection](docs/screenshots/sec-card-summary-en.png)
-
 1. **Tailscale-only TLS 1.3 & TOFU fingerprint pinning.** Listens exclusively on your verified Tailscale IPv4 address (`100.64.0.0/10`, `TCP 41730`), rejecting LAN, public internet, external shared nodes, and subnet-router traffic. Every session uses strict **TLS 1.3** and pins the host's **SHA-256 certificate fingerprint** on first use (TOFU), aborting before sign-in if a fingerprint ever changes.
 2. **Offline OTP 2FA & view-only one-time codes.** Choose live host approval, unattended **PIN only**, **PIN + OTP**, or **OTP only** using any standard offline authenticator app—with no cloud auth server and automatic rate-limit lockouts. Issue expiring single-use **One-time access codes** (with an optional **View only** lock) that burn immediately after sign-in and never save 24-hour grants.
-3. **Tailscale tag restriction (`tag:office`).** Restrict your device list and bidirectional connections in **Settings → Devices** to PCs carrying verified Tailscale tags such as `tag:office` (off by default). Untagged or unverified PCs stay hidden and blocked across discovery, approvals, reconnects, and file transfers while your existing blocks, approvals, and auth rules stay active.
+3. **Tailscale tag rules.** In **Settings → Devices**, register the tags you choose and switch each rule on or off. If any allow rule is active, a PC must match at least one to appear in your list or connect in either direction. A matching block always wins. Existing approval and authentication rules still apply.
 4. **Settings lock & Windows Hello owner verification.** Lock host security settings locally with your PIN or OTP, and control who can change settings during remote sessions (**Any PC**, **Trusted PCs only**, **Trusted PCs + OTP**, or **Not allowed**). Resetting protection requires **Windows Hello or your Windows password** and is blocked while any remote session is connected.
 5. **Host screen blanking & instant privacy pause.** Blank the remote PC's physical monitors against nearby bystanders (opt-in on the host), lift blanking locally anytime with **`Ctrl+Alt+Shift+Esc`**, or pause screen video, input, clipboard, and file transfers at once with **`Ctrl+Alt+Shift+P`** while staying connected. An always-visible **Connected to this PC** banner warns immediately if a pause stays unconfirmed so you can retry or disconnect in one click.
 6. **Explicit file confirmation & encrypted per-PC security log.** Auto clipboard sync and **`Ctrl+V`** never send local files silently. Review destination PC and exact filenames in **Clipboard → Send copied files** first, keep filenames and copied text off the folded toolbar, and inspect locally encrypted **Security logs** grouped **By PC** or **Timeline** with IP addresses masked by default and one-click blocking.
 
 ![Offline 6-digit OTP sign-in prompt, QR setup, and expiring view-only one-time access codes](docs/screenshots/sec-card-02-otp-auth-en.png)
-
-![Settings — Devices showing Tailscale tag restriction with tag:office allowlist hiding and blocking untagged peers](docs/screenshots/sec-card-03-tag-access-en.png)
 
 ## Multi-Monitor Workspace & Adaptive Streaming
 
@@ -70,12 +71,12 @@ Get the Windows 10/11 x64 installer exclusively from the official site in your l
 
 [English](https://shrimpdev.win/en/programs/tailnet-desk/) · [한국어](https://shrimpdev.win/ko/programs/tailnet-desk/) · [简体中文](https://shrimpdev.win/zh/programs/tailnet-desk/) · [日本語](https://shrimpdev.win/ja/programs/tailnet-desk/)
 
-1. Install Tailscale and **TailnetDesk 1.4.0** on both PCs and sign in to the same tailnet.
+1. Install Tailscale and **TailnetDesk 1.4.1** on both PCs and sign in to the same tailnet.
 2. On the **host** (the PC you want to control), open **Settings → Host security** and turn on **Allow remote access** (off by default). If needed, turn on **Firewall rule** to configure a scoped Windows Firewall rule automatically via COM for the Tailscale address range and host port.
 3. On the **viewer** (the PC in front of you), select the host and compare the **SHA-256 fingerprint** with the one shown on the host before trusting it. TailnetDesk pins that fingerprint (TOFU) and stops the connection if it ever changes.
 4. Approve the request on the host—or configure an unattended PIN, offline TOTP 2FA, or expiring one-time access code in advance. End any session from the app or host system tray, or turn off **Allow remote access** to stop new connections.
 
-**To restrict access by Tailscale tag**, open **Settings → Devices** on this PC and enter Tailscale tags already assigned to other PCs, such as `tag:office`. This is off by default. Only PCs with at least one verified match appear in the list and can connect in either direction. Untagged or unverified PCs cannot connect. Existing blocks, approvals, and authentication still apply. This setting does not assign Tailscale tags or change network visibility on other PCs.
+**To restrict access by Tailscale tag**, open **Settings → Devices** and register tags already assigned to the other PCs. If Settings is locked, unlock it with your PIN or OTP. Windows won’t ask for administrator approval on each edit. Turn off all the rules to pause filtering without deleting your tags. These local rules don’t assign tags in Tailscale or change what other PCs see.
 
 ## Clipboard and Explicit File Transfers
 

@@ -9,7 +9,7 @@
 [![Download — shrimpdev.win](https://img.shields.io/badge/Download-shrimpdev.win-087f75)](https://shrimpdev.win/ko/programs/tailnet-desk/)
 [![Checks](https://github.com/shrimpdev-win/tailnet-desk/actions/workflows/check.yml/badge.svg)](https://github.com/shrimpdev-win/tailnet-desk/actions/workflows/check.yml)
 [![License — GPL-3.0-only](https://img.shields.io/badge/License-GPL--3.0--only-365a92)](LICENSE)
-[![Version — 1.4.0](https://img.shields.io/badge/Version-1.4.0-365a92)](https://shrimpdev.win/ko/programs/tailnet-desk/)
+[![Version — 1.4.1](https://img.shields.io/badge/Version-1.4.1-365a92)](https://shrimpdev.win/ko/programs/tailnet-desk/)
 ![Stack — Tauri 2 · Rust](https://img.shields.io/badge/Stack-Tauri_2_%C2%B7_Rust-485260)
 ![Platform — Windows 10/11 x64](https://img.shields.io/badge/Platform-Windows_10%2F11_x64-485260)
 ![Languages — KO · EN · ZH · JA](https://img.shields.io/badge/Languages-KO_%C2%B7_EN_%C2%B7_ZH_%C2%B7_JA-485260)
@@ -26,22 +26,23 @@
 
 </div>
 
-## TailnetDesk 1.4.0 핵심 보안 6가지
+## 1.4.1에서 달라진 점
+
+- **태그를 여러 개 바꿔도 매번 확인할 필요가 없습니다.** 변경 내용은 바로 저장됩니다. 설정을 닫은 뒤 저장에 실패하면 설정 아이콘에 표시가 생기고 **기기 관리**에서 오류를 확인할 수 있습니다.
+- **Windows 관리자 승인 요청을 줄였습니다.** 클립보드 공유와 가상 화면 설정을 바꾸거나 1회용 접속 코드를 폐기할 때는 승인이 필요 없습니다. 원격 접속 PIN·OTP 변경은 그대로 보호합니다.
+
+## TailnetDesk 핵심 보안 6가지
 
 TailnetDesk는 이미 사용 중인 Tailscale 사설망 위에서 **로컬 우선 신뢰**를 전제로 동작합니다. 원격 허용은 **기본 꺼짐**이며, 별도 회원 가입이나 자체 중계 서버 없이 **Windows 10/11 Home과 Pro 모두**에서 호스트와 뷰어로 실행됩니다.
 
-![TailnetDesk 1.4.0 핵심 보안 6가지 요약 — 외부 계정과 자체 중계 서버 없는 로컬 우선 다층 보안](docs/screenshots/sec-card-summary-ko.png)
-
 1. **Tailscale 전용 TLS 1.3 & TOFU 지문 고정.** 검증된 Tailscale IPv4 대역(`100.64.0.0/10`, `TCP 41730`)에서만 연결을 받으며 LAN·공인 IP·외부 공유 노드·서브넷 라우터를 차단합니다. 모든 세션은 **TLS 1.3**으로 종단 암호화되고 최초 신뢰 시 호스트의 **SHA-256 보안 지문**을 고정(TOFU)해, 지문이 변경되면 인증 단계 전에 즉시 연결을 중단합니다.
 2. **오프라인 OTP 2차 인증 & 보기 전용 1회용 코드.** 실시간 승인, 무인 **PIN만**, **PIN + OTP**, **OTP 단독** 중 원하는 방식을 선택할 수 있습니다. 표준 오프라인 인증 앱으로 클라우드 서버 없이 2차 인증을 설정하며, 사용 즉시 폐기되는 만료형 **1회용 접속 코드**(선택적 **보기 전용** 제한 포함, 24시간 인증 유지 저장 불가)도 발급할 수 있습니다.
-3. **Tailscale 태그 제한 (`tag:office`).** **설정 → 기기 관리**에서 `tag:office`처럼 상대 PC에 이미 지정된 Tailscale 태그를 입력하면(기본 제한 없음), 검증된 태그가 하나라도 일치하는 PC만 목록에 표시되고 양방향 연결·승인·재연결·파일 전송을 허용합니다. 미태그·미확인 기기는 자동으로 숨기고 차단하며 기존 차단·승인·인증 규칙도 그대로 적용됩니다.
+3. **Tailscale 태그 제한.** **설정 → 기기 관리**에서 원하는 태그를 하나씩 등록하고 규칙마다 켜거나 끌 수 있습니다. 허용 규칙이 켜져 있으면 그중 하나 이상과 일치한 PC만 목록에 표시되고 양방향으로 연결할 수 있습니다. 차단 규칙과도 일치하면 차단이 우선합니다. 기기별 승인과 인증 규칙은 그대로 적용됩니다.
 4. **설정 잠금 & Windows Hello 소유자 본인 확인.** PIN이나 OTP로 호스트 보안 설정 변경을 잠그고, 원격 세션 중 설정 접근 범위를 **모든 PC / 신뢰 PC만 / 신뢰 PC + OTP / 허용 안 함** 4단계로 통제합니다. 보호 설정을 초기화하려면 **Windows Hello 또는 Windows 비밀번호 본인 확인**이 필요하며 원격 연결 중에는 복구가 차단됩니다.
 5. **호스트 화면 가리기 & 즉시 일시 중지.** 원격 작업 중 호스트의 물리 모니터를 검게 가려 주변 시선을 차단하고(호스트 사전 허용 필요), 현장 PC에서 **`Ctrl+Alt+Shift+Esc`**로 즉시 해제하거나 세션 종료·UAC 전환 시 자동으로 복원합니다. **`Ctrl+Alt+Shift+P`** 한 번으로 연결을 유지한 채 화면·입력·클립보드·파일 전송을 즉시 멈출 수 있으며, 항상 보이는 **내 PC에 연결 중** 배너가 일시 중지 미확인 상태를 바로 경고해 재시도나 원클릭 연결 끊기를 돕습니다.
 6. **명시적 파일 확인 전송 & PC별 암호화 보안 기록.** 자동 클립보드 동기화나 **`Ctrl+V`**로는 로컬 파일이 절대 무음 전송되지 않습니다. **클립보드 → 복사한 파일 보내기**에서 받는 PC와 정확한 파일명을 확인한 뒤에만 전송하며, 접힌 툴바는 파일명과 복사 내용을 화면에 노출하지 않습니다. 로컬에 암호화 저장되는 **보안 기록**은 **PC별** 또는 **시간순**으로 조회하고 기본 IP 마스킹과 원클릭 차단을 지원합니다.
 
 ![오프라인 6자리 OTP 인증 화면, QR 등록 및 만료형 보기 전용 1회용 접속 코드](docs/screenshots/sec-card-02-otp-auth-ko.png)
-
-![설정 기기 관리에서 tag:office 허용 목록으로 미태그 기기를 자동 숨김 및 차단하는 화면](docs/screenshots/sec-card-03-tag-access-ko.png)
 
 ## 멀티 모니터 작업 공간 & 적응형 스트리밍
 
@@ -70,12 +71,12 @@ TailnetDesk는 이미 사용 중인 Tailscale 사설망 위에서 **로컬 우�
 
 [English](https://shrimpdev.win/en/programs/tailnet-desk/) · [한국어](https://shrimpdev.win/ko/programs/tailnet-desk/) · [简体中文](https://shrimpdev.win/zh/programs/tailnet-desk/) · [日本語](https://shrimpdev.win/ja/programs/tailnet-desk/)
 
-1. 두 PC에 Tailscale과 **TailnetDesk 1.4.0**을 설치하고 같은 테일넷에 로그인합니다.
+1. 두 PC에 Tailscale과 **TailnetDesk 1.4.1**을 설치하고 같은 테일넷에 로그인합니다.
 2. **호스트**(제어받을 PC)에서 **설정 → 원격 수신 보안 → 원격 허용**을 켭니다(기본값 꺼짐). 필요하면 **방화벽 규칙**을 켜세요. 앱이 Windows 방화벽 COM API로 Tailscale 주소 대역과 호스트 포트에 맞춘 범위 한정 규칙을 자동 설정합니다.
 3. **뷰어**(지금 사용하는 PC)에서 호스트를 선택하고 처음 연결 시 호스트에 표시된 **이 PC 보안 지문**(SHA-256)과 비교한 뒤 신뢰를 승인합니다. 최초 지문을 저장(TOFU)하고 이후 지문이 바뀌면 연결을 중단합니다.
 4. 호스트에서 연결 요청을 승인하거나, 미리 무인 PIN·오프라인 OTP·만료형 1회용 접속 코드를 설정해 접속합니다. 앱이나 호스트 시스템 트레이에서 언제든 세션을 종료할 수 있으며, 새 연결을 막으려면 **원격 허용**을 끄세요.
 
-**특정 PC로 제한하려면** 이 PC의 **설정 → 기기 관리**에서 상대에게 이미 지정된 Tailscale 태그(예: `tag:office`)를 입력하세요. 기본은 제한 없음입니다. 여러 태그 중 하나라도 일치해야 목록에 표시되고 양방향으로 연결할 수 있습니다. 태그가 없거나 확인되지 않으면 연결할 수 없고, 일치해도 기존 차단·승인·인증 규칙을 따릅니다. 이 설정은 Tailscale의 태그나 다른 PC에서 보이는 네트워크 목록을 바꾸지 않습니다.
+**연결할 PC를 제한하려면** 이 PC의 **설정 → 기기 관리**에서 상대 PC에 이미 지정된 Tailscale 태그를 등록하세요. 설정 잠금을 사용한다면 먼저 PIN이나 OTP로 잠금을 푸세요. 태그를 바꿀 때마다 Windows 관리자 승인을 받을 필요는 없습니다. 규칙을 모두 꺼도 등록한 태그는 남습니다. 이 설정은 Tailscale의 태그나 다른 PC에서 보이는 네트워크 목록을 바꾸지 않습니다.
 
 ## 클립보드와 안전한 파일 전송
 

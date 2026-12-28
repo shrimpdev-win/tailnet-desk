@@ -1106,7 +1106,15 @@ impl HostStore {
         let Some(index) = book.codes.iter().position(|c| c.id == id) else {
             return Ok(false);
         };
-        require_settings_owner(scope, book.codes[index].scope)?;
+        let owner = book.codes[index].scope;
+        // Admin-issued codes are shared. Recheck the console after acquiring the lock.
+        if owner == SettingsScope::Admin && matches!(scope, SettingsScope::Console(_)) {
+            if !active_scope(scope) {
+                return Err(ServiceError::AccessDenied("Console account changed".into()));
+            }
+        } else {
+            require_settings_owner(scope, owner)?;
+        }
         book.codes.remove(index);
         self.save_credentials(&book)?;
         Ok(true)
@@ -2018,6 +2026,37 @@ mod tests {
             assert_eq!(attempt(false).is_some(), view_only, "a used code is gone");
             assert!(attempt(false).is_none());
         }
+        let _ = fs::remove_dir_all(host.dir());
+    }
+
+    #[test]
+    fn active_console_can_revoke_admin_codes_but_not_another_accounts_codes() {
+        let host = store();
+        let console = Service::start(Some(BOB));
+        let personal = BOB.with_request(|| host.issue_one_time_code(1800, false, 10).unwrap());
+        let shared = ADMIN.with_request(|| host.issue_one_time_code(1800, false, 10).unwrap());
+        let revoke = |id: &str| ALICE.with_request(|| host.revoke_one_time_code(id));
+
+        for active in [Some(BOB), None] {
+            console.switch(active);
+            assert!(matches!(
+                revoke(&shared.summary.id),
+                Err(ServiceError::AccessDenied(_))
+            ));
+        }
+
+        console.switch(Some(ALICE));
+        assert!(matches!(
+            revoke(&personal.summary.id),
+            Err(ServiceError::AccessDenied(_))
+        ));
+        assert!(revoke(&shared.summary.id).unwrap());
+        assert!(!revoke(&shared.summary.id).unwrap());
+        let reopened = reopen(&host);
+        assert!(reopened.consume_one_time_code(&shared.code, 10).is_none());
+
+        console.switch(Some(BOB));
+        assert!(reopened.consume_one_time_code(&personal.code, 10).is_some());
         let _ = fs::remove_dir_all(host.dir());
     }
 

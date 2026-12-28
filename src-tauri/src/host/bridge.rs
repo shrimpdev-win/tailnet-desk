@@ -51,7 +51,7 @@ const APPROVAL_GONE: &str = "[td:host.approvalGone] The answer was probably carr
 /// The settings were not saved here, and the service could not be set back.
 const OUT_OF_STEP: &str =
     "[td:preferences.outOfStep] Not saved, but the service may use the new settings; change them again";
-/// The service that runs does not know how to change one option with a confirmation.
+/// The running service does not support this change with the required permissions.
 pub(crate) const SERVICE_OUTDATED: &str =
     "[td:host.serviceOutdated] Update the TailnetDesk service first";
 /// Hosting was not turned on, because it would not be what the user saw.
@@ -379,7 +379,7 @@ fn change_reply(req: &Request, reply: Response) -> R<bool> {
         }
         Response::Ack { ok: false, .. } if is_peer_policy(req) => Ok(false),
         Response::Error { code, message } => {
-            let error = rejection(code, &message);
+            let error = rejection(req, code, &message);
             if matches!(req, Request::SetPeerTagPolicy { .. })
                 && matches!(
                     code,
@@ -449,12 +449,45 @@ fn is_file_in_use(message: &str) -> bool {
         .is_some_and(|reason| reason.starts_with(tailnet_desk_service::STORED_FILE_IN_USE))
 }
 
+/// Older services required elevation for these changes. A refusal must not
+/// trigger a helper or look like a missing service that permits a local write.
+fn admin_refusal(req: &Request) -> &'static str {
+    match req {
+        Request::SetHostOptions {
+            options,
+            was: Some(was),
+            state: Some(_),
+        } if options.allow_uac_control != was.allow_uac_control => ADMIN_REQUIRED,
+        Request::SetHostEnabled { enabled: false, .. }
+        | Request::SetHostOptions { .. }
+        | Request::SetAllowHevc { .. }
+        | Request::SetAllowHostCurtain { .. }
+        | Request::SetAutoLockOnDisconnect { .. }
+        | Request::SetHostDisarmAt { .. }
+        | Request::SetAllowGhostPointer { .. }
+        | Request::SetRememberPolicy { .. }
+        | Request::RevokeRememberedDevice { .. }
+        | Request::StartTotpSetup { .. }
+        | Request::IssueOneTimeCode { .. }
+        | Request::RevokeOneTimeCode { .. } => SERVICE_OUTDATED,
+        _ if is_peer_policy(req) => SERVICE_OUTDATED,
+        // Only the log-specific denial may request elevation for clearing the audit trail.
+        Request::ClearSecurityLog { .. } => SERVICE_REJECTED,
+        _ => ADMIN_REQUIRED,
+    }
+}
+
 /// Never forward a service message: only these fixed, reviewed texts reach the UI.
-fn rejection(code: tailnet_desk_protocol::ErrorCode, message: &str) -> &'static str {
+fn rejection(req: &Request, code: tailnet_desk_protocol::ErrorCode, message: &str) -> &'static str {
     use crate::settings_access as sa;
     use tailnet_desk_protocol::ErrorCode;
     match (code, denial_reason(message)) {
         (ErrorCode::Unauthorized, "administrator required for host configuration") => {
+            admin_refusal(req)
+        }
+        (ErrorCode::Unauthorized, "administrator required to clear security log")
+            if matches!(req, Request::ClearSecurityLog { .. }) =>
+        {
             ADMIN_REQUIRED
         }
         (ErrorCode::Unauthorized, "host configuration belongs to another account") => {
@@ -566,18 +599,8 @@ fn typed_reply(req: &Request, reply: Response) -> R<Response> {
 /// knows. The request decides how an otherwise anonymous refusal reads.
 fn refusal(req: &Request, code: tailnet_desk_protocol::ErrorCode, message: &str) -> &'static str {
     use super::security::{OTC_LIMIT, OTC_LIMIT_OTHERS, TOTP_INVALID, TOTP_NOT_CONFIGURED};
-    let known = rejection(code, message);
+    let known = rejection(req, code, message);
     let denied = code == tailnet_desk_protocol::ErrorCode::Unauthorized;
-    if matches!(req, Request::ClearSecurityLog { .. }) {
-        // No other Unauthorized (including a host-configuration refusal) means
-        // permission to ask Windows to erase the audit trail.
-        if denied && denial_reason(message) == "administrator required to clear security log" {
-            return ADMIN_REQUIRED;
-        }
-        if known == ADMIN_REQUIRED {
-            return SERVICE_REJECTED;
-        }
-    }
     if known != REJECTED {
         return known;
     }
@@ -963,12 +986,9 @@ fn turn_off_service(
     app: &AppHandle,
     stop: impl FnOnce(&mut Link<'_>) -> R<()>,
 ) -> R<Option<HostConfigDto>> {
-    let ordinary = run_inner(app, |link| {
+    run_inner(app, |link| {
         stop(link)?;
         Ok(link.state.lock()?.config())
-    });
-    retry_as_admin(&OFF, ordinary, || {
-        elevated_snapshot(app, &OFF).map(|(snapshot, _)| snapshot.config)
     })
 }
 
@@ -2070,63 +2090,148 @@ mod tests {
     }
 
     #[test]
-    fn only_a_typed_administrator_denial_can_retry_an_explicit_change() {
+    fn legacy_code_denials_never_retry_or_fall_back() {
+        for req in [
+            Request::RevokeOneTimeCode { id: "otc".into() },
+            Request::IssueOneTimeCode {
+                ttl_secs: 600,
+                view_only: false,
+            },
+            Request::StartTotpSetup {
+                host_label: "desk".into(),
+            },
+        ] {
+            for (message, expected) in [
+                (
+                    "administrator required for host configuration",
+                    SERVICE_OUTDATED,
+                ),
+                ("settings locked", crate::settings_access::SETTINGS_LOCKED),
+                (
+                    "settings auth required: otp",
+                    crate::settings_access::SETTINGS_AUTH_REQUIRED,
+                ),
+                (
+                    "host configuration belongs to another account",
+                    OWNER_REQUIRED,
+                ),
+            ] {
+                let answer = typed_reply(&req, denied_by_service(message)).map(Some);
+                let error = retry_as_admin(&req, answer, || panic!("unexpected UAC")).unwrap_err();
+                assert_eq!(error, expected);
+                assert!(refused_before_saving(&error));
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_log_specific_denial_can_elevate_a_clear_request() {
         let clear = Request::ClearSecurityLog {
             actor_label: "user".into(),
         };
-        let log_admin = "administrator required to clear security log";
-        let host_admin = "administrator required for host configuration";
+        let reason = "administrator required to clear security log";
+        for reply in [
+            denied_by_service("administrator required for host configuration"),
+            denied_by_service("settings locked"),
+            denied_by_service("settings auth required: otp"),
+            denied_by_service("host configuration belongs to another account"),
+            Response::Error {
+                code: tailnet_desk_protocol::ErrorCode::Internal,
+                message: reason.into(),
+            },
+        ] {
+            let answer = typed_reply(&clear, reply).map(Some);
+            assert!(retry_as_admin(&clear, answer, || panic!("unexpected UAC")).is_err());
+        }
+        let answer = typed_reply(&clear, denied_by_service(reason)).map(Some);
+        let cancelled =
+            retry_as_admin(
+                &clear,
+                answer,
+                || Err(crate::prelogin::UAC_CANCELLED.into()),
+            );
+        assert_eq!(cancelled.unwrap_err(), crate::prelogin::UAC_CANCELLED);
+    }
+
+    #[test]
+    fn only_a_typed_administrator_denial_can_retry_an_explicit_change() {
+        let req = Request::DisableTotp;
+        let admin = "administrator required for host configuration";
         let never = || -> R<Response> { panic!("unexpected UAC") };
         for reply in [
-            denied_by_service(host_admin),
+            denied_by_service("administrator required to clear security log"),
             denied_by_service("administrator required"),
             denied_by_service("host configuration belongs to another account"),
             denied_by_service("settings auth required: pin"),
             Response::Error {
                 code: tailnet_desk_protocol::ErrorCode::Internal,
-                message: log_admin.into(),
+                message: admin.into(),
             },
         ] {
-            let answer = typed_reply(&clear, reply).map(Some);
-            assert!(retry_as_admin(&clear, answer, never).is_err());
+            let answer = typed_reply(&req, reply).map(Some);
+            assert!(retry_as_admin(&req, answer, never).is_err());
         }
         let read = Request::GetSecurityLog;
         assert_eq!(
             retry_as_admin(&read, Err(ADMIN_REQUIRED.into()), never).unwrap_err(),
             ADMIN_REQUIRED
         );
-        let answer = typed_reply(&clear, denied_by_service(log_admin)).map(Some);
-        let cancelled =
-            retry_as_admin(
-                &clear,
-                answer,
-                || Err(crate::prelogin::UAC_CANCELLED.into()),
-            )
-            .unwrap_err();
+        let answer = typed_reply(&req, denied_by_service(admin)).map(Some);
+        let cancel = || Err(crate::prelogin::UAC_CANCELLED.into());
+        let cancelled = retry_as_admin(&req, answer, cancel).unwrap_err();
         assert_eq!(cancelled, crate::prelogin::UAC_CANCELLED);
         assert!(refused_before_saving(&cancelled));
         assert!(refused_before_saving(crate::prelogin::ELEVATION_OFFLINE));
         assert!(!refused_before_saving(crate::prelogin::ELEVATION_UNCLEAR));
-
-        let tags = Request::SetPeerTagPolicy {
-            policy: Default::default(),
-        };
-        let denied = change_reply(&tags, denied_by_service(host_admin)).map(Some);
-        assert_eq!(retry_as_admin(&tags, denied, || Ok(true)), Ok(Some(true)));
     }
 
     #[test]
-    fn elevated_tag_edits_that_were_never_sent_do_not_reconcile_an_unrelated_snapshot() {
-        let req = Request::SetPeerTagPolicy {
-            policy: Default::default(),
+    fn peer_tag_policy_denials_never_launch_a_helper_or_allow_mirroring() {
+        let policy = tailnet_desk_protocol::PeerTagPolicy {
+            network: "office".into(),
+            dns_suffix: "office.ts.net".into(),
+            tags: vec!["tag:studio".into()],
+            ..Default::default()
         };
+        assert!(policy.is_valid());
+        let req = Request::SetPeerTagPolicy { policy };
+        for (reason, expected) in [
+            (
+                "administrator required for host configuration",
+                SERVICE_OUTDATED,
+            ),
+            (
+                "host configuration belongs to another account",
+                OWNER_REQUIRED,
+            ),
+            (
+                "settings auth required: otp",
+                crate::settings_access::SETTINGS_AUTH_REQUIRED,
+            ),
+            ("settings locked", crate::settings_access::SETTINGS_LOCKED),
+        ] {
+            let denied = change_reply(&req, denied_by_service(reason)).map(Some);
+            let error = retry_as_admin(&req, denied, || panic!("unexpected UAC")).unwrap_err();
+            assert_eq!(error, expected);
+            assert!(refused_before_saving(&error));
+        }
+    }
+
+    const ON: Request = Request::SetHostEnabled {
+        enabled: true,
+        initial_options: None,
+        state: Some(1),
+    };
+
+    #[test]
+    fn elevated_changes_that_were_never_sent_do_not_reconcile_an_unrelated_snapshot() {
         for error in [
             SERVICE_OUTDATED,
             crate::prelogin::UAC_CANCELLED,
             crate::prelogin::ELEVATION_OFFLINE,
             crate::prelogin::ELEVATION_FAILED,
         ] {
-            let result = after_helper(&req, Err(error.into()), || panic!("nothing was sent"));
+            let result = after_helper(&ON, Err(error.into()), || panic!("nothing was sent"));
             assert_eq!(result.err().unwrap(), error);
         }
     }
@@ -2141,10 +2246,20 @@ mod tests {
         };
         let on = || Snapshot::parse(response(false, &[]), false, true).map(Some);
         assert_eq!(
-            after_helper(&OFF, accepted(), || Ok(None)).err().unwrap(),
+            after_helper(&ON, accepted(), || Ok(None)).err().unwrap(),
             UNAVAILABLE
         );
-        assert_eq!(after_helper(&OFF, accepted(), on).err().unwrap(), NOT_OFF);
+        let off = || {
+            let mut shown = response(false, &[]);
+            if let Response::HostSnapshot { enabled, .. } = &mut shown {
+                *enabled = false;
+            }
+            Snapshot::parse(shown, false, true).map(Some)
+        };
+        assert_eq!(
+            after_helper(&ON, accepted(), off).err().unwrap(),
+            STATE_CHANGED
+        );
         let remove = Request::SetUnattendedPin {
             enabled: false,
             pin: None,
@@ -2155,7 +2270,7 @@ mod tests {
         );
         let mut refreshed = false;
         let error = crate::prelogin::ELEVATION_UNCLEAR;
-        let result = after_helper(&OFF, Err(error.into()), || {
+        let result = after_helper(&ON, Err(error.into()), || {
             refreshed = true;
             on()
         });
@@ -2175,27 +2290,38 @@ mod tests {
                 _ => denied_by_service(admin),
             })
         };
-        // `set_settings_protection` compares with this exact text before it elevates.
-        assert_eq!(ask(&mut pipe, &protect).unwrap_err(), ADMIN_REQUIRED);
+        // Settings protection uses a dedicated helper, not the generic relay.
+        let set = Request::SetSettingsProtection {
+            expected_revision: 1,
+            remote: Default::default(),
+            local: Default::default(),
+        };
+        for req in [&set, &protect] {
+            assert_eq!(ask(&mut pipe, req).unwrap_err(), ADMIN_REQUIRED);
+        }
         for req in [
             Request::SetUnattendedPin {
                 enabled: false,
                 pin: None,
             },
-            Request::SetHostEnabled {
-                enabled: true,
-                initial_options: None,
-                state: None,
-            },
-            Request::SetRememberPolicy { enabled: true },
+            ON,
         ] {
             assert_eq!(
                 change(&mut |_| Ok(denied_by_service(admin)), req).unwrap_err(),
                 ADMIN_REQUIRED
             );
         }
+        for req in [
+            Request::SetRememberPolicy { enabled: true },
+            Request::RevokeRememberedDevice { id: "n1".into() },
+        ] {
+            let error = change(&mut |_| Ok(denied_by_service(admin)), req).unwrap_err();
+            assert_eq!(error, SERVICE_OUTDATED);
+            assert!(refused_before_saving(&error));
+        }
         assert_eq!(
             rejection(
+                &protect,
                 tailnet_desk_protocol::ErrorCode::Unauthorized,
                 "access denied: not for display"
             ),
@@ -2227,7 +2353,7 @@ mod tests {
         for (reason, code) in [
             (
                 "administrator required for host configuration",
-                "host.adminRequired",
+                "host.serviceOutdated",
             ),
             (
                 "host configuration belongs to another account",
@@ -3455,8 +3581,8 @@ mod tests {
             (&failed, Off, Err(NOT_STORED), ENDED, false),
             (&failed, Lost, Err(NOT_STORED), ENDED, false),
             (&failed, SilentOff, Err(NOT_STORED), ENDED, false),
-            (&refused, A(false), Err(ADMIN_REQUIRED), STAYS, true),
-            (&refused, Lost, Err(ADMIN_REQUIRED), STAYS, true),
+            (&refused, A(false), Err(SERVICE_OUTDATED), STAYS, true),
+            (&refused, Lost, Err(SERVICE_OUTDATED), STAYS, true),
             // It is off, but nobody knows whether that was stored.
             (&lost, Off, Err(UNCHECKED), ENDED, false),
             (&lost, A(false), Err(NOT_OFF), STAYS, true),
@@ -4037,7 +4163,7 @@ mod tests {
                 req.clone(),
             )
             .unwrap_err();
-            assert_eq!(error, ADMIN_REQUIRED);
+            assert_eq!(error, SERVICE_OUTDATED);
             let refused = change(
                 &mut |_| {
                     Ok(Response::Ack {
@@ -4122,7 +4248,6 @@ mod tests {
             mode: UnattendedAuthMode::PinAndTotp,
         };
         let denied = ErrorCode::Unauthorized;
-        // Only an administrator clears the audit trail of a machine-wide host.
         assert_eq!(
             refused(
                 Request::ClearSecurityLog {

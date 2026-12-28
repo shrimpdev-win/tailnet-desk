@@ -579,7 +579,7 @@
         hostUnix: nowSeconds(),
       },
     },
-    service: { runningAsSystem: serviceSystem, serviceRuns: serviceSystem, activeSessionId: 1, activeDesktop: 'default', sasPolicyEnabled: false, pipeName: '\\\\.\\pipe\\TailnetDeskSvcV1', version: '1.4.0' },
+    service: { runningAsSystem: serviceSystem, serviceRuns: serviceSystem, activeSessionId: 1, activeDesktop: 'default', sasPolicyEnabled: false, pipeName: '\\\\.\\pipe\\TailnetDeskSvcV1', version: '1.4.1' },
     virtualDisplay: vddStatus(),
     hardwareEncoder: {
       mfH264Available: true, preferredVendor: 'NVIDIA', fallbackReason: null,
@@ -624,9 +624,9 @@
     if (now !== stateOf) { stateOf = now; stateNumber += 1n; }
     return (state.service?.runningAsSystem ? 's' : 'a') + stateNumber;
   }
-  /* ?adminhost=1: an administrator set this host up, so Windows asks for one at each change of these options.
+  /* ?adminhost=1: of the shared options, only secure-desktop control asks Windows for confirmation.
    * `TD.mock.uac` answers: 'yes' (after `uacMs`), 'no', 'unclear', 'lost' (changed, but nobody knows), or a promise of one. */
-  async function confirmOption(shown) {
+  async function confirmUacControl(shown) {
     if (!state.host.optionsNeedConfirmation) return '';
     TD.mock.uacAsked = (TD.mock.uacAsked || 0) + 1;
     await sleep(TD.mock.uacMs ?? 900);
@@ -1257,7 +1257,7 @@
         deviceAccess.remembered = deviceAccess.remembered.filter(item => visible.has(item.peerId));
       }
       deviceAccess.host = supportsRemember && !tailnet.peerTagPolicyUnavailable ? accessDto(deviceAccess.host) : null;
-      return { appVersion: '1.4.0', deviceAccess, tailnet, host: hostDto(), service: state.service, virtualDisplay: JSON.parse(JSON.stringify(state.virtualDisplay)), hardwareEncoder: state.hardwareEncoder, activeSession: live[0] || hostSess, hostSession: hostSess, viewerSessions: live, pendingApprovals: state.approvals.slice(), uiPreferences: state.prefs };
+      return { appVersion: '1.4.1', deviceAccess, tailnet, host: hostDto(), service: state.service, virtualDisplay: JSON.parse(JSON.stringify(state.virtualDisplay)), hardwareEncoder: state.hardwareEncoder, activeSession: live[0] || hostSess, hostSession: hostSess, viewerSessions: live, pendingApprovals: state.approvals.slice(), uiPreferences: state.prefs };
     },
     async refresh_peers() {
       await sleep(250);
@@ -1991,7 +1991,7 @@
       await sleep(Number(P.get('qabusy')) || 0);
       if (!state.service || !state.service.runningAsSystem) throw '[td:service.unavailable] Service unavailable';
       if (P.get('uacfail') === 'admin') throw '[td:host.adminRequired] An administrator configured this host';
-      const how = await confirmOption(shown);
+      const how = await confirmUacControl(shown);
       const next = !!enabled;
       state.host.allowUacControl = next;
       state.host.uacControlReady = next;
@@ -2176,10 +2176,9 @@
       await sleep(Number(P.get('qabusy')) || 0);
       if (!HOST_OPTIONS.includes(option) || typeof enabled !== 'boolean') throw 'invalid args `option` for command `set_host_option`';
       if (P.get('preffail') === '1') throw '[td:prefs.failed] Settings could not be saved';
-      const how = await confirmOption(shown);
+      if (state.host.optionsNeedConfirmation) sameState(shown);
       state.host[option] = enabled;
       savePrefs(Object.assign({}, state.prefs, { [option]: enabled }));
-      if (how === 'lost') throw '[td:prelogin.timeout] Elevated configuration timed out; verify current status';
       const dto = hostDto();
       emit('tailnet://host-state-changed', JSON.parse(JSON.stringify(dto)));
       return dto;
@@ -2256,8 +2255,8 @@
         };
         const base = {
           status: 'updateAvailable',
-          currentVersion: '1.4.0',
-          latestVersion: '1.4.1',
+          currentVersion: '1.4.1',
+          latestVersion: '1.4.2',
           date: '2026-12-21',
           notes: sampleNotes[normLang],
           downloadUrl,
@@ -2266,8 +2265,8 @@
       }
       const base = {
         status: 'upToDate',
-        currentVersion: '1.4.0',
-        latestVersion: '1.4.0',
+        currentVersion: '1.4.1',
+        latestVersion: '1.4.1',
         date: '2026-12-21',
         notes: [],
         downloadUrl,
@@ -2460,7 +2459,7 @@
     },
     async get_diag_summary() {
       const exportLines = [
-        '# TailnetDesk 진단 요약 (v1.4.0)',
+        '# TailnetDesk 진단 요약 (v1.4.1)',
         '# 제외됨: 개인정보, 경로, IP, PIN, 클립보드',
         '',
         ...diagEntries.map((d) => `[${new Date(d.tsUnix * 1000).toISOString().slice(11, 16)}] ${d.rawCode}`),

@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.4.1] - 2026-12-28
+
+- Tag changes save without confirmation or success messages. If a save fails after Settings closes, the Settings icon marks the problem and Devices shows the error.
+- Windows no longer asks for administrator approval to edit tags, change clipboard sharing or virtual display options, or revoke a one-time code. The settings lock still applies.
+- New tags on a shared host stay shared. On a host set up for access before sign-in by a particular Windows account, other standard accounts cannot change its tags, clipboard sharing or virtual display policies.
+- Clipboard and virtual display changes made in quick succession save in order without overwriting changes made elsewhere.
+
 ## [1.4.0] - 2026-12-27
 
 ### Installation and reliability

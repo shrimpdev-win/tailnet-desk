@@ -430,6 +430,17 @@ impl HostStore {
     /// Grants do not establish tag membership. Leave them intact and check
     /// the current restriction at each use, including session recovery.
     pub fn change_peer_tag_policy(&self, policy: &PeerTagPolicy) -> Result<(), ServiceError> {
+        self.save_peer_tag_policy(policy, None)
+    }
+
+    pub(crate) fn save_peer_tag_policy(
+        &self,
+        policy: &PeerTagPolicy,
+        authorized: Option<(
+            &crate::settings_access::SettingsGrant,
+            Option<SettingsScope>,
+        )>,
+    ) -> Result<(), ServiceError> {
         if !policy.is_valid() {
             return Err(policy_unavailable());
         }
@@ -440,13 +451,20 @@ impl HostStore {
         // on a no-op. An administrator editing a restriction keeps its owner.
         let system = self.is_system_store();
         let owner = book.tag_owner(system);
-        if caller != SettingsScope::Admin && owner.is_some_and(|owner| caller != owner) {
+        // Only a gated tag edit may update a machine-wide registry. Never
+        // change the request identity or transfer an existing owner's record.
+        let shared = owner == Some(SettingsScope::Admin)
+            && authorized.is_some()
+            && matches!(caller, SettingsScope::Console(_));
+        if caller != SettingsScope::Admin && !shared && owner.is_some_and(|owner| caller != owner) {
             return Err(policy_unavailable());
         }
         if book.peer_tag_policy.same_rules(policy) {
             return Ok(());
         }
-        book.peer_tag_owner = (system && policy.has_entries()).then_some(owner.unwrap_or(caller));
+        let inherited = authorized.and_then(|(_, host_owner)| host_owner);
+        book.peer_tag_owner =
+            (system && policy.has_entries()).then_some(owner.or(inherited).unwrap_or(caller));
         book.peer_tag_policy = policy.clone();
         self.save_peer_policy_book(&book)
     }

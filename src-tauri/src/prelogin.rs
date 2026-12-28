@@ -188,9 +188,8 @@ pub(crate) enum ElevatedServiceAction {
         local: tailnet_desk_protocol::LocalSettingsAuth,
         expected_revision: u64,
     },
-    /// One of the options of `parse_host_option_args`, and the state that was on show.
-    SetHostOption {
-        name: &'static str,
+    /// Secure-desktop control and the state the user saw.
+    SetUacControl {
         on: bool,
         state: u64,
     },
@@ -258,8 +257,8 @@ impl ElevatedServiceAction {
                 remote_flag(remote),
                 local_flag(local)
             ),
-            Self::SetHostOption { name, on, state } => {
-                format!("--set-host-option {name} {} {state}", on_off(on))
+            Self::SetUacControl { on, state } => {
+                format!("--set-host-option allowUacControl {} {state}", on_off(on))
             }
             Self::ElevatedIpc(nonce) => format!("--elevated-ipc {}", hex_nonce(nonce)),
         }
@@ -294,9 +293,9 @@ impl ElevatedServiceAction {
                 local_flag(local).into(),
                 expected_revision.to_string(),
             ],
-            Self::SetHostOption { name, on, state } => vec![
+            Self::SetUacControl { on, state } => vec![
                 "--set-host-option".into(),
-                name.into(),
+                "allowUacControl".into(),
                 on_off(on).into(),
                 state.to_string(),
             ],
@@ -815,10 +814,9 @@ fn elevated_ipc_result(
 /// Whether an option was changed. What the service shows can tell it.
 pub(crate) const OPTION_UNCLEAR: &str = "[td:prelogin.unclear] The option may have changed";
 
-/// Asks Windows for the consent of an administrator, and the installed service then changes
-/// this one option.
-pub(crate) fn change_option_as_admin(name: &'static str, on: bool, state: u64) -> R<()> {
-    let action = ElevatedServiceAction::SetHostOption { name, on, state };
+/// Ask Windows for consent to change secure-desktop control.
+pub(crate) fn change_uac_control_as_admin(on: bool, state: u64) -> R<()> {
+    let action = ElevatedServiceAction::SetUacControl { on, state };
     option_result(run_elevated_action_outcome(
         action,
         ELEVATED_ACTION_TIMEOUT,
@@ -1225,6 +1223,14 @@ mod tests {
 
     #[test]
     fn elevated_actions_use_only_fixed_compile_time_flags() {
+        for (on, flag) in [(true, "on"), (false, "off")] {
+            let action = ElevatedServiceAction::SetUacControl { on, state: 42 };
+            assert_eq!(
+                action.args_vec(),
+                ["--set-host-option", "allowUacControl", flag, "42"]
+            );
+            assert_eq!(action.args_str(), action.args_vec().join(" "));
+        }
         assert_eq!(
             ElevatedServiceAction::ConfigurePreLoginOn(None).args_str(),
             "--configure-prelogin on"

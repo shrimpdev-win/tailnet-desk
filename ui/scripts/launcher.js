@@ -896,14 +896,13 @@
   const applyInbound = (peerId, policy) => applyPolicy(() => ipc.setPeerInboundPolicy(peerId, policy), peerId);
   const applyDefaultInbound = (policy) => applyPolicy(() => ipc.setDefaultInboundPolicy(policy));
   async function applyPeerTagPolicy(policy) {
-    const ended = await applyPolicy(async () => {
+    await applyPolicy(async () => {
       const host = await ipc.setPeerTagPolicy(policy);
       if (host?.peerTagPolicySupported !== true || !TD.peerTags.valid(host.peerTagPolicy) ||
           !TD.peerTags.sameRules(policy, host.peerTagPolicy)) throw new Error('Peer tag policy unavailable');
       return host;
     }, null, true);
     if (!TD.peerTags.sameRules(policy, peerTagPolicy())) throw new Error('Peer tag policy unavailable');
-    return ended;
   }
   async function applyViewOnly(peerId, viewOnlyOnly) {
     const before = hostSession();

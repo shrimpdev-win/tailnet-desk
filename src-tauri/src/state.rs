@@ -110,8 +110,8 @@ pub struct HostConfigDto {
     pub allow_remote_vdd_control: bool,
     #[serde(default)]
     pub cleanup_temp_vdd_on_disconnect: bool,
-    /// The settings belong to an administrator, and this app is not one. So a press on an
-    /// option that shares `SetHostOptions` asks Windows for a confirmation.
+    /// A non-elevated app is showing an Admin-owned snapshot. All five
+    /// `SetHostOptions` switches must send its state; only UAC control elevates.
     #[serde(default)]
     pub options_need_confirmation: bool,
     #[serde(skip)]

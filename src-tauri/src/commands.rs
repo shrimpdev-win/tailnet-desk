@@ -2,8 +2,8 @@ use crate::{
     host::{
         self,
         bridge::options::{
-            change_everywhere, change_in_service, confirm, look_again, needs_admin, Files,
-            HostOption,
+            change_everywhere, change_in_service, confirm_uac_control, look_again, needs_admin,
+            Files, HostOption,
         },
     },
     state::*,
@@ -792,8 +792,8 @@ pub async fn set_host_privacy_paused(
     blocking(move || host::bridge::privacy(&app, &click)).await
 }
 
-/// Changes one option of the host, in the service and in the files of the app. `shown`: the
-/// state that the user saw, for an option that may need the consent of an administrator.
+/// `shown` binds all five shared switches to the Admin snapshot the user saw.
+/// Only secure-desktop control can request Windows consent.
 async fn press_option(
     app: AppHandle,
     window: WebviewWindow,
@@ -823,19 +823,16 @@ async fn press_option(
         );
         drop(gate);
         if done.as_ref().is_err_and(|error| needs_admin(error)) {
-            let prompt = crate::prelogin::change_option_as_admin;
             let mut held = None;
-            let mut look = || {
-                held = Some(take()?);
-                look_again(&app)
-            };
-            let elevated_seen = confirm(
+            let elevated_seen = confirm_uac_control(
                 &state,
                 option,
                 shown.as_deref(),
-                prompt,
-                crate::prelogin::run_elevated_ipc_request,
-                &mut look,
+                crate::prelogin::change_uac_control_as_admin,
+                || {
+                    held = Some(take()?);
+                    look_again(&app)
+                },
             );
             if let Some(seen) = elevated_seen {
                 // The service has it already, and the files follow.

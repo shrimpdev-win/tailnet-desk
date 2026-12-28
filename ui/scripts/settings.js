@@ -19,7 +19,7 @@
     { id: 'display', label: '화면 · 언어', icon: 'globe' },
     { id: 'about', label: '정보', icon: 'info' },
   ];
-  const APP_VERSION = '1.4.0';
+  const APP_VERSION = '1.4.1';
   const SOURCE_URL = 'https://github.com/shrimpdev-win/tailnet-desk';
   const LAST_KEY = 'td.settingsTab';
   const LANGS = ['system', 'ko', 'en', 'zh', 'ja'];
@@ -36,6 +36,7 @@
   let installTimedOut = false;
   let disarmTickTimer = 0;
   let shownState; // the name of what is drawn. It is only sent back, never read
+  let shownAdminOptions;
   let secCtrl = null;
   let hostAuthCtrl = null;
   let hostAuthMount = null; // 같은 탭을 다시 그릴 때 재사용하는 호스트 인증 섹션 마운트
@@ -231,30 +232,55 @@
   const HOST_FIELDS = { host: 'enabled', preLoginAccess: 'preLoginAccessEnabled', firewall: 'firewallRuleActive' }; // the others have the name of their switch
   /* There is a rule of ours, but it cannot be read now or is not known to let others in. The switch only knows rules that do, so this one needs its own button. */
   const unreadRule = (host) => !!host?.enabled && !host.firewallRuleActive && host.firewallRuleExists === true;
-  /* These options of a host that an administrator set up: Windows asks for an administrator (UAC) at each change. The
-   * answer can take long, and it can be "no". What the host has now is read afterwards, whatever came of it. */
-  const CONFIRMED = ['clipShare', 'vddAuto', 'vddRemote', 'vddCleanup', 'allowUacControl'];
-  const confirms = (key) => CONFIRMED.includes(key) && ctx.getApp()?.host?.optionsNeedConfirmation === true;
+  // All admin-owned shared options check the rendered state. Only secure-desktop control also asks Windows.
+  const confirms = (key) => key === 'allowUacControl' && shownAdminOptions;
   const UNCONFIRMED = '설정이 바뀌었는지 확인하지 못했습니다 · 지금 표시된 값을 확인하세요';
-  const CONFIRM_ERRORS = { // the helper is also the one for access before sign-in, whose texts name that
+  const OPTION_ERRORS = { // the helper is also the one for access before sign-in, whose texts name that
     'host.stateChanged': '그사이 설정이 바뀌어 적용하지 않았습니다 · 지금 값을 확인하고 다시 누르세요',
     'prelogin.unclear': UNCONFIRMED, 'prelogin.timeout': UNCONFIRMED, 'prelogin.failed': '설정을 저장하지 못했습니다',
   };
+  // Clipboard and display switches share one Admin snapshot. Only advance queued
+  // clicks from that same sheet when the readback differs by our switch alone.
+  const checkedOptions = [];
+  const optionFields = [
+    'enabled', 'settingsScope', 'preLoginAccessEnabled', 'allowUacControl', 'allowHostCurtain', 'allowHevc',
+    'autoLockOnDisconnect', 'hostDisarmAtUnix', 'allowGhostPointer', 'shareClipboardToViewer',
+    'autoCreateVddOnHeadless', 'allowRemoteVddControl', 'cleanupTempVddOnDisconnect',
+  ];
+  function advanceCheckedOptions(turn, before, after, field, want) {
+    if (checkedOptions.length < 2 || before.state !== turn.state || !after?.optionsNeedConfirmation
+        || !after.state || after.connectionUnchecked || after.state !== ctx.getApp()?.host?.state) return;
+    if (!optionFields.every((k) => after[k] === (k === field ? want : before[k]))) return;
+    for (const queued of checkedOptions) {
+      if (queued !== turn && queued.sheet === turn.sheet && queued.state === turn.state) queued.state = after.state;
+    }
+  }
   function switchRow(key, label, on, call, opts) {
     const o = opts || {};
     const waits = (want) => (STARTS.includes(key) ? want && (optionOnItsWay() || hostUnread(ctx.getApp())) : hostUnread(ctx.getApp())); // never when switching off what lets others in
     const run = async (want) => {
       if (busy.has(key) || waits(want)) return;
-      const sheet = dlg, asks = confirms(key), pressedIn = shownState; // stays the same when the change is sent again after a PIN
+      const sheet = dlg, asks = confirms(key);
+      const pressedIn = o.sharedOption && !shownAdminOptions ? undefined : shownState;
+      const turn = o.sharedOption && !asks && pressedIn ? { sheet, state: pressedIn } : null;
       busy.add(key);
       pendingSwitches.set(key, want);
       delete errs[key];
       render();
       try {
-        const r = await withProof(() => call(want, pressedIn, asks), undefined, { reconcile: null });
+        if (turn && checkedOptions.push(turn) > 1) {
+          await new Promise((resume) => { turn.resume = resume; });
+          if (dlg !== sheet || !shownAdminOptions || turn.state !== shownState || hostDoubt(ctx.getApp())) {
+            throw new Error('[td:host.stateChanged]');
+          }
+        }
+        const before = turn && ctx.getApp().host;
+        const state = turn ? turn.state : pressedIn; // Keep the same token through PIN/OTP verification.
+        const r = await withProof(() => call(want, state), undefined, { reconcile: null });
         pendingSwitches.delete(key);
         busy.delete(key);
         if (o.done) o.done(r); else render();
+        if (turn) advanceCheckedOptions(turn, before, r, o.sharedOption, want);
         if (o.ok && onShow(r, HOST_FIELDS[key] || key, want) && !(o.leftover && o.leftover(want))) TD.toast(o.ok(want), 'ok', { key: 'set:' + key });
       } catch (e) {
         busy.delete(key);
@@ -272,7 +298,7 @@
         if (stateChanged(e) && !asks) { hostSyncNeeded = true; void ctx.readHost(); }
         readIfOutOfStep(e);
         const code = TD.i18n.code(ipc.rawErr(e));
-        const msg = (asks && CONFIRM_ERRORS[code] && t(CONFIRM_ERRORS[code])) || ipc.errText(e);
+        const msg = (o.sharedOption && OPTION_ERRORS[code] && t(OPTION_ERRORS[code])) || ipc.errText(e);
         if (dlg !== sheet) {
           TD.toast(msg, 'err', { key: 'set:' + key });
           render();
@@ -281,6 +307,11 @@
         errs[key] = { msg, retry: unclear(e) || stateChanged(e) ? null : () => run(want), waits: () => waits(want) };
         render();
         const f = document.querySelector(`.set-pane [data-row="${key}"] + .kv-err button`); if (f) f.focus();
+      } finally {
+        if (turn) {
+          checkedOptions.shift();
+          checkedOptions[0]?.resume();
+        }
       }
     };
     const pending = busy.has(key);
@@ -332,6 +363,7 @@
     const w = {};
     if (!app) return w;
     const host = app.host || {}, v = app.virtualDisplay, s = app.service;
+    if (errs[TAG_KEY]?.late) w.devices = t('태그 설정이 저장됐는지 확인하세요.');
     if (notReceiving(app)) w.host = notReceiving(app).long;
     else if (host.enabled && !host.firewallRuleActive) w.host = unreadRule(host) ? t('방화벽 규칙이 연결을 허용하는지 확인되지 않았습니다') : t('방화벽 규칙이 꺼져 있습니다');
     const service = serviceState(app);
@@ -413,7 +445,7 @@
   let tagDraft = null;
   const sameTailnet = (a, b) => a.network === b.network && a.dnsSuffix === b.dnsSuffix;
   const sameTagOwner = (a, b) => sameTailnet(a, b) && a.self === b.self;
-  // Keep a snapshot for the confirmation and any subsequent PIN/OTP challenge.
+  // Keep a snapshot across a PIN/OTP challenge.
   const normalizeTagPolicy = (policy) => ({
     network: policy.network || '',
     dnsSuffix: policy.dnsSuffix || '',
@@ -424,14 +456,6 @@
   });
   const hasTagRules = (policy) => !!(policy.tags.length || policy.blockedTags.length);
   const scopeName = ({ network, dnsSuffix }) => network === dnsSuffix ? network : network + ' (' + dnsSuffix + ')';
-  function formatTagSummary(policy) {
-    const parts = [];
-    const names = (tags) => tags.map((tag) => policy.inactiveTags?.includes(tag) ? t('{tag} (꺼짐)', { tag }) : tag).join(', ');
-    if (policy.disabled) parts.push(t('일시 중지'));
-    if (policy.tags.length) parts.push(t('허용') + ': ' + names(policy.tags));
-    if (policy.blockedTags.length) parts.push(t('차단') + ': ' + names(policy.blockedTags));
-    return parts.join(' · ');
-  }
 
   function tagState(app) {
     const host = app?.deviceAccess?.host, tn = app?.tailnet;
@@ -461,8 +485,13 @@
     return { tag };
   }
 
-  function changePeerTags(state, rawPolicy, opts = {}) {
-    if (!dlg || busy.has(TAG_KEY)) return;
+  function clearTagError() {
+    const late = errs[TAG_KEY]?.late;
+    delete errs[TAG_KEY];
+    if (late) { renderNav(); ctx.onChange(); }
+  }
+  async function changePeerTags(state, rawPolicy, opts = {}) {
+    if (!dlg || closing || cur !== 'devices' || busy.has(TAG_KEY)) return;
     const policy = normalizeTagPolicy(rawPolicy);
     const sheet = dlg;
     const next = TD.peerTags.effective(policy);
@@ -484,82 +513,36 @@
         throw new Error('일치하는 PC 수가 바뀌었습니다. 미리보기를 확인하고 다시 시도하세요.');
       }
     };
-    const restoreFocus = () => {
-      const target = opts.focusSelector && panel.querySelector(opts.focusSelector);
-      (target && !target.disabled ? target : panel.querySelector('#peer-tag-allow'))?.focus();
-    };
-    const save = async () => {
-      if (closed() || busy.has(TAG_KEY)) return;
-      busy.add(TAG_KEY); delete errs[TAG_KEY]; render();
-      try {
-        const ended = await withProof(() => { check(); return ctx.applyPeerTagPolicy(policy); }, closed, { check, reconcile: null });
-        const now = tagState(ctx.getApp());
-        if (!now.supported || now.unavailable) throw new Error('Peer tag policy unavailable');
-        if (!TD.peerTags.sameRules(now.saved, policy)) throw new Error('태그 제한 설정이 바뀌었습니다. 설정을 확인하고 다시 시도하세요.');
-        if (restricted && (!now.ready || now.other || !sameTagOwner(state, now))) throw new Error('현재 테일넷을 다시 확인하세요.');
-        if (dlg === sheet && opts.clearDraft) tagDraft = null;
-        const msg = clear ? t('태그 제한을 해제했습니다')
-          : pausing ? t('태그 제한을 일시 중지했습니다')
-          : ended ? t('태그 제한을 적용하고 현재 연결을 끊었습니다')
-          : restricted ? t('태그 제한을 적용했습니다') : t('태그 목록을 저장했습니다');
-        TD.toast(msg, 'ok', { key: TAG_KEY });
-      } catch (e) {
-        if (closed()) TD.toast(ipc.errText(e), 'err', { key: TAG_KEY });
-        else {
-          const waits = () => {
-            const now = tagState(ctx.getApp());
-            return closed() || !sameSource(now) || !validScope(now);
-          };
-          // An uncertain write may already have succeeded. Never replay it against a different registry.
-          errs[TAG_KEY] = { msg: ipc.errText(e), retry: unclear(e) || waits() ? null : () => changePeerTags(state, policy, opts), waits };
-        }
-      } finally {
-        busy.delete(TAG_KEY);
-        render();
-        if (!closed() && document.activeElement === panel) {
-          const retry = panel.querySelector('#peer-tag-access .kv-err button:enabled');
-          if (retry) retry.focus(); else restoreFocus();
-        }
+    busy.add(TAG_KEY); clearTagError(); render();
+    try {
+      await withProof(() => { check(); return ctx.applyPeerTagPolicy(policy); }, closed, { check, reconcile: null });
+      const now = tagState(ctx.getApp());
+      if (!now.supported || now.unavailable) throw new Error('Peer tag policy unavailable');
+      if (!TD.peerTags.sameRules(now.saved, policy)) throw new Error('태그 제한 설정이 바뀌었습니다. 설정을 확인하고 다시 시도하세요.');
+      if (restricted && (!now.ready || now.other || !sameTagOwner(state, now))) throw new Error('현재 테일넷을 다시 확인하세요.');
+      if (dlg === sheet && opts.clearDraft) tagDraft = null;
+    } catch (e) {
+      if (closed()) {
+        // Keep the failure visible without a popup or a retry against a different registry.
+        errs[TAG_KEY] = { msg: ipc.errText(e), late: true };
+        ctx.onChange();
+      } else {
+        const waits = () => {
+          const now = tagState(ctx.getApp());
+          return closed() || !sameSource(now) || !validScope(now);
+        };
+        // An uncertain write may already have succeeded. Never replay it against a different registry.
+        errs[TAG_KEY] = { msg: ipc.errText(e), retry: unclear(e) || waits() ? null : () => changePeerTags(state, policy, opts), waits };
       }
-    };
-
-    const switchingTailnet = !clear && state.hasEntries && !sameTailnet(state.saved, policy);
-    const lastAllow = state.effective.tags.length > 0 && !next.tags.length;
-    const lastBlock = !state.effective.tags.length && state.effective.blockedTags.length > 0 && !next.blockedTags.length;
-    const zeroMatch = restricted && count === 0;
-    if (!(zeroMatch || switchingTailnet || pausing || lastAllow || lastBlock || clear)) { void save(); return; }
-
-    const cancel = h('button', { type: 'button', class: 'btn dlg ghost', id: 'cancel-peer-tags', text: t('취소'), on: { click: () => dialog.close('cancel') } });
-    const confirmLabel = clear ? t('제한 해제') : pausing ? t('제한 일시 중지') : zeroMatch ? t('그래도 적용') : t('태그 적용');
-    const confirm = h('button', {
-      type: 'button', class: 'btn dlg danger', id: 'confirm-peer-tags',
-      text: confirmLabel,
-      on: { click: () => { dialog.close('confirmed'); void save(); } },
-    });
-    const title = clear ? t('태그 제한을 해제할까요?')
-      : pausing ? t('태그 제한을 비활성화할까요?')
-      : switchingTailnet ? t('현재 테일넷의 태그로 바꿀까요?')
-      : zeroMatch ? t('일치하는 PC가 없습니다')
-      : t('태그 제한을 변경할까요?');
-    const dialog = TD.dialog({
-      role: 'alertdialog', initialFocus: cancel,
-      title,
-      body: h('div', { class: 'dlg-b', id: 'peer-tag-confirmation' }, [
-        switchingTailnet ? h('p', { text: t('현재 테일넷에 태그를 적용하면 이전 테일넷의 제한이 대체됩니다.') }) : null,
-        !restricted && (state.restricted || state.unavailable)
-          ? h('p', { text: t('태그로 PC 목록과 연결을 제한하지 않습니다. 승인·PIN·차단 규칙은 그대로입니다.') })
-          : !switchingTailnet && lastAllow && restricted ? h('p', { text: t('활성 허용 태그가 없어집니다. 차단 태그가 없는 PC는 기존 인증 규칙에 따라 표시되고 연결할 수 있습니다.') })
-          : !switchingTailnet && lastBlock && restricted ? h('p', { text: t('마지막 차단 태그가 허용으로 바뀝니다. 이 태그로 차단했던 PC가 표시되고 연결할 수 있습니다.') }) : null,
-        pausing ? h('p', { class: 'note', text: t('등록한 태그 목록은 유지되며 언제든 다시 활성화할 수 있습니다.') }) : null,
-        zeroMatch ? h('p', { text: t('PC 목록이 비고 모든 수신·발신 연결이 차단됩니다. 기존 연결도 끊길 수 있습니다.') }) : null,
-        state.unavailable ? h('p', { class: 'note', text: t('태그 제한 설정을 확인할 수 없습니다.') })
-          : state.hasEntries ? h('p', { class: 'note', text: t('저장된 설정: {scope} · {tags}', { scope: scopeName(state.saved), tags: formatTagSummary(state.saved) }) }) : null,
-        clear || pausing ? null : h('p', { text: t('변경할 설정: {scope} · {tags}', { scope: scopeName(policy), tags: formatTagSummary(policy) }) }),
-      ]),
-      foot: h('div', { class: 'dlg-f' }, [cancel, confirm]),
-      onClose: () => { if (!closed()) restoreFocus(); },
-    });
-    dialog.el.setAttribute('aria-describedby', 'peer-tag-confirmation');
+    } finally {
+      busy.delete(TAG_KEY);
+      render();
+      if (!closed() && document.activeElement === panel) {
+        const retry = panel.querySelector('#peer-tag-access .kv-err button:enabled');
+        const target = opts.focusSelector && panel.querySelector(opts.focusSelector);
+        (retry || (target && !target.disabled ? target : panel.querySelector('#peer-tag-allow')))?.focus();
+      }
+    }
   }
 
   function peerTagGroup(state) {
@@ -570,10 +553,11 @@
       if (pending) el.setAttribute('aria-busy', 'true');
       return el;
     };
+    if (errs[TAG_KEY]?.late) errs[TAG_KEY].seen = true;
     if (!state.supported) return section([explained(unavailable(t('태그 제한 확인 불가'), TAG_KEY))]);
     if (tagDraft && state.network && state.dnsSuffix && !sameTagOwner(tagDraft, state)) {
       tagDraft = null;
-      delete errs[TAG_KEY];
+      clearTagError();
     }
     const errorRow = errRow(TAG_KEY);
     const saved = state.saved;
@@ -682,7 +666,7 @@
     };
     function edit() {
       tagDraft = { network: state.network, dnsSuffix: state.dnsSuffix, self: state.self, value: input.value, mode: newMode };
-      delete errs[TAG_KEY]; errorRow?.remove();
+      clearTagError(); errorRow?.remove();
       syncInput();
     }
     input.addEventListener('input', edit);
@@ -1695,7 +1679,8 @@
           'allowGhostPointer'),
         explained(kv(t('UAC 보안 화면 원격 제어'),
           t('켜면 원격 제어 중 관리자 권한 확인(UAC) 화면을 그대로 보고 조작할 수 있습니다.\n끄면 UAC 화면이 열릴 때 화면을 가리고 입력을 멈춥니다. 보기 전용 · 클립보드 · 파일 전송은 항상 차단됩니다.'),
-          switchRow('allowUacControl', t('UAC 보안 화면 원격 제어'), uacOn, (on, state, asks) => ipc.setAllowUacControl(on, asks && state), {
+          switchRow('allowUacControl', t('UAC 보안 화면 원격 제어'), uacOn, ipc.setAllowUacControl, {
+            sharedOption: 'allowUacControl',
             ok: (on) => (on ? t('UAC 보안 화면 원격 제어 켜짐') : t('UAC 보안 화면 원격 제어 꺼짐')),
             done: setHost,
             disabled: !serviceSystem,
@@ -2395,7 +2380,8 @@
     return task;
   }
   /* An option of remote access: shown as the host has it, not as the file of the app does, and changed on its own. */
-  const optionSwitch = (app, key, label, field) => switchRow(key, label, app.host?.[field] === true, (on, state, asks) => ipc.setHostOption(field, on, asks && state), { done: hostSetter(app), disabled: !app.host });
+  const optionSwitch = (app, key, label, field) => switchRow(key, label, app.host?.[field] === true,
+    (on, state) => ipc.setHostOption(field, on, state), { sharedOption: field, done: hostSetter(app), disabled: !app.host });
   function prefSwitch(app, key, label, field, send) {
     const p = Object.assign({}, DEFAULT_PREFS, app.uiPreferences || {});
     const failed = send && ((e) => TD.toast(ipc.errText(e), 'err', { key: 'set:' + key }));
@@ -2660,6 +2646,7 @@
     if (held()) { heldTimer = setTimeout(render, 200); return; }
     const app = ctx.getApp();
     shownState = app?.host?.state;
+    shownAdminOptions = app?.host?.optionsNeedConfirmation === true;
     // Invariant S8: auto-close an already-open settings sheet the instant access is revoked.
     // 'unavailable' only means the state could not be read just now (e.g. the host worker is slow). The service
     // refuses every change meanwhile, and the next readable snapshot closes the sheet if access is really gone.
@@ -3009,7 +2996,8 @@
         secState.logError = secState.diagError = '';
         tagDraft = null;
         peerFilter = 'all'; peerQuery = ''; composing = false; dlg = null; watchVdd(); panel = null; tabBar = null; verEl = null;
-        for (const k of Object.keys(errs)) delete errs[k];
+        if (errs[TAG_KEY]?.seen) clearTagError();
+        for (const k of Object.keys(errs)) if (k !== TAG_KEY || !errs[k].late) delete errs[k];
         const lock = hadLocalLease || proved;
         proved = false;
         if (lock && ipc && typeof ipc.lockSettings === 'function') {

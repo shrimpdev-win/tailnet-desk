@@ -9,7 +9,7 @@
 [![Download — shrimpdev.win](https://img.shields.io/badge/Download-shrimpdev.win-087f75)](https://shrimpdev.win/ja/programs/tailnet-desk/)
 [![Checks](https://github.com/shrimpdev-win/tailnet-desk/actions/workflows/check.yml/badge.svg)](https://github.com/shrimpdev-win/tailnet-desk/actions/workflows/check.yml)
 [![License — GPL-3.0-only](https://img.shields.io/badge/License-GPL--3.0--only-365a92)](LICENSE)
-[![Version — 1.4.0](https://img.shields.io/badge/Version-1.4.0-365a92)](https://shrimpdev.win/ja/programs/tailnet-desk/)
+[![Version — 1.4.1](https://img.shields.io/badge/Version-1.4.1-365a92)](https://shrimpdev.win/ja/programs/tailnet-desk/)
 ![Stack — Tauri 2 · Rust](https://img.shields.io/badge/Stack-Tauri_2_%C2%B7_Rust-485260)
 ![Platform — Windows 10/11 x64](https://img.shields.io/badge/Platform-Windows_10%2F11_x64-485260)
 ![Languages — KO · EN · ZH · JA](https://img.shields.io/badge/Languages-KO_%C2%B7_EN_%C2%B7_ZH_%C2%B7_JA-485260)
@@ -26,22 +26,23 @@
 
 </div>
 
-## TailnetDesk 1.4.0 のセキュリティ設計（6つの保護層）
+## 1.4.1 の変更点
+
+- **タグを続けて編集できます。** 確認ダイアログを表示せず、変更をすぐに保存します。設定を閉じた後に保存に失敗すると、設定アイコンに印が付き、**デバイス管理**でエラーを確認できます。
+- **Windows の管理者承認を求める操作を減らしました。** クリップボード共有、仮想ディスプレイの設定変更、ワンタイム接続コードの失効に管理者承認は不要です。リモート接続の PIN や OTP の変更は引き続き保護されます。
+
+## TailnetDesk のセキュリティ設計（6つの保護層）
 
 TailnetDesk は既存の Tailscale ネットワーク上での **ローカル優先の信頼モデル** を前提に設計されています。リモートアクセスは **初期状態でオフ**、クラウドログイン不要で、**Windows 10/11 Home と Pro の両方**でホスト・ビューアーとして動作します。
 
-![TailnetDesk 1.4.0 セキュリティ概要 — 外部アカウント・独自中継サーバーなしの6つの多層保護](docs/screenshots/sec-card-summary-ja.png)
-
 1. **Tailscale 専用 TLS 1.3 と TOFU 指紋固定。** 検証済みの Tailscale IPv4 アドレス帯域（`100.64.0.0/10`、`TCP 41730`）のみで待ち受け、LAN・インターネット・外部共有ノード・サブネットルーター経由の通信を拒否します。全セッションを **TLS 1.3** でエンドツーエンド暗号化し、初回信頼時にホストの **SHA-256 証明書フィンガープリント** を固定（TOFU）。指紋が変化した場合は認証前に接続を即座に中止します。
 2. **オフライン OTP 2段階認証と表示専用ワンタイムコード。** ホスト側での毎回承認、無人 **PIN のみ**、**PIN + OTP**、**OTP のみ** から選択できます。標準的な認証アプリでクラウドサーバー不要のオフライン OTP を登録でき、使用直後に失効する期限付き **1回限り接続コード**（オプションで **表示のみ** 固定・24時間認証維持は保存不可）も発行できます。
-3. **Tailscale タグ制限（`tag:office`）。** **設定 → デバイス管理** で `tag:office` のように相手 PC に付与済みの Tailscale タグを許可リストに登録すると（既定は無制限）、検証済みタグが一致する PC だけが一覧に表示され、双方向の接続・承認・再接続・ファイル転送を許可します。タグ未設定・未確認の端末は自動で非表示・ブロックされ、既存のブロック・承認・認証ルールも維持されます。
+3. **Tailscale タグによる制限。** **設定 → デバイス管理** でタグを 1 件ずつ登録し、個別に有効・無効を切り替えます。許可ルールが有効な場合は、いずれかに一致する PC のみが一覧に表示され、双方向に接続できます。ブロックが優先され、既存の承認・認証ルールも引き続き適用されます。
 4. **設定ロックと Windows Hello 本人確認による保護解除。** PIN または OTP でホストのセキュリティ設定変更をロックでき、リモートセッション中の設定変更権限を **すべての PC / 信頼済み PC のみ / 信頼済み PC + OTP / 許可しない** の4段階で制御します。設定保護の初期化には **Windows Hello または Windows パスワードによる所有者確認** が必要で、リモート接続中はリセットできません。
 5. **ホスト画面の暗転保護とショートカットによる即時一時停止。** 遠隔作業中にホストの物理モニターを黒く隠して周囲の視線を遮断でき（ホスト側で事前許可が必要）、現場 PC から **`Ctrl+Alt+Shift+Esc`** で即座に解除できます。**`Ctrl+Alt+Shift+P`** を押すと接続を保ったまま映像・入力・クリップボード・ファイル転送を一括停止でき、常時表示の接続バナーが未確認の一時停止を警告します。
 6. **明示的なコピーファイル確認送信と PC 別暗号化セキュリティ記録。** 自動クリップボード同期や **`Ctrl+V`** でローカルファイルが無断送信されることはありません。**クリップボード → コピーしたファイルを送信** で送信先 PC とファイル名・容量を目視確認してから送信し、折りたたんだツールバーにもファイル名や本文を表示しません。ローカル暗号化される **セキュリティ記録** は **PC 別**・**時系列** で閲覧でき、既定の IP マスクとワンクリック拒否に対応します。
 
 ![オフライン 6桁 OTP 認証画面・QR 登録・期限付き表示専用ワンタイム接続コード](docs/screenshots/sec-card-02-otp-auth-ja.png)
-
-![設定 デバイス管理で tag:office 許可リストにより未タグ端末を非表示・遮断する画面](docs/screenshots/sec-card-03-tag-access-ja.png)
 
 ## マルチモニター作業空間と適応型ストリーミング
 
@@ -70,12 +71,12 @@ TailnetDesk は既存の Tailscale ネットワーク上での **ローカル優
 
 [English](https://shrimpdev.win/en/programs/tailnet-desk/) · [한국어](https://shrimpdev.win/ko/programs/tailnet-desk/) · [简体中文](https://shrimpdev.win/zh/programs/tailnet-desk/) · [日本語](https://shrimpdev.win/ja/programs/tailnet-desk/)
 
-1. 両方の PC に Tailscale と **TailnetDesk 1.4.0** をインストールし、同じ tailnet にサインインします。
+1. 両方の PC に Tailscale と **TailnetDesk 1.4.1** をインストールし、同じ tailnet にサインインします。
 2. **ホスト**（操作される PC）で **設定 → 受信セキュリティ → リモートを許可** をオンにします（既定はオフ）。必要に応じて **ファイアウォール規則** をオンにすると、Tailscale アドレス帯域とホストポート用の規則を Windows ファイアウォール COM API で自動構成します。
 3. **ビューアー**（手元の PC）からホストを選択し、初回接続時にホスト側へ表示される **SHA-256 フィンガープリント** と照合してから信頼してください。初回指紋を固定（TOFU）し、変化した場合は接続を中止します。
 4. ホストで接続を承認するか、事前に無人 PIN・オフライン OTP・期限付きワンタイム接続コードを設定して接続します。
 
-**Tailscale タグで接続先を制限するには**、この PC の **設定 → デバイス管理** で相手に割り当て済みのタグ（例: `tag:office`）を登録します（既定は無制限）。検証済みタグが 1 つ以上一致する PC のみ一覧に表示され双方向に接続できます。既存のブロック・承認・認証ルールも有効なままで、Tailscale 側のタグ設定は変更しません。
+**Tailscale タグで接続先を制限するには**、この PC の **設定 → デバイス管理** で相手に割り当て済みのタグを登録します。設定をロックしている場合は、先に PIN または OTP で解除してください。編集のたびに Windows の管理者承認を求められることはありません。すべてのルールを無効にしても、登録したタグは残ります。Tailscale 側のタグ設定は変更しません。
 
 ## クリップボードと安全なファイル転送
 

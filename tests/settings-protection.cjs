@@ -2209,12 +2209,12 @@ test('applying and removing a tag restriction both wait for proof and keep the o
   const inactive = { ...on, inactiveTags: ['tag:office'] }, suspended = { ...on, disabled: true };
   const row = '.peer-tag-row[data-tag="tag:office"] ';
   const changes = [
-    [off, on, '#add-peer-tag', false],
-    [on, inactive, row + '.peer-tag-enabled', true],
-    [inactive, on, row + '.peer-tag-enabled', false],
-    [on, suspended, '#peer-tag-toggle', true],
-    [suspended, on, '#peer-tag-toggle', false],
-    [on, off, row + '.peer-tag-del', true],
+    [off, on, '#add-peer-tag'],
+    [on, inactive, row + '.peer-tag-enabled'],
+    [inactive, on, row + '.peer-tag-enabled'],
+    [on, suspended, '#peer-tag-toggle'],
+    [suspended, on, '#peer-tag-toggle'],
+    [on, off, row + '.peer-tag-del'],
   ];
   for (const paused of [false, true]) await withLauncher(paused ? '&pin=1&totp=1' : '&pin=1', async (page) => {
     const saved = () => page.evaluate(async () => (await TD.ipc.getAppState()).deviceAccess.host.peerTagPolicy);
@@ -2234,17 +2234,13 @@ test('applying and removing a tag restriction both wait for proof and keep the o
     }
     await holdReplies(page);
     const sent = () => page.evaluate(cmd => window.sent.filter(c => c === cmd || c === 'unlock_settings'), cmd);
-    for (const [before, after, control, confirm] of changes) {
+    for (const [before, after, control] of changes) {
       if (paused) await settingsTab(page, 'devices');
       if (before === off) await page.locator('#peer-tag-allow').fill('tag:office');
       const preview = await page.locator('#peer-tag-preview').innerText();
       const request = async () => {
         await page.evaluate(() => { window.sent.length = 0; });
         await page.locator(control).click();
-        if (confirm) {
-          await page.locator('#cancel-peer-tags:focus').waitFor();
-          await page.locator('#confirm-peer-tags').click();
-        }
       };
       await request();
       if (paused) {
@@ -2274,6 +2270,7 @@ test('applying and removing a tag restriction both wait for proof and keep the o
         assert.equal(await page.locator('#peer-tag-toggle').getAttribute('aria-checked'), String(after !== suspended));
       }
       assert.deepEqual(await sent(), paused ? [cmd, 'unlock_settings', cmd] : [cmd]);
+      assert.deepEqual((await toastTexts(page)).filter(text => text.includes('태그')), []);
       assert.equal(await page.evaluate(async () => TD.settings.isOpen() && (await TD.ipc.getSettingsAccess()).leaseActive), true,
         'saving preserves the local unlock and keeps the sheet open');
       if (paused || after === off) {
@@ -2654,8 +2651,7 @@ test('an unlock names the pause that was on show, and one that is over is not a 
   }
 });
 
-/* An administrator set this host up: Windows asks for one at each change of five options. */
-test('the options of an administrator say that Windows will ask, and wait for the answer', async () => {
+test('only UAC control prompts on an administrator host; clipboard sharing and VDD still check the shown state', async () => {
   const TIP = '바꾸려면 Windows 관리자 확인(UAC)이 필요합니다';
   const options = [['display', 'clipShare', 'shareClipboardToViewer'], ['system', 'vddAuto', 'autoCreateVddOnHeadless'], ['system', 'vddRemote', 'allowRemoteVddControl'],
     ['system', 'vddCleanup', 'cleanupTempVddOnDisconnect'], ['host', 'allowUacControl', 'allowUacControl']];
@@ -2698,6 +2694,23 @@ test('the options of an administrator say that Windows will ask, and wait for th
     const error = (id) => page.locator(`.kv[data-row="${id}"] + .kv-err`);
     for (const [tab, id, option] of options) {
       await goTo(page, tab);
+      const sw = page.locator('#sw-' + id);
+      for (const other of others[tab]) assert.equal(await shields(page, other), 0, other + ' needs no administrator');
+      const was = await state(option), before = await checked(page, id);
+      assert.equal(String(was), before);
+      if (id !== 'allowUacControl') {
+        assert.deepEqual([await shields(page, id), await sw.getAttribute('data-tip')], [0, null], id);
+        for (const enabled of [!was, was]) {
+          const shown = await state('state');
+          assert.ok(shown, id);
+          await sw.click();
+          await page.locator(`#sw-${id}[aria-checked=${enabled}]:not([aria-busy])`).waitFor();
+          assert.deepEqual(await page.evaluate(() => sent.splice(0)), [[option, enabled, shown]], id);
+          assert.equal(await state(option), enabled, id);
+          assert.equal(await page.evaluate(() => TD.mock.uacAsked || 0), 0, id);
+        }
+        continue;
+      }
       assert.equal(await shields(page, id), 1, id);
       const colours = await row(page, id).locator('.needs-admin').evaluate((el) => {
         const probe = document.createElement('i');
@@ -2712,13 +2725,10 @@ test('the options of an administrator say that Windows will ask, and wait for th
       });
       assert.equal(colours[0], colours[1], 'the quieter text colour');
       assert.notEqual(colours[1], colours[2]);
-      const sw = page.locator('#sw-' + id);
       assert.equal(await sw.getAttribute('data-tip'), TIP);
       assert.ok(!(await sw.getAttribute('aria-label')).includes(TIP), 'the name stays');
-      for (const other of others[tab]) assert.equal(await shields(page, other), 0, other + ' needs no administrator');
-      const was = await state(option), before = await checked(page, id);
-      assert.equal(String(was), before);
-      const shown = await page.evaluate(() => TD.ipc.getAppState().then((app) => app.host.state));
+      const shown = await state('state');
+      const preLogin = await row(page, 'preLoginAccess').innerText();
       // The prompt is open: nothing says yet that it is done, and a second press sends nothing.
       const press = async (answer) => {
         await page.evaluate(() => { sent.length = 0; reads = 0; TD.mock.uacAsked = 0; TD.mock.uac = new Promise((done) => { window.answer = done; }); });
@@ -2732,7 +2742,6 @@ test('the options of an administrator say that Windows will ask, and wait for th
         await page.evaluate((answer) => { reads = 0; window.answer(answer); }, answer);
         await page.locator(`#sw-${id}:not([aria-busy])`).waitFor();
       };
-      const clear = () => page.evaluate(() => document.querySelectorAll('.toasts .toast').forEach((el) => el.remove()));
       await press('no');
       await error(id).filter({ hasText: '관리자 권한 확인(UAC)을 취소했습니다' }).waitFor();
       assert.deepEqual([await checked(page, id), await state(option)], [before, was], id);
@@ -2745,7 +2754,7 @@ test('the options of an administrator say that Windows will ask, and wait for th
       assert.equal(await error(id).getByRole('button').count(), 0);
       await page.waitForFunction(() => reads > 0);
       assert.equal(await checked(page, id), before, id);
-      assert.equal(await page.evaluate(() => !!TD.launcherState().host?.preLoginUnclear), false);
+      assert.equal(await row(page, 'preLoginAccess').innerText(), preLogin);
       // It was changed after all: the reading shows it.
       await press('lost');
       await page.locator(`#sw-${id}[aria-checked=${!was}]:not([aria-busy])`).waitFor();
@@ -2762,23 +2771,132 @@ test('the options of an administrator say that Windows will ask, and wait for th
       await error(id).filter({ hasText: '그사이 설정이 바뀌어 적용하지 않았습니다' }).waitFor();
       assert.equal(await error(id).getByRole('button').count(), 0);
       assert.deepEqual([await checked(page, id), await state(option)], [before, was], id);
-      await clear();
     }
     assert.deepEqual(await missingText(page), []);
+  });
+});
+
+test('rapid administrator display and clipboard changes advance only through their own confirmed saves', async () => {
+  await withLauncher('&adminhost=1', async (page) => {
+    await settingsTab(page, 'system');
+    const options = [
+      ['vddAuto', 'autoCreateVddOnHeadless'], ['vddRemote', 'allowRemoteVddControl'],
+      ['vddCleanup', 'cleanupTempVddOnDisconnect'], ['clipShare', 'shareClipboardToViewer'],
+    ];
+    const before = await page.evaluate(async () => {
+      const invoke = TD.mock.invoke;
+      window.presses = [];
+      TD.mock.invoke = async (cmd, args) => {
+        if (cmd !== 'set_host_option') return invoke(cmd, args);
+        const press = { ...args };
+        presses.push(press);
+        if (presses.length === 1) await new Promise(resolve => { window.sendFirst = resolve; });
+        const host = await invoke(cmd, args);
+        press.after = host.state;
+        return host;
+      };
+      return (await TD.ipc.getAppState()).host;
+    });
+    for (const [id] of options) {
+      if (id === 'clipShare') await page.locator('#tab-display').click();
+      await page.locator('#sw-' + id).click();
+      await page.locator(`#sw-${id}[aria-busy=true]:disabled`).waitFor();
+    }
+    assert.equal(await page.evaluate(() => presses.length), 1);
+    await page.evaluate(() => sendFirst());
+    await page.locator('#sw-clipShare:not([aria-busy])').waitFor();
+    const { host, uiPreferences } = await page.evaluate(() => TD.ipc.getAppState());
+    const sent = await page.evaluate(() => presses);
+    assert.deepEqual(sent.map(p => p.option), options.map(([, field]) => field));
+    for (const [i, [id, field]] of options.entries()) {
+      assert.equal(sent[i].state, i ? sent[i - 1].after : before.state, field);
+      assert.equal(host[field], !before[field], field);
+      assert.equal(uiPreferences[field], host[field], field);
+      if (id !== 'clipShare') await page.locator('#tab-system').click();
+      else await page.locator('#tab-display').click();
+      assert.equal(await page.locator('#sw-' + id).getAttribute('aria-checked'), String(host[field]));
+      assert.equal(await page.locator(`[data-row=${id}] + .kv-err`).count(), 0);
+    }
+    assert.equal(await page.evaluate(() => TD.mock.uacAsked || 0), 0);
+  });
+});
+
+test('queued display changes never adopt a host setting changed elsewhere during the first save', async () => {
+  await withLauncher('&adminhost=1', async (page) => {
+    await settingsTab(page, 'system');
+    const before = await page.evaluate(async () => {
+      const invoke = TD.mock.invoke;
+      window.presses = [];
+      const host = (await TD.ipc.getAppState()).host;
+      TD.mock.invoke = async (cmd, args) => {
+        if (cmd !== 'set_host_option') return invoke(cmd, args);
+        presses.push(args.option);
+        if (presses.length !== 1) return invoke(cmd, args);
+        await new Promise(resolve => { window.sendFirst = resolve; });
+        await invoke(cmd, args);
+        // The readback includes an unrelated change made before the first answer.
+        return invoke('set_allow_ghost_pointer', { enabled: !host.allowGhostPointer });
+      };
+      return host;
+    });
+    await page.locator('#sw-vddAuto').click();
+    await page.locator('#sw-vddRemote').click();
+    await page.evaluate(() => sendFirst());
+    const error = page.locator('[data-row=vddRemote] + .kv-err');
+    await error.filter({ hasText: '그사이 설정이 바뀌어 적용하지 않았습니다' }).waitFor();
+    assert.equal(await error.getByRole('button').count(), 0);
+    const host = await page.evaluate(async () => (await TD.ipc.getAppState()).host);
+    assert.equal(host.autoCreateVddOnHeadless, !before.autoCreateVddOnHeadless);
+    assert.equal(host.allowGhostPointer, !before.allowGhostPointer);
+    assert.equal(host.allowRemoteVddControl, before.allowRemoteVddControl);
+    assert.deepEqual(await page.evaluate(() => presses), ['autoCreateVddOnHeadless']);
+    assert.equal(await page.evaluate(() => TD.mock.uacAsked || 0), 0);
+    await page.locator('#sw-vddRemote').click();
+    await page.locator(`#sw-vddRemote[aria-checked=${!before.allowRemoteVddControl}]:not([aria-busy])`).waitFor();
+    assert.equal(await error.count(), 0);
+  });
+});
+
+test('a clipboard change keeps the original administrator state through PIN verification and rejects stale writes without UAC', async () => {
+  await withLauncher('&adminhost=1&pin=1', async (page) => {
+    await refuseUntilProved(page, { state: 'authenticationRequired', pin: true, totp: false, remoteSession: false }, ['set_host_option']);
+    await settingsTab(page, 'display');
+    const before = await page.evaluate(async () => {
+      const invoke = TD.mock.invoke;
+      window.presses = [];
+      TD.mock.invoke = (cmd, args) => {
+        if (cmd === 'set_host_option') presses.push(args.state);
+        return invoke(cmd, args);
+      };
+      return (await TD.ipc.getAppState()).host;
+    });
+    await page.locator('#sw-clipShare').click();
+    const pin = page.locator('.sp-gate-dlg #sp-pin-input');
+    await pin.waitFor();
+    await page.evaluate(enabled => TD.mock.invoke('set_allow_ghost_pointer', { enabled }), !before.allowGhostPointer);
+    await pin.fill('739154');
+    await page.keyboard.press('Enter');
+    const error = page.locator('[data-row=clipShare] + .kv-err');
+    await error.filter({ hasText: '그사이 설정이 바뀌어 적용하지 않았습니다' }).waitFor();
+    assert.equal(await error.getByRole('button').count(), 0);
+    assert.deepEqual(await page.evaluate(() => presses), [before.state, before.state]);
+    assert.equal(await page.evaluate(() => TD.mock.uacAsked || 0), 0);
+    assert.equal(await page.evaluate(async () => (await TD.ipc.getAppState()).host.shareClipboardToViewer), before.shareClipboardToViewer);
+    assert.equal(await page.locator('#sw-clipShare').getAttribute('aria-checked'), String(before.shareClipboardToViewer));
   });
 });
 
 /* Nobody knows what came of the prompt, and the one reading after it cannot be used. No event follows. */
 test('after an unclear answer the host is read until it is known', async () => {
   for (const how of ['fails', 'is overtaken']) await withLauncher('&adminhost=1', async (page) => {
-    await settingsTab(page, 'display');
-    const sw = page.locator('#sw-clipShare'), before = await sw.getAttribute('aria-checked');
+    await settingsTab(page, 'host');
+    const sw = page.locator('#sw-allowUacControl'), before = await sw.getAttribute('aria-checked');
     await page.evaluate((how) => {
       const invoke = TD.mock.invoke;
       window.reads = 0;
       TD.mock.uacMs = 0;
       TD.mock.invoke = async (cmd, args) => {
-        if (cmd === 'set_host_option') { // changed, but no event tells it
+        if (cmd === 'set_allow_uac_control') { // changed, but no event tells it
           window.changed = true;
           throw '[td:prelogin.unclear] The option may have changed; check again';
         }
@@ -2787,13 +2905,13 @@ test('after an unclear answer the host is read until it is known', async () => {
         reads += 1;
         if (reads === 1 && how === 'fails') throw 'pipe busy';
         if (reads === 1) TD.mock.emit('tailnet://host-state-changed', JSON.parse(JSON.stringify(reply.host))); // older news comes during the reading
-        reply.host.shareClipboardToViewer = !reply.host.shareClipboardToViewer;
+        reply.host.allowUacControl = !reply.host.allowUacControl;
         return reply;
       };
     }, how);
     await sw.click();
-    await page.locator('.kv[data-row="clipShare"] + .kv-err').filter({ hasText: '설정이 바뀌었는지 확인하지 못했습니다' }).waitFor();
-    await page.locator(`#sw-clipShare[aria-checked=${before !== 'true'}]`).waitFor();
+    await page.locator('.kv[data-row="allowUacControl"] + .kv-err').filter({ hasText: '설정이 바뀌었는지 확인하지 못했습니다' }).waitFor();
+    await page.locator(`#sw-allowUacControl[aria-checked=${before !== 'true'}]`).waitFor();
     const reads = await page.evaluate(() => window.reads);
     assert.ok(reads > 1, how);
     await page.waitForTimeout(2500);

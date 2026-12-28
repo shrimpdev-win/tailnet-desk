@@ -363,7 +363,7 @@ test('formatOtcMeta stays concise with zero newlines across all TTL x permission
 });
 
 /* ---------- 6. renderPanel (보안 기록 1안) DOM 동작 검증 ---------- */
-test('securityRecords.renderPanel renders 1안 layout, IP mask toggle, clear tooltip, diag expand, and contextual actions', async () => {
+test('securityRecords.renderPanel renders 1안 layout, IP mask toggle, clear action, diag expand, and contextual actions', async () => {
   const host = global.document.createElement('div');
   global.document.body.replaceChildren(host);
 
@@ -378,11 +378,11 @@ test('securityRecords.renderPanel renders 1안 layout, IP mask toggle, clear too
     },
   });
 
-  // 1줄 헤더: [기록 비우기] 버튼 본문에는 '(관리자)' 없음, 툴팁에만 존재
   const clearBtn = host.querySelector('.sr-btn-clear');
   assert.equal(clearBtn.textContent, '기록 비우기');
-  assert.equal(clearBtn.getAttribute('data-tip'), '기록 비우기 (관리자 확인 필요)');
-  assert.equal(clearBtn.getAttribute('title'), '기록 비우기 (관리자 확인 필요)');
+  for (const attr of ['data-tip', 'title', 'aria-label']) {
+    assert.equal(clearBtn.getAttribute(attr), '기록 비우기 (관리자 확인 필요)');
+  }
 
   // v1.3.1 3-벤더 합의안: 기본은 PC별 보기이며 접힌 행의 IP 는 [IP 표시] 전까지 아예 숨김
   assert.equal(ctrl.getState().viewMode, 'grouped');

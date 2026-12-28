@@ -690,6 +690,16 @@ struct StateAt {
     now: u64,
 }
 
+impl StateAt {
+    fn now(owner: Option<Option<SettingsScope>>) -> Self {
+        Self {
+            owner,
+            active: SettingsScope::active_console(),
+            now: now_unix(),
+        }
+    }
+}
+
 /// New options, or with `was` only those that differ from it.
 pub(crate) struct OptionsChange {
     pub(crate) options: ServiceHostOptions,
@@ -1483,11 +1493,7 @@ impl HostManager {
 
     fn state_now(&self) -> StateAt {
         let stored = self.store.scoped_config();
-        StateAt {
-            owner: stored.ok().map(|stored| stored.map(|(scope, _)| scope)),
-            active: SettingsScope::active_console(),
-            now: now_unix(),
-        }
+        StateAt::now(stored.ok().map(|stored| stored.map(|(scope, _)| scope)))
     }
 
     /// The options with which hosting starts, if they still are what the user saw: `shown`.
@@ -2206,11 +2212,7 @@ impl HostManager {
             let Ok(stored) = self.store.scoped_config() else {
                 return Self::config_error(&self.store);
             };
-            let at = StateAt {
-                owner: Some(stored.as_ref().map(|(scope, _)| *scope)),
-                active: SettingsScope::active_console(),
-                now: now_unix(),
-            };
+            let at = StateAt::now(Some(stored.as_ref().map(|(scope, _)| *scope)));
             (cfg.enabled, self.state(&cfg, &at), stored)
         };
         let allow_uac_control = options.allow_uac_control;
@@ -2815,23 +2817,37 @@ impl HostManager {
         }
     }
 
-    /// A restriction can precede the first host configuration. Only its owner
-    /// or Admin may claim the host. This does not promote unbound options.
+    /// A tag registry can predate hosting. An ordinary option must leave
+    /// a machine-wide claim intact and never take another account's claim.
+    fn initial_option_owner(
+        store: &HostStore,
+        caller: SettingsScope,
+    ) -> Result<SettingsScope, Box<Response>> {
+        if !matches!(caller, SettingsScope::Console(_)) || !store.is_system_store() {
+            return Ok(caller);
+        }
+        match store.scoped_peer_tag_policy() {
+            Ok((Some(owner @ SettingsScope::Console(_)), _)) if owner != caller => {
+                Err(Box::new(scope_conflict(Some(owner))))
+            }
+            Ok((owner, _)) => Ok(owner.unwrap_or(caller)),
+            Err(_) => Err(Box::new(Self::denial_response(UNAVAILABLE_DENIAL))),
+        }
+    }
+
+    /// Enabling hosting or replacing its options still requires the actual owner.
     fn host_claim_conflict(
         store: &HostStore,
         caller: SettingsScope,
         preserved: Option<SettingsScope>,
     ) -> Option<Response> {
-        if preserved.is_some()
-            || !matches!(caller, SettingsScope::Console(_))
-            || !store.is_system_store()
-        {
+        if preserved.is_some() {
             return None;
         }
-        match store.scoped_peer_tag_policy() {
-            Ok((Some(owner), _)) if owner != caller => Some(scope_conflict(Some(owner))),
+        match Self::initial_option_owner(store, caller) {
+            Ok(owner) if owner != caller => Some(scope_conflict(Some(owner))),
             Ok(_) => None,
-            Err(_) => Some(Self::denial_response(UNAVAILABLE_DENIAL)),
+            Err(denial) => Some(*denial),
         }
     }
 
@@ -3527,29 +3543,23 @@ impl HostManager {
                 return Err(Box::new(Self::state_changed()));
             }
             let host_owner = if self.store.is_system_store() {
-                preserved_options_scope(self.store.scoped_config().map_err(unavailable)?)
+                self.store
+                    .scoped_config()
+                    .map_err(unavailable)?
+                    .map(|(owner, cfg)| shared_host_owner(owner, &cfg))
             } else {
                 None
             };
             let (tag_owner, prior) = self.store.scoped_peer_tag_policy().map_err(unavailable)?;
-            // Check both owners. The first restriction inherits the host owner
-            // or the caller, without creating, claiming or enabling a host.
-            let mut scope = caller;
-            let mut needs_admin = false;
+            // Tags use the settings gate, not the host's elevation policy.
+            // Preserve named owners, including a host lent to pre-login access.
             for owner in [host_owner, tag_owner].into_iter().flatten() {
-                match resolve_options_write_scope(caller, Some(owner)) {
-                    Some((preserved, _)) => scope = preserved,
-                    None if owner == SettingsScope::Admin => needs_admin = true,
-                    None => return Err(Box::new(scope_conflict(Some(owner)))),
+                if let Some(denial) = shared_edit_conflict(caller, owner) {
+                    return Err(Box::new(denial));
                 }
             }
-            // Only request elevation if no foreign owner, settings lock or
-            // remote session rule independently forbids the operation.
             let grant = authorize().map_err(|denial| Box::new(Self::denial_response(denial)))?;
-            if needs_admin {
-                return Err(Box::new(scope_conflict(Some(SettingsScope::Admin))));
-            }
-            Ok((grant, scope, prior))
+            Ok((grant, host_owner, prior))
         };
         // Reject an unauthorized caller before invoking the CLI. Neither the
         // lifecycle nor any worker/session lock is held during the probe.
@@ -3576,10 +3586,10 @@ impl HostManager {
         let _turn = (self.unlock_or_resume.lock()).unwrap_or_else(|e| e.into_inner());
         // The viewer, the console owner, the settings lock and the prior
         // policy may all have changed during the probe or the wait above.
-        let (scope, prior) = match check() {
+        let (grant, host_owner, prior) = match check() {
             Ok((grant, _, _)) if grant != before => return Self::state_changed(),
             Err(error) => return *error,
-            Ok((_, scope, prior)) => (scope, prior),
+            Ok(checked) => checked,
         };
         let detail = "Peer tag policy updated";
         if policy.same_rules(&prior) {
@@ -3604,7 +3614,11 @@ impl HostManager {
             return Self::denial_response(UNAVAILABLE_DENIAL);
         }
         crate::caller::changes_access(AccessChange::new(narrows, loosens));
-        if persist_with_scope(scope, || self.store.change_peer_tag_policy(policy)).is_err() {
+        if self
+            .store
+            .save_peer_tag_policy(policy, Some((&grant, host_owner)))
+            .is_err()
+        {
             return Self::denial_response(UNAVAILABLE_DENIAL);
         }
         self.settings_access.invalidate_remote_leases();
@@ -3820,7 +3834,7 @@ impl HostManager {
             change,
             || self.store.write_scope(),
             || Ok(preserved_options_scope(self.store.scoped_config()?)),
-            |next| self.store.save_config(next),
+            |scope, next| self.store.save_config_in_scope(scope, next),
             sync_policy,
             store::set_uac_control_policy,
         )
@@ -3832,7 +3846,7 @@ impl HostManager {
         options: ServiceHostOptions,
         read_caller: impl FnOnce() -> Result<SettingsScope, ServiceError>,
         read_scope: impl FnOnce() -> Result<Option<SettingsScope>, ServiceError>,
-        save: impl FnMut(&HostConfig) -> Result<(), ServiceError>,
+        save: impl FnMut(SettingsScope, &HostConfig) -> Result<(), ServiceError>,
     ) -> Response {
         self.set_host_options_with_policy(options, read_caller, read_scope, save, false, |_| Ok(()))
     }
@@ -3843,7 +3857,7 @@ impl HostManager {
         change: impl Into<OptionsChange>,
         read_caller: impl FnOnce() -> Result<SettingsScope, ServiceError>,
         read_scope: impl FnOnce() -> Result<Option<SettingsScope>, ServiceError>,
-        mut save: impl FnMut(&HostConfig) -> Result<(), ServiceError>,
+        mut save: impl FnMut(SettingsScope, &HostConfig) -> Result<(), ServiceError>,
         sync_policy: bool,
         mut write_policy: impl FnMut(bool) -> Result<(), ServiceError>,
     ) -> Response {
@@ -3888,10 +3902,15 @@ impl HostManager {
                 _ => return Self::config_error(&self.store),
             };
             let prev_policy = if shown.is_some() {
-                let at = self.state_now();
-                // A confirmed switch may also create the *disabled* config for
-                // an Admin-owned registry. Do not treat that as a saved Admin
-                // host: the state token still distinguishes absence from creation.
+                let Ok(stored) = self.store.scoped_config() else {
+                    return Self::config_error(&self.store);
+                };
+                let at = StateAt::now(Some(stored.as_ref().map(|(scope, _)| *scope)));
+                if matches!(caller, SettingsScope::Console(_)) && at.active != Some(caller) {
+                    return Self::state_changed();
+                }
+                // The first checked switch can create a disabled config for a
+                // machine-wide registry. The token distinguishes it from a saved host.
                 let admin = match (preserved, at.owner) {
                     (Some(SettingsScope::Admin), Some(Some(SettingsScope::Admin))) => true,
                     (None, Some(None)) => {
@@ -3911,16 +3930,42 @@ impl HostManager {
                 {
                     return Self::state_changed();
                 }
+                if let Some((scope, mut saved)) = stored.filter(|_| !uac_meant) {
+                    let owner = shared_host_owner(scope, &saved);
+                    if let Some(denial) = shared_edit_conflict(caller, owner) {
+                        return denial;
+                    }
+                    // A stop can still be owed after an unreadable config or
+                    // recorded only by the device reset mark, even after restart.
+                    if saved.enabled
+                        && !cfg.enabled
+                        && (self.keep_off.load(Ordering::Acquire)
+                            || self.store.device_reset_pending().unwrap_or(false))
+                    {
+                        saved.enabled = false;
+                    }
+                    // The token describes the locked cache. Never save it over
+                    // a different account's metadata or newer options on disk.
+                    if saved != *cfg {
+                        return Self::state_changed();
+                    }
+                }
                 live.allow_uac_control
             } else {
                 self.uac_in_force(&cfg)
             };
-            if let Some(denial) = Self::host_claim_conflict(&self.store, caller, preserved) {
-                return denial;
-            }
-            let Some((write_scope, keep_enabled)) = resolve_options_write_scope(caller, preserved)
-            else {
-                return scope_conflict(preserved);
+            let (write_scope, keep_enabled) = if shown.is_some() && !uac_meant {
+                // The checked diff above names exactly one clipboard or display
+                // switch. Keep the host's owner without elevating the caller.
+                (SettingsScope::Admin, preserved.is_some())
+            } else {
+                if let Some(denial) = Self::host_claim_conflict(&self.store, caller, preserved) {
+                    return denial;
+                }
+                let Some(scope) = resolve_options_write_scope(caller, preserved) else {
+                    return scope_conflict(preserved);
+                };
+                scope
             };
             let before = ServiceHostOptions {
                 allow_uac_control: prev_policy,
@@ -3958,7 +4003,7 @@ impl HostManager {
                     options: both.clone(),
                     ..cfg.clone()
                 };
-                if let Err(error) = persist_with_scope(write_scope, || save(&first)) {
+                if let Err(error) = save(write_scope, &first) {
                     return not_stored("failed to persist host options", &error, true);
                 }
                 *cfg = first;
@@ -3977,7 +4022,7 @@ impl HostManager {
             if new_policy && write_policy(options.allow_uac_control).is_err() {
                 return change_failed("failed to update UAC control policy", true);
             }
-            if let Err(error) = persist_with_scope(write_scope, || save(&next)) {
+            if let Err(error) = save(write_scope, &next) {
                 let back = !new_policy || write_policy(prev_policy).is_ok();
                 return not_stored("failed to persist host options", &error, back);
             }
@@ -4078,12 +4123,13 @@ impl HostManager {
                     stored_cfg,
                 )) => (scope, stored_cfg),
                 _ => {
-                    if let Some(denial) = Self::host_claim_conflict(&self.store, caller, None) {
-                        return denial;
-                    }
+                    let owner = match Self::initial_option_owner(&self.store, caller) {
+                        Ok(owner) => owner,
+                        Err(denial) => return *denial,
+                    };
                     let mut fresh = cfg.clone();
                     fresh.enabled = false;
-                    (caller, fresh)
+                    (owner, fresh)
                 }
             };
             // Hosting can be off here while the file still says on, if storing "off"
@@ -4648,6 +4694,23 @@ fn options_to_start(
         options.host_disarm_at_unix.take_if(|at| *at <= now);
     }
     options
+}
+
+/// Tags and checked clipboard/display switches are shared on a machine host.
+/// Lending a console host to pre-login access changes storage, not ownership.
+/// Recovery turns access off before it can give the host back to that account.
+fn shared_host_owner(scope: SettingsScope, cfg: &HostConfig) -> SettingsScope {
+    match (scope, cfg.pre_login_origin) {
+        (SettingsScope::Admin, Some(PreLoginOrigin::Console(id))) => SettingsScope::Console(id),
+        _ => scope,
+    }
+}
+
+fn shared_edit_conflict(caller: SettingsScope, owner: SettingsScope) -> Option<Response> {
+    (matches!(owner, SettingsScope::Console(_))
+        && caller != owner
+        && caller != SettingsScope::Admin)
+        .then(|| scope_conflict(Some(owner)))
 }
 
 fn preserved_options_scope(stored: Option<(SettingsScope, HostConfig)>) -> Option<SettingsScope> {
@@ -5410,6 +5473,7 @@ mod tests {
             ALICE.with_request(clear),
             "access denied: administrator required to clear security log",
         );
+        assert_unauthorized(BOB.with_request(clear));
         assert!(!dir.join("security-log.bin").exists());
         if dir.exists() {
             std::fs::remove_dir_all(dir).unwrap();
@@ -5563,11 +5627,19 @@ mod tests {
             was: Some(options.clone()),
             state: Some(seen),
         };
-        assert_unauthorized(ALICE.with_request(|| manager.answer(&request(wanted.clone()))));
-        wanted.allow_uac_control = !wanted.allow_uac_control;
-        assert_state_changed(Admin.with_request(|| manager.answer(&request(wanted))));
+        let mut uac = options.clone();
+        uac.allow_uac_control = !uac.allow_uac_control;
+        assert_unauthorized_reason(
+            ALICE.with_request(|| manager.answer(&request(uac))),
+            "administrator required for host configuration",
+        );
+        let mut mixed = wanted.clone();
+        mixed.allow_uac_control = !mixed.allow_uac_control;
+        assert_state_changed(ALICE.with_request(|| manager.answer(&request(mixed.clone()))));
+        assert_state_changed(Admin.with_request(|| manager.answer(&request(mixed))));
+        assert_state_changed(BOB.with_request(|| manager.answer(&request(wanted.clone()))));
         assert_eq!(shared(), old);
-        assert_ok(change(!old, Some(seen)));
+        assert_ok(ALICE.with_request(|| manager.answer(&request(wanted))));
         assert_eq!(shared(), !old);
         // Somebody was faster, here this very change.
         assert_state_changed(change(old, Some(seen)));
@@ -5578,8 +5650,16 @@ mod tests {
         assert_eq!(shared(), !old);
         assert!(owner_of(&manager) == Some(Admin));
         assert!(std::fs::read(dir.join("pin.json")).unwrap() == pin);
-        // Even the current state cannot authorize the helper on a console-owned host.
+        // Without a pending stop, a saved "on" is a conflicting change.
         let cfg = manager.store.load_config().unwrap();
+        let started = HostConfig {
+            enabled: true,
+            ..cfg.clone()
+        };
+        manager.store.save_config_in_scope(Admin, &started).unwrap();
+        assert_state_changed(change(old, Some(snapshot().1)));
+        assert_eq!(manager.store.load_config().unwrap(), started);
+        // Even the current state cannot authorize the helper on a console-owned host.
         manager.store.save_config_in_scope(ALICE, &cfg).unwrap();
         assert_state_changed(change(old, Some(snapshot().1)));
         assert!(owner_of(&manager) == Some(ALICE));
@@ -7438,7 +7518,7 @@ mod tests {
                 next.clone(),
                 || manager.store.write_scope(),
                 || Ok(None),
-                |config| {
+                |_, config| {
                     saves += 1;
                     if failing > 0 || saves > 1 {
                         return refused();
@@ -7567,7 +7647,7 @@ mod tests {
                             next.clone(),
                             || manager.store.write_scope(),
                             || Ok(None),
-                            |config| {
+                            |_, config| {
                                 saves += 1;
                                 if (fails, saves) == (FirstFile, 1)
                                     || (fails, saves) == (LastFile, 2)
@@ -8231,7 +8311,7 @@ mod tests {
             updated_opts.clone(),
             || system_probe.write_scope(),
             || Ok(Some(admin)),
-            |_| panic!("missing principal must never reach save"),
+            |_, _| panic!("missing principal must never reach save"),
         );
         assert!(matches!(
             missing,
@@ -8242,13 +8322,13 @@ mod tests {
         ));
         assert_eq!(mgr.config.lock().unwrap().options, before_opts);
 
-        // 2. Console(A) -> stored Admin MUST be rejected with Unauthorized.
+        // 2. An unchecked replacement of an Admin host must be rejected.
         let console_on_admin = console_a.with_request(|| {
             mgr.set_host_options_with(
                 updated_opts.clone(),
                 || system_probe.write_scope(),
                 || Ok(Some(admin)),
-                |_| panic!("console user must not modify admin-owned host options"),
+                |_, _| panic!("unchecked replacement of administrator options"),
             )
         });
         assert!(matches!(
@@ -8266,7 +8346,7 @@ mod tests {
                 updated_opts.clone(),
                 || system_probe.write_scope(),
                 || Ok(Some(console_a)),
-                |_| panic!("different console user must not modify owner's host options"),
+                |_, _| panic!("different console user must not modify owner's host options"),
             )
         });
         assert!(matches!(
@@ -8286,8 +8366,8 @@ mod tests {
                 updated_opts.clone(),
                 || system_probe.write_scope(),
                 || Ok(Some(console_a)),
-                |next| {
-                    saw_scope = Some(system_probe.write_scope()?);
+                |scope, next| {
+                    saw_scope = Some(scope);
                     saw_enabled = next.enabled;
                     Ok(())
                 },
@@ -8307,8 +8387,8 @@ mod tests {
                 store::default_host_options(),
                 || system_probe.write_scope(),
                 || Ok(Some(console_a)),
-                |next| {
-                    saw_scope = Some(system_probe.write_scope()?);
+                |scope, next| {
+                    saw_scope = Some(scope);
                     saw_enabled = next.enabled;
                     Ok(())
                 },
@@ -8330,8 +8410,8 @@ mod tests {
                 updated_opts.clone(),
                 || system_probe.write_scope(),
                 || Ok(Some(admin)),
-                |next| {
-                    saw_scope = Some(system_probe.write_scope()?);
+                |scope, next| {
+                    saw_scope = Some(scope);
                     saw_enabled = next.enabled;
                     Ok(())
                 },
@@ -8350,8 +8430,8 @@ mod tests {
                 updated_opts.clone(),
                 || system_probe.write_scope(),
                 || Ok(None),
-                |next| {
-                    saw_scope = Some(system_probe.write_scope()?);
+                |scope, next| {
+                    saw_scope = Some(scope);
                     saw_enabled = next.enabled;
                     Ok(())
                 },
@@ -8369,7 +8449,7 @@ mod tests {
                 store::default_host_options(),
                 || system_probe.write_scope(),
                 || Err(ServiceError::AccessDenied("corrupt".into())),
-                |_| panic!("save must not be called when scope read fails"),
+                |_, _| panic!("save must not be called when scope read fails"),
             )
         });
         assert!(matches!(
@@ -8410,8 +8490,8 @@ mod tests {
                 toggled_off.clone(),
                 || system_probe.write_scope(),
                 || Ok(Some(console_a)),
-                |next| {
-                    saved_states.push((system_probe.write_scope()?, next.clone()));
+                |scope, next| {
+                    saved_states.push((scope, next.clone()));
                     mgr.store.save_config(next)
                 },
                 true,
@@ -8439,7 +8519,7 @@ mod tests {
                 toggled_off.clone(),
                 || system_probe.write_scope(),
                 || Ok(Some(console_a)),
-                |next| mgr.store.save_config(next),
+                |_, next| mgr.store.save_config(next),
                 true,
                 |enabled| {
                     synced = Some(enabled);
@@ -9424,7 +9504,7 @@ mod tests {
     }
 
     #[test]
-    fn peer_tag_policy_requires_settings_proof_before_admin_and_rechecks_on_retry() {
+    fn peer_tag_policy_uses_the_settings_unlock_instead_of_windows_approval() {
         as_user(|| {
             let (dir, manager) = locked_manager("tag-admin-proof");
             let active = tag_policy(&["tag:ops"]);
@@ -9441,19 +9521,221 @@ mod tests {
             let change = || manager.answer(&request);
             assert_unauthorized_reason(change(), "settings auth required: pin");
             assert!(unlock_with_pin(&manager));
-            assert_unauthorized_reason(change(), "administrator required for host configuration");
+            done(change());
+            let (owner, stored) = manager.store.scoped_peer_tag_policy().unwrap();
+            assert!(owner == Some(Admin));
+            assert_eq!(stored, dormant);
+            assert!(owner_of(&manager).is_none());
             manager.lock_settings();
-            assert_unauthorized_reason(Admin.with_request(change), "settings auth required: pin");
-            assert_eq!(manager.store.peer_tag_policy().unwrap(), active);
-            assert!(unlock_with_pin(&manager));
-            done(Admin.with_request(change));
+            let clear = Request::SetPeerTagPolicy {
+                policy: PeerTagPolicy::default(),
+            };
+            assert_unauthorized_reason(manager.answer(&clear), "settings auth required: pin");
             assert_eq!(manager.store.peer_tag_policy().unwrap(), dormant);
+            assert!(unlock_with_pin(&manager));
+            done(manager.answer(&clear));
+            assert_eq!(
+                manager.store.peer_tag_policy().unwrap(),
+                PeerTagPolicy::default()
+            );
             let _ = std::fs::remove_dir_all(dir);
         });
     }
 
     #[test]
-    fn peer_tag_policy_foreign_owner_and_remote_self_escalation_precede_admin() {
+    fn peer_tag_policy_one_otp_unlock_covers_seven_console_changes_on_an_admin_host() {
+        as_user(|| {
+            let (dir, manager) = temp_manager("tag-otp");
+            let store = &manager.store;
+            let mut policy = tag_policy(&[
+                "tag:a", "tag:b", "tag:c", "tag:d", "tag:e", "tag:f", "tag:g",
+            ]);
+            let host = HostConfig {
+                enabled: true,
+                pre_login_access_enabled: true,
+                pre_login_origin: Some(PreLoginOrigin::Console([1; 32])),
+                ..HostConfig::default()
+            };
+            Admin.with_request(|| {
+                store.save_config(&host).unwrap();
+                store.import_secret(SETTINGS_KEY).unwrap();
+                store.change_peer_tag_policy(&policy).unwrap();
+            });
+            protect(
+                &manager,
+                RemoteSettingsAccess::TrustedOnly,
+                LocalSettingsAuth::TotpOnly,
+            );
+            let clear = Request::SetPeerTagPolicy {
+                policy: PeerTagPolicy::default(),
+            };
+            assert_unauthorized_reason(manager.answer(&clear), "settings auth required: otp");
+            let code = store::totp_otc::test_totp_code(SETTINGS_KEY, now_unix());
+            let unlock = manager.answer(&Request::UnlockSettings {
+                pin: None,
+                otp: Some(std::str::from_utf8(&*code).unwrap().into()),
+                pause: None,
+            });
+            assert!(
+                matches!(unlock, Response::SettingsAccessResponse { access } if access.lease_active)
+            );
+            for tag in &policy.tags {
+                policy.inactive_tags.push(tag.clone());
+                done(save_tags(&manager, &policy, || Some(tag_network())));
+                assert_eq!(store.peer_tag_policy().unwrap(), policy);
+            }
+            policy.inactive_tags.clear();
+            done(save_tags(&manager, &policy, || Some(tag_network())));
+            assert_eq!(store.peer_tag_policy().unwrap(), policy);
+            assert!(owner_of(&manager) == Some(Admin));
+            assert_eq!(store.load_config().unwrap(), host);
+            manager.lock_settings();
+            assert_unauthorized_reason(manager.answer(&clear), "settings auth required: otp");
+            let _ = std::fs::remove_dir_all(dir);
+        });
+    }
+
+    #[test]
+    fn peer_tag_policy_first_and_readded_tags_on_an_admin_host_stay_shared() {
+        let console = store::simulated::Service::start(Some(ALICE));
+        let _registry = store::simulated::UacControl::start(Some(1));
+        let (dir, initial) = temp_manager("admin-tag-owner");
+        let host = HostConfig {
+            enabled: true,
+            ..HostConfig::default()
+        };
+        initial.store.save_config_in_scope(Admin, &host).unwrap();
+        let manager = HostManager::new(initial.store.clone());
+        let save = |caller: SettingsScope, policy: &PeerTagPolicy| {
+            console.switch(Some(caller));
+            done(caller.with_request(|| save_tags(&manager, policy, || Some(tag_network()))));
+            let (owner, saved) = manager.store.scoped_peer_tag_policy().unwrap();
+            assert!(owner == policy.has_entries().then_some(Admin));
+            assert_eq!(&saved, policy);
+        };
+        let first = tag_policy(&["tag:ops"]);
+        let both = tag_policy(&["tag:ops", "tag:help"]);
+        save(ALICE, &first);
+        save(BOB, &both);
+        save(BOB, &PeerTagPolicy::default());
+        save(BOB, &first);
+        save(ALICE, &both);
+        assert!(owner_of(&manager) == Some(Admin));
+        assert_eq!(manager.store.load_config().unwrap(), host);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn checked_host_options_respect_the_console_origin_of_an_admin_host() {
+        let console = store::simulated::Service::start(Some(BOB));
+        let registry = store::simulated::UacControl::start(Some(1));
+        // Recovery may have turned hosting off but not yet returned it to Alice.
+        let alice = Some(PreLoginOrigin::Console([1; 32]));
+        for (enabled, origin) in [(true, alice), (false, alice), (true, None)] {
+            let (dir, initial) = temp_manager("shared-host-options");
+            let pre_login_access_enabled = enabled && origin.is_some();
+            let mut expected = HostConfig {
+                enabled,
+                pre_login_access_enabled,
+                pre_login_origin: origin,
+                pre_login_prev_uac: pre_login_access_enabled.then_some(false),
+                ..HostConfig::default()
+            };
+            initial
+                .store
+                .save_config_in_scope(Admin, &expected)
+                .unwrap();
+            initial.store.save_pin_in_scope(Admin, &some_pin()).unwrap();
+            let manager = HostManager::new(initial.store.clone());
+            type Toggle = fn(&mut ServiceHostOptions);
+            let mut edit = |caller: SettingsScope, toggle: Toggle, denial: Option<&str>| {
+                // Take a fresh snapshot as this caller, after the console switch.
+                let (was, switch) = caller.with_request(|| on_show(&manager));
+                assert_eq!(was, expected.options);
+                let mut options = was.clone();
+                toggle(&mut options);
+                let reply = caller.with_request(|| {
+                    manager.answer(&Request::SetHostOptions {
+                        options,
+                        was: Some(was),
+                        state: switch.shown,
+                    })
+                });
+                if let Some(reason) = denial {
+                    assert_unauthorized_reason(reply, reason);
+                } else {
+                    done(reply);
+                    toggle(&mut expected.options);
+                }
+                let (owner, saved) = manager.store.scoped_config().unwrap().unwrap();
+                assert!(owner == Admin);
+                assert_eq!(saved, expected);
+                assert_eq!(*manager.config(), expected);
+                assert_eq!(registry.value(), Some(1));
+            };
+            let clipboard = |o: &mut ServiceHostOptions| {
+                o.share_clipboard_to_viewer = !o.share_clipboard_to_viewer;
+            };
+            let display = |o: &mut ServiceHostOptions| {
+                o.allow_remote_vdd_control = !o.allow_remote_vdd_control;
+            };
+            console.switch(Some(BOB));
+            let foreign = origin.map(|_| "host configuration belongs to another account");
+            edit(BOB, clipboard, foreign);
+            edit(BOB, display, foreign);
+            edit(
+                BOB,
+                |o| o.auto_create_vdd_on_headless = !o.auto_create_vdd_on_headless,
+                foreign,
+            );
+            edit(
+                BOB,
+                |o| o.cleanup_temp_vdd_on_disconnect = !o.cleanup_temp_vdd_on_disconnect,
+                foreign,
+            );
+            edit(Admin, display, None);
+            console.switch(Some(ALICE));
+            edit(ALICE, clipboard, None);
+            edit(ALICE, display, None);
+            edit(
+                ALICE,
+                |o| o.allow_uac_control = !o.allow_uac_control,
+                Some("administrator required for host configuration"),
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn peer_tag_policy_on_a_pre_login_host_preserves_the_original_account() {
+        for enabled in [true, false] {
+            let console = store::simulated::Service::start(Some(BOB));
+            let (dir, manager) = temp_manager("tag-pre-login");
+            let host = HostConfig {
+                enabled,
+                pre_login_access_enabled: enabled,
+                pre_login_origin: Some(PreLoginOrigin::Console([1; 32])),
+                ..HostConfig::default()
+            };
+            manager.store.save_config_in_scope(Admin, &host).unwrap();
+            let policy = tag_policy(&["tag:ops"]);
+            assert_unauthorized(
+                BOB.with_request(|| save_tags(&manager, &policy, || panic!("foreign"))),
+            );
+            console.switch(Some(ALICE));
+            done(ALICE.with_request(|| save_tags(&manager, &policy, || Some(tag_network()))));
+            assert!(manager.store.scoped_peer_tag_policy().unwrap().0 == Some(ALICE));
+            assert!(owner_of(&manager) == Some(Admin));
+            assert_unauthorized_reason(
+                ALICE.with_request(|| manager.set_host_enabled(true)),
+                "administrator required for host configuration",
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn peer_tag_policy_foreign_owner_and_remote_self_escalation_stay_blocked() {
         let console = store::simulated::Service::start(Some(BOB));
         let (dir, manager) = temp_manager("tag-admin-owner");
         let active = tag_policy(&["tag:ops"]);
@@ -9550,8 +9832,6 @@ mod tests {
 
     #[test]
     fn peer_tag_policy_admin_registry_allows_one_checked_switch_before_host_creation() {
-        use crate::prelogin::{change_host_option, parse_host_option_args, PRELOGIN_EXIT_OK};
-
         let _console = store::simulated::Service::start(Some(ALICE));
         let _registry = store::simulated::UacControl::start(Some(1));
         let (dir, manager) = ALICE.with_request(|| locked_manager("admin-tags-switch"));
@@ -9593,37 +9873,18 @@ mod tests {
         let apply = |caller: SettingsScope| caller.with_request(|| manager.answer(&request));
         assert_unauthorized_reason(apply(ALICE), "settings auth required: pin");
         assert!(ALICE.with_request(|| unlock_with_pin(&manager)));
-        assert_unauthorized_reason(
-            apply(ALICE),
-            "administrator required for host configuration",
-        );
         ALICE.with_request(|| manager.lock_settings());
         assert_unauthorized_reason(apply(Admin), "settings auth required: pin");
         assert!(ALICE.with_request(|| unlock_with_pin(&manager)));
 
-        // The grant to change one option cannot outlive the Admin-only claim.
+        // A click must still refer to the same kind of host when it arrives.
         save(&PeerTagPolicy::default());
         assert_eq!(snapshot().0, HostSettingsScope::User);
-        assert_state_changed(apply(Admin));
+        assert_state_changed(apply(ALICE));
         assert!(owner_of(&manager).is_none());
         save(&dormant);
-        let (scope, shown, _) = snapshot();
-        assert_eq!(scope, HostSettingsScope::Admin);
-        let change = parse_host_option_args(&[
-            "--set-host-option".into(),
-            "shareClipboardToViewer".into(),
-            (if on { "on" } else { "off" }).into(),
-            shown.to_string().into(),
-        ])
-        .unwrap();
-        let result = Admin.with_request(|| {
-            change_host_option(
-                &change,
-                |req| Ok(manager.answer(req)),
-                |req| Ok(Some(manager.answer(req))),
-            )
-        });
-        assert_eq!(result, PRELOGIN_EXIT_OK);
+        assert_eq!(snapshot().0, HostSettingsScope::Admin);
+        done(apply(ALICE));
         let (owner, cfg) = manager.store.scoped_config().unwrap().unwrap();
         assert!(owner == Admin && !cfg.enabled && !cfg.pre_login_access_enabled);
         assert_eq!(cfg.options.share_clipboard_to_viewer, on);
@@ -9671,35 +9932,45 @@ mod tests {
                 ..
             } = ALICE.with_request(|| manager.get_host_snapshot())
             else {
-                panic!("the first switch must offer confirmation for {name}");
+                panic!("the first switch needs a checked snapshot for {name}");
             };
             assert!(recovery.enable_host);
             let mut expected = HostConfig::default();
             assert_eq!(*options, expected.options);
             let on = field(&mut expected.options);
             *on = !*on;
-            let change = parse_host_option_args(&[
-                "--set-host-option".into(),
-                name.into(),
-                (if *on { "on" } else { "off" }).into(),
-                shown.to_string().into(),
-            ])
-            .unwrap();
-            let result = Admin.with_request(|| {
-                change_host_option(
-                    &change,
-                    |req| Ok(manager.answer(req)),
-                    |req| {
-                        assert_unauthorized_reason(
-                            ALICE.with_request(|| manager.answer(req)),
-                            "administrator required for host configuration",
-                        );
-                        assert!(owner_of(&manager).is_none());
-                        Ok(Some(manager.answer(req)))
-                    },
-                )
-            });
-            assert_eq!(result, PRELOGIN_EXIT_OK, "{name}");
+            if name == "allowUacControl" {
+                let change = parse_host_option_args(&[
+                    "--set-host-option".into(),
+                    name.into(),
+                    (if *on { "on" } else { "off" }).into(),
+                    shown.to_string().into(),
+                ])
+                .unwrap();
+                let result = Admin.with_request(|| {
+                    change_host_option(
+                        &change,
+                        |req| Ok(manager.answer(req)),
+                        |req| {
+                            assert_unauthorized_reason(
+                                ALICE.with_request(|| manager.answer(req)),
+                                "administrator required for host configuration",
+                            );
+                            assert!(owner_of(&manager).is_none());
+                            Ok(Some(manager.answer(req)))
+                        },
+                    )
+                });
+                assert_eq!(result, PRELOGIN_EXIT_OK, "{name}");
+            } else {
+                done(ALICE.with_request(|| {
+                    manager.answer(&Request::SetHostOptions {
+                        options: expected.options.clone(),
+                        was: Some(*options),
+                        state: Some(shown),
+                    })
+                }));
+            }
             let (owner, saved) = manager.store.scoped_config().unwrap().unwrap();
             assert!(owner == Admin);
             assert_eq!(saved, expected, "{name}");
@@ -9717,6 +9988,35 @@ mod tests {
             &mut o.cleanup_temp_vdd_on_disconnect
         });
         check("allowUacControl", |o| &mut o.allow_uac_control);
+    }
+
+    #[test]
+    fn peer_tag_policy_admin_registry_does_not_elevate_named_options_or_allow_activation() {
+        let _console = store::simulated::Service::start(Some(ALICE));
+        for permission in [
+            HostPermission::Hevc(true),
+            HostPermission::Curtain(true),
+            HostPermission::AutoLock(true),
+            HostPermission::GhostPointer(false),
+            HostPermission::DisarmAt(Some(now_unix() + 600)),
+        ] {
+            let (dir, manager) = temp_manager("tag-first-option");
+            let policy = tag_policy(&["tag:ops"]);
+            Admin
+                .with_request(|| manager.store.change_peer_tag_policy(&policy))
+                .unwrap();
+            done(ALICE.with_request(|| manager.set_permission(permission)));
+            let (owner, saved) = manager.store.scoped_config().unwrap().unwrap();
+            assert!(owner == Admin && !saved.enabled && !saved.pre_login_access_enabled);
+            assert_unauthorized_reason(
+                ALICE.with_request(|| {
+                    manager.set_enabled_with(true, None, || panic!("not the owner"))
+                }),
+                "administrator required for host configuration",
+            );
+            assert_eq!(manager.store.peer_tag_policy().unwrap(), policy);
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     #[test]
@@ -11293,7 +11593,7 @@ mod tests {
                 options.clone(),
                 || Ok(SettingsScope::Admin),
                 || Ok(Some(SettingsScope::Admin)),
-                |_| {
+                |_, _| {
                     saves.set(saves.get() + 1);
                     Ok(())
                 },
@@ -12611,6 +12911,57 @@ mod tests {
     }
 
     #[test]
+    fn checked_host_options_can_store_a_pending_stop_but_not_overwrite_other_changes() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let _console = store::simulated::Service::start(Some(ALICE));
+        let _registry = store::simulated::UacControl::start(Some(1));
+        for restart in [false, true] {
+            let (dir, mut manager) = hosted_by_alice(true);
+            let held = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(3)
+                .open(dir.join("host_config.json"))
+                .unwrap();
+            let off = Admin.with_request(|| manager.set_host_enabled(false));
+            assert!(matches!(off, Response::Error { .. }), "{off:?}");
+            drop(held);
+            if restart {
+                manager = HostManager::new(manager.store.clone());
+            }
+            let mut saved = manager.store.load_config().unwrap();
+            assert!(saved.enabled && !manager.is_enabled());
+            let (was, switch) = ALICE.with_request(|| on_show(&manager));
+            let request = Request::SetHostOptions {
+                options: ServiceHostOptions {
+                    share_clipboard_to_viewer: !was.share_clipboard_to_viewer,
+                    ..was.clone()
+                },
+                was: Some(was),
+                state: switch.shown,
+            };
+            let apply = || ALICE.with_request(|| manager.answer(&request));
+
+            let mut newer = saved.clone();
+            newer.options.allow_remote_vdd_control = !newer.options.allow_remote_vdd_control;
+            manager.store.save_config_in_scope(Admin, &newer).unwrap();
+            assert_state_changed(apply());
+            assert_eq!(manager.store.load_config().unwrap(), newer);
+
+            // With only the unpersisted stop different, the same press is valid.
+            manager.store.save_config_in_scope(Admin, &saved).unwrap();
+            done(apply());
+            saved.enabled = false;
+            saved.options.share_clipboard_to_viewer = !saved.options.share_clipboard_to_viewer;
+            assert!(owner_of(&manager) == Some(Admin));
+            assert_eq!(manager.store.load_config().unwrap(), saved);
+            assert_eq!(*manager.config(), saved);
+            assert!(!HostManager::new(manager.store.clone()).is_enabled());
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
     fn hosting_that_could_not_be_stored_as_off_stays_off_when_another_setting_changes() {
         use std::os::windows::fs::OpenOptionsExt;
 
@@ -12998,14 +13349,14 @@ mod tests {
         assert!(!cfg_fresh.enabled);
         assert!(cfg_fresh.options.allow_hevc);
 
-        // 5. Security invariant: SetHostOptions (e.g. changing allow_uac_control) STILL requires Admin.
+        // 5. Changing allow_uac_control on an Admin host still requires Admin.
         let mut uac_opts = admin_cfg.options.clone();
         uac_opts.allow_uac_control = false;
         let uac_denied = manager.set_host_options_with(
             uac_opts,
             || Ok(console_caller),
             || Ok(Some(Admin)),
-            |_| panic!("non-admin must not mutate Admin SetHostOptions"),
+            |_, _| panic!("non-admin must not change UAC control"),
         );
         assert!(matches!(
             uac_denied,

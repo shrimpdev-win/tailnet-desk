@@ -685,24 +685,17 @@ fn change_settings_protection(client: &ServiceIpcClient, req: &ServiceIpcRequest
     }
 }
 
-/// The options that share `SetHostOptions`, by the name that the app and this helper use.
-type Switch = fn(&mut ServiceHostOptions) -> &mut bool;
-const SWITCHES: [(&str, Switch); 5] = [
-    ("shareClipboardToViewer", |o| {
-        &mut o.share_clipboard_to_viewer
-    }),
-    ("autoCreateVddOnHeadless", |o| {
-        &mut o.auto_create_vdd_on_headless
-    }),
-    ("allowRemoteVddControl", |o| &mut o.allow_remote_vdd_control),
-    ("cleanupTempVddOnDisconnect", |o| {
-        &mut o.cleanup_temp_vdd_on_disconnect
-    }),
-    ("allowUacControl", |o| &mut o.allow_uac_control),
-];
-
+/// All five switches use checked snapshots. Only UAC control uses the elevated helper.
 pub(crate) fn one_shared_switch(before: &ServiceHostOptions, after: &ServiceHostOptions) -> bool {
-    SWITCHES.iter().any(|(_, field)| {
+    type Switch = fn(&mut ServiceHostOptions) -> &mut bool;
+    const SWITCHES: [Switch; 5] = [
+        |o| &mut o.share_clipboard_to_viewer,
+        |o| &mut o.auto_create_vdd_on_headless,
+        |o| &mut o.allow_remote_vdd_control,
+        |o| &mut o.cleanup_temp_vdd_on_disconnect,
+        |o| &mut o.allow_uac_control,
+    ];
+    SWITCHES.iter().any(|field| {
         let mut candidate = before.clone();
         let value = field(&mut candidate);
         *value = !*value;
@@ -710,26 +703,26 @@ pub(crate) fn one_shared_switch(before: &ServiceHostOptions, after: &ServiceHost
     })
 }
 
-/// One option, its new value and the state that the user saw.
-pub struct HostOptionChange(String, bool, u64);
+/// The requested UAC control value and the state that the user saw.
+pub struct HostOptionChange(bool, u64);
 
-/// `--set-host-option <name> <on|off> <state>`
+/// `--set-host-option allowUacControl <on|off> <state>`
 pub fn parse_host_option_args(args: &[OsString]) -> Result<HostOptionChange, i32> {
-    let args: Option<Vec<&str>> = args.iter().map(|arg| arg.to_str()).collect();
-    let Some(&["--set-host-option", name, on, state]) = args.as_deref() else {
+    let [command, name, on, state] = args else {
         return Err(PRELOGIN_EXIT_INVALID_ARGS);
     };
-    let on = match on {
-        "on" => true,
-        "off" => false,
+    if command.to_str() != Some("--set-host-option") || name.to_str() != Some("allowUacControl") {
+        return Err(PRELOGIN_EXIT_INVALID_ARGS);
+    }
+    let on = match on.to_str() {
+        Some("on") => true,
+        Some("off") => false,
         _ => return Err(PRELOGIN_EXIT_INVALID_ARGS),
     };
-    let known = SWITCHES.iter().any(|(key, _)| *key == name);
+    let state = state.to_str().ok_or(PRELOGIN_EXIT_INVALID_ARGS)?;
     // Not `parse` alone, which also takes a sign.
     match state.parse() {
-        Ok(number) if known && state.bytes().all(|b| b.is_ascii_digit()) => {
-            Ok(HostOptionChange(name.into(), on, number))
-        }
+        Ok(number) if state.bytes().all(|b| b.is_ascii_digit()) => Ok(HostOptionChange(on, number)),
         _ => Err(PRELOGIN_EXIT_INVALID_ARGS),
     }
 }
@@ -753,11 +746,11 @@ pub fn run_host_option_cli(args: &[OsString]) -> i32 {
 /// `send` gives `None` if the service has the request and does not answer.
 #[doc(hidden)]
 pub fn change_host_option(
-    HostOptionChange(name, on, shown): &HostOptionChange,
+    HostOptionChange(on, shown): &HostOptionChange,
     ask: impl FnOnce(&ServiceIpcRequest) -> Result<ServiceIpcResponse, i32>,
     send: impl FnOnce(&ServiceIpcRequest) -> Result<Option<ServiceIpcResponse>, crate::ServiceError>,
 ) -> i32 {
-    let mut options = match ask(&ServiceIpcRequest::GetHostSnapshot) {
+    let was = match ask(&ServiceIpcRequest::GetHostSnapshot) {
         Ok(ServiceIpcResponse::HostSnapshot {
             checked_host_options: false,
             ..
@@ -772,17 +765,14 @@ pub fn change_host_option(
         Ok(_) => return PRELOGIN_EXIT_ERROR,
         Err(code) => return code,
     };
-    let was = options.clone();
-    let Some((_, field)) = SWITCHES.iter().find(|(key, _)| *key == name.as_str()) else {
-        return PRELOGIN_EXIT_INVALID_ARGS;
-    };
-    let option = field(&mut options);
-    if *option == *on {
+    if was.allow_uac_control == *on {
         return PRELOGIN_EXIT_STATE_CHANGED;
     }
-    *option = *on;
     let request = ServiceIpcRequest::SetHostOptions {
-        options,
+        options: ServiceHostOptions {
+            allow_uac_control: *on,
+            ..was
+        },
         was: Some(was),
         // Somebody can still be faster than this request.
         state: Some(*shown),
@@ -867,33 +857,32 @@ pub fn parse_elevated_ipc_args(args: &[OsString]) -> Result<String, i32> {
 /// `ADMIN_REQUIRED`. Dedicated UAC commands and read-only queries stay excluded.
 pub fn is_elevated_ipc_allowed(req: &ServiceIpcRequest) -> bool {
     match req {
-        ServiceIpcRequest::SetPeerTagPolicy { policy } => policy.is_valid(),
-        // A legacy activation can also replace all the options. Only relay
-        // the displayed state, or an unconditional safety stop.
+        // A legacy activation can also replace all the options.
         ServiceIpcRequest::SetHostEnabled {
-            enabled,
-            initial_options,
-            state,
-        } => initial_options.is_none() && *enabled == state.is_some(),
-        ServiceIpcRequest::SetDefaultInboundPolicy { .. }
+            enabled: true,
+            initial_options: None,
+            state: Some(_),
+        }
+        | ServiceIpcRequest::SetUnattendedPin { .. }
+        | ServiceIpcRequest::SetUnattendedAuthMode { .. }
+        | ServiceIpcRequest::ConfirmTotpSetup { .. }
+        | ServiceIpcRequest::DisableTotp
+        | ServiceIpcRequest::ClearSecurityLog { .. } => true,
+        ServiceIpcRequest::SetHostEnabled { .. }
+        | ServiceIpcRequest::SetDefaultInboundPolicy { .. }
         | ServiceIpcRequest::SetPeerInboundPolicy { .. }
         | ServiceIpcRequest::SetPeerViewOnly { .. }
         | ServiceIpcRequest::SetRememberPolicy { .. }
         | ServiceIpcRequest::RevokeRememberedDevice { .. }
-        | ServiceIpcRequest::ClearSecurityLog { .. }
         | ServiceIpcRequest::SetAllowHevc { .. }
         | ServiceIpcRequest::SetAllowHostCurtain { .. }
         | ServiceIpcRequest::SetAutoLockOnDisconnect { .. }
         | ServiceIpcRequest::SetHostDisarmAt { .. }
         | ServiceIpcRequest::SetAllowGhostPointer { .. }
-        | ServiceIpcRequest::SetUnattendedPin { .. }
-        | ServiceIpcRequest::SetUnattendedAuthMode { .. }
         | ServiceIpcRequest::StartTotpSetup { .. }
-        | ServiceIpcRequest::ConfirmTotpSetup { .. }
-        | ServiceIpcRequest::DisableTotp
         | ServiceIpcRequest::IssueOneTimeCode { .. }
-        | ServiceIpcRequest::RevokeOneTimeCode { .. } => true,
-        ServiceIpcRequest::GetStatus
+        | ServiceIpcRequest::RevokeOneTimeCode { .. }
+        | ServiceIpcRequest::GetStatus
         | ServiceIpcRequest::QueryDesktop
         | ServiceIpcRequest::SendSas { .. }
         | ServiceIpcRequest::GetHostSnapshot
@@ -901,6 +890,7 @@ pub fn is_elevated_ipc_allowed(req: &ServiceIpcRequest) -> bool {
         | ServiceIpcRequest::DisconnectHostSession { .. }
         | ServiceIpcRequest::SetHostPrivacyPaused { .. }
         | ServiceIpcRequest::SetHostOptions { .. }
+        | ServiceIpcRequest::SetPeerTagPolicy { .. }
         | ServiceIpcRequest::GetSecurityLog
         | ServiceIpcRequest::GetDiagSummary
         | ServiceIpcRequest::GetTotpStatus
@@ -2300,28 +2290,15 @@ mod tests {
     }
 
     #[test]
-    fn the_option_helper_takes_nothing_but_one_known_switch_and_a_number() {
+    fn the_option_helper_takes_only_uac_control_and_a_state() {
         let parse = |args: &[&str]| {
-            let args: Vec<OsString> = args.iter().map(OsString::from).collect();
-            parse_host_option_args(&args).map(|HostOptionChange(name, on, state)| (name, on, state))
+            parse_host_option_args(&os(args)).map(|HostOptionChange(on, state)| (on, state))
         };
         let command = "--set-host-option";
-        for name in [
-            "shareClipboardToViewer",
-            "autoCreateVddOnHeadless",
-            "allowRemoteVddControl",
-            "cleanupTempVddOnDisconnect",
-            "allowUacControl",
-        ] {
-            assert_eq!(
-                parse(&[command, name, "on", "7"]),
-                Ok((name.into(), true, 7))
-            );
-            let most = u64::MAX.to_string();
-            let off = parse(&[command, name, "off", &most]);
-            assert_eq!(off, Ok((name.into(), false, u64::MAX)));
-        }
         let name = "allowUacControl";
+        assert_eq!(parse(&[command, name, "on", "7"]), Ok((true, 7)));
+        let most = u64::MAX.to_string();
+        assert_eq!(parse(&[command, name, "off", &most]), Ok((false, u64::MAX)));
         for wrong in [
             &[][..],
             &[command],
@@ -2334,6 +2311,10 @@ mod tests {
             &[command, name, "on", "-7"],
             &[command, name, "on", ""],
             &[command, name, "on", "18446744073709551616"],
+            &[command, "shareClipboardToViewer", "on", "7"],
+            &[command, "autoCreateVddOnHeadless", "on", "7"],
+            &[command, "allowRemoteVddControl", "on", "7"],
+            &[command, "cleanupTempVddOnDisconnect", "on", "7"],
             &[command, "allowuaccontrol", "on", "7"],
             &[command, "enabled", "on", "7"],
             &[command, "hostDisarmAtUnix", "on", "7"],
@@ -2362,7 +2343,7 @@ mod tests {
             }
             Ok(reply)
         };
-        let change = HostOptionChange("shareClipboardToViewer".into(), false, 7);
+        let change = HostOptionChange(false, 7);
         let none = |_: &ServiceIpcRequest| panic!("sent");
         use HostSettingsScope::{Admin, User};
         for (scope, supported, number, code) in [
@@ -2375,7 +2356,7 @@ mod tests {
             assert_eq!(change_host_option(&change, ask, none), code);
         }
         let ask = |_: &ServiceIpcRequest| shown(Admin, true, Some(7));
-        let same = HostOptionChange("shareClipboardToViewer".into(), true, 7);
+        let same = HostOptionChange(true, 7);
         assert_eq!(
             change_host_option(&same, ask, none),
             PRELOGIN_EXIT_STATE_CHANGED
@@ -2427,9 +2408,9 @@ mod tests {
             panic!("nothing sent");
         };
         assert_eq!(named, Some(7));
-        assert!(!options.share_clipboard_to_viewer && was.share_clipboard_to_viewer);
+        assert!(!options.allow_uac_control && was.allow_uac_control);
         let only = ServiceHostOptions {
-            share_clipboard_to_viewer: false,
+            allow_uac_control: false,
             ..was
         };
         assert_eq!(options, only);
@@ -2459,12 +2440,38 @@ mod tests {
     }
 
     #[test]
-    fn elevated_ipc_only_relays_individual_settings_actions() {
+    fn elevated_ipc_only_relays_checked_activation_credentials_and_log_clearing() {
         use ServiceIpcRequest as Request;
         for req in [
-            Request::SetPeerTagPolicy {
-                policy: Default::default(),
+            Request::SetHostEnabled {
+                enabled: true,
+                initial_options: None,
+                state: Some(7),
             },
+            Request::SetUnattendedPin {
+                enabled: true,
+                pin: Some("123456".into()),
+            },
+            Request::SetUnattendedPin {
+                enabled: false,
+                pin: None,
+            },
+            Request::SetUnattendedAuthMode {
+                mode: Default::default(),
+            },
+            Request::ConfirmTotpSetup {
+                secret_base32: String::new(),
+                code: String::new(),
+                mode: Default::default(),
+            },
+            Request::DisableTotp,
+            Request::ClearSecurityLog {
+                actor_label: "tester".into(),
+            },
+        ] {
+            assert!(is_elevated_ipc_allowed(&req));
+        }
+        for req in [
             Request::SetDefaultInboundPolicy {
                 policy: Default::default(),
             },
@@ -2484,11 +2491,8 @@ mod tests {
             },
             Request::SetRememberPolicy { enabled: true },
             Request::RevokeRememberedDevice { id: "n1".into() },
-            Request::ClearSecurityLog {
-                actor_label: "tester".into(),
-            },
             Request::SetHostEnabled {
-                enabled: true,
+                enabled: false,
                 initial_options: None,
                 state: Some(7),
             },
@@ -2504,31 +2508,14 @@ mod tests {
                 disarm_at_unix: None,
             },
             Request::SetAllowGhostPointer { enabled: false },
-            Request::SetUnattendedPin {
-                enabled: false,
-                pin: None,
-            },
-            Request::SetUnattendedAuthMode {
-                mode: Default::default(),
-            },
             Request::StartTotpSetup {
                 host_label: "desk".into(),
             },
-            Request::ConfirmTotpSetup {
-                secret_base32: String::new(),
-                code: String::new(),
-                mode: Default::default(),
-            },
-            Request::DisableTotp,
             Request::IssueOneTimeCode {
                 ttl_secs: 600,
                 view_only: true,
             },
             Request::RevokeOneTimeCode { id: "otc".into() },
-        ] {
-            assert!(is_elevated_ipc_allowed(&req));
-        }
-        for req in [
             Request::GetHostSnapshot,
             Request::GetSecurityLog,
             Request::ListOneTimeCodes,
@@ -2542,6 +2529,14 @@ mod tests {
                 options: Default::default(),
                 was: None,
                 state: None,
+            },
+            Request::SetHostOptions {
+                options: ServiceHostOptions {
+                    allow_uac_control: true,
+                    ..Default::default()
+                },
+                was: Some(Default::default()),
+                state: Some(7),
             },
             Request::SetHostEnabled {
                 enabled: true,
@@ -2567,8 +2562,26 @@ mod tests {
                 otp: None,
                 pause: None,
             },
+            Request::SetSettingsProtection {
+                expected_revision: 1,
+                remote: Default::default(),
+                local: Default::default(),
+            },
             Request::RecoverSettingsProtection {
                 clear_credentials: true,
+            },
+            Request::SetPeerTagPolicy {
+                policy: Default::default(),
+            },
+            Request::SetPeerTagPolicy {
+                policy: tailnet_desk_protocol::PeerTagPolicy {
+                    network: "office".into(),
+                    dns_suffix: "office.ts.net".into(),
+                    tags: vec!["tag:studio".into()],
+                    blocked_tags: vec!["tag:guest".into()],
+                    inactive_tags: vec!["tag:studio".into()],
+                    disabled: false,
+                },
             },
             Request::SetPeerTagPolicy {
                 policy: tailnet_desk_protocol::PeerTagPolicy {
@@ -2615,16 +2628,11 @@ mod tests {
     }
 
     #[test]
-    fn elevated_ipc_preserves_tag_modes_and_service_denials() {
-        let req = ServiceIpcRequest::SetPeerTagPolicy {
-            policy: tailnet_desk_protocol::PeerTagPolicy {
-                network: "office".into(),
-                dns_suffix: "office.ts.net".into(),
-                tags: vec!["tag:studio".into()],
-                blocked_tags: vec!["tag:guest".into()],
-                inactive_tags: vec!["tag:studio".into()],
-                disabled: false,
-            },
+    fn elevated_ipc_preserves_the_activation_state_and_service_denials() {
+        let req = ServiceIpcRequest::SetHostEnabled {
+            enabled: true,
+            initial_options: None,
+            state: Some(7),
         };
         let (exit, reply) = elevated_exchange(&req, |received| {
             assert_eq!(received, &req);
@@ -2644,32 +2652,25 @@ mod tests {
     }
 
     #[test]
-    fn elevated_ipc_returns_the_issued_code_to_the_approved_launcher() {
-        use tailnet_desk_protocol::{OneTimeCodeIssued, OneTimeCodeSummary};
-        let req = ServiceIpcRequest::IssueOneTimeCode {
-            ttl_secs: 600,
-            view_only: true,
-        };
+    fn elevated_ipc_returns_the_confirmed_auth_mode_to_the_approved_launcher() {
+        use tailnet_desk_protocol::{TotpStatus, UnattendedAuthMode};
+        let mode = UnattendedAuthMode::PinAndTotp;
+        let req = ServiceIpcRequest::SetUnattendedAuthMode { mode };
         let (exit, reply) = elevated_exchange(&req, |received| {
             assert_eq!(received, &req);
-            Ok(Some(ServiceIpcResponse::OneTimeCodeIssuedResponse {
-                issued: OneTimeCodeIssued {
-                    summary: OneTimeCodeSummary {
-                        id: "issued".into(),
-                        hint: "42".into(),
-                        view_only: true,
-                        created_at_unix: 100,
-                        expires_at_unix: 700,
-                    },
-                    code: "example42".into(),
+            Ok(Some(ServiceIpcResponse::TotpStatusResponse {
+                status: TotpStatus {
+                    mode,
+                    configured: true,
+                    updated_at_unix: Some(100),
                 },
             }))
         });
         assert_eq!(exit, PRELOGIN_EXIT_OK);
         assert!(matches!(
             reply,
-            Ok(ServiceIpcResponse::OneTimeCodeIssuedResponse { issued })
-                if issued.code == "example42" && issued.summary.view_only
+            Ok(ServiceIpcResponse::TotpStatusResponse { status })
+                if status.configured && status.mode == mode
         ));
     }
 
@@ -2743,30 +2744,30 @@ mod tests {
 
     #[test]
     fn elevated_ipc_helper_rejects_a_disallowed_request_even_from_a_connected_desktop() {
-        let (pipe, name) = elevated_pipe();
-        let stop = Default::default();
         let session = crate::desktop::current_session().unwrap();
-        thread::scope(|scope| {
-            let helper = scope.spawn(|| {
-                relay_elevated_ipc(&name, session, |_| panic!("unexpected forwarded request"))
+        for req in [
+            ServiceIpcRequest::GetHostSnapshot,
+            ServiceIpcRequest::RevokeOneTimeCode { id: "otc".into() },
+        ] {
+            let (pipe, name) = elevated_pipe();
+            let stop = Default::default();
+            thread::scope(|scope| {
+                let helper = scope.spawn(|| {
+                    relay_elevated_ipc(&name, session, |_| panic!("unexpected forwarded request"))
+                });
+                crate::worker_ipc::accept_worker_pipe(
+                    &pipe,
+                    None,
+                    Some(std::process::id()),
+                    &stop,
+                    ELEVATED_PIPE_TIMEOUT,
+                )
+                .unwrap();
+                crate::worker_ipc::send_worker_message(&pipe, &stop, &req, ELEVATED_PIPE_TIMEOUT)
+                    .unwrap();
+                assert_eq!(helper.join().unwrap(), PRELOGIN_EXIT_INVALID_ARGS);
             });
-            crate::worker_ipc::accept_worker_pipe(
-                &pipe,
-                None,
-                Some(std::process::id()),
-                &stop,
-                ELEVATED_PIPE_TIMEOUT,
-            )
-            .unwrap();
-            crate::worker_ipc::send_worker_message(
-                &pipe,
-                &stop,
-                &ServiceIpcRequest::GetHostSnapshot,
-                ELEVATED_PIPE_TIMEOUT,
-            )
-            .unwrap();
-            assert_eq!(helper.join().unwrap(), PRELOGIN_EXIT_INVALID_ARGS);
-        });
+        }
     }
 
     #[test]

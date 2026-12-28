@@ -105,19 +105,7 @@ impl HostOption {
         })
     }
 
-    /// The others, as the elevated helper of the service calls them.
-    fn shared(self) -> Option<(&'static str, bool)> {
-        Some(match self {
-            ShareClipboard(on) => ("shareClipboardToViewer", on),
-            AutoCreateDisplay(on) => ("autoCreateVddOnHeadless", on),
-            RemoteDisplayControl(on) => ("allowRemoteVddControl", on),
-            CleanUpDisplays(on) => ("cleanupTempVddOnDisconnect", on),
-            UacControl(on) => ("allowUacControl", on),
-            _ => return None,
-        })
-    }
-
-    /// They share one request. `was` differs in this option only. An older service
+    /// Five switches share one request. `was` differs in this option only. An older service
     /// takes all of them, so they have to be those that it has.
     fn shared_request(self, live: &HostConfigDto, state: Option<u64>) -> Request {
         let mut options = live.options();
@@ -206,16 +194,13 @@ fn only_takes_away(before: &ServiceHostOptions, after: &ServiceHostOptions) -> b
     both == *after
 }
 
-/// Keep a restriction in the files even if the service lost the answer. Wait for
-/// the initial reply first: an admin refusal must leave both copies unchanged
-/// while the user decides. Never grant access without a confirmed service change
-/// or, if none runs, local authorization.
+/// Keep a restriction in the files even if the service lost the answer, except
+/// for shared Admin switches that require a checked click. Never grant access
+/// without a confirmed service change or, if none runs, local authorization.
 ///
 /// `ask` gives what the service shows afterwards, or `None` if none runs. It calls its
 /// argument once it knows that one runs, before it sends anything. The caller holds
 /// `preferences_gate`.
-///
-/// If only an administrator may change it, the files stay as they are: see [`confirm`].
 ///
 /// Returns the option with the value that is in force now. Somebody else may have changed
 /// it right after this request.
@@ -234,27 +219,37 @@ pub(crate) fn change_everywhere(
     } else {
         host_known
     };
-    let (before, may_refuse) = {
+    let (before, admin_snapshot) = {
         let inner = state.lock()?;
-        let confirmed_first = inner.config().options_need_confirmation;
-        let shared = option.shared().is_some();
-        (in_files(&inner), shared && confirmed_first)
+        (in_files(&inner), inner.config().options_need_confirmation)
     };
     let with = |option: HostOption| {
         let mut after = before.clone();
         option.set(&mut after);
         after
     };
+    let needs_checked_click = admin_snapshot && option.own_request().is_none();
     let mut reached = false;
     let shown = ask(&mut || reached = true);
+    let refused = shown.as_ref().is_err_and(|error| {
+        if admin_snapshot {
+            // A dedicated request may have taken effect if the readback failed.
+            // Never mirror an explicit refusal, including a rejected settings proof.
+            return error != UNCHECKED;
+        }
+        matches!(
+            error.as_str(),
+            ADMIN_REQUIRED | SERVICE_OUTDATED | STATE_CHANGED
+        )
+    });
     let done = reached
-        && !may_refuse
-        && !shown.as_ref().is_err_and(|error| needs_admin(error))
+        && !needs_checked_click
+        && !refused
         && known
         && only_takes_away(&before, &with(option))
         && files.save(state, option).is_ok();
     let Some(Seen { now: shown, lost }) = shown? else {
-        if may_refuse || option.needs_service() {
+        if option.needs_service() || needs_checked_click {
             return Err(UNAVAILABLE.into());
         }
         authorize(option.operation(&before, &with(option)))?;
@@ -287,34 +282,19 @@ pub(crate) fn change_everywhere(
     }
 }
 
-/// After [`change_everywhere`] was refused because the settings belong to an administrator.
-/// `clicked` is the state that the user saw. `prompt` asks Windows for the consent and has the
-/// helper of the service change this option. `look` gives what the service shows then.
-///
-/// Only for a click, never for a value that the app sends by itself. The caller holds no gate:
-/// the user may take a while. `None` if this does not help, and the refusal stands.
-pub(crate) fn confirm(
+/// Only secure-desktop control can retry an administrator refusal through the
+/// Windows helper. Verify the state the user clicked before asking for consent.
+/// The caller holds no gate while the user decides.
+pub(crate) fn confirm_uac_control(
     state: &AppState,
     option: HostOption,
     clicked: Option<&str>,
-    prompt: impl FnOnce(&'static str, bool, u64) -> R<()>,
-    mut single: impl FnMut(&Request) -> R<super::Response>,
+    prompt: impl FnOnce(bool, u64) -> R<()>,
     look: impl FnOnce() -> R<Option<HostConfigDto>>,
 ) -> Option<R<Seen>> {
-    if let Some(req) = option.own_request() {
-        // A dedicated request can only touch its named value. Still require
-        // both a positive acknowledgement and a fresh, matching service read.
-        let asked = change(&mut single, req);
-        let now = look();
-        return Some(asked.and_then(|_| {
-            let now = now?.ok_or(UNAVAILABLE)?;
-            if option.in_service(&now) != Some(option) {
-                return Err(crate::prelogin::ELEVATION_UNCLEAR.into());
-            }
-            Ok(Seen { now, lost: None })
-        }));
-    }
-    let (name, on) = option.shared()?;
+    let UacControl(on) = option else {
+        return None;
+    };
     let shown = {
         let inner = state.lock().ok()?;
         if inner.elevated {
@@ -335,7 +315,7 @@ pub(crate) fn confirm(
     {
         return Some(Err(STATE_CHANGED.into()));
     }
-    let asked = prompt(name, on, number);
+    let asked = prompt(on, number);
     // Also after a refusal: the page may show something old.
     let now = look();
     Some(match asked {
@@ -361,7 +341,7 @@ pub(crate) fn look_again(app: &AppHandle) -> R<Option<HostConfigDto>> {
     })
 }
 
-/// Whether [`confirm`] may help after this error.
+/// Only an explicit refusal may trigger an allowlisted administrator helper.
 pub(crate) fn needs_admin(error: &str) -> bool {
     error == ADMIN_REQUIRED
 }
@@ -391,7 +371,7 @@ pub(crate) fn change_in_service(
     clicked: Option<&str>,
     known: &mut dyn FnMut(),
 ) -> R<Option<Seen>> {
-    if option.shared().is_none() {
+    if option.own_request().is_some() {
         return run_link(app, false, known, |link| {
             press(link, option, dir, None, &mut || {})
         });
@@ -436,22 +416,38 @@ fn press(
                 {
                     return Err(STATE_CHANGED.into());
                 }
-                // This is only a preflight. Never infer consent from a lost reply.
                 let request = option.shared_request(&live, live.service_state());
-                let result = change(link.pipe, request);
-                link.read(false)?;
-                return Err(result.err().unwrap_or_else(|| STATE_CHANGED.into()));
+                if matches!(option, UacControl(_)) {
+                    // Preflight only. Never infer consent from a lost reply.
+                    let result = change(link.pipe, request);
+                    link.read(false)?;
+                    return Err(result.err().unwrap_or_else(|| STATE_CHANGED.into()));
+                }
+                request
+            } else {
+                known();
+                if live.service_state().is_none() {
+                    // Older services take every option, including those only in this file.
+                    crate::preferences::ensure_readable(dir)?;
+                }
+                option.shared_request(&live, None)
             }
-            known();
-            if live.service_state().is_none() {
-                // An older service gets all of them, and some are only in this file. The
-                // defaults that stand in for it must not replace what the service has.
-                crate::preferences::ensure_readable(dir)?;
-            }
-            option.shared_request(&live, None)
         }
     };
-    send(link, request, |now| option.in_service(now) == Some(option))
+    let seen = send(link, request, |now| option.in_service(now) == Some(option))?;
+    if clicked.is_some() {
+        // A checked click cannot be mirrored from a legacy or different host.
+        if !seen.now.checked_host_options || seen.now.service_state().is_none() {
+            return Err(SERVICE_OUTDATED.into());
+        }
+        if !seen.now.settings_scope.is_admin() || seen.now.connection_unchecked {
+            return Err(STATE_CHANGED.into());
+        }
+        if let Some(error) = seen.lost {
+            return Err(error);
+        }
+    }
+    Ok(seen)
 }
 
 /// Turns hosting of the service on, if it still is what the user saw: `shown`. `None` means
@@ -538,6 +534,8 @@ mod tests {
         /// And nothing can be read after it.
         IsLostForGood,
         SaysNo,
+        /// A previous release still demands elevation for ordinary switches.
+        RequiresAdmin,
         /// Somebody else is a moment faster.
         ComesAfter(HostOption),
         /// Somebody else changes this right after it, before the app looks.
@@ -641,7 +639,12 @@ mod tests {
                                 message: "settings locked".into(),
                             });
                         }
-                        if admin && matches!(req, Request::SetHostOptions { .. }) {
+                        let uac = matches!(
+                            req,
+                            Request::SetHostOptions { options, was: Some(was), .. }
+                                if options.allow_uac_control != was.allow_uac_control
+                        );
+                        if answer == Answer::RequiresAdmin || (admin && uac) {
                             return Ok(Response::Error {
                                 code: ErrorCode::Unauthorized,
                                 message: "administrator required for host configuration".into(),
@@ -664,7 +667,11 @@ mod tests {
                         if let Answer::ComesAfter(option) = answer {
                             other(option);
                         }
-                        let reply = service.answer(req);
+                        let reply = if admin && matches!(req, Request::SetHostOptions { .. }) {
+                            checked_change(service, req)
+                        } else {
+                            service.answer(req)
+                        };
                         if let Answer::ComesBefore(option) | Answer::IsLostBefore(option) = answer {
                             other(option);
                         }
@@ -740,7 +747,7 @@ mod tests {
                     true => Err(UNAVAILABLE.into()),
                     false => Ok(self.service.is_some()),
                 };
-                if option.shared().is_none() {
+                if option.own_request().is_some() {
                     return self.link_as(running, known, |link| {
                         press(link, option, &dir, None, &mut || {})
                     });
@@ -767,8 +774,8 @@ mod tests {
             };
             let state = self.state.clone();
             let pc = std::cell::RefCell::new(&mut *self);
-            let prompt = |name, on, state| {
-                let action = ElevatedServiceAction::SetHostOption { name, on, state };
+            let prompt = |on, state| {
+                let action = ElevatedServiceAction::SetUacControl { on, state };
                 let args = action.args_vec();
                 assert_eq!(action.args_str(), args.join(" "));
                 prompt(
@@ -777,8 +784,7 @@ mod tests {
                 )
             };
             let look = || Ok(Some(pc.borrow_mut().look()));
-            let never = |_: &Request| -> R<Response> { panic!("unexpected dedicated request") };
-            let Some(seen) = confirm(&state, option, clicked, prompt, never, look) else {
+            let Some(seen) = confirm_uac_control(&state, option, clicked, prompt, look) else {
                 return Err(error);
             };
             let seen = seen?;
@@ -1016,6 +1022,30 @@ mod tests {
         }
     }
 
+    // The private store has no Windows principal. Check the token before
+    // passing the change to the manager; its own tests cover the scope check.
+    fn checked_change(service: &HostManager, req: &Request) -> Response {
+        let mut request = req.clone();
+        let Request::SetHostOptions { state, .. } = &mut request else {
+            panic!("unexpected request");
+        };
+        let Response::HostSnapshot { state: live, .. } = service.answer(&Request::GetHostSnapshot)
+        else {
+            panic!("no snapshot");
+        };
+        if state.take() != live {
+            return Response::Error {
+                code: ErrorCode::Internal,
+                message: tailnet_desk_service::STATE_CHANGED_MSG.into(),
+            };
+        }
+        service.answer(&request)
+    }
+
+    fn no_prompt(_: &HostManager, _: [String; 4]) -> R<()> {
+        panic!("unexpected UAC")
+    }
+
     /// The helper after a "yes".
     fn helper(service: &HostManager, args: [String; 4]) -> R<()> {
         use tailnet_desk_service::prelogin as sp;
@@ -1027,20 +1057,7 @@ mod tests {
             }
             Ok(reply)
         };
-        // This test's private store has no Windows principal. The manager tests cover
-        // the real scope check with a simulated service.
-        let send = |req: &Request| {
-            let mut request = req.clone();
-            let Request::SetHostOptions { state, .. } = &mut request else {
-                panic!("unexpected request");
-            };
-            let response = service.answer(&Request::GetHostSnapshot);
-            let Response::HostSnapshot { state: live, .. } = response else {
-                panic!("no snapshot");
-            };
-            assert_eq!(state.take(), live);
-            Ok(Some(service.answer(&request)))
-        };
+        let send = |req: &Request| Ok(Some(checked_change(service, req)));
         match sp::change_host_option(&change, ask, send) {
             sp::PRELOGIN_EXIT_OK => Ok(()),
             sp::PRELOGIN_EXIT_STATE_CHANGED => Err(STATE_CHANGED.into()),
@@ -1056,7 +1073,7 @@ mod tests {
         UacControl,
     ];
 
-    /// The settings of an administrator, with this option turned `on` there and in the files.
+    /// The settings of an administrator, with this value there and in the files.
     fn of_admin(option: HostOption) -> Pc {
         let mut pc = Pc::new();
         pc.press(option).unwrap();
@@ -1067,71 +1084,47 @@ mod tests {
     }
 
     #[test]
-    fn cancelled_administrator_option_never_changes_the_local_copy() {
-        let mut pc = Pc::with(&[Curtain(true)]);
-        let state = pc.state.clone();
-        let files = Files {
-            dir: &pc.dir,
-            store: &pc.store,
-        };
-        let refused = change_everywhere(
-            &state,
-            &files,
-            Curtain(false),
-            |reached| {
-                reached();
-                Err(ADMIN_REQUIRED.into())
-            },
-            |_| panic!("fell back to the app"),
-        );
-        assert_eq!(refused.unwrap_err(), ADMIN_REQUIRED);
-        assert!(pc.saved().allow_host_curtain);
-        let mut refreshed = false;
-        let result = confirm(
-            &state,
-            Curtain(false),
-            None,
-            |_, _, _| panic!("sent a shared option"),
-            |req| {
-                assert_eq!(req, &Request::SetAllowHostCurtain { enabled: false });
-                Err(crate::prelogin::UAC_CANCELLED.into())
-            },
-            || {
-                refreshed = true;
-                Ok(Some(pc.look()))
-            },
-        );
-        assert!(refreshed);
-        assert_eq!(
-            result.unwrap().err().unwrap(),
-            crate::prelogin::UAC_CANCELLED
-        );
-        assert!(pc.saved().allow_host_curtain);
+    fn ordinary_options_never_elevate_or_mirror_on_legacy_admin_refusal() {
+        for (before, wanted) in [
+            (ShareClipboard(true), ShareClipboard(false)),
+            (AutoCreateDisplay(true), AutoCreateDisplay(false)),
+            (RemoteDisplayControl(true), RemoteDisplayControl(false)),
+            (CleanUpDisplays(false), CleanUpDisplays(true)),
+            (Curtain(true), Curtain(false)),
+            (Hevc(true), Hevc(false)),
+            (AutoLock(false), AutoLock(true)),
+            (GhostPointer(true), GhostPointer(false)),
+            (DisarmAt(None), DisarmAt(Some(4_000_000_000))),
+        ] {
+            let mut pc = of_admin(before);
+            let shown = pc.look();
+            let clicked = wanted
+                .own_request()
+                .is_none()
+                .then_some(shown.state.as_str());
+            let files = pc.saved();
+            pc.answer = Answer::RequiresAdmin;
+            assert_eq!(
+                pc.click(wanted, clicked, no_prompt).unwrap_err(),
+                SERVICE_OUTDATED,
+                "{wanted:?}"
+            );
+            assert_eq!(pc.sent.len(), 1);
+            assert_eq!(pc.saved(), files);
+            assert_eq!(pc.look().options(), shown.options());
+            pc.answer = Answer::Arrives;
+            assert_eq!(pc.click(wanted, clicked, no_prompt), Ok(wanted));
+            assert_eq!(wanted.as_in(&pc.saved()), wanted);
+        }
     }
 
     #[test]
-    fn elevated_option_rejects_an_ack_if_the_service_still_shows_the_old_value() {
-        let mut pc = Pc::new();
-        pc.press(Curtain(true)).unwrap();
-        let state = pc.state.clone();
-        let result = confirm(
-            &state,
-            Curtain(false),
-            None,
-            |_, _, _| panic!("sent a shared option"),
-            |_| {
-                Ok(Response::Ack {
-                    ok: true,
-                    detail: String::new(),
-                })
-            },
-            || Ok(Some(pc.look())),
-        );
-        assert_eq!(
-            result.unwrap().err().unwrap(),
-            crate::prelogin::ELEVATION_UNCLEAR
-        );
-        assert!(pc.saved().allow_host_curtain);
+    fn uac_control_requires_a_matching_readback_even_after_helper_success() {
+        let mut pc = of_admin(UacControl(true));
+        let shown = pc.look();
+        let result = pc.click(UacControl(false), Some(&shown.state), |_, _| Ok(()));
+        assert_eq!(result.unwrap_err(), STATE_CHANGED);
+        assert!(pc.saved().allow_uac_control);
     }
 
     #[test]
@@ -1144,10 +1137,12 @@ mod tests {
             let wanted = option(on.in_service(&first) != Some(on));
             let files = pc.saved();
             // No host file exists yet. A newly registered policy has an
-            // administrator owner, so this click lacks a confirmed state.
+            // administrator owner, so this click lacks a checked state.
             pc.admin = true;
-            let never = |_: &HostManager, _| -> R<()> { panic!("unexpected UAC") };
-            assert_eq!(pc.click(wanted, None, never).unwrap_err(), STATE_CHANGED);
+            assert_eq!(
+                pc.click(wanted, None, no_prompt).unwrap_err(),
+                STATE_CHANGED
+            );
             assert!(pc.sent.is_empty());
             assert_eq!(pc.saved(), files);
             let shown = pc.look();
@@ -1159,27 +1154,30 @@ mod tests {
     }
 
     #[test]
-    fn an_option_of_an_administrator_changes_after_one_confirmation() {
+    fn only_uac_control_asks_windows_after_a_checked_admin_click() {
         for option in SHARED {
             for on in [true, false] {
                 let mut pc = of_admin(option(!on));
                 let shown = pc.look();
                 let (mut service, mut files) = (shown.options(), pc.saved());
-                let mut asked = 0;
+                let mut asked = false;
                 let yes = |service: &HostManager, args| {
-                    asked += 1;
+                    asked = true;
                     helper(service, args)
                 };
                 let wanted = option(on);
                 assert_eq!(pc.click(wanted, Some(&shown.state), yes), Ok(wanted));
-                assert_eq!(asked, 1);
-                assert!(matches!(
-                    pc.sent.as_slice(),
-                    [Request::SetHostOptions { state: Some(n), was: Some(_), .. }]
-                        if Some(*n) == shown.service_state()
-                ));
+                assert_eq!(asked, matches!(wanted, UacControl(_)));
                 wanted.set(&mut service);
                 wanted.set(&mut files);
+                assert_eq!(
+                    pc.sent,
+                    [Request::SetHostOptions {
+                        options: service.clone(),
+                        was: Some(shown.options()),
+                        state: shown.service_state(),
+                    }]
+                );
                 assert_eq!(pc.look().options(), service, "{wanted:?}");
                 assert_eq!(pc.saved(), files, "{wanted:?}");
             }
@@ -1187,38 +1185,44 @@ mod tests {
     }
 
     #[test]
-    fn an_option_of_an_administrator_stays_everywhere_without_a_confirmation() {
-        let never = |_: &HostManager, _: [String; 4]| -> R<()> { panic!("asked Windows") };
+    fn a_stale_or_locked_admin_click_changes_neither_copy() {
         for option in SHARED {
             for on in [true, false] {
                 let mut pc = of_admin(option(!on));
                 let shown = pc.look();
                 let (service, files) = (shown.options(), pc.saved());
                 let (wanted, seen) = (option(on), Some(shown.state.as_str()));
-                let no = |_: &HostManager, _| Err("no".into());
-                assert_eq!(pc.click(wanted, seen, no).unwrap_err(), "no");
-                let failed = |_: &HostManager, _| Err("failed".into());
-                assert_eq!(pc.click(wanted, seen, failed).unwrap_err(), "failed");
-                assert_eq!(pc.saved(), files);
-                assert_eq!(pc.look().options(), service);
-                // Not a click, or not on what is there now.
-                assert_eq!(pc.click(wanted, None, never).unwrap_err(), STATE_CHANGED);
-                let old = pc.click(wanted, Some("stale"), never);
+                assert_eq!(
+                    pc.click(wanted, None, no_prompt).unwrap_err(),
+                    STATE_CHANGED
+                );
+                let old = pc.click(wanted, Some("stale"), no_prompt);
                 assert_eq!(old.unwrap_err(), STATE_CHANGED);
-                // The settings lock comes first.
                 pc.answer = Answer::SaysNo;
-                assert_eq!(pc.click(wanted, seen, never).unwrap_err(), SETTINGS_LOCKED);
+                assert_eq!(
+                    pc.click(wanted, seen, no_prompt).unwrap_err(),
+                    SETTINGS_LOCKED
+                );
                 pc.answer = Answer::Arrives;
                 pc.old = true;
-                let outdated = pc.click(wanted, Some("s"), never);
+                let outdated = pc.click(wanted, Some("s"), no_prompt);
                 assert_eq!(outdated.unwrap_err(), SERVICE_OUTDATED);
                 pc.old = false;
-                // Something else changes while the user reads the question.
-                let late = |service: &HostManager, args| {
-                    service.answer(&Request::SetAllowGhostPointer { enabled: false });
-                    helper(service, args)
+                assert_eq!(pc.saved(), files);
+                assert_eq!(pc.look().options(), service);
+
+                // Another change wins before the checked write, or during consent.
+                let raced = if matches!(wanted, UacControl(_)) {
+                    let late = |service: &HostManager, args| {
+                        service.answer(&Request::SetAllowGhostPointer { enabled: false });
+                        helper(service, args)
+                    };
+                    pc.click(wanted, seen, late)
+                } else {
+                    pc.answer = Answer::ComesAfter(GhostPointer(false));
+                    pc.click(wanted, seen, no_prompt)
                 };
-                assert_eq!(pc.click(wanted, seen, late).unwrap_err(), STATE_CHANGED);
+                assert_eq!(raced.unwrap_err(), STATE_CHANGED);
                 let now = ServiceHostOptions {
                     allow_ghost_pointer: false,
                     ..service
@@ -1227,17 +1231,57 @@ mod tests {
                 assert_eq!(pc.saved(), files, "{wanted:?}");
             }
         }
-        // The other five go through for whoever is signed in, and no administrator is asked twice.
-        let mut pc = of_admin(ShareClipboard(true));
-        let shown = pc.look().state;
-        assert_eq!(
-            pc.click(Curtain(true), Some(&shown), never),
-            Ok(Curtain(true))
-        );
-        pc.state.lock().unwrap().elevated = true;
-        assert!(!pc.look().options_need_confirmation);
-        let refused = pc.click(ShareClipboard(false), Some(&shown), never);
-        assert_eq!(refused.unwrap_err(), ADMIN_REQUIRED);
+    }
+
+    #[test]
+    fn a_cancelled_or_failed_uac_prompt_changes_neither_copy() {
+        for on in [true, false] {
+            let mut pc = of_admin(UacControl(!on));
+            let shown = pc.look();
+            let files = pc.saved();
+            for error in [crate::prelogin::UAC_CANCELLED, "failed"] {
+                let refuse = |_: &HostManager, _| Err(error.into());
+                let refused = pc.click(UacControl(on), Some(&shown.state), refuse);
+                assert_eq!(refused.unwrap_err(), error);
+                assert_eq!(pc.saved(), files);
+                assert_eq!(pc.look().options(), shown.options());
+            }
+        }
+    }
+
+    #[test]
+    fn admin_auto_lock_is_kept_after_a_lost_reply_but_not_a_refusal() {
+        let mut pc = of_admin(AutoLock(false));
+        pc.answer = Answer::SaysNo;
+        let refused = pc.click(AutoLock(true), None, no_prompt);
+        assert_eq!(refused.unwrap_err(), SETTINGS_LOCKED);
+        assert!(!pc.saved().auto_lock_on_disconnect);
+        assert!(!pc.look().auto_lock_on_disconnect);
+
+        pc.answer = Answer::IsLostForGood;
+        for on in [true, false] {
+            let lost = pc.click(AutoLock(on), None, no_prompt);
+            assert_eq!(lost.unwrap_err(), UNCHECKED);
+            // Only the restriction survives locally without confirmation.
+            assert!(pc.saved().auto_lock_on_disconnect);
+            assert_eq!(pc.look().auto_lock_on_disconnect, on);
+        }
+    }
+
+    #[test]
+    fn a_checked_click_with_a_lost_reply_requires_a_service_readback() {
+        for (answer, expected) in [
+            (Answer::IsLost, Ok(ShareClipboard(false))),
+            (Answer::IsLostBefore(ShareClipboard(true)), Err(UNAVAILABLE)),
+            (Answer::IsLostForGood, Err(UNCHECKED)),
+        ] {
+            let mut pc = of_admin(ShareClipboard(true));
+            let shown = pc.look().state;
+            pc.answer = answer;
+            let done = pc.click(ShareClipboard(false), Some(&shown), no_prompt);
+            assert_eq!(done, expected.map_err(str::to_owned));
+            assert_eq!(pc.saved().share_clipboard_to_viewer, expected.is_err());
+        }
     }
 
     #[test]
@@ -1245,8 +1289,11 @@ mod tests {
         let mut pc = of_admin(ShareClipboard(true));
         let shown = pc.look().state;
         let files = pc.saved();
-        let never = |_: &HostManager, _: [String; 4]| -> R<()> { panic!("asked Windows") };
-        let click = |pc: &mut Pc| pc.click(ShareClipboard(false), Some(&shown), never);
+        let click = |pc: &mut Pc| pc.click(ShareClipboard(false), Some(&shown), no_prompt);
+        pc.state.lock().unwrap().elevated = true;
+        assert!(!pc.look().options_need_confirmation);
+        assert_eq!(click(&mut pc).unwrap_err(), ADMIN_REQUIRED);
+        pc.state.lock().unwrap().elevated = false;
         pc.unchecked_options = true;
         assert_eq!(click(&mut pc).unwrap_err(), SERVICE_OUTDATED);
         pc.unchecked_options = false;
@@ -1262,7 +1309,7 @@ mod tests {
     #[test]
     fn a_confirmed_change_without_a_clear_answer_is_looked_up() {
         for arrives in [true, false] {
-            let mut pc = of_admin(ShareClipboard(true));
+            let mut pc = of_admin(UacControl(true));
             let shown = pc.look().state;
             let unclear = |service: &HostManager, args| {
                 if arrives {
@@ -1270,11 +1317,11 @@ mod tests {
                 }
                 Err(OPTION_UNCLEAR.into())
             };
-            let done = pc.click(ShareClipboard(false), Some(&shown), unclear);
+            let done = pc.click(UacControl(false), Some(&shown), unclear);
             assert_eq!(done.is_ok(), arrives);
             assert!(arrives || done == Err(OPTION_UNCLEAR.into()));
-            assert_eq!(pc.look().share_clipboard_to_viewer, !arrives);
-            assert_eq!(pc.saved().share_clipboard_to_viewer, !arrives);
+            assert_eq!(pc.look().allow_uac_control, !arrives);
+            assert_eq!(pc.saved().allow_uac_control, !arrives);
         }
     }
 

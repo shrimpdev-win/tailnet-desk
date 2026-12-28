@@ -811,8 +811,13 @@ const tagShot = async (p, name) => {
   await tagInput(p).scrollIntoViewIfNeeded();
   await shot(p, name);
 };
+const tagEditorReady = p => p.locator('#peer-tag-access:not([aria-busy]) #peer-tag-allow:enabled').waitFor();
+const expectQuietTagEditor = async p => {
+  assert.equal(await p.locator('[aria-modal=true]').count(), 1, 'only the settings sheet is open');
+  assert.deepEqual(await toasts(p), [], 'tag changes do not announce a result');
+};
 const expectRegistry = async (p, policy) => {
-  await p.locator('#peer-tag-access:not([aria-busy]) #peer-tag-allow:enabled').waitFor();
+  await tagEditorReady(p);
   assert.deepEqual(await savedTags(p), policy);
   const rows = await p.locator('.peer-tag-row').evaluateAll(list => Object.fromEntries(list.map(el => [
     el.dataset.tag, [el.querySelector('.peer-tag-enabled[role=switch]')?.getAttribute('aria-checked'),
@@ -828,21 +833,16 @@ const expectRegistry = async (p, policy) => {
 const addTag = async (p, text) => {
   await tagInput(p).fill(text);
   await p.locator('#add-peer-tag').click();
-  await p.locator('#peer-tag-allow:enabled').waitFor();
+  await tagEditorReady(p);
   assert.equal(await tagInput(p).inputValue(), '');
 };
-const confirmTagChange = async p => {
-  await p.locator('#cancel-peer-tags:focus').waitFor();
-  await p.locator('#confirm-peer-tags').click();
-};
-const confirmClearTags = async p => {
+const removeLastTag = async p => {
   await p.locator('.peer-tag-row .peer-tag-del').click();
-  await confirmTagChange(p);
+  await tagEditorReady(p);
+  await p.locator('.peer-tag-row').waitFor({ state: 'detached' });
 };
 const clearTags = async p => {
-  await confirmClearTags(p);
-  await p.locator('#peer-tag-allow:enabled').waitFor();
-  await p.locator('.peer-tag-row').waitFor({ state: 'detached' });
+  await removeLastTag(p);
   assert.deepEqual(await savedTags(p), noTagLimit);
 };
 const deniedByTag = async (p, peerId, why = 'Peer tag not allowed') => {
@@ -872,6 +872,7 @@ const peerTagAccess = browser => scenario(launcher(browser, {
   await expectPeers(p, OFFICE, STUDY, HTPC, PARENTS, NAS);
   await pick(p, PARENTS, 'ctx-pin');
   await row(p, PARENTS).locator('.pin-mark').waitFor();
+  await clearToasts(p);
   await settings(p);
   assert.equal(await tagToggle(p).isDisabled(), true);
   assert.equal(await tagInput(p).inputValue(), '');
@@ -912,14 +913,9 @@ const peerTagAccess = browser => scenario(launcher(browser, {
   await deniedByTag(p, OFFICE);
   // Toggle switch OFF pauses restriction while preserving all registered tags.
   await tagToggle(p).click();
-  await p.getByRole('alertdialog', { name: '태그 제한을 비활성화할까요?' }).waitFor();
-  await p.locator('#cancel-peer-tags:focus').press('Enter');
-  await expectRegistry(p, mixedTags);
-  await expectPeers(p, STUDY);
-  await tagToggle(p).click();
-  await confirmTagChange(p);
   await expectPeers(p, OFFICE, STUDY, HTPC, PARENTS, NAS);
   await expectRegistry(p, { ...mixedTags, disabled: true });
+  await expectQuietTagEditor(p);
   assert.equal(await p.locator('#peer-tag-status').innerText(), '일시 중지');
   // Re-enable switch restores restriction immediately without re-adding tags.
   await tagToggle(p).click();
@@ -938,7 +934,7 @@ const peerTagAccess = browser => scenario(launcher(browser, {
   assert.equal(await p.locator('#add-peer-tag').isDisabled(), true);
   await tagInput(p).press('Enter');
   assert.deepEqual(await savedTags(p), policy, 'blank input is never a clear request');
-  assert.equal(await p.locator('#confirm-peer-tags').count(), 0);
+  await expectQuietTagEditor(p);
   await p.keyboard.press('Escape');
   await waitBadge(p, STUDY, '수신 차단');
   assert.equal(await p.evaluate(() => TD.mock.simulateApproval()), null, 'a matching tag never overrides a block');
@@ -965,20 +961,19 @@ const peerTagAccess = browser => scenario(launcher(browser, {
   assert.match(await p.evaluate(id => TD.ipc.connectPeer({ peerId: id }).catch(String), OFFICE), /peer\.outboundLocked/);
   await pick(p, OFFICE, 'ctx-lock');
   await waitBadge(p, OFFICE, '');
+  await clearToasts(p);
   await settings(p);
   await tagRow(p, 'tag:dev').locator('.peer-tag-del').click();
   await expectPeers(p, OFFICE);
-  await tagRow(p, 'tag:office').locator('.peer-tag-del').click();
-  await p.getByRole('alertdialog', { name: '태그 제한을 해제할까요?' }).waitFor();
-  await p.locator('#cancel-peer-tags').click();
-  assert.deepEqual(await savedTags(p), allowedTags('tag:office'));
+  await expectRegistry(p, allowedTags('tag:office'));
   await clearTags(p);
+  await expectQuietTagEditor(p);
   await expectPeers(p, OFFICE, STUDY, HTPC, PARENTS, NAS);
   await row(p, PARENTS).locator('.pin-mark').waitFor();
   assert.deepEqual((await snapshot(p)).deviceAccess.remembered, initial.deviceAccess.remembered);
   assert.deepEqual(await locked(p), initial.uiPreferences.lockedPeerIds);
   assert.deepEqual(await rules(p), { [STUDY]: 'blocked', [PARENTS]: 'trusted' });
-  assert.deepEqual((await tagCalls(p)).at(-1), noTagLimit, 'the confirmed clear was saved after reload');
+  assert.deepEqual(await tagCalls(p), [allowedTags('tag:office'), noTagLimit], 'each deletion saved once after reload');
 });
 
 // A block is registered as a block, never as a temporary allow. Turning off
@@ -1006,27 +1001,18 @@ const peerTagSwitches = browser => scenario(launcher(browser, { theme: 'light' }
   await tagShot(p, 'tags-allow-and-block');
 
   await dev.press('Space');
-  await p.locator('#cancel-peer-tags:focus').waitFor();
-  assert.match(await p.locator('#peer-tag-confirmation').innerText(), /활성 허용 태그가 없어집니다/);
-  await shot(p, 'tags-last-allow-confirm');
-  await p.keyboard.press('Enter');
-  await expectRegistry(p, mixedTags);
-  assert.deepEqual(await tagCalls(p), [blocked, mixedTags]);
-  await dev.click();
-  await confirmTagChange(p);
   await expectRegistry(p, denyOnly);
+  assert.deepEqual(await tagCalls(p), [blocked, mixedTags, denyOnly]);
+  await expectQuietTagEditor(p);
   await expectPeers(p, STUDY, PARENTS, HTPC);
   assert.equal(await tagPreview(p).innerText(), '일치하는 PC: 3대', 'block-only counts confirmed untagged PCs, not expired keys');
   await deniedByTag(p, OFFICE);
   await tagShot(p, 'tags-block-only');
 
   await office.click();
-  await p.locator('#cancel-peer-tags:focus').waitFor();
-  await p.keyboard.press('Escape');
-  await expectRegistry(p, denyOnly);
-  await office.click();
-  await confirmTagChange(p);
   await expectRegistry(p, inactive);
+  assert.deepEqual(await tagCalls(p), [blocked, mixedTags, denyOnly, inactive]);
+  await expectQuietTagEditor(p);
   await expectPeers(p, OFFICE, STUDY, PARENTS, HTPC, NAS);
   await reopen();
   await expectRegistry(p, inactive);
@@ -1042,8 +1028,8 @@ const peerTagSwitches = browser => scenario(launcher(browser, { theme: 'light' }
   await expectPeers(p, STUDY, PARENTS, HTPC);
 
   await tagToggle(p).click();
-  await confirmTagChange(p);
   await expectRegistry(p, { ...denyOnly, disabled: true });
+  await expectQuietTagEditor(p);
   await reopen();
   await expectRegistry(p, { ...denyOnly, disabled: true });
   await expectPeers(p, OFFICE, STUDY, PARENTS, HTPC, NAS);
@@ -1062,19 +1048,50 @@ const peerTagSwitches = browser => scenario(launcher(browser, { theme: 'light' }
   await expectPeers(p, STUDY);
 
   await tagRow(p, 'tag:dev').locator('.peer-tag-del').click();
-  await confirmTagChange(p);
   await expectRegistry(p, blocked);
   await expectPeers(p, STUDY, PARENTS, HTPC);
   await tagMode(p, 'tag:office', 'allow').click();
-  await confirmTagChange(p);
   await expectRegistry(p, allowedTags('tag:office'));
   await expectPeers(p, OFFICE);
   await tagMode(p, 'tag:office', 'deny').click();
-  await confirmTagChange(p);
   await expectRegistry(p, blocked);
+  await expectQuietTagEditor(p);
   await clearTags(p);
+  await expectQuietTagEditor(p);
   await expectPeers(p, OFFICE, STUDY, PARENTS, HTPC, NAS);
 });
+
+async function peerTagDirectSaves(browser) {
+  const tags = Array.from({ length: 7 }, (_, i) => 'tag:t' + i);
+  // The same peers stay visible while the seven switches are saved independently.
+  const policy = allowedTags('tag:dev', ...tags);
+  await scenario(launcher(browser, { query: '&adminhost=1', devices: tagDevices(policy) }), async p => {
+    await settings(p);
+    assert.equal((await snapshot(p)).host.optionsNeedConfirmation, true);
+    await expectRegistry(p, policy);
+    assert.equal(await p.locator('#peer-tag-access').getByRole('button', { name: /적용|저장/ }).count(), 0);
+    await p.evaluate(() => {
+      // Count sends before the mock can discard duplicate writes.
+      const invoke = TD.mock.invoke;
+      window.tagSaves = 0;
+      TD.mock.invoke = (cmd, args) => {
+        if (cmd === 'set_peer_tag_policy') window.tagSaves++;
+        return invoke(cmd, args);
+      };
+    });
+    for (const [i, tag] of tags.entries()) {
+      await tagEnabled(p, tag).click();
+      await expectRegistry(p, { ...policy, inactiveTags: tags.slice(0, i + 1) });
+      await expectQuietTagEditor(p);
+      assert.equal(await p.evaluate(() => window.tagSaves), i + 1, tag);
+    }
+    assert.equal(await p.evaluate(() => TD.mock.uacAsked || 0), 0);
+    await p.reload();
+    await ready(p);
+    await settings(p);
+    await expectRegistry(p, { ...policy, inactiveTags: tags });
+  });
+}
 
 const peerTagRefusal = browser => scenario(launcher(browser, { devices: tagDevices(allowedTags('tag:dev')) }), async p => {
   await settings(p);
@@ -1087,23 +1104,84 @@ const peerTagRefusal = browser => scenario(launcher(browser, { devices: tagDevic
     };
   });
   await tagEnabled(p, 'tag:dev').click();
-  await confirmTagChange(p);
   const error = p.locator('#peer-tag-access .kv-err');
   await error.locator('button:enabled').waitFor();
   assert.match(await error.innerText(), /태그 제한 설정을 확인할 수 없습니다/);
   await expectRegistry(p, allowedTags('tag:dev'));
   await expectPeers(p, OFFICE, STUDY);
   assert.deepEqual(await tagCalls(p), []);
-  assert.equal(await p.locator('.toasts .toast.ok').count(), 0);
+  await expectQuietTagEditor(p);
   await tagShot(p, 'tags-save-refused');
   await error.locator('button').click();
-  await p.locator('#cancel-peer-tags:focus').waitFor();
-  assert.deepEqual(await tagCalls(p), [], 'retry cannot skip confirmation');
-  await p.locator('#confirm-peer-tags').click();
-  await expectRegistry(p, { ...allowedTags('tag:dev'), inactiveTags: ['tag:dev'] });
+  const retried = { ...allowedTags('tag:dev'), inactiveTags: ['tag:dev'] };
+  await expectRegistry(p, retried);
+  assert.deepEqual(await tagCalls(p), [retried], 'retry saves the refused change once');
   await expectPeers(p, OFFICE, STUDY, PARENTS, HTPC, NAS);
   assert.equal(await error.count(), 0);
+  await expectQuietTagEditor(p);
 });
+
+// Closing the sheet cannot discard a pending save's failure or carry its retry into another sheet.
+async function peerTagLateFailure(browser) {
+  const original = allowedTags('tag:dev');
+  for (const reopenFirst of [false, true]) {
+    await scenario(launcher(browser, { query: '&adminhost=1', devices: tagDevices(original) }), async p => {
+      const warning = p.locator('#settings-btn.warn[data-tip*="태그"]');
+      const deviceWarning = p.locator('#tab-devices .nav-warn');
+      const error = p.locator('#peer-tag-access .kv-err');
+      const dialogs = [];
+      p.on('dialog', async d => { dialogs.push(d.message()); await d.dismiss(); });
+      await settings(p);
+      await expectRegistry(p, original);
+      await p.evaluate(() => {
+        const invoke = TD.mock.invoke;
+        TD.mock.invoke = (cmd, args) => {
+          if (cmd !== 'set_peer_tag_policy') return invoke(cmd, args);
+          TD.mock.invoke = invoke;
+          return new Promise((_, reject) => { window.refuseTagSave = () => reject('Peer tag policy unavailable'); });
+        };
+      });
+      await tagEnabled(p, 'tag:dev').click();
+      await p.waitForFunction(() => typeof window.refuseTagSave === 'function');
+      await expectQuietTagEditor(p);
+      await p.keyboard.press('Escape');
+      await p.locator('[aria-modal=true]').waitFor({ state: 'detached' });
+      assert.equal(await warning.count(), 0, 'a pending save is not a failure');
+      if (reopenFirst) await settings(p);
+      await p.evaluate(() => window.refuseTagSave());
+      if (!reopenFirst) {
+        await warning.waitFor();
+        assert.equal(await p.locator('[aria-modal=true]').count(), 0, 'a late failure must not open a dialog');
+        assert.deepEqual(await toasts(p), []);
+        await settings(p);
+      }
+      await error.waitFor();
+      await deviceWarning.waitFor();
+      assert.match(await error.innerText(), /태그 제한 설정을 확인할 수 없습니다/);
+      assert.equal(await error.locator('button').count(), 0, 'no retry from the dismissed sheet');
+      await expectRegistry(p, original);
+      await expectPeers(p, OFFICE, STUDY);
+      assert.deepEqual(await tagCalls(p), []);
+      await expectQuietTagEditor(p);
+
+      const updated = allowedTags('tag:dev', 'tag:office');
+      await addTag(p, 'office');
+      await expectRegistry(p, updated);
+      assert.deepEqual(await tagCalls(p), [updated], 'only the new edit is saved');
+      assert.equal(await error.count(), 0);
+      assert.equal(await p.locator('#tab-devices[data-tip*="태그"] .nav-warn').isVisible(), false);
+      await expectQuietTagEditor(p);
+      await p.keyboard.press('Escape');
+      await p.locator('[aria-modal=true]').waitFor({ state: 'detached' });
+      assert.equal(await warning.count(), 0, 'the tag warning is cleared');
+      await settings(p);
+      await expectRegistry(p, updated);
+      assert.equal(await error.count(), 0, 'reopening does not revive the old failure');
+      assert.deepEqual(dialogs, []);
+      assert.equal(await p.evaluate(() => TD.mock.uacAsked || 0), 0);
+    });
+  }
+}
 
 const peerTagRefresh = browser => scenario(launcher(browser, {
   devices: tagDevices(allowedTags('tag:dev')),
@@ -1148,13 +1226,17 @@ const peerTagRefresh = browser => scenario(launcher(browser, {
   assert.equal(await tagRow(p, 'tag:dev').locator('.peer-tag-del').isDisabled(), true,
     'row delete must be disabled when saved rules belong to another tailnet');
   assert.equal(await p.locator('#clear-peer-tags').isEnabled(), true);
+  await clearToasts(p);
   await tagInput(p).fill('tag:dev');
+  // The source changed again without notifying the editor. The displayed scope must not be rebound.
+  await p.evaluate(() => TD.mock.simulateTailnet({ tagDnsSuffix: 'moved.ts.net' }));
   await p.locator('#add-peer-tag').click();
-  await p.locator('#cancel-peer-tags:focus').waitFor();
-  await p.keyboard.press('Enter');
-  await p.locator('#confirm-peer-tags').waitFor({ state: 'detached' });
+  const error = p.locator('#peer-tag-access .kv-err');
+  assert.equal(await error.locator('.grow').innerText(), changed);
+  assert.equal(await error.locator('button:enabled').count(), 0, 'do not replay a save on another tailnet');
   assert.deepEqual(await tagCalls(p), []);
   await expectRegistry(p, allowedTags('tag:dev'));
+  await expectQuietTagEditor(p);
   assert.equal(await tagEnabled(p, 'tag:dev').isDisabled(), true);
   await p.keyboard.press('Escape');
   await refresh({ tagDnsSuffix: null }, unchecked);
@@ -1179,6 +1261,7 @@ const peerTagRefresh = browser => scenario(launcher(browser, {
   }, OFFICE);
   await expectPeers(p, STUDY);
   assert.equal(await p.locator('#hidden-bar').isVisible(), false, 'a late event cannot bring back the hidden blocked PC');
+  await clearToasts(p);
   await settings(p);
   // The launcher still has a fresh, restricted list. Only the clear's read-back gets through:
   // hold the host event sent by the save, and a second one arriving during that read-back.
@@ -1203,9 +1286,9 @@ const peerTagRefresh = browser => scenario(launcher(browser, {
     };
   });
   try {
-    await confirmClearTags(p);
-    await toast(p, '태그 제한을 해제했습니다');
-    assert.deepEqual(await displayed(p), [STUDY, HTPC, PARENTS, NAS].sort(), 'the stale cache is complete by the success toast');
+    await removeLastTag(p); // Observe completion in the editor, without issuing another held read.
+    await expectQuietTagEditor(p);
+    assert.deepEqual(await displayed(p), [STUDY, HTPC, PARENTS, NAS].sort(), 'the stale cache is complete when editing resumes');
     assert.equal(await p.locator('#hidden-toggle').innerText(), '숨긴 PC 1대 보기');
   } finally { await p.evaluate(() => releaseHostReads()); }
   await p.keyboard.press('Escape');
@@ -1259,11 +1342,11 @@ const peerTagHidden = browser => scenario(launcher(browser), async p => {
 });
 
 async function peerTagNoMatch(browser) {
-  for (const [language, dlgTitle, listTitle] of [
-    ['ko', '일치하는 PC가 없습니다', '허용 태그와 일치하는 PC가 없습니다'],
-    ['en', 'No matching PCs', 'No PCs match these tags'],
-    ['zh', '没有匹配的电脑', '没有电脑匹配允许的标签'],
-    ['ja', '一致するPCがありません', '許可したタグに一致するPCがありません'],
+  for (const [language, preview, listTitle] of [
+    ['ko', '일치하는 PC: 0대', '허용 태그와 일치하는 PC가 없습니다'],
+    ['en', 'Matching PCs: 0', 'No PCs match these tags'],
+    ['zh', '匹配的电脑：0 台', '没有电脑匹配允许的标签'],
+    ['ja', '一致するPC: 0台', '許可したタグに一致するPCがありません'],
   ]) await scenario(launcher(browser, {
     language, width: 480, height: 520, theme: language === 'en' ? 'light' : 'dark',
   }), async p => {
@@ -1272,20 +1355,15 @@ async function peerTagNoMatch(browser) {
     await tagPreview(p).scrollIntoViewIfNeeded();
     await noOverflow(p, language + ' tag preview', ['#settings-panel', '#peer-tag-preview', '#add-peer-tag', '#peer-tag-toggle']);
     await shot(p, 'tags-zero-preview-' + language);
-    await p.locator('#add-peer-tag').click();
-    const dialog = p.getByRole('alertdialog', { name: dlgTitle });
-    await dialog.waitFor();
-    await p.locator('#cancel-peer-tags:focus').waitFor();
-    await noOverflow(p, language + ' zero confirmation', ['[role=alertdialog]', '#cancel-peer-tags', '#confirm-peer-tags']);
-    await shot(p, 'tags-zero-confirm-' + language);
-    await p.keyboard.press('Enter');
-    await dialog.waitFor({ state: 'detached' });
-    assert.deepEqual(await tagCalls(p), []);
     await expectPeers(p, OFFICE, STUDY, HTPC, PARENTS, NAS);
+    assert.deepEqual(await tagCalls(p), []);
     await p.locator('#add-peer-tag').click();
-    await p.locator('#confirm-peer-tags').click();
     await expectRegistry(p, allowedTags('tag:missing'));
-    assert.match(await tagPreview(p).innerText(), /0/);
+    assert.deepEqual(await tagCalls(p), [allowedTags('tag:missing')]);
+    await expectQuietTagEditor(p);
+    assert.equal(await tagPreview(p).innerText(), preview);
+    await tagPreview(p).scrollIntoViewIfNeeded();
+    await noOverflow(p, language + ' zero matches', ['#peer-tag-preview', '#peer-tag-status']);
     await tagRow(p, 'tag:missing').scrollIntoViewIfNeeded();
     await noOverflow(p, language + ' registered tag', ['.peer-tag-row', '.peer-tag-enabled', '.peer-tag-mode', '.peer-tag-del']);
     await tagShot(p, 'tags-zero-active-' + language);
@@ -1365,13 +1443,19 @@ const peerTagEvidence = browser => scenario(launcher(browser, { query: '&qaconne
   await update({ stale: false, tailnetName: 'Workshop', tagDnsSuffix: 'work.ts.net' });
   await settings(p);
   await tagInput(p).fill('office');
-  await p.locator('#add-peer-tag').click();
-  await p.locator('#cancel-peer-tags:focus').waitFor();
   assert.deepEqual(await savedTags(p), allOff);
   await shot(p, 'tags-replace-tailnet');
-  await p.locator('#confirm-peer-tags').click();
-  await expectRegistry(p, { ...allowedTags('tag:office'), network: 'Workshop', dnsSuffix: 'work.ts.net' });
+  await p.locator('#add-peer-tag').click();
+  const replacement = { ...allowedTags('tag:office'), network: 'Workshop', dnsSuffix: 'work.ts.net' };
+  await expectRegistry(p, replacement);
+  await expectQuietTagEditor(p);
   await expectPeers(p, OFFICE);
+  await update({ tailnetName: HOME, tagDnsSuffix: HOME });
+  await p.locator('#clear-peer-tags').click();
+  await expectRegistry(p, noTagLimit);
+  await expectQuietTagEditor(p);
+  assert.deepEqual((await tagCalls(p)).slice(-2), [replacement, noTagLimit]);
+  await expectPeers(p, OFFICE, STUDY, PARENTS, HTPC, NAS);
 });
 
 // A tag match is not an access grant. Conversely, even a trusted PC with
@@ -1456,9 +1540,11 @@ const peerTagRuleIntersection = browser => scenario(launcher(browser, {
   await tagShot(p, 'tags-compact');
 
   await tagToggle(p).click();
-  await confirmTagChange(p);
   await expectRegistry(p, { ...mixedTags, disabled: true });
+  // A visible switch tooltip would consume Escape before the settings sheet.
+  await p.mouse.move(5, 5);
   await p.keyboard.press('Escape');
+  await p.locator('#settings-panel').waitFor({ state: 'detached' });
   await expectPeers(p, OFFICE, STUDY, HTPC, PARENTS, NAS);
   await protectedRules();
   await officeLimits();
@@ -1490,7 +1576,20 @@ const peerTagRuleIntersection = browser => scenario(launcher(browser, {
   assert.deepEqual(await ruleRows(p), ['peer-' + STUDY + '|STUDY-LAPTOP|수신 차단']);
 });
 
-const peerTagSession = browser => scenario(launcher(browser, { devices: tagDevices(mixedTags) }), async p => {
+const peerTagSession = browser => scenario(launcher(browser, {
+  devices: tagDevices({ ...mixedTags, inactiveTags: ['tag:office'] }),
+}), async p => {
+  await expectPeers(p, OFFICE, STUDY);
+  assert.ok(await p.evaluate(id => TD.mock.simulateHost(id), OFFICE));
+  await p.locator('#host-live').waitFor();
+  await clearToasts(p);
+  await settings(p);
+  await tagEnabled(p, 'tag:office').click();
+  await expectRegistry(p, mixedTags);
+  await p.locator('#host-live').waitFor({ state: 'hidden' });
+  assert.equal(await live(p), null, 'activating a deny ends the excluded connection');
+  await expectQuietTagEditor(p);
+  await p.keyboard.press('Escape');
   await expectPeers(p, STUDY);
   const session = await p.evaluate(id => TD.mock.simulateHost(id), STUDY);
   assert.ok(session);
@@ -1509,7 +1608,7 @@ const peerTagSession = browser => scenario(launcher(browser, { devices: tagDevic
   }
   await p.evaluate(id => TD.mock.simulateHost(id, { state: 'reconnecting' }), STUDY);
   assert.match(await p.evaluate(policy => TD.ipc.setPeerTagPolicy(policy).catch(String), noTagLimit), /settings\.locked/);
-  assert.deepEqual(await tagCalls(p), [registry]);
+  assert.deepEqual(await tagCalls(p), [mixedTags, registry]);
 });
 
 async function peerTagInvalid(browser) {
@@ -4399,7 +4498,7 @@ async function firstSteps(browser) {
   const browser = await launch();
   try {
     for (const run of chosen([firstSteps, noOldVersion, slowPath, connectionLock, lockWhileLive, alwaysApprove, blockIncoming, combined, offlineAndHidden, settingsRules, singleScrollbar, separateTabs, defaultInbound, staleTrust, pinFallback, lockedNoPin, pinAndOtp, failures, keyboard, shortMenu, secondClickChangesNothing, rulesStayUnderPointer, closingPressEndsThere, filterPopoverFits, sameDots, rulesKeepState, failureReason, outdatedList, receivingUntilSaved, receivedButUntold, serviceReceiptsInTray, serviceReceiptReconnect, missingEvents, slowAnswer, tailscaleStops, connectLabel, rowText, viewOnlyAnswer, settingsUnknown, helpSearch, pinned, authWindow, plainWords, spokenRows, hostOff, distinctIcons, locales,
-      peerTagAccess, peerTagSwitches, peerTagRefusal, peerTagRefresh, peerTagHidden, peerTagNoMatch, peerTagCompatibility,
+      peerTagAccess, peerTagSwitches, peerTagDirectSaves, peerTagRefusal, peerTagLateFailure, peerTagRefresh, peerTagHidden, peerTagNoMatch, peerTagCompatibility,
       peerTagEvidence, peerTagRuleIntersection, peerTagSession, peerTagInvalid, peerRuleNetworks, peerGrantElevation])) {
       await run(browser);
       assert.deepEqual(errors, [], run.name);

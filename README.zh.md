@@ -9,7 +9,7 @@
 [![Download — shrimpdev.win](https://img.shields.io/badge/Download-shrimpdev.win-087f75)](https://shrimpdev.win/zh/programs/tailnet-desk/)
 [![Checks](https://github.com/shrimpdev-win/tailnet-desk/actions/workflows/check.yml/badge.svg)](https://github.com/shrimpdev-win/tailnet-desk/actions/workflows/check.yml)
 [![License — GPL-3.0-only](https://img.shields.io/badge/License-GPL--3.0--only-365a92)](LICENSE)
-[![Version — 1.4.0](https://img.shields.io/badge/Version-1.4.0-365a92)](https://shrimpdev.win/zh/programs/tailnet-desk/)
+[![Version — 1.4.1](https://img.shields.io/badge/Version-1.4.1-365a92)](https://shrimpdev.win/zh/programs/tailnet-desk/)
 ![Stack — Tauri 2 · Rust](https://img.shields.io/badge/Stack-Tauri_2_%C2%B7_Rust-485260)
 ![Platform — Windows 10/11 x64](https://img.shields.io/badge/Platform-Windows_10%2F11_x64-485260)
 ![Languages — KO · EN · ZH · JA](https://img.shields.io/badge/Languages-KO_%C2%B7_EN_%C2%B7_ZH_%C2%B7_JA-485260)
@@ -26,22 +26,23 @@
 
 </div>
 
-## TailnetDesk 1.4.0 核心安全架构（6 层防护）
+## 1.4.1 的变化
+
+- **连续编辑多个标签不必逐次确认。** 每次更改都会立即保存。如果关闭设置后保存失败，设置图标上会出现标记，可在**设备管理**中查看错误。
+- **减少 Windows 管理员审批。** 更改剪贴板共享和虚拟显示器设置或撤销一次性访问代码时不再需要管理员审批。远程访问 PIN 和 OTP 的更改仍受保护。
+
+## TailnetDesk 核心安全架构（6 层防护）
 
 TailnetDesk 基于你现有的 Tailscale 私有网络打造 **本地优先信任** 机制。远程接收 **默认关闭**，无需云端账号登录，同时支持 **Windows 10/11 家庭版与专业版** 作为宿主机和查看端运行。
 
-![TailnetDesk 1.4.0 核心安全 6 层防护总览 — 无外部账号、无自建中继服务器的本地优先保护](docs/screenshots/sec-card-summary-zh.png)
-
 1. **仅限 Tailscale 的 TLS 1.3 与 TOFU 指纹固定。** 仅在已验证的 Tailscale IPv4 网段（`100.64.0.0/10`、`TCP 41730`）监听连接，拒绝局域网、公网、外部共享节点及子网路由访问。所有会话均采用 **TLS 1.3** 端到端加密，首次信任时固定宿主机 **SHA-256 安全指纹**（TOFU），一旦指纹变化会在认证前立即中止连接。
 2. **离线 OTP 两步验证与仅查看一次性代码。** 支持每次人工审批、无人值守 **仅 PIN**、**PIN + OTP** 或 **仅 OTP** 四种方式。使用常见离线验证器 App 扫描二维码即可配置，不依赖外部认证服务器；还可签发用后即毁的期限型 **一次性访问代码**（支持锁定 **仅查看** 且永不保存 24 小时授权）。
-3. **Tailscale 标签限制（`tag:office`）。** 在 **设置 → 设备管理** 中填入已分配给对方电脑的 Tailscale 标签（如 `tag:office`，默认不限制），仅当目标电脑匹配至少一条已验证标签时才会显示在列表中并允许双向连接、审批、重连与文件传输。无标签或无法验证的设备自动隐藏并拦截，且不影响既有阻止、审批和认证规则。
+3. **Tailscale 标签限制。** 在**设置 → 设备管理**中逐个添加所需标签，并单独启用或停用每条规则。启用允许规则后，只有至少匹配其中一条的电脑才会显示在列表中并可双向连接。阻止规则优先，已有的审批和认证规则仍然有效。
 4. **设置锁与 Windows Hello 本人验证恢复。** 可用 PIN 或 OTP 锁定宿主机安全设置，并将远程会话中的设置修改权限细分为 **任意电脑 / 仅受信任电脑 / 受信任电脑 + OTP / 不允许** 四档。重置设置保护必须通过 **Windows Hello 或 Windows 密码确认机主本人身份**，且在远程连接活跃期间禁止重置。
 5. **宿主机屏幕遮蔽与快捷键一键暂停共享。** 远程办公时可将宿主机物理显示器变黑防旁人偷窥（需宿主机预先开启允许），现场随时按 **`Ctrl+Alt+Shift+Esc`** 解除。按 **`Ctrl+Alt+Shift+P`** 可在不中断连接的前提下立即暂停画面、输入、剪贴板和文件传输，常驻横幅会在暂停未确认时立即提醒重试或一键断开。
 6. **显式复制文件确认发送与按电脑分组的加密安全记录。** 自动剪贴板同步和 **`Ctrl+V`** 绝不会静默发送本地文件。必须通过 **剪贴板 → 发送已复制的文件** 核对目标电脑与文件名后再发送；折叠后的顶部工具栏也不暴露文件名或剪贴板文本。本地加密保存的 **安全记录** 支持 **按电脑** 或 **时间线** 查看，默认隐藏 IP 地址并支持一键阻止。
 
 ![离线 6 位 OTP 验证、二维码配置以及期限型仅查看一次性访问代码](docs/screenshots/sec-card-02-otp-auth-zh.png)
-
-![设置 设备管理中通过 tag:office 允许列表自动隐藏并阻止未标记设备](docs/screenshots/sec-card-03-tag-access-zh.png)
 
 ## 多显示器工作空间与自适应流式传输
 
@@ -70,12 +71,12 @@ TailnetDesk 基于你现有的 Tailscale 私有网络打造 **本地优先信任
 
 [English](https://shrimpdev.win/en/programs/tailnet-desk/) · [한국어](https://shrimpdev.win/ko/programs/tailnet-desk/) · [简体中文](https://shrimpdev.win/zh/programs/tailnet-desk/) · [日本語](https://shrimpdev.win/ja/programs/tailnet-desk/)
 
-1. 在两台电脑上安装 Tailscale 与 **TailnetDesk 1.4.0** 并登录同一个 tailnet。
+1. 在两台电脑上安装 Tailscale 与 **TailnetDesk 1.4.1** 并登录同一个 tailnet。
 2. 在**宿主机**（被控电脑）打开 **设置 → 远程接收安全 → 允许远程**（默认关闭）。如有需要，可开启 **防火墙规则** 通过 Windows 防火墙 COM 接口自动创建仅限 Tailscale 网段与宿主端口的规则。
 3. 在**查看端**（当前电脑）选择目标电脑，首次连接时核对宿主机显示的 **SHA-256 安全指纹** 再信任。应用会固定首次指纹（TOFU），后续如有变动立即中止连接。
 4. 在宿主机批准连接，或预先设置无人值守 PIN、离线 OTP、期限型一次性访问代码进行连接。
 
-**如需按 Tailscale 标签限制访问**，请在本机 **设置 → 设备管理** 中填入已分配给对方的标签（如 `tag:office`，默认不限制）。仅匹配至少一条已验证标签的电脑才会显示并允许双向连接；已有阻止、审批和认证规则依然生效，且不会改动 Tailscale 侧的标签设置。
+**如需按 Tailscale 标签限制访问**，请在本机的**设置 → 设备管理**中注册已分配给对方电脑的标签。若设置已锁定，请先用 PIN 或 OTP 解锁。Windows 不会在每次编辑时要求管理员审批。停用所有规则会暂停筛选，已注册的标签仍会保留。这些规则不会更改 Tailscale 侧的标签设置。
 
 ## 剪贴板与安全文件传输
 

@@ -236,7 +236,7 @@
   function formatDiagExport(diags, opts) {
     const o = opts || {};
     const t = makeTranslator(o.t);
-    const version = safeDisplay(o.version || '1.4.0').replace(/[\r\n]+/g, '').trim() || '1.4.0';
+    const version = safeDisplay(o.version || '1.4.1').replace(/[\r\n]+/g, '').trim() || '1.4.1';
     const list = Array.isArray(diags) ? diags : [];
     const lines = [
       t('# TailnetDesk 진단 요약 (v{version})', { version }),
@@ -569,7 +569,7 @@
       diagError: s.diagError ? safeDisplay(s.diagError) : '',
       error: s.error ? safeDisplay(s.error) : '',
       busy: s.busy && typeof s.busy === 'object' ? s.busy : {},
-      version: s.version || '1.4.0',
+      version: s.version || '1.4.1',
       showTitle: s.showTitle !== false,
     };
   }
@@ -1191,7 +1191,6 @@
       const prevScroll = typeof rootEl.querySelector === 'function' ? rootEl.querySelector('.sr-scroll') : null;
       const keepTop = prevScroll && viewKey === lastViewKey ? Number(prevScroll.scrollTop) || 0 : 0;
       const keepFocus = focusedKey();
-      const clearTip = t('기록 비우기 (관리자 확인 필요)');
       const ipBtn = el('button', {
         class: 'btn ghost sr-btn-ip' + (st.showIp ? ' is-active' : ''),
         type: 'button',
@@ -1207,6 +1206,7 @@
         el('span', { text: st.showIp ? t('IP 숨김') : t('IP 표시') }),
       ]);
 
+      const clearTip = t('기록 비우기 (관리자 확인 필요)');
       const clearBtn = el('button', {
         class: 'btn ghost danger sr-btn-clear',
         type: 'button',
