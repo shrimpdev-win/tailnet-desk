@@ -248,12 +248,8 @@ mod tests {
         PartialFile,
     };
     use super::*;
-    use crate::{
-        helper::console_user::Check,
-        log_file::logged,
-        partial_files::{eventually, settle},
-    };
-    use std::{fs, path::PathBuf};
+    use crate::{helper::console_user::Check, log_file::logged, partial_files::settle};
+    use std::{fs, path::PathBuf, sync::mpsc, time::Duration};
     use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_ARCHIVE;
 
     /// The list as it is after everything that was asked for.
@@ -264,6 +260,22 @@ mod tests {
 
     fn sweep(store: &HostStore, actor: &FileActor) -> Next {
         super::sweep(store, || Ok(Some(actor.clone())), &mut Told::default())
+    }
+
+    // Reading the list during a rewrite can itself hit a Windows sharing violation.
+    fn watch_sweep(
+        sweeper: &Sweeper,
+        mut run: impl FnMut() -> Next + Send + 'static,
+    ) -> mpsc::Receiver<()> {
+        let (done, wait) = mpsc::channel();
+        sweeper.look(move || {
+            let next = run();
+            if next == Next::Done {
+                done.send(()).unwrap();
+            }
+            next
+        });
+        wait
     }
 
     fn begin(dir: &Path, actor: &FileActor) -> PartialFile {
@@ -410,7 +422,7 @@ mod tests {
         let busy = list.lock_partial_files();
         let (done, finished) = std::sync::mpsc::channel();
         let sweeper = Sweeper::new();
-        sweeper.look({
+        let swept = watch_sweep(&sweeper, {
             let (list, actor) = (list.clone(), actor.clone());
             move || sweep(&list, &actor)
         });
@@ -427,9 +439,8 @@ mod tests {
         drop(busy);
         transfer.join().unwrap().unwrap();
         assert_eq!(saved.expect("waited for the list"), "new.txt");
-        eventually("the old file is gone", || {
-            store(&dir).partial_files().unwrap().is_empty()
-        });
+        swept.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert!(store(&dir).partial_files().unwrap().is_empty());
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -437,11 +448,7 @@ mod tests {
     /// file for a while. Nothing starts anew.
     #[test]
     fn a_file_that_somebody_holds_is_removed_once_it_is_free() {
-        use std::sync::{
-            atomic::{AtomicUsize, Ordering::SeqCst},
-            Arc,
-        };
-        const SHORT: [std::time::Duration; 1000] = [std::time::Duration::from_millis(20); 1000];
+        const SHORT: [Duration; 1000] = [Duration::from_millis(20); 1000];
         let (dir, actor) = temp_actor("left-scanned");
         for changed in [false, true] {
             let left = crash(&dir, &actor);
@@ -449,21 +456,33 @@ mod tests {
                 read_only(&left, false);
                 fs::write(&left, b"mine").unwrap();
             }
-            let scan = File::open(&left).unwrap();
-            let (list, looks) = (store(&dir), Arc::new(AtomicUsize::new(0)));
+            let mut scan = Some(File::open(&left).unwrap());
+            let list = store(&dir);
             let sweeper = Sweeper::with_pauses(&SHORT);
-            sweeper.look({
-                let (list, actor, looks) = (list.clone(), actor.clone(), looks.clone());
+            let (held, observed) = mpsc::channel();
+            let swept = watch_sweep(&sweeper, {
+                let (list, actor, path) = (list.clone(), actor.clone(), left.clone());
                 let mut told = Told::default();
+                let mut looks = 0;
                 move || {
-                    let user = (looks.fetch_add(1, SeqCst) >= 3).then(|| actor.clone());
-                    super::sweep(&list, || Ok(user), &mut told)
+                    looks += 1;
+                    let user = (looks > 3).then(|| actor.clone());
+                    let next = super::sweep(&list, || Ok(user), &mut told);
+                    if looks == 7 {
+                        held.send((next, path.exists(), list.partial_files().unwrap().len()))
+                            .unwrap();
+                        drop(scan.take());
+                    }
+                    next
                 }
             });
-            eventually("several looks", || looks.load(SeqCst) > 6);
-            assert!(left.exists() && list.partial_files().unwrap().len() == 1);
-            drop(scan);
-            eventually("the end", || list.partial_files().unwrap().is_empty());
+            let timeout = Duration::from_secs(20);
+            assert_eq!(
+                observed.recv_timeout(timeout).unwrap(),
+                (Next::Again, true, 1)
+            );
+            swept.recv_timeout(timeout).unwrap();
+            assert!(list.partial_files().unwrap().is_empty());
             assert_eq!(left.exists(), changed);
         }
         fs::remove_dir_all(dir).unwrap();

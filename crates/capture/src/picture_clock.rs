@@ -202,8 +202,8 @@ fn stand_still_future_is_cancel_safe_and_picture_time_ignores_rollback() {
     assert!(clock.lock().stands.is_none());
 
     // Ready future completes and resumes the clock cleanly.
-    let mut ready = Box::pin(clock.stand_still(std::future::ready(42u32)));
-    assert_eq!(ready.as_mut().poll(&mut cx), Poll::Ready(42));
+    let ready = std::pin::pin!(clock.stand_still(std::future::ready(42u32)));
+    assert_eq!(ready.poll(&mut cx), Poll::Ready(42));
     assert!(clock.lock().stands.is_none());
 
     // PictureTime never regresses if a reading moves backward.
