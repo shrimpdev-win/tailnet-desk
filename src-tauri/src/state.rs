@@ -21,7 +21,7 @@ use tailnet_desk_protocol::{
     ApprovalDecision, AuthMode, ControlCommand, DesktopKind, EffectiveInboundPolicy, ErrorCode,
     HostSettingsScope, InputEvent, MonitorInfo, MouseButtonKind, QualityProfile,
     ServiceHostOptions, TailscaleUnattendedState, TotpStatus, VideoCodecPreference, WireMessage,
-    DEFAULT_PORT, EXT_GHOST_POINTER,
+    DEFAULT_PORT, EXT_GHOST_POINTER, EXT_SUPPRESS_EDGE_SNAP,
 };
 use tailnet_desk_service::ServiceStatusSnapshot;
 use tailnet_desk_tailnet::{
@@ -3524,8 +3524,8 @@ impl AppState {
         &self,
         label: &str,
         id: &str,
-        event: InputEvent,
-        follow: Option<InputEvent>,
+        mut event: InputEvent,
+        mut follow: Option<InputEvent>,
         still_focused: Option<impl FnOnce() -> bool>,
     ) -> R<bool> {
         // Validate both halves before sending either. Only positioned presses and
@@ -3578,10 +3578,26 @@ impl AppState {
         if s.input_owner.as_deref().is_some_and(|owner| owner != label) {
             s.send_input(InputEvent::ReleaseAllKeys)?;
         }
-        let left_down = match follow.as_ref().unwrap_or(&event) {
+        let action = follow.as_mut().unwrap_or(&mut event);
+        if let InputEvent::MouseButton {
+            suppress_edge_snap: true,
+            ..
+        } = action
+        {
+            // A controllable lock screen still receives ordinary clicks.
+            action.restrict_edge_snap(
+                s.info.active_desktop == DesktopKind::Default
+                    && s.info
+                        .capabilities
+                        .iter()
+                        .any(|c| c == EXT_SUPPRESS_EDGE_SNAP),
+            );
+        }
+        let left_down = match action {
             InputEvent::MouseButton {
                 button: MouseButtonKind::Left,
                 pressed,
+                ..
             } => *pressed,
             _ => s.left_down,
         };

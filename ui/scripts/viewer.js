@@ -31,6 +31,7 @@
     { value: 'auto', label: '자동', fps: 60, tip: '연결 지연에 맞춰 자동 조절 · 최대 60fps' },
   ];
   const PEER_QUALITY = 'td.peerQuality';
+  const PEER_EDGE_SNAP = 'td.suppressEdgeSnap';
   const qualityOption = value => QUALITY.find(option => option.value === value);
   const qualityPeer = () => typeof S.info?.peerId === 'string' && S.info.peerId.trim() ? S.info.peerId : null;
   let qualityQueue = Promise.resolve();
@@ -73,8 +74,8 @@
     saveQuality(peer, sw.getAttribute('aria-checked') === 'true' ? undefined : S.info.quality);
   });
   window.addEventListener('storage', e => {
-    if (e.key !== null && e.key !== PEER_QUALITY) return;
-    renderQualitySwitch();
+    if (e.key === null || e.key === PEER_QUALITY) renderQualitySwitch();
+    if (e.key === null || e.key === PEER_EDGE_SNAP) loadEdgeSnapSetting();
   });
   $('#pop').addEventListener('keydown', e => {
     if (S.pop !== 'q' || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
@@ -146,6 +147,7 @@
     hidden: TD.DEFAULT_HIDDEN, clipSync: true, clipBusy: false, clipFilePath: false, clipFilePathBusy: false, clipLast: null, cardSpec: null, keyAsked: new Map(),
     clickOnly: false, clickOnlyBusy: false,
     barCollapsed: false, barBusy: false,
+    suppressEdgeSnap: false,
     // v0.4
     desktop: null, frameGen: 0, controllable: true,
     ipcFallback: false,
@@ -541,6 +543,24 @@
       syncBarSwitch();
     }
   }
+  function syncEdgeSnapSwitch() {
+    const toggle = $('#custom-edge-snap', cpop);
+    toggle.closest('.cp-edge-snap').hidden = !hasCap('suppressEdgeSnap');
+    toggle.disabled = !S.info?.peerId || S.ended;
+    toggle.setAttribute('aria-checked', String(S.suppressEdgeSnap));
+  }
+  function loadEdgeSnapSetting() {
+    const peer = S.info?.peerId;
+    S.suppressEdgeSnap = !!peer && TD.peerSetting(PEER_EDGE_SNAP, peer) === true;
+    if (S.pop === 'custom') syncEdgeSnapSwitch();
+  }
+  function setEdgeSnapBlocked(next) {
+    const peer = S.info?.peerId;
+    if (!peer || S.ended || !hasCap('suppressEdgeSnap')) return;
+    TD.savePeerSetting(PEER_EDGE_SNAP, peer, next || undefined);
+    loadEdgeSnapSetting();
+    if (S.suppressEdgeSnap !== next) TD.toast(t('설정을 저장하지 못했습니다'), 'err', { key: PEER_EDGE_SNAP });
+  }
   function sharedRailSettings() {
     const label = t('클릭으로만 열기');
     const button = TD.switchBtn(S.clickOnly, label, setClickOnly, { id: 'rail-click-only' });
@@ -579,6 +599,7 @@
   function renderCustom() {
     const clickLabel = t('클릭으로만 열기');
     const barLabel = t('모니터 바 접기');
+    const edgeLabel = t('창 맞춤 방지');
     // Keep interactive nodes mounted across preference broadcasts and language changes.
     let clickSwitch = $('#custom-click-only', cpop);
     if (!clickSwitch) {
@@ -586,6 +607,7 @@
       clickSwitch.setAttribute('aria-describedby', 'click-only-desc');
       const barSwitch = TD.switchBtn(S.barCollapsed, barLabel, setBarCollapsed, { id: 'custom-monitor-bar' });
       barSwitch.setAttribute('aria-describedby', 'monitor-bar-desc');
+      const edgeSwitch = TD.switchBtn(S.suppressEdgeSnap, edgeLabel, setEdgeSnapBlocked, { id: 'custom-edge-snap' });
       const list = h('div', { class: 'cp-list', attrs: { role: 'group' } }, ITEMS.map(visibilityRow));
       const help = h('button', { type: 'button', class: 'cp-it cp-help', data: { v: 'help' },
         attrs: { 'aria-haspopup': 'dialog', 'aria-controls': 'hpop' },
@@ -601,9 +623,10 @@
             h('div', { class: 'cp-mode' }, [
               h('div', {}, [h('strong'), h('p', { id: 'click-only-desc' })]), clickSwitch,
             ]),
-            h('div', { class: 'cp-mode cp-monitor-bar' }, [
+            h('div', { class: 'cp-mode cp-pref cp-monitor-bar' }, [
               h('div', {}, [h('strong'), h('p', { id: 'monitor-bar-desc' })]), barSwitch,
             ]),
+            h('div', { class: 'cp-mode cp-pref cp-edge-snap' }, [h('strong'), edgeSwitch]),
           ]),
           h('div', { class: 'cp-items' }, [list]),
         ]),
@@ -615,7 +638,13 @@
     syncBarSwitch();
     $('#custom-monitor-bar', cpop).setAttribute('aria-label', barLabel);
     $('.cp-monitor-bar strong', cpop).textContent = barLabel;
-    $('#monitor-bar-desc', cpop).textContent = t('왼쪽 손잡이로 엽니다. 손잡이나 더보기 버튼을 위아래로 끌어 위치를 바꿀 수 있습니다.');
+    $('#monitor-bar-desc', cpop).textContent = t('왼쪽 손잡이로 열고, 손잡이나 더보기를 끌어 옮깁니다.');
+    syncEdgeSnapSwitch();
+    const edge = $('#custom-edge-snap', cpop);
+    edge.setAttribute('aria-label', edgeLabel);
+    edge.dataset.tip = t('화면 끝에서 창이 자동으로 배치되지 않게 합니다.');
+    edge.setAttribute('aria-description', edge.dataset.tip);
+    $('.cp-edge-snap strong', cpop).textContent = edgeLabel;
     $('.pp-h strong', cpop).textContent = t('툴바 편집');
     const find = $('.cp-find', cpop);
     $('.ell', find).textContent = t('빠른 검색');
@@ -2274,7 +2303,10 @@
   function renderToolbar() {
     const i = S.info; if (!i) return;
     picker.check();
-    if (S.pop === 'custom') $('.cp-find', cpop).disabled = !sessionUp();
+    if (S.pop === 'custom') {
+      $('.cp-find', cpop).disabled = !sessionUp();
+      syncEdgeSnapSwitch();
+    }
     renderMoveButton();
     const sas = hasCap('desktopState') || hasCap('sendSas');
     const sasBlock = sessionBlock() || (
@@ -4330,6 +4362,10 @@
       stats.movesSent++;
       stats.lastMove = { monitorId: n.mid, normX: n.x, normY: n.y };
       const move = { kind: 'mouseMove', ...stats.lastMove };
+      // Direct and chorded presses share this path after the current input check.
+      if (press && follow.button === 'left' && S.suppressEdgeSnap && S.info.activeDesktop === 'default' && hasCap('suppressEdgeSnap')) {
+        follow.suppressEdgeSnap = true;
+      }
       // Native dispatch validates the coordinate and action under the same ownership check.
       if (ipc.isTauri && follow) {
         const sent = await ipc.sendSessionInput(sessionId, move, follow);
@@ -4920,6 +4956,7 @@
     if (!info) { ended(() => ({ title: t('세션을 찾을 수 없습니다'), actions: [closeBtn] })); return; }
     if (info.state === 'disconnected') { S.info = info; ended(lostSpec); return; }
     adopt(info);
+    loadEdgeSnapSetting();
     const noticeReason = TD.layout.showNotice(info.peerId, sessionId);
     if (noticeReason === 'unavailable' || noticeReason === 'changed') preserveSavedLayout = true;
     monitorPosition.connect(info.peerId);

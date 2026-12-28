@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.4.2] - 2026-12-29
+
+- Fixed an issue where moving a maximized window to another monitor with **Move window** (F8) could leave the app blank or unresponsive. Moving and undoing a move now account for differences in display scaling and minimum window size.
+- Turn on **Block Snap** in **Customize toolbar** to keep remote windows from snapping to screen edges while dragging. The viewer remembers this choice per supported PC without changing the saved Windows setting. Update both PCs to use this option.
+
 ## [1.4.1] - 2026-12-28
 
 - Tag changes save without confirmation or success messages. If a save fails after Settings closes, the Settings icon marks the problem and Devices shows the error.

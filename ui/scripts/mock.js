@@ -579,7 +579,7 @@
         hostUnix: nowSeconds(),
       },
     },
-    service: { runningAsSystem: serviceSystem, serviceRuns: serviceSystem, activeSessionId: 1, activeDesktop: 'default', sasPolicyEnabled: false, pipeName: '\\\\.\\pipe\\TailnetDeskSvcV1', version: '1.4.1' },
+    service: { runningAsSystem: serviceSystem, serviceRuns: serviceSystem, activeSessionId: 1, activeDesktop: 'default', sasPolicyEnabled: false, pipeName: '\\\\.\\pipe\\TailnetDeskSvcV1', version: '1.4.2' },
     virtualDisplay: vddStatus(),
     hardwareEncoder: {
       mfH264Available: true, preferredVendor: 'NVIDIA', fallbackReason: null,
@@ -723,6 +723,7 @@
     }
     const capabilities = ['dirtyRectBgra', 'dirtyRectZlib', 'clipboardText', 'multiMonitor', 'multiMonitorStream', 'fileTransfer'].concat(P.get('sas') === '1' ? ['sendSas'] : []);
     if (P.get('desktopState') !== '0') capabilities.push('desktopState');
+    if (P.get('edgeSnap') !== '0' && capabilities.includes('desktopState')) capabilities.push('suppressEdgeSnap');
     if (P.get('oldFiles') !== '1' && capabilities.includes('desktopState')) capabilities.push('hostFilePicker', 'remoteFileReveal', 'remoteFileHandoff');
     if (P.get('actions') !== '0') capabilities.push('quickActionChord');
     if (P.get('windowMove') !== '0' && capabilities.includes('desktopState')) {
@@ -1257,7 +1258,7 @@
         deviceAccess.remembered = deviceAccess.remembered.filter(item => visible.has(item.peerId));
       }
       deviceAccess.host = supportsRemember && !tailnet.peerTagPolicyUnavailable ? accessDto(deviceAccess.host) : null;
-      return { appVersion: '1.4.1', deviceAccess, tailnet, host: hostDto(), service: state.service, virtualDisplay: JSON.parse(JSON.stringify(state.virtualDisplay)), hardwareEncoder: state.hardwareEncoder, activeSession: live[0] || hostSess, hostSession: hostSess, viewerSessions: live, pendingApprovals: state.approvals.slice(), uiPreferences: state.prefs };
+      return { appVersion: '1.4.2', deviceAccess, tailnet, host: hostDto(), service: state.service, virtualDisplay: JSON.parse(JSON.stringify(state.virtualDisplay)), hardwareEncoder: state.hardwareEncoder, activeSession: live[0] || hostSess, hostSession: hostSess, viewerSessions: live, pendingApprovals: state.approvals.slice(), uiPreferences: state.prefs };
     },
     async refresh_peers() {
       await sleep(250);
@@ -2255,8 +2256,8 @@
         };
         const base = {
           status: 'updateAvailable',
-          currentVersion: '1.4.1',
-          latestVersion: '1.4.2',
+          currentVersion: '1.4.2',
+          latestVersion: '1.4.3',
           date: '2026-12-21',
           notes: sampleNotes[normLang],
           downloadUrl,
@@ -2265,8 +2266,8 @@
       }
       const base = {
         status: 'upToDate',
-        currentVersion: '1.4.1',
-        latestVersion: '1.4.1',
+        currentVersion: '1.4.2',
+        latestVersion: '1.4.2',
         date: '2026-12-21',
         notes: [],
         downloadUrl,
@@ -2459,7 +2460,7 @@
     },
     async get_diag_summary() {
       const exportLines = [
-        '# TailnetDesk 진단 요약 (v1.4.1)',
+        '# TailnetDesk 진단 요약 (v1.4.2)',
         '# 제외됨: 개인정보, 경로, IP, PIN, 클립보드',
         '',
         ...diagEntries.map((d) => `[${new Date(d.tsUnix * 1000).toISOString().slice(11, 16)}] ${d.rawCode}`),

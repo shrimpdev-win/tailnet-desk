@@ -930,6 +930,7 @@ pub(crate) fn viewer_extra_extensions(hevc_supported: bool, h264_supported: bool
         EXT_GHOST_POINTER.into(),
         EXT_AUTH_TOTP_OTC.into(),
         EXT_HOST_CURSOR_STATE.into(),
+        EXT_SUPPRESS_EDGE_SNAP.into(),
     ];
     if hevc_supported && h264_supported {
         extra.push(EXT_VIDEO_HEVC.into());
@@ -966,6 +967,7 @@ pub(crate) fn inapp_host_extra_extensions() -> Vec<String> {
         EXT_HOST_PRIVACY_PAUSE.into(),
         EXT_AUTH_TOTP_OTC.into(),
         EXT_HOST_CURSOR_STATE.into(),
+        EXT_SUPPRESS_EDGE_SNAP.into(),
     ]
 }
 
@@ -980,7 +982,7 @@ pub(crate) fn split_extensions(selected: &[String]) -> (Vec<String>, Vec<String>
     // advertised list so the 8/8 full base slot can never overflow.
     selected.iter().cloned().partition(|name| {
         let s = name.as_str();
-        !ALL_EXTRA_EXTENSIONS.contains(&s) && BASE_EXTENSIONS.contains(&s)
+        !is_extra_extension(s) && BASE_EXTENSIONS.contains(&s)
     })
 }
 
@@ -4239,6 +4241,22 @@ fn stale_applied_syncs_only_valid_expected_replies() {
 }
 
 #[test]
+fn edge_snap_requires_both_viewer_and_inapp_host_offers() {
+    let base = extensions();
+    let viewer = viewer_extra_extensions(true, true);
+    let host = negotiate_inapp_host(&base, &viewer);
+    let (ack_base, mut ack_extra) = split_extensions(&host);
+    assert_eq!(ack_base, base);
+    assert!(ack_extra.iter().any(|e| e == EXT_SUPPRESS_EDGE_SNAP));
+    assert_eq!(negotiate_viewer(&ack_base, &ack_extra, true, true), host);
+
+    ack_extra.retain(|e| e != EXT_SUPPRESS_EDGE_SNAP);
+    let legacy = negotiate_viewer(&base, &ack_extra, true, true);
+    assert_eq!(negotiate_inapp_host(&base, &ack_extra), legacy);
+    assert_eq!(split_extensions(&legacy), (base, ack_extra));
+}
+
+#[test]
 fn cursor_state_requires_both_peers_and_an_extra_slot() {
     let base = extensions();
     assert_eq!(base.len(), 8);
@@ -4330,7 +4348,8 @@ fn privacy_and_mode_extensions_use_only_extra_slots_and_require_their_parents() 
 #[test]
 fn split_extensions_uses_static_extra_table_and_never_overflows_base_slots() {
     let mut selected = extensions();
-    selected.extend(viewer_extra_extensions(false, false));
+    // The in-app offer leaves four slots for dynamic and unknown extensions.
+    selected.extend(inapp_host_extra_extensions());
     selected.extend(
         [
             "videoHevc",

@@ -570,7 +570,8 @@ fn tracker_handles_repeat_extended_and_buttons() {
     }
     assert!(released.contains(&InputEvent::MouseButton {
         button: MouseButtonKind::X1,
-        pressed: false
+        pressed: false,
+        suppress_edge_snap: false,
     }));
     assert!(!tracker.has_pressed_inputs());
     assert!(tracker.drain_release_events().is_empty());
@@ -589,6 +590,7 @@ fn disconnect_and_explicit_release_emit_every_up_once() {
             &InputEvent::MouseButton {
                 button,
                 pressed: true,
+                suppress_edge_snap: false,
             },
             &[],
             &b,
@@ -616,7 +618,8 @@ fn disconnect_and_explicit_release_emit_every_up_once() {
         }
         assert!(ups.contains(&InputEvent::MouseButton {
             button,
-            pressed: false
+            pressed: false,
+            suppress_edge_snap: false,
         }));
         assert!(ups.contains(&InputEvent::UnicodeChar {
             ch: '한',
@@ -692,11 +695,13 @@ fn ordinary_buttons_shift_ctrl_alt_win_in_order() {
             key((0x1e, false), false),
             InputEvent::MouseButton {
                 button: MouseButtonKind::Left,
-                pressed: false
+                pressed: false,
+                suppress_edge_snap: false,
             },
             InputEvent::MouseButton {
                 button: MouseButtonKind::Right,
-                pressed: false
+                pressed: false,
+                suppress_edge_snap: false,
             },
             key((0x36, false), false),
             key((0x1d, true), false),
@@ -826,6 +831,7 @@ fn letting_go_of_one_key_keeps_the_others_down() {
     let left = |pressed| InputEvent::MouseButton {
         button: MouseButtonKind::Left,
         pressed,
+        suppress_edge_snap: false,
     };
     for refused in [false, true] {
         let mut injector = Win32InputInjector::with_release_queue(PendingReleaseQueue::new());
@@ -895,6 +901,7 @@ fn a_release_sends_nothing_unless_the_press_was_ours() {
     let left = InputEvent::MouseButton {
         button: MouseButtonKind::Left,
         pressed: false,
+        suppress_edge_snap: false,
     };
     send(&mut injector, CTRL, false).unwrap();
     injector.inject(&left, &[], &b).unwrap();

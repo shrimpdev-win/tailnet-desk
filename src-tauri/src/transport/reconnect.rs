@@ -1901,6 +1901,7 @@ mod tests {
         let button = |pressed| InputEvent::MouseButton {
             button: MouseButtonKind::Left,
             pressed,
+            suppress_edge_snap: false,
         };
         let press = |window: &str, mid| {
             state.viewer_input_with(window, &id, point(mid), Some(button(true)))

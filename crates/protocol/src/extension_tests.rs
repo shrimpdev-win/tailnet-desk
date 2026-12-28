@@ -568,6 +568,55 @@ fn chord(keys: &[(u16, bool)]) -> Vec<KeyChordStep> {
 }
 
 #[test]
+fn edge_snap_preserves_legacy_mouse_frames_and_encodes_only_requests() {
+    assert_eq!(EXT_SUPPRESS_EDGE_SNAP, "suppressEdgeSnap");
+    for (requested, json) in [
+        (
+            false,
+            r#"{"type":"input","kind":"mouseButton","button":"left","pressed":true}"#,
+        ),
+        (
+            true,
+            r#"{"type":"input","kind":"mouseButton","button":"left","pressed":true,"suppressEdgeSnap":true}"#,
+        ),
+    ] {
+        let mut wire = control(json);
+        wire[6] = FrameKind::Input as u8;
+        let msg = WireMessage::Input(InputEvent::MouseButton {
+            button: MouseButtonKind::Left,
+            pressed: true,
+            suppress_edge_snap: requested,
+        });
+        assert_eq!(decode_wire_message(&wire).unwrap().0, msg);
+        assert_eq!(encode_wire_message(&msg).unwrap(), wire);
+    }
+}
+
+#[test]
+fn edge_snap_requires_a_request_and_a_negotiated_left_press() {
+    use MouseButtonKind::*;
+    for (button, pressed, requested, negotiated, allowed) in [
+        (Left, true, true, true, true),
+        (Left, true, false, true, false),
+        (Left, true, true, false, false),
+        (Left, false, true, true, false),
+        (Right, true, true, true, false),
+        (Middle, true, true, true, false),
+        (X1, true, true, true, false),
+        (X2, true, true, true, false),
+    ] {
+        let event = |suppress_edge_snap| InputEvent::MouseButton {
+            button,
+            pressed,
+            suppress_edge_snap,
+        };
+        let mut input = event(requested);
+        input.restrict_edge_snap(negotiated);
+        assert_eq!(input, event(allowed));
+    }
+}
+
+#[test]
 fn chord_limits_and_secure_attention() {
     let valid = chord(&[(0x5b, true), (0x20, false)]);
     assert!(!is_forbidden_key_chord(&valid));

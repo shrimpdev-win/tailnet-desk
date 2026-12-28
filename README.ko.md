@@ -9,7 +9,7 @@
 [![Download — shrimpdev.win](https://img.shields.io/badge/Download-shrimpdev.win-087f75)](https://shrimpdev.win/ko/programs/tailnet-desk/)
 [![Checks](https://github.com/shrimpdev-win/tailnet-desk/actions/workflows/check.yml/badge.svg)](https://github.com/shrimpdev-win/tailnet-desk/actions/workflows/check.yml)
 [![License — GPL-3.0-only](https://img.shields.io/badge/License-GPL--3.0--only-365a92)](LICENSE)
-[![Version — 1.4.1](https://img.shields.io/badge/Version-1.4.1-365a92)](https://shrimpdev.win/ko/programs/tailnet-desk/)
+[![Version — 1.4.2](https://img.shields.io/badge/Version-1.4.2-365a92)](https://shrimpdev.win/ko/programs/tailnet-desk/)
 ![Stack — Tauri 2 · Rust](https://img.shields.io/badge/Stack-Tauri_2_%C2%B7_Rust-485260)
 ![Platform — Windows 10/11 x64](https://img.shields.io/badge/Platform-Windows_10%2F11_x64-485260)
 ![Languages — KO · EN · ZH · JA](https://img.shields.io/badge/Languages-KO_%C2%B7_EN_%C2%B7_ZH_%C2%B7_JA-485260)
@@ -70,17 +70,17 @@
 
 [English](https://shrimpdev.win/en/programs/tailnet-desk/) · [한국어](https://shrimpdev.win/ko/programs/tailnet-desk/) · [简体中文](https://shrimpdev.win/zh/programs/tailnet-desk/) · [日本語](https://shrimpdev.win/ja/programs/tailnet-desk/)
 
-1. 두 PC에 Tailscale과 **TailnetDesk 1.4.1**을 설치하고 같은 테일넷에 로그인합니다.
+1. 두 PC에 Tailscale과 **TailnetDesk 1.4.2**를 설치하고 같은 테일넷에 로그인합니다.
 2. **호스트**(제어받을 PC)에서 **설정 → 원격 수신 보안 → 원격 허용**을 켭니다(기본값 꺼짐). 필요하면 **방화벽 규칙**을 켜세요. 앱이 Windows 방화벽 COM API로 Tailscale 주소 대역과 호스트 포트에 맞춘 범위 한정 규칙을 자동 설정합니다.
 3. **뷰어**(지금 사용하는 PC)에서 호스트를 선택하고 처음 연결 시 호스트에 표시된 **이 PC 보안 지문**(SHA-256)과 비교한 뒤 신뢰를 승인합니다. 최초 지문을 저장(TOFU)하고 이후 지문이 바뀌면 연결을 중단합니다.
 4. 호스트에서 연결 요청을 승인하거나, 미리 무인 PIN·오프라인 OTP·만료형 1회용 접속 코드를 설정해 접속합니다. 앱이나 호스트 시스템 트레이에서 언제든 세션을 종료할 수 있으며, 새 연결을 막으려면 **원격 허용**을 끄세요.
 
 **연결할 PC를 제한하려면** 이 PC의 **설정 → 기기 관리**에서 상대 PC에 이미 지정된 Tailscale 태그를 등록하세요. 규칙을 모두 꺼도 등록한 태그는 남습니다. 이 설정은 Tailscale의 태그나 다른 PC에서 보이는 네트워크 목록을 바꾸지 않습니다.
 
-### 1.4.1에서 달라진 점
+### 1.4.2에서 달라진 점
 
-- **태그를 여러 개 바꿔도 매번 확인할 필요가 없습니다.** 변경 내용은 바로 저장됩니다. 설정을 닫은 뒤 저장에 실패하면 설정 아이콘에 표시가 생기고 **기기 관리**에서 오류를 확인할 수 있습니다.
-- **Windows 관리자 승인 요청을 줄였습니다.** 클립보드 공유와 가상 화면 설정을 바꾸거나 1회용 접속 코드를 폐기할 때는 승인이 필요 없습니다. 원격 접속 PIN·OTP 변경은 그대로 보호합니다.
+- **최대화한 창을 다른 모니터로 옮길 때** 일부 앱이 하얗게 변하거나 클릭에 반응하지 않던 문제를 수정했습니다. 화면 배율이 달라도 F8로 창을 옮기고 되돌릴 수 있습니다.
+- **화면 끝에서 자동으로 배치되지 않게 하려면** 두 PC를 모두 업데이트하고 **툴바 편집 → 창 맞춤 방지**를 켜세요. 원격 PC마다 선택을 기억하며 Windows 설정은 바꾸지 않습니다.
 
 ## 클립보드와 안전한 파일 전송
 

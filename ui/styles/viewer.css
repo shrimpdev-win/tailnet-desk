@@ -632,9 +632,8 @@ body.viewer .edge-move.moving { cursor: grabbing; }
     display: none;
   }
 }
-/* 이 폭부터 기본 단추와 모니터 4대까지는 늘 한 줄: 상태 글자나 가상 모니터 이름이 길면 PC 이름이 그만큼 짧아짐.
- * 단추를 더 꺼냈거나 모니터가 더 많으면 이름만으로 모자라므로 전처럼 두 줄로 넘김 */
-@media (min-width: 831px) {
+/* Let the PC name shrink before wrapping the standard toolbar with up to four monitors. */
+@media (min-width: 640px) {
   .viewer #ov.tools #tb:not(:has(:is(#b-scale, #b-loupe, #b-ping, #b-snap, #b-mode, #b-curtain, #b-key, #b-sas):not([hidden]), #mseg button:nth-of-type(5))) {
     flex-wrap: nowrap;
   }
@@ -1292,10 +1291,10 @@ body.viewer .edge-move.moving { cursor: grabbing; }
   padding: 10px 10px 12px;
   border-radius: 14px;
 }
-/* Default compact 2-column horizontal popover for toolbar editing (~556×360px). */
+/* Compact two-column toolbar preferences. */
 .custom-pop {
   width: min(576px, calc(100vw - 24px));
-  gap: 10px;
+  gap: 8px;
   padding: 12px 14px;
 }
 .custom-pop .cp-body {
@@ -1307,7 +1306,7 @@ body.viewer .edge-move.moving { cursor: grabbing; }
 .custom-pop .cp-settings {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
   min-width: 0;
   padding-right: 12px;
   border-right: 1px solid var(--line);
@@ -1328,7 +1327,6 @@ body.viewer .edge-move.moving { cursor: grabbing; }
   .custom-pop {
     width: min(464px, calc(100vw - 16px));
     padding: 10px 12px;
-    gap: 8px;
   }
   .custom-pop .cp-body {
     grid-template-columns: minmax(0, 1fr);
@@ -1642,16 +1640,20 @@ body.viewer .edge-move.moving { cursor: grabbing; }
 .cp-mode strong { font-weight: 600; }
 .cp-mode p { margin: 3px 0 0; font-size: 11.5px; color: var(--fg2); }
 .cp-mode .switch { flex: none; margin-left: auto; }
-.cp-mode.cp-monitor-bar {
+.cp-settings .cp-mode {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
   row-gap: 0;
+  padding: 0 0 8px;
+}
+.cp-settings .cp-pref {
   border-top: 1px solid var(--line);
   border-bottom: 0;
-  padding: 10px 0 0;
+  padding: 8px 0 0;
 }
-.cp-monitor-bar > div { display: contents; }
-.cp-monitor-bar p { grid-area: 2 / 1 / 3 / -1; }
+.cp-settings .cp-mode > div { display: contents; }
+.cp-settings .cp-mode p { grid-area: 2 / 1 / 3 / -1; }
 .cp-list { display: grid; gap: 2px 6px; }
 .cp-row, .cp-host { display: flex; align-items: center; gap: 2px; min-width: 0; }
 .cp-it, .cp-visibility {

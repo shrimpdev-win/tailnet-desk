@@ -283,6 +283,7 @@ fn validate_message(msg: &WireMessage) -> Result<(), ProtocolError> {
                             | EXT_GHOST_POINTER
                             | EXT_AUTH_TOTP_OTC
                             | EXT_HOST_CURSOR_STATE
+                            | EXT_SUPPRESS_EDGE_SNAP
                             | EXT_REMOTE_FILE_HANDOFF
                     )
                 })

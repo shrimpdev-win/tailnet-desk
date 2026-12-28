@@ -36,7 +36,6 @@ fn plan_a_extensions_are_strictly_extra_only_and_listed_in_all_extra_extensions(
         EXT_HOST_FILE_PICKER,
         EXT_REMOTE_FILE_REVEAL,
         EXT_REMOTE_FILE_HANDOFF,
-        EXT_FILE_PULL,
         EXT_DISPLAY_MODE,
         EXT_HOST_CURTAIN,
         EXT_HOST_PRIVACY_PAUSE,
@@ -44,10 +43,13 @@ fn plan_a_extensions_are_strictly_extra_only_and_listed_in_all_extra_extensions(
         EXT_AUDIO_OPUS,
         EXT_QUIC_TRANSPORT,
         EXT_HOST_CURSOR_STATE,
+        EXT_SUPPRESS_EDGE_SNAP,
     ] {
         assert!(ALL_EXTRA_EXTENSIONS.contains(&ext), "missing {ext}");
         assert!(is_extra_extension(ext));
     }
+    assert!(!ALL_EXTRA_EXTENSIONS.contains(&EXT_FILE_PULL));
+    assert!(is_extra_extension(EXT_FILE_PULL));
 
     // No duplicates in ALL_EXTRA_EXTENSIONS.
     for (i, ext) in ALL_EXTRA_EXTENSIONS.iter().enumerate() {
@@ -92,7 +94,7 @@ fn plan_a_extensions_are_strictly_extra_only_and_listed_in_all_extra_extensions(
             "extraExtensions": []
         }),
     ] {
-        // Carrying all 8 base + all 12 extra (including Plan A 3) succeeds.
+        // The full base and extra catalogs fit together in one handshake.
         let mut valid_all = template.clone();
         valid_all["extensions"] = json!([
             EXT_MULTI_MONITOR_STREAM,
@@ -116,6 +118,7 @@ fn plan_a_extensions_are_strictly_extra_only_and_listed_in_all_extra_extensions(
             EXT_AUDIO_OPUS,
             EXT_QUIC_TRANSPORT,
             EXT_HOST_CURSOR_STATE,
+            EXT_SUPPRESS_EDGE_SNAP,
         ] {
             let mut bad = template.clone();
             bad["extensions"] = json!([forbidden]);

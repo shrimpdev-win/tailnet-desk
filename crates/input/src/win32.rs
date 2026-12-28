@@ -430,12 +430,28 @@ pub(super) fn submit_with_policy(
         // Its press was dropped, or it was let go already. The person at the PC may hold it.
         return require_active_desktop(allow_secure_desktop);
     }
+    if matches!(event, InputEvent::MouseMove { .. }) {
+        tracker.edge_snap.before_motion();
+    }
     let result = send(&inputs, allow_secure_desktop);
     let sent = result
         .as_ref()
         .err()
         .map_or(inputs.len(), |(count, _)| *count);
     let on_winlogon = allow_secure_desktop && super::scope::thread_on_winlogon();
+    if sent > 0
+        && !on_winlogon
+        && matches!(
+            event,
+            InputEvent::MouseButton {
+                button: MouseButtonKind::Left,
+                pressed: true,
+                suppress_edge_snap: true,
+            }
+        )
+    {
+        tracker.edge_snap.arm();
+    }
     for (key, pressed) in changes.into_iter().take(sent) {
         tracker.record_on(key, pressed, on_winlogon);
     }
@@ -579,6 +595,7 @@ mod tests {
 
     #[test]
     fn left_drag_crosses_offset_mixed_dpi_seam_on_the_requested_pixels() {
+        let _desktop = crate::tests::desktop::default_desktop();
         let screen = |id, (origin_x, origin_y), (width, height), dpi_scale_percent| MonitorInfo {
             id,
             name: format!(r"\\.\DISPLAY{id}"),
@@ -615,6 +632,7 @@ mod tests {
         let left = |pressed| InputEvent::MouseButton {
             button: MouseButtonKind::Left,
             pressed,
+            suppress_edge_snap: pressed,
         };
         // Click, then drag both ways and release on the first pixel across the seam.
         // At x=0, rounding to 3855 would still place the cursor at x=-1.
@@ -633,11 +651,13 @@ mod tests {
                 let actual_x = bounds.left + ((moved.dx * bounds.width as i32) >> 16);
                 let actual_y = bounds.top + ((moved.dy * bounds.height as i32) >> 16);
                 assert_eq!((actual_x, actual_y), (x, 120));
+                assert_eq!(crate::tests::desktop::dock_moving().unwrap(), index == 0);
                 if index == 0 {
                     assert_eq!(inject(left(true)).dwFlags, MOUSEEVENTF_LEFTDOWN);
                 }
             }
             assert_eq!(inject(left(false)).dwFlags, MOUSEEVENTF_LEFTUP);
+            assert!(crate::tests::desktop::dock_moving().unwrap());
         }
         assert!(!tracker.has_pressed_inputs());
     }

@@ -166,6 +166,8 @@ pub(super) struct Candidate {
     watch: Watch,
     /// Where our own move has put the window, and how far it may be from there.
     settled: Cell<Option<(Placement, i32)>>,
+    #[cfg(test)]
+    private_desktop: bool,
 }
 
 /// An app may adjust its window a little after our move, and Windows may report the move
@@ -198,6 +200,8 @@ impl Candidate {
             owner,
             watch,
             settled: Cell::new(None),
+            #[cfg(test)]
+            private_desktop: false,
         })
     }
 
@@ -217,13 +221,29 @@ impl Candidate {
         self.settled.set(Some((at, tolerance)));
     }
 
+    fn is_foreground(&self) -> bool {
+        #[cfg(test)]
+        if self.private_desktop {
+            // An isolated desktop cannot own the interactive foreground. Query
+            // the active HWND of its one GUI queue without switching desktops.
+            let mut gui = GUITHREADINFO {
+                cbSize: size_of::<GUITHREADINFO>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: Query the verified test thread into an initialized structure.
+            return unsafe { GetGUIThreadInfo(self.identity.tid, &mut gui) }.is_ok()
+                && gui.hwndActive == self.hwnd;
+        }
+        // SAFETY: Query only. A different foreground window never becomes the target.
+        unsafe { GetForegroundWindow() == self.hwnd }
+    }
+
     pub(super) fn poll(&self, moving: bool, require_foreground: bool) -> Result<()> {
         self.watch
             .poll(|| moving || in_place(self.settled.get(), || Placement::read(self.hwnd)))?;
         if Identity::read(self.hwnd)? != self.identity
             || frame_owners(self.hwnd, self.identity.pid)? != self.owners
-            // SAFETY: Query only. A different foreground window never becomes the target.
-            || (require_foreground && unsafe { GetForegroundWindow() } != self.hwnd)
+            || (require_foreground && !self.is_foreground())
         {
             return Err(Changed);
         }

@@ -71,11 +71,11 @@ pub const EXT_AUTH_TOTP_OTC: &str = "authTotpOtc";
 /// Advertise only in extra_extensions: host notifies viewer when OS/DWM bakes
 /// the mouse cursor directly into a monitor's video frames.
 pub const EXT_HOST_CURSOR_STATE: &str = "hostCursorState";
+/// A left-button press can request suppression of host edge docking for that drag.
+pub const EXT_SUPPRESS_EDGE_SNAP: &str = "suppressEdgeSnap";
 
-/// Static exhaustive list of all capabilities carried in `extra_extensions`.
-/// Partitioning negotiated capabilities against this list prevents dynamically
-/// disabled extra extensions from spilling into the saturated 8-slot base
-/// `extensions` array.
+/// Current `extra_extensions` catalog, including dynamically disabled capabilities.
+/// Use `is_extra_extension` when classifying names from older peers as well.
 pub const ALL_EXTRA_EXTENSIONS: &[&str] = &[
     EXT_REMEMBER_DEVICE,
     EXT_MOVE_WINDOW,
@@ -83,7 +83,6 @@ pub const ALL_EXTRA_EXTENSIONS: &[&str] = &[
     EXT_HOST_FILE_PICKER,
     EXT_REMOTE_FILE_REVEAL,
     EXT_REMOTE_FILE_HANDOFF,
-    EXT_FILE_PULL,
     EXT_DISPLAY_MODE,
     EXT_HOST_CURTAIN,
     EXT_HOST_PRIVACY_PAUSE,
@@ -93,6 +92,7 @@ pub const ALL_EXTRA_EXTENSIONS: &[&str] = &[
     EXT_GHOST_POINTER,
     EXT_AUTH_TOTP_OTC,
     EXT_HOST_CURSOR_STATE,
+    EXT_SUPPRESS_EDGE_SNAP,
 ];
 
 /// Plan A media/transport extensions that may shrink (never expand) across
@@ -102,7 +102,7 @@ pub const MEDIA_EXTRA_EXTENSIONS: &[&str] = &[EXT_VIDEO_HEVC, EXT_AUDIO_OPUS, EX
 /// Returns `true` iff `name` belongs in `extra_extensions` rather than the
 /// legacy 8-slot base `extensions` array.
 pub fn is_extra_extension(name: &str) -> bool {
-    ALL_EXTRA_EXTENSIONS.contains(&name)
+    name == EXT_FILE_PULL || ALL_EXTRA_EXTENSIONS.contains(&name)
 }
 
 /// Drops Plan A media extensions whose base dependencies are not negotiated.
@@ -564,12 +564,28 @@ pub enum InputEvent {
     MouseButton {
         button: MouseButtonKind,
         pressed: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        suppress_edge_snap: bool,
     },
     MouseWheel {
         delta_x: i16,
         delta_y: i16,
     },
     ReleaseAllKeys,
+}
+
+impl InputEvent {
+    /// Only a negotiated left-button press can start a snap-suppressed drag.
+    pub fn restrict_edge_snap(&mut self, negotiated: bool) {
+        if let Self::MouseButton {
+            button,
+            pressed,
+            suppress_edge_snap,
+        } = self
+        {
+            *suppress_edge_snap &= negotiated && *pressed && *button == MouseButtonKind::Left;
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

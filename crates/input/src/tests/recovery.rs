@@ -127,6 +127,7 @@ fn queued_mouse_up_reports_uipi_retry_failure() {
     let up = InputEvent::MouseButton {
         button: MouseButtonKind::Left,
         pressed: false,
+        suppress_edge_snap: false,
     };
     assert!(input.inject(&up, &[], &bounds).is_err());
     assert_eq!(queue.len(), 1);
@@ -156,6 +157,7 @@ fn uipi_recovery_allows_only_pointer_and_retries_up_on_focus_change() {
     let button = |pressed| InputEvent::MouseButton {
         button: MouseButtonKind::Left,
         pressed,
+        suppress_edge_snap: false,
     };
     let queue = PendingReleaseQueue::simulated_process(|| ELEVATED.get());
     let mut input = Win32InputInjector::with_release_queue(queue.clone());
@@ -207,6 +209,7 @@ fn neither_denial_alone_nor_elevation_alone_allows_pointer_recovery() {
                 &InputEvent::MouseButton {
                     button: MouseButtonKind::Left,
                     pressed: false,
+                    suppress_edge_snap: false,
                 },
                 &[],
                 &bounds

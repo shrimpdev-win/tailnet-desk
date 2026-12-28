@@ -1,5 +1,6 @@
 //! Physical desktop coordinates and session-scoped input injection.
 mod clipboard;
+mod edge_snap;
 mod scope;
 mod tracking;
 mod win32;
@@ -334,6 +335,8 @@ impl InputInjector for Win32InputInjector {
     }
 
     fn release_all_stuck_keys(&mut self) -> Result<usize, InputError> {
+        // Keep docking suspended through the final UP, even when cleanup is deferred.
+        let _drag = std::mem::take(&mut self.tracker.edge_snap);
         self.drain_into_queue();
         self.retry_pending()
     }

@@ -9,7 +9,7 @@
 [![Download — shrimpdev.win](https://img.shields.io/badge/Download-shrimpdev.win-087f75)](https://shrimpdev.win/zh/programs/tailnet-desk/)
 [![Checks](https://github.com/shrimpdev-win/tailnet-desk/actions/workflows/check.yml/badge.svg)](https://github.com/shrimpdev-win/tailnet-desk/actions/workflows/check.yml)
 [![License — GPL-3.0-only](https://img.shields.io/badge/License-GPL--3.0--only-365a92)](LICENSE)
-[![Version — 1.4.1](https://img.shields.io/badge/Version-1.4.1-365a92)](https://shrimpdev.win/zh/programs/tailnet-desk/)
+[![Version — 1.4.2](https://img.shields.io/badge/Version-1.4.2-365a92)](https://shrimpdev.win/zh/programs/tailnet-desk/)
 ![Stack — Tauri 2 · Rust](https://img.shields.io/badge/Stack-Tauri_2_%C2%B7_Rust-485260)
 ![Platform — Windows 10/11 x64](https://img.shields.io/badge/Platform-Windows_10%2F11_x64-485260)
 ![Languages — KO · EN · ZH · JA](https://img.shields.io/badge/Languages-KO_%C2%B7_EN_%C2%B7_ZH_%C2%B7_JA-485260)
@@ -70,17 +70,17 @@
 
 [English](https://shrimpdev.win/en/programs/tailnet-desk/) · [한국어](https://shrimpdev.win/ko/programs/tailnet-desk/) · [简体中文](https://shrimpdev.win/zh/programs/tailnet-desk/) · [日本語](https://shrimpdev.win/ja/programs/tailnet-desk/)
 
-1. 在两台电脑上安装 Tailscale 与 **TailnetDesk 1.4.1** 并登录同一个 tailnet。
+1. 在两台电脑上安装 Tailscale 与 **TailnetDesk 1.4.2** 并登录同一个 tailnet。
 2. 在**宿主机**（被控电脑）打开 **设置 → 远程接收安全 → 允许远程**（默认关闭）。如有需要，可开启 **防火墙规则** 通过 Windows 防火墙 COM 接口自动创建仅限 Tailscale 网段与宿主端口的规则。
 3. 在**查看端**（当前电脑）选择目标电脑，首次连接时核对宿主机显示的 **SHA-256 安全指纹** 再信任。应用会固定首次指纹（TOFU），后续如有变动立即中止连接。
 4. 在宿主机批准连接，或预先设置无人值守 PIN、离线 OTP、期限型一次性访问代码进行连接。
 
 **如需按 Tailscale 标签限制访问**，请在本机的**设置 → 设备管理**中注册已分配给对方电脑的标签。停用所有规则会暂停筛选，已注册的标签仍会保留。这些规则不会更改 Tailscale 侧的标签设置。
 
-### 1.4.1 的变化
+### 1.4.2 的变化
 
-- **连续编辑多个标签不必逐次确认。** 每次更改都会立即保存。如果关闭设置后保存失败，设置图标上会出现标记，可在**设备管理**中查看错误。
-- **减少 Windows 管理员审批。** 更改剪贴板共享和虚拟显示器设置或撤销一次性访问代码时不再需要管理员审批。远程访问 PIN 和 OTP 的更改仍受保护。
+- **在显示器之间移动最大化窗口时**，修复了部分应用变白或无法点击的问题。即使两块屏幕的缩放比例不同，也可以使用 F8 移动窗口并撤销移动。
+- **防止拖动窗口时自动贴靠屏幕边缘。** 请先更新两台电脑，再开启**自定义工具栏 → 阻止窗口贴靠**。选项按远程电脑分别保存，不会更改 Windows 设置。
 
 ## 剪贴板与安全文件传输
 

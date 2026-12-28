@@ -9,7 +9,7 @@ Choose which Windows PCs can connect over your Tailscale network and arrange the
 [![Download — shrimpdev.win](https://img.shields.io/badge/Download-shrimpdev.win-087f75)](https://shrimpdev.win/en/programs/tailnet-desk/)
 [![Checks](https://github.com/shrimpdev-win/tailnet-desk/actions/workflows/check.yml/badge.svg)](https://github.com/shrimpdev-win/tailnet-desk/actions/workflows/check.yml)
 [![License — GPL-3.0-only](https://img.shields.io/badge/License-GPL--3.0--only-365a92)](LICENSE)
-[![Version — 1.4.1](https://img.shields.io/badge/Version-1.4.1-365a92)](https://shrimpdev.win/en/programs/tailnet-desk/)
+[![Version — 1.4.2](https://img.shields.io/badge/Version-1.4.2-365a92)](https://shrimpdev.win/en/programs/tailnet-desk/)
 ![Stack — Tauri 2 · Rust](https://img.shields.io/badge/Stack-Tauri_2_%C2%B7_Rust-485260)
 ![Platform — Windows 10/11 x64](https://img.shields.io/badge/Platform-Windows_10%2F11_x64-485260)
 ![Languages — KO · EN · ZH · JA](https://img.shields.io/badge/Languages-KO_%C2%B7_EN_%C2%B7_ZH_%C2%B7_JA-485260)
@@ -70,17 +70,17 @@ Get the Windows 10/11 x64 installer exclusively from the official site in your l
 
 [English](https://shrimpdev.win/en/programs/tailnet-desk/) · [한국어](https://shrimpdev.win/ko/programs/tailnet-desk/) · [简体中文](https://shrimpdev.win/zh/programs/tailnet-desk/) · [日本語](https://shrimpdev.win/ja/programs/tailnet-desk/)
 
-1. Install Tailscale and **TailnetDesk 1.4.1** on both PCs and sign in to the same tailnet.
+1. Install Tailscale and **TailnetDesk 1.4.2** on both PCs and sign in to the same tailnet.
 2. On the **host** (the PC you want to control), open **Settings → Host security** and turn on **Allow remote access** (off by default). If needed, turn on **Firewall rule** to configure a scoped Windows Firewall rule automatically via COM for the Tailscale address range and host port.
 3. On the **viewer** (the PC in front of you), select the host and compare the **SHA-256 fingerprint** with the one shown on the host before trusting it. TailnetDesk pins that fingerprint (TOFU) and stops the connection if it ever changes.
 4. Approve the request on the host—or configure an unattended PIN, offline TOTP 2FA, or expiring one-time access code in advance. End any session from the app or host system tray, or turn off **Allow remote access** to stop new connections.
 
 **To restrict access by Tailscale tag**, open **Settings → Devices** and register tags already assigned to the other PCs. Turn off all the rules to pause filtering without deleting your tags. These local rules don’t assign tags in Tailscale or change what other PCs see.
 
-### What's new in 1.4.1
+### What's new in 1.4.2
 
-- **Edit several tags without repeated prompts.** Each change saves immediately. If a save fails after you close Settings, reopen **Devices** to see the error.
-- **Fewer Windows approval prompts.** Clipboard sharing, virtual display settings and revoking a one-time code no longer need administrator approval. Changes to remote access credentials remain protected.
+- **Move maximized windows between monitors.** Fixed a problem where using F8 could leave some apps blank or unresponsive, especially on displays with different scaling.
+- **Keep windows from snapping while you drag.** Update both PCs, then turn on **Customize toolbar → Block Snap**. Your choice is saved per remote PC and does not change its Windows settings.
 
 ## Clipboard and Explicit File Transfers
 

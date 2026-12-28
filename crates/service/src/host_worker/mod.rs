@@ -55,8 +55,8 @@ use tailnet_desk_protocol::{
     WireMessage, DEFAULT_PORT, EXT_AUTH_TOTP_OTC, EXT_CLIPBOARD_IMAGE, EXT_CLIPBOARD_SYNC,
     EXT_DESKTOP_STATE, EXT_DISPLAY_MODE, EXT_FILE_TRANSFER, EXT_GHOST_POINTER,
     EXT_HOST_CURSOR_STATE, EXT_HOST_CURTAIN, EXT_HOST_PRIVACY_PAUSE, EXT_MULTI_MONITOR_STREAM,
-    EXT_QUICK_ACTION_CHORD, EXT_REMEMBER_DEVICE, EXT_SESSION_RESUME, EXT_VIDEO_HEVC,
-    EXT_VIRTUAL_DISPLAY, PROTOCOL_VERSION,
+    EXT_QUICK_ACTION_CHORD, EXT_REMEMBER_DEVICE, EXT_SESSION_RESUME, EXT_SUPPRESS_EDGE_SNAP,
+    EXT_VIDEO_HEVC, EXT_VIRTUAL_DISPLAY, PROTOCOL_VERSION,
 };
 use tailnet_desk_tailnet::{
     validate_tailscale_ip, watch_local_status, AuthRateLimiter, CliTailscaleClient, PinCredential,
@@ -92,6 +92,7 @@ const SUPPORTED_EXTRA_EXTENSIONS: &[&str] = &[
     EXT_GHOST_POINTER,
     EXT_AUTH_TOTP_OTC,
     EXT_HOST_CURSOR_STATE,
+    EXT_SUPPRESS_EDGE_SNAP,
 ];
 
 const SUPPORTED_EXTENSIONS: &[&str] = &[
@@ -7471,6 +7472,25 @@ mod tests {
             negotiate_extensions(&without_desktop),
             vec![EXT_MULTI_MONITOR_STREAM.to_owned()]
         );
+    }
+
+    #[test]
+    fn service_negotiates_edge_snap_only_when_offered_as_an_extra() {
+        let request = [EXT_SUPPRESS_EDGE_SNAP.to_owned()];
+        let legacy = [EXT_REMEMBER_DEVICE.to_owned()];
+        let (base, extra) = negotiate_host_hello_extensions(&request, &legacy, &[], false);
+        assert!(base.is_empty());
+        assert_eq!(extra, legacy);
+
+        let (base, extra) = negotiate_host_hello_extensions(&[], &request, &[], false);
+        assert!(base.is_empty());
+        assert_eq!(extra, request);
+        assert!(!tailnet_desk_protocol::is_resume_extensions_compatible(
+            &base,
+            &extra,
+            &base,
+            &[]
+        ));
     }
 
     #[test]

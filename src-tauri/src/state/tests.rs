@@ -2219,6 +2219,7 @@ fn drag_across_windows_keeps_one_owner_and_drops_at_the_destination() {
     let button = |pressed| InputEvent::MouseButton {
         button: MouseButtonKind::Left,
         pressed,
+        suppress_edge_snap: false,
     };
     let hit = Hit {
         hwnd: 2,
@@ -2300,6 +2301,7 @@ fn drag_gap_and_control_loss_never_replay_an_unsent_edge() {
     let button = |pressed| InputEvent::MouseButton {
         button: MouseButtonKind::Left,
         pressed,
+        suppress_edge_snap: false,
     };
     let motion = |point| {
         let mut inner = state.lock().unwrap();
@@ -2362,6 +2364,7 @@ fn drag_withdrawn_destination_drops_only_its_pending_edge_before_button_up() {
     let button = |pressed| InputEvent::MouseButton {
         button: MouseButtonKind::Left,
         pressed,
+        suppress_edge_snap: false,
     };
     let region = |monitor_id, right| Region {
         monitor_id,
@@ -2457,6 +2460,7 @@ fn drag_uses_physical_client_edges_and_rejects_a_stale_resize() {
             Some(InputEvent::MouseButton {
                 button: MouseButtonKind::Left,
                 pressed: true,
+                suppress_edge_snap: false,
             }),
         )
         .unwrap());
@@ -2523,6 +2527,7 @@ fn drag_never_survives_blur_or_routes_to_a_stale_picture() {
     let down = InputEvent::MouseButton {
         button: MouseButtonKind::Left,
         pressed: true,
+        suppress_edge_snap: false,
     };
     assert!(state
         .viewer_input_with(&source, &id, start.clone(), Some(down.clone()))
@@ -2582,6 +2587,7 @@ fn drag_local_gap_discards_only_the_current_owners_unsent_motion() {
     let button = |pressed| InputEvent::MouseButton {
         button: MouseButtonKind::Left,
         pressed,
+        suppress_edge_snap: false,
     };
     assert!(state
         .viewer_input_with(&source, &id, hover(0), Some(button(true)))
@@ -2612,6 +2618,48 @@ fn drag_local_gap_discards_only_the_current_owners_unsent_motion() {
 }
 
 #[test]
+fn viewer_restricts_edge_snap_for_positioned_and_standalone_clicks() {
+    let button = |pressed, suppress_edge_snap| InputEvent::MouseButton {
+        button: MouseButtonKind::Left,
+        pressed,
+        suppress_edge_snap,
+    };
+    for (desktop, negotiated, expected) in [
+        (DesktopKind::Default, true, true),
+        (DesktopKind::Default, false, false),
+        (DesktopKind::Winlogon, true, false),
+    ] {
+        let state = AppState::default();
+        let (id, mut rx) = viewer_with_monitors(&state, "peer", &[0]);
+        let label = viewer_label(&id, 0);
+        {
+            let mut inner = state.lock().unwrap();
+            let s = inner.session(&id).unwrap();
+            if negotiated {
+                s.info.capabilities.push(EXT_SUPPRESS_EDGE_SNAP.into());
+            }
+            s.viewer_desktop(desktop, true, false);
+        }
+        for positioned in [true, false] {
+            if positioned {
+                assert!(state
+                    .viewer_input_with(&label, &id, hover(0), Some(button(true, true)))
+                    .unwrap());
+            } else {
+                assert!(state.viewer_input(&label, &id, hover(0)).unwrap());
+                assert!(state.viewer_input(&label, &id, button(true, true)).unwrap());
+            }
+            assert!(state
+                .viewer_input(&label, &id, button(false, true))
+                .unwrap());
+            for event in [hover(0), button(true, expected), button(false, false)] {
+                assert_eq!(rx.try_recv().unwrap(), WireMessage::Input(event));
+            }
+        }
+    }
+}
+
+#[test]
 fn drag_ends_at_the_last_point_and_button_up_survives_one_remaining_slot() {
     use tailnet_desk_protocol::MouseButtonKind;
     let state = AppState::default();
@@ -2625,6 +2673,7 @@ fn drag_ends_at_the_last_point_and_button_up_survives_one_remaining_slot() {
     let button = |pressed| InputEvent::MouseButton {
         button: MouseButtonKind::Left,
         pressed,
+        suppress_edge_snap: false,
     };
     assert!(state
         .viewer_input_with(&label, &id, point(0.1), Some(button(true)))
@@ -2718,6 +2767,7 @@ fn standalone_pointer_actions_cannot_overtake_motion_or_use_one_slot() {
         InputEvent::MouseButton {
             button: MouseButtonKind::Left,
             pressed: true,
+            suppress_edge_snap: false,
         },
         InputEvent::MouseWheel {
             delta_x: 0,

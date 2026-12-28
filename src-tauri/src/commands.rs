@@ -3591,6 +3591,7 @@ mod tests {
         let press = InputEvent::MouseButton {
             button: tailnet_desk_protocol::MouseButtonKind::Left,
             pressed: true,
+            suppress_edge_snap: false,
         };
         let send = |fg, root, owner, visible, enabled, event, follow| {
             send_session_input_with(&state, label, &id, event, follow, move || {

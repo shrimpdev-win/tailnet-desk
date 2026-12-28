@@ -167,6 +167,7 @@ mod tests {
         let press = InputEvent::MouseButton {
             button: tailnet_desk_protocol::MouseButtonKind::Left,
             pressed: true,
+            suppress_edge_snap: false,
         };
         assert!(!input_gate(false, &motion, None));
         assert!(!input_gate(false, &press, None));

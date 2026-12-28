@@ -202,6 +202,83 @@ impl Screen {
         })
     }
 
+    fn restore_on_workspace(self, ws: RECT, restore: RECT) -> Result<bool> {
+        let (rw, rh) = size(restore)?;
+        let tol = self.dwm_border_tolerance();
+        let ix =
+            (i64::from(restore.right.min(ws.right)) - i64::from(restore.left.max(ws.left))).max(0);
+        let iy =
+            (i64::from(restore.bottom.min(ws.bottom)) - i64::from(restore.top.max(ws.top))).max(0);
+        let inside = i128::from(ix) * i128::from(iy);
+        let total = i128::from(rw) * i128::from(rh);
+        Ok(inside * 2 > total
+            && restore.left >= ws.left.saturating_sub(tol)
+            && restore.top >= ws.top.saturating_sub(tol)
+            && restore.right <= ws.right.saturating_add(tol)
+            && restore.bottom <= ws.bottom.saturating_add(tol))
+    }
+
+    /// Return the Phase 1 workspace rectangle (`SW_SHOWNOACTIVATE`) for a
+    /// two-phase maximized move. Always anchored at the destination workspace
+    /// origin and pre-compensated for `WM_DPICHANGED` scaling so neither DPI
+    /// rescaling nor `WM_GETMINMAXINFO` (`ptMinTrackSize`) can push the
+    /// transient unmaximized frame onto an adjacent monitor.
+    pub(super) fn maximized_landing(self, from: Screen, restore: RECT) -> Result<RECT> {
+        let ws = self.workspace()?;
+        let w = ws.work;
+        let (ws_w, ws_h) = size(w)?;
+        let (rw, rh) = size(restore)?;
+        let (from_dpi, to_dpi) = (i64::from(from.dpi), i64::from(self.dpi));
+        // Both the initial frame and the app's rounded-up WM_DPICHANGED
+        // response must fit, even when Undo carries a larger monitor's bounds.
+        let landing_size = |saved: i32, work: i32| {
+            let work = i64::from(work);
+            let limit = (work * from_dpi / to_dpi).clamp(1, work);
+            ((i64::from(saved) * from_dpi + to_dpi / 2) / to_dpi).clamp(1, limit) as i32
+        };
+        let lw = landing_size(rw, ws_w);
+        let lh = landing_size(rh, ws_h);
+        let landing = RECT {
+            left: w.left,
+            top: w.top,
+            right: w.left.checked_add(lw).ok_or(Unavailable)?,
+            bottom: w.top.checked_add(lh).ok_or(Unavailable)?,
+        };
+        size(landing)?;
+        Ok(landing)
+    }
+
+    /// Choose the `rcNormalPosition` to pass to Phase 2 (`SW_SHOWMAXIMIZED`).
+    ///
+    /// Windows enforces `WM_GETMINMAXINFO` (`ptMinTrackSize`) on `rcNormalPosition`
+    /// before choosing which monitor to maximize onto. Reuse `restore` directly
+    /// (avoiding an extra `SaveRestore` write) only when both `restore` itself and
+    /// `restore` expanded to the actual Phase 1 unmaximized size stay on `self`;
+    /// otherwise maximize using the origin-anchored `landing` and let
+    /// `Step::SaveRestore` (`SW_SHOWNA`) record `restore` afterward.
+    pub(super) fn maximize_restore(self, restore: RECT, landing: RECT, actual: RECT) -> RECT {
+        let Ok(ws) = self.workspace() else {
+            return landing;
+        };
+        let w = ws.work;
+        let (Ok((rw, rh)), Ok((aw, ah))) = (size(restore), size(actual)) else {
+            return landing;
+        };
+        let expanded = RECT {
+            left: restore.left,
+            top: restore.top,
+            right: restore.left.saturating_add(rw.max(aw)),
+            bottom: restore.top.saturating_add(rh.max(ah)),
+        };
+        if self.restore_on_workspace(w, restore) == Ok(true)
+            && self.restore_on_workspace(w, expanded) == Ok(true)
+        {
+            restore
+        } else {
+            landing
+        }
+    }
+
     pub(super) fn dpi(self) -> u32 {
         self.dpi
     }
@@ -910,5 +987,146 @@ mod tests {
             },
             undo_tolerance(96, 144)
         ));
+    }
+
+    #[test]
+    fn maximized_landing_guards_same_dpi_foreign_and_mixed_dpi_bounds() {
+        let monitor = Screen {
+            origin: POINT { x: -1920, y: 0 },
+            ..screen(rect(-1880, 40, 0, 1080), 96)
+        };
+        let same_src = screen(rect(0, 0, 1920, 1040), 96);
+        // Workspace for `monitor` is (-1920, 0, -40, 1040) (1880x1040).
+        // Phase 1 always anchors at the workspace origin so ptMinTrackSize cannot push
+        // right/bottom-aligned restore bounds onto an adjacent monitor, while Phase 2
+        // still applies on-screen restore bounds directly when actual size fits.
+        let on_screen = rect(-1800, 100, -600, 800);
+        let landing = monitor.maximized_landing(same_src, on_screen).unwrap();
+        assert_eq!(landing, rect(-1920, 0, -720, 700));
+        assert_eq!(
+            monitor.maximize_restore(on_screen, landing, landing),
+            on_screen
+        );
+
+        // Same-DPI edge-snapped restore with a 7px invisible DWM border keeps its exact
+        // restore rectangle in Phase 2 when Phase 1 did not expand past it.
+        let edge_snapped = rect(-1927, 0, -960, 1047);
+        let landing = monitor.maximized_landing(same_src, edge_snapped).unwrap();
+        assert_eq!(landing, rect(-1920, 0, -953, 1040));
+        assert_eq!(
+            monitor.maximize_restore(edge_snapped, landing, landing),
+            edge_snapped
+        );
+
+        // If ptMinTrackSize expanded the Phase 1 frame past a right-aligned on-screen
+        // restore rect, Phase 2 must maximize using the origin-anchored landing so
+        // SetWindowPlacement(SW_SHOWMAXIMIZED) cannot spill onto an adjacent monitor.
+        let small_right = rect(-466, 40, -40, 384); // 426x344 at right edge of workspace
+        let landing = monitor.maximized_landing(same_src, small_right).unwrap();
+        assert_eq!(landing, rect(-1920, 0, -1494, 344));
+        let min_track_actual = rect(-1920, 0, -640, 720); // 1280x720 enforced by WM_GETMINMAXINFO
+        assert_eq!(
+            monitor.maximize_restore(small_right, landing, min_track_actual),
+            landing
+        );
+
+        // A tiny sliver mostly outside the monitor anchors at the workspace origin
+        // and falls back to `landing` in Phase 2.
+        let mostly_outside = rect(-1928, 0, -1918, 100);
+        let landing = monitor.maximized_landing(same_src, mostly_outside).unwrap();
+        assert_eq!(landing, rect(-1920, 0, -1910, 100));
+        assert_eq!(
+            monitor.maximize_restore(mostly_outside, landing, landing),
+            landing
+        );
+
+        // An undo whose saved restore rect belonged to another monitor anchors at the
+        // workspace origin and uses `landing` in Phase 2 (then Step::SaveRestore runs).
+        let foreign = rect(200, 120, 1000, 720);
+        let landing = monitor.maximized_landing(same_src, foreign).unwrap();
+        assert_eq!(landing, rect(-1920, 0, -1120, 600));
+        assert_eq!(monitor.maximize_restore(foreign, landing, landing), landing);
+
+        // Oversized foreign restore rectangles clamp to the full monitor workspace.
+        let oversized = rect(-2500, -200, 500, 2000);
+        let landing = monitor.maximized_landing(same_src, oversized).unwrap();
+        assert_eq!(landing, rect(-1920, 0, -40, 1040));
+        assert_eq!(
+            monitor.maximize_restore(oversized, landing, landing),
+            landing
+        );
+
+        // Mixed DPI (96 -> 192): right-aligned target.restore is pre-scaled down and
+        // anchored at workspace origin for Phase 1 so 2x WM_DPICHANGED expansion stays
+        // strictly inside the destination monitor, while Phase 2 applies target.restore.
+        let hi_dest = Screen {
+            origin: POINT { x: -1920, y: 0 },
+            ..screen(rect(-1880, 40, 0, 1080), 192)
+        };
+        let right_aligned = rect(-840, 240, -40, 1040); // 800x800 at right/bottom edge
+        let landing = hi_dest.maximized_landing(same_src, right_aligned).unwrap();
+        assert_eq!(landing, rect(-1920, 0, -1520, 400));
+        // Simulate 2x WM_DPICHANGED rescaling anchored at (landing.left, landing.top).
+        let (lw, lh) = size(landing).unwrap();
+        let ws = hi_dest.workspace().unwrap().work;
+        let post_dpi = rect(
+            landing.left,
+            landing.top,
+            landing.left + lw * 2,
+            landing.top + lh * 2,
+        );
+        assert!(post_dpi.right <= ws.right);
+        assert!(post_dpi.bottom <= ws.bottom);
+        assert_eq!(
+            hi_dest.maximize_restore(right_aligned, landing, post_dpi),
+            right_aligned
+        );
+
+        // Undo to a 250% display: a foreign 4500px restore must not become
+        // wider than the destination again when the app handles WM_DPICHANGED.
+        let dense = screen(rect(0, 0, 1920, 1041), 240);
+        let huge = rect(-4500, 0, 0, 2400);
+        let landing = dense.maximized_landing(same_src, huge).unwrap();
+        assert_eq!(size(landing).unwrap(), (768, 416));
+        let expanded = rect(0, 0, 1920, 1040);
+        assert_eq!(dense.maximize_restore(huge, landing, expanded), landing);
+
+        // Mixed DPI (192 -> 96): right-aligned target.restore is pre-scaled up (capped
+        // to workspace) and anchored at workspace origin so pre-WM_DPICHANGED
+        // ptMinTrackSize stays on-screen.
+        let hi_src = screen(rect(0, 0, 1920, 1040), 192);
+        let lo_dest = screen(rect(-1920, 0, 0, 1040), 96);
+        let small_right = rect(-400, 440, 0, 1040); // 400x600 at right edge
+        let landing = lo_dest.maximized_landing(hi_src, small_right).unwrap();
+        assert_eq!(landing, rect(-1920, 0, -1120, 1040));
+        // After WM_DPICHANGED scales down 0.5x to 400x520, Phase 2 applies small_right.
+        let shrunk_after_dpi = rect(-1920, 0, -1520, 520);
+        assert_eq!(
+            lo_dest.maximize_restore(small_right, landing, shrunk_after_dpi),
+            small_right
+        );
+        // If a DPI-unaware app stayed at 800x1040, Phase 2 conservatively uses landing.
+        assert_eq!(
+            lo_dest.maximize_restore(small_right, landing, landing),
+            landing
+        );
+
+        // Degenerate 1x1 restore never underflows to zero across all DPI pairs.
+        for src_dpi in [96, 120, 144, 192, 288] {
+            for dst_dpi in [96, 120, 144, 192, 288] {
+                let s = screen(rect(0, 0, 1920, 1040), src_dpi);
+                let d = screen(rect(-1920, 0, 0, 1040), dst_dpi);
+                let tiny = rect(-10, 10, -9, 11);
+                let landing = d.maximized_landing(s, tiny).unwrap();
+                assert!(size(landing).is_ok());
+                let (lw, lh) = size(landing).unwrap();
+                let scaled_w = (i64::from(lw) * i64::from(dst_dpi) + i64::from(src_dpi) - 1)
+                    / i64::from(src_dpi);
+                let scaled_h = (i64::from(lh) * i64::from(dst_dpi) + i64::from(src_dpi) - 1)
+                    / i64::from(src_dpi);
+                assert!(i64::from(landing.left) + scaled_w <= 0);
+                assert!(i64::from(landing.top) + scaled_h <= 1040);
+            }
+        }
     }
 }

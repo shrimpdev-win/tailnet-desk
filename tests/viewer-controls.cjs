@@ -5493,6 +5493,97 @@ async function foldedTransfer(browser) {
   await repair.context().close();
 }
 
+async function peerEdgeSnap(browser) {
+  const p = await open(browser, { width: 720, height: 480, monitors: 4 });
+  const toggle = '#cpop #custom-edge-snap[role=switch]';
+  async function settings(page) {
+    await ready(page);
+    await page.click('#b-custom');
+    await page.waitForSelector('#cpop');
+  }
+  async function closeSettings(page) {
+    await page.keyboard.press('Escape');
+    await page.waitForSelector('#cpop', { state: 'hidden' });
+  }
+  const leftDown = { kind: 'mouseButton', button: 'left', pressed: true };
+  const leftUp = { kind: 'mouseButton', button: 'left', pressed: false };
+  async function recordInput(page) {
+    await page.evaluate(() => {
+      window.inputLog = [];
+      const invoke = TD.mock.invoke;
+      TD.mock.invoke = (cmd, args) => {
+        if (cmd === 'send_session_input') inputLog.push(args.event);
+        return invoke(cmd, args);
+      };
+    });
+  }
+  async function clickAndCheck(page, enabled) {
+    await page.evaluate(() => { inputLog.length = 0; });
+    await page.locator('canvas.rc').click();
+    await until(page, () => inputLog.some(e => e.kind === 'mouseButton' && !e.pressed));
+    assert.deepEqual(await page.evaluate(() => inputLog.filter(e => e.kind === 'mouseButton')),
+      [enabled ? { ...leftDown, suppressEdgeSnap: true } : leftDown, leftUp]);
+  }
+  await recordInput(p);
+  await clickAndCheck(p, false);
+  await ready(p);
+  await geometry(p);
+  assert.equal(await p.locator('#tb').evaluate(el => el.offsetHeight), 40);
+  assert.equal(await p.getByRole('toolbar').getByRole('button', { name: /창 맞춤/ }).count(), 0);
+  const other = await p.context().newPage();
+  async function sessionForPeer(params = '') {
+    await other.goto(origin + '/viewer.html?mock=1&lang=ko&monitorId=1&monitors=1&sessionId=sess-snap-' + ++session + params);
+    await ready(other);
+    await recordInput(other);
+  }
+  await sessionForPeer();
+  await settings(other);
+  await settings(p);
+  assert.equal(await p.getAttribute(toggle, 'aria-checked'), 'false');
+  await p.getByRole('switch', { name: '창 맞춤 방지' }).click();
+  await p.waitForSelector(toggle + '[aria-checked=true]');
+  await other.waitForSelector(toggle + '[aria-checked=true]');
+  await shot(p, 'peer-edge-snap');
+  await closeSettings(other);
+  await clickAndCheck(other, true);
+  // Left pressed while right is held arrives as a button-mask change, not a pointerdown.
+  await other.evaluate(() => { inputLog.length = 0; });
+  await other.mouse.down({ button: 'right' });
+  await other.mouse.down();
+  await other.mouse.up();
+  await other.mouse.up({ button: 'right' });
+  await other.mouse.wheel(0, 120);
+  await other.keyboard.press('a');
+  await until(other, () => inputLog.some(e => e.kind === 'mouseWheel') && inputLog.some(e => e.kind === 'key' && !e.pressed));
+  const events = await other.evaluate(() => inputLog);
+  assert.deepEqual(events.filter(e => e.kind === 'mouseButton'), [
+    { kind: 'mouseButton', button: 'right', pressed: true }, { ...leftDown, suppressEdgeSnap: true }, leftUp,
+    { kind: 'mouseButton', button: 'right', pressed: false },
+  ]);
+  assert.deepEqual(events.filter(e => 'suppressEdgeSnap' in e), [{ ...leftDown, suppressEdgeSnap: true }]);
+
+  await sessionForPeer('&peer=rP5m2DCNTRL');
+  await clickAndCheck(other, false);
+  await sessionForPeer('&edgeSnap=0');
+  await settings(other);
+  assert.equal(await other.isVisible(toggle), false);
+  await closeSettings(other);
+  await clickAndCheck(other, false);
+
+  await sessionForPeer();
+  await clickAndCheck(other, true);
+  await other.evaluate(() => TD.mock.simulateDesktop(null, 'ready', { desktop: 'winlogon' }));
+  await ready(other);
+  await clickAndCheck(other, false);
+  await settings(other);
+  assert.equal(await other.getAttribute(toggle, 'aria-checked'), 'true');
+  await other.locator(toggle).press('Space');
+  await p.waitForSelector(toggle + '[aria-checked=false]');
+  await closeSettings(p);
+  await clickAndCheck(p, false);
+  await p.context().close();
+}
+
 async function peerQualityChoices(browser) {
   const p = await open(browser, { monitors: 1 });
   const peer = await p.evaluate(async () => (await TD.ipc.getSessionInfo(TD.params().get('sessionId'), 1)).peerId);
@@ -5815,7 +5906,7 @@ async function automaticQuality(browser) {
 (async () => {
   const browser = await launch();
   try {
-    for (const run of chosen([edgeBarPlacement, findViewerTools, foldedTransfer, fileSaveConfirmation, peerQualityChoices, automaticQuality, manualClipboardRerender, manualClipboardReconnect, copiedFiles, remoteTransferReconnect, hiddenViewerReleasesFrames, latePollRestoresBaseline,
+    for (const run of chosen([edgeBarPlacement, findViewerTools, foldedTransfer, fileSaveConfirmation, peerQualityChoices, peerEdgeSnap, automaticQuality, manualClipboardRerender, manualClipboardReconnect, copiedFiles, remoteTransferReconnect, hiddenViewerReleasesFrames, latePollRestoresBaseline,
       answersAreNews, lateAnswersKeepNewerPrefs, commands, files, remoteReveal, rowDrag, rawPointer, clicksHitThePaintedPixel, sessionLatency, toolbarKeyStartsAtMonitor, cursorSurvivesRecovery, cursorWaitsForItsPane, v12ReconnectAndPointerRegressions, hostCursorBakedFailOpen, hostCursorShapesAndCopyPolish, v131PerfAndUiRegressions, pinnedToolbarLeavesLabels, viewOnlyDropsPendingPaste, lateModeResponseKeepsHostDenial, fileManagerRegressions, fileDrop, deliberateReveal, toolbarIntro, leavingOnPurpose, unconfirmedTransfers, disconnectFails, disconnectNeverAnswers, disconnectWaitEnds, fullscreenRefused, refusedMonitorSwitch, removalSaysSo, virtualDisplayLimits, virtualDisplayBusy, reconnectNotStored, loupeButtonFollowsLens, loupeSaveFails, loupeSavesInTurn, staleTransfersSayRefreshFailed, oldFrameErrorIsIgnored, slowReconnectAnswerIsUsed, startSurvivesListeners, resolutionFollowsMonitor, pendingModeKeepsMonitor, endedCardAboveFiles, filesAboveFullCards, badgeStaysWhileScrolling, monitorBarDrawer, surfaces, preferences, sprint3Regressions, codecWiring, codecPerMonitor, codecFallbackAnswer, rebootRecovery, matrix, pauseBlocksFileAndSas], process.env.TND_CONTROLS || undefined)) {
       await run(browser);
       assert.deepEqual(errors, []);

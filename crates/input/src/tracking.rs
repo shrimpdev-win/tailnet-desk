@@ -1,4 +1,4 @@
-use super::{win32, InputError, InputEvent, MouseButtonKind, ReleaseScope};
+use super::{edge_snap::EdgeSnap, win32, InputError, InputEvent, MouseButtonKind, ReleaseScope};
 use std::{
     collections::HashSet,
     ops::Deref,
@@ -188,7 +188,11 @@ impl Held {
                 pressed,
                 virtual_key: Some(vk),
             },
-            Self::Button(button) => InputEvent::MouseButton { button, pressed },
+            Self::Button(button) => InputEvent::MouseButton {
+                button,
+                pressed,
+                suppress_edge_snap: false,
+            },
         }
     }
 }
@@ -227,6 +231,7 @@ const MAX_UNICODE: usize = 16;
 #[derive(Debug, Default)]
 pub struct ModifierTracker {
     held: HashSet<Held>,
+    pub(super) edge_snap: EdgeSnap,
     // The held inputs that were pressed on Winlogon. All others are released on Default only.
     on_winlogon: HashSet<Held>,
     // submit_with_policy records only the prefix accepted by SendInput.
@@ -310,6 +315,7 @@ impl ModifierTracker {
             InputEvent::MouseButton {
                 button,
                 pressed: true,
+                ..
             } => Some(Held::Button(button)),
             InputEvent::UnicodeChar { ch, pressed: true } => Some(Held::Unicode(ch, 0)),
             _ => None,
@@ -339,6 +345,7 @@ impl ModifierTracker {
     }
 
     fn forget_held(&mut self) {
+        self.edge_snap = EdgeSnap::Idle;
         self.held.clear();
         self.on_winlogon.clear();
     }
@@ -366,8 +373,15 @@ impl ModifierTracker {
             }
             self.held.insert(key);
         } else {
-            self.held.remove(&key);
+            self.remove_held(key);
         }
+    }
+
+    fn remove_held(&mut self, key: Held) -> bool {
+        if key == Held::Button(MouseButtonKind::Left) {
+            self.edge_snap = EdgeSnap::Idle;
+        }
+        self.held.remove(&key)
     }
 
     pub(super) fn holds(&self, key: Held) -> bool {
@@ -457,9 +471,9 @@ impl ModifierTracker {
                 pressed,
                 ..
             } => SmallPair::One([(Held::scan(scancode, extended), pressed)]),
-            InputEvent::MouseButton { button, pressed } => {
-                SmallPair::One([(Held::Button(button), pressed)])
-            }
+            InputEvent::MouseButton {
+                button, pressed, ..
+            } => SmallPair::One([(Held::Button(button), pressed)]),
             InputEvent::UnicodeChar { ch, pressed } => {
                 let mut out = SmallPair::Empty;
                 for n in 0..ch.len_utf16() {
@@ -493,6 +507,8 @@ impl ModifierTracker {
     }
 
     pub fn drain_into_queue(&mut self, queue: &PendingReleaseQueue) -> usize {
+        // Pending UPs outlive gestures and must never acquire a settings override.
+        self.edge_snap = EdgeSnap::Idle;
         let mut pending = queue.lock();
         if (self.owner.is_some() && !pending.owns(self))
             || (self.owner.is_none() && self.first_down_serial < pending.last_transition)
@@ -528,7 +544,7 @@ impl ModifierTracker {
             && error.send_access_denied();
         for (key, _) in self.changes(event) {
             let winlogon = self.on_winlogon.remove(&key);
-            if self.held.remove(&key) && !self.other_shift_held(key) {
+            if self.remove_held(key) && !self.other_shift_held(key) {
                 pending.tracker.adopt(key.host_key(), winlogon);
                 pending.uipi_only = denied;
             }

@@ -1,5 +1,5 @@
 //! Keep the real injector, release queue, desktop gate and partial-send path.
-//! Only the OS desktop observations and final SendInput syscall are simulated.
+//! Only OS desktop observations, docking settings and SendInput are simulated.
 use super::*;
 use std::cell::RefCell;
 use windows::Win32::{
@@ -30,6 +30,8 @@ struct Native {
     on_winlogon: bool,
     calls: Vec<usize>,
     unheard: bool,
+    dock_disabled: bool,
+    dock_writes: Vec<bool>,
 }
 
 thread_local! {
@@ -52,7 +54,7 @@ fn simulate(blocked: Option<Switch>, after_send: Option<Switch>) -> Reset {
     Reset
 }
 
-pub(super) fn default_desktop() -> impl Drop {
+pub(crate) fn default_desktop() -> impl Drop {
     simulate(None, None)
 }
 
@@ -72,6 +74,19 @@ pub(crate) fn probe() -> Option<(u32, u32, Option<&'static str>)> {
 
 pub(crate) fn keys_unheard() -> bool {
     OS.with_borrow(|os| os.as_ref().is_some_and(|os| os.unheard))
+}
+
+pub(crate) fn dock_moving() -> windows::core::Result<bool> {
+    Ok(OS.with_borrow(|os| !os.as_ref().unwrap().dock_disabled))
+}
+
+pub(crate) fn set_dock_moving(enabled: bool) -> windows::core::Result<()> {
+    OS.with_borrow_mut(|os| {
+        let os = os.as_mut().unwrap();
+        os.dock_disabled = !enabled;
+        os.dock_writes.push(enabled);
+    });
+    Ok(())
 }
 
 /// Windows drops a key that is sent while a window of an administrator is in front, and
@@ -233,7 +248,86 @@ fn move_to(monitor_id: u32, norm: f32) -> InputEvent {
 const CLICK: InputEvent = InputEvent::MouseButton {
     button: MouseButtonKind::Left,
     pressed: true,
+    suppress_edge_snap: false,
 };
+
+const FREE_DRAG: InputEvent = InputEvent::MouseButton {
+    button: MouseButtonKind::Left,
+    pressed: true,
+    suppress_edge_snap: true,
+};
+const LEFT_UP: InputEvent = InputEvent::MouseButton {
+    button: MouseButtonKind::Left,
+    pressed: false,
+    suppress_edge_snap: false,
+};
+
+#[test]
+fn edge_snap_is_suspended_only_for_a_requested_drag_and_restored_on_every_exit() {
+    let screens = [screen(1, (0, 0), (1920, 1080))];
+    let bounds = VirtualDesktopBounds::from_monitors(&screens).unwrap();
+    let _layout = layout(&screens);
+    for exit in ["up", "release", "lost", "disconnect", "blocked", "retired"] {
+        let _desktop = default_desktop();
+        let mut input = Win32InputInjector::with_release_queue(PendingReleaseQueue::new());
+        let inject =
+            |input: &mut Win32InputInjector, ev: &InputEvent| input.inject(ev, &screens, &bounds);
+        inject(&mut input, &FREE_DRAG).unwrap();
+        inject(&mut input, &LEFT_UP).unwrap();
+        inject(&mut input, &CLICK).unwrap();
+        inject(&mut input, &move_to(1, 0.0)).unwrap();
+        inject(&mut input, &LEFT_UP).unwrap();
+        inject(&mut input, &FREE_DRAG).unwrap();
+        OS.with_borrow(|os| assert!(os.as_ref().unwrap().dock_writes.is_empty()));
+        for x in [0.5, 0.9, 1.0] {
+            inject(&mut input, &move_to(1, x)).unwrap();
+            assert!(!dock_moving().unwrap());
+        }
+        input.let_go(&key((0x1d, false), false)).unwrap();
+        assert!(!dock_moving().unwrap());
+        match exit {
+            "up" => inject(&mut input, &LEFT_UP).unwrap(),
+            "release" => inject(&mut input, &InputEvent::ReleaseAllKeys).unwrap(),
+            "lost" => assert_eq!(input.let_go(&LEFT_UP).unwrap(), 1),
+            "disconnect" => drop(input),
+            "blocked" => {
+                OS.with_borrow_mut(|os| os.as_mut().unwrap().blocked = Some(Switch::Winlogon));
+                assert!(inject(&mut input, &LEFT_UP).is_err());
+                assert_eq!(input.queue.len(), 1);
+            }
+            "retired" => {
+                input.queue.set_desktop_epoch(2);
+                inject(&mut input, &move_to(1, 0.5)).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        assert!(dock_moving().unwrap(), "{exit}");
+        OS.with_borrow(|os| assert_eq!(os.as_ref().unwrap().dock_writes, [false, true]));
+    }
+}
+
+#[test]
+fn edge_snap_leaves_disabled_docking_secure_desktops_and_failed_presses_alone() {
+    let screens = [screen(1, (0, 0), (1920, 1080))];
+    let bounds = VirtualDesktopBounds::from_monitors(&screens).unwrap();
+    let _layout = layout(&screens);
+    for (disabled, blocked) in [
+        (true, None),
+        (false, Some(Switch::Winlogon)),
+        (false, Some(Switch::ScreenSaver)),
+    ] {
+        let _desktop = simulate(blocked, None);
+        OS.with_borrow_mut(|os| os.as_mut().unwrap().dock_disabled = disabled);
+        let mut input = Win32InputInjector::with_secure_desktop(PendingReleaseQueue::new(), true);
+        let down = input.inject(&FREE_DRAG, &screens, &bounds);
+        assert_eq!(down.is_err(), matches!(blocked, Some(Switch::ScreenSaver)));
+        OS.with_borrow_mut(|os| os.as_mut().unwrap().blocked = None);
+        input.inject(&move_to(1, 1.0), &screens, &bounds).unwrap();
+        input.release_all_stuck_keys().unwrap();
+        assert_eq!(dock_moving().unwrap(), !disabled);
+        OS.with_borrow(|os| assert!(os.as_ref().unwrap().dock_writes.is_empty()));
+    }
+}
 
 #[test]
 fn a_screen_that_cannot_be_captured_does_not_stop_the_pointer() {

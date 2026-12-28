@@ -41,7 +41,7 @@ use tailnet_desk_protocol::{
     ErrorCode, FrameHeader, FrameKind, InputEvent, KeyChordStep, MonitorChangeCause, MonitorInfo,
     MouseButtonKind, ProtocolError, ServiceHostOptions, ServiceHostSession, WireMessage,
     EXT_CLIPBOARD_IMAGE, EXT_CLIPBOARD_SYNC, EXT_DESKTOP_STATE, EXT_FILE_TRANSFER,
-    EXT_MULTI_MONITOR_STREAM, EXT_QUICK_ACTION_CHORD, EXT_VIRTUAL_DISPLAY,
+    EXT_MULTI_MONITOR_STREAM, EXT_QUICK_ACTION_CHORD, EXT_SUPPRESS_EDGE_SNAP, EXT_VIRTUAL_DISPLAY,
     FRAME_FLAG_MONITOR_TAGGED, FRAME_HEADER_LEN, MAX_CLIPBOARD_TEXT_WIRE_BYTES,
     MAX_PRE_AUTH_PAYLOAD_BYTES,
 };
@@ -1388,6 +1388,7 @@ impl PointerPlace {
             InputEvent::MouseButton {
                 button,
                 pressed: true,
+                ..
             } => {
                 self.dropped.retain(|b| b != button);
                 // The release of a button that is down has to arrive in any case.
@@ -1399,6 +1400,7 @@ impl PointerPlace {
             InputEvent::MouseButton {
                 button,
                 pressed: false,
+                ..
             } => {
                 self.down.retain(|b| b != button);
                 let known = self.dropped.len();
@@ -1415,6 +1417,7 @@ impl PointerPlace {
             InputEvent::MouseButton {
                 button,
                 pressed: true,
+                ..
             } if !self.down.contains(button) => {
                 let list = if arrived {
                     &mut self.down
@@ -2695,6 +2698,7 @@ async fn control_loop(
     let vdd = shared.has_ext(EXT_VIRTUAL_DISPLAY);
     let multi = shared.has_ext(EXT_MULTI_MONITOR_STREAM);
     let can_move = multi && desktop_state && shared.has_ext(tailnet_desk_protocol::EXT_MOVE_WINDOW);
+    let can_suppress_edge_snap = shared.has_ext(EXT_SUPPRESS_EDGE_SNAP);
     let allow_clip_img = shared.has_ext(EXT_CLIPBOARD_IMAGE);
     let allow_clip_sync = shared.has_ext(EXT_CLIPBOARD_SYNC);
     let mut images = allow_clip_img.then(ClipboardImageAssembler::new);
@@ -2852,12 +2856,15 @@ async fn control_loop(
             continue;
         }
 
-        let Some(message) = decode_session_message(&bytes)? else {
+        let Some(mut message) = decode_session_message(&bytes)? else {
             dropped(asked, clipboard_answer::REFUSED);
             continue;
         };
         io.received();
-        if let WireMessage::Input(event) = &message {
+        if let WireMessage::Input(event) = &mut message {
+            event.restrict_edge_snap(
+                can_suppress_edge_snap && !held && current.desktop == DesktopKind::Default,
+            );
             input.paste_keys.asked(event);
             aim.at.asked(event, &current.active_ids);
         }
@@ -6235,6 +6242,7 @@ mod tests {
         let click = |pressed| InputEvent::MouseButton {
             button: MouseButtonKind::Left,
             pressed,
+            suppress_edge_snap: false,
         };
         let key = |pressed| InputEvent::Key {
             scancode: 0x1e,
@@ -6792,7 +6800,11 @@ mod tests {
             norm_x,
             norm_y: 0.5,
         };
-        let button = |button, pressed| InputEvent::MouseButton { button, pressed };
+        let button = |button, pressed| InputEvent::MouseButton {
+            button,
+            pressed,
+            suppress_edge_snap: false,
+        };
         let wheel = || InputEvent::MouseWheel {
             delta_x: 0,
             delta_y: 120,
@@ -6930,6 +6942,7 @@ mod tests {
         let click = |pressed| InputEvent::MouseButton {
             button: MouseButtonKind::Left,
             pressed,
+            suppress_edge_snap: false,
         };
         let wheel = || InputEvent::MouseWheel {
             delta_x: 0,
@@ -7244,6 +7257,7 @@ mod tests {
         let button = |pressed| InputEvent::MouseButton {
             button: MouseButtonKind::Left,
             pressed,
+            suppress_edge_snap: false,
         };
         let text = |pressed| InputEvent::UnicodeChar { ch: 'a', pressed };
         let sending = async {

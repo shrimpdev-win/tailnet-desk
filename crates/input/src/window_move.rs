@@ -20,8 +20,9 @@ use tailnet_desk_protocol::MonitorInfo;
 use windows::Win32::{
     Foundation::{HWND, POINT, RECT},
     UI::WindowsAndMessaging::{
-        SetWindowPlacement, SetWindowPos, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
-        SWP_NOZORDER, SW_SHOWNA, WINDOWPLACEMENT, WPF_ASYNCWINDOWPLACEMENT,
+        SetWindowPlacement, SetWindowPos, SHOW_WINDOW_CMD, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
+        SWP_NOOWNERZORDER, SWP_NOZORDER, SW_SHOWMAXIMIZED, SW_SHOWNA, SW_SHOWNOACTIVATE,
+        WINDOWPLACEMENT, WPF_ASYNCWINDOWPLACEMENT,
     },
 };
 
@@ -253,6 +254,7 @@ struct Location {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
+    Maximize(RECT),
     CorrectScale,
     SaveRestore(RECT),
     Confirm,
@@ -265,6 +267,7 @@ struct Readback {
     tolerance: i32,
     settle: Duration,
     first: Option<(Step, Placement, Instant)>,
+    maximized: bool,
     corrected: bool,
     restore_posted: bool,
 }
@@ -279,6 +282,7 @@ impl Readback {
             tolerance: undo_tolerance(from_dpi, to_dpi),
             settle: Duration::from_millis(if slow { 120 } else { 45 }),
             first: None,
+            maximized: false,
             corrected: false,
             restore_posted: false,
         }
@@ -288,13 +292,21 @@ impl Readback {
         &self,
         now: Placement,
         on_screen: bool,
+        maximize: Option<RECT>,
         matches_frame: impl FnOnce() -> bool,
     ) -> Option<Step> {
+        if let Some(maximize) = maximize.filter(|_| !self.maximized) {
+            // Require the unmaximized window to actually arrive on the destination
+            // monitor before posting SW_SHOWMAXIMIZED so DPI and DWM state settle
+            // on the target display, and never skip Phase 2 while still maximized.
+            return (on_screen && now.restore.is_none()).then_some(Step::Maximize(maximize));
+        }
         if !on_screen || now.restore.is_some() != self.target.restore.is_some() {
             return None;
         }
         if !matches_frame() {
-            return (!self.corrected
+            return (self.target.restore.is_none()
+                && !self.corrected
                 && !self.restore_posted
                 && rescaled(now.rect, self.target.rect, self.from_dpi, self.to_dpi))
             .then_some(Step::CorrectScale);
@@ -316,9 +328,10 @@ impl Readback {
         now: Placement,
         at: Instant,
         on_screen: bool,
+        maximize: Option<RECT>,
         matches_frame: impl FnOnce() -> bool,
     ) -> Option<Step> {
-        let Some(step) = self.next(now, on_screen, matches_frame) else {
+        let Some(step) = self.next(now, on_screen, maximize, matches_frame) else {
             self.first = None;
             return None;
         };
@@ -415,6 +428,10 @@ impl Location {
         restoring: bool,
         permit: &Permit,
     ) -> Result<Placement> {
+        let landing = target
+            .restore
+            .map(|restore| screen.maximized_landing(self.screen, restore))
+            .transpose()?;
         let mut readback = Readback::new(target, self.screen.dpi(), screen.dpi());
         let tolerance = if restoring { readback.tolerance } else { 0 };
         if !crate::scope::active_default() {
@@ -423,20 +440,45 @@ impl Location {
         if !Placement::read(window.hwnd)?.matches(self.placement, tolerance) {
             return Err(Changed);
         }
-        window.before_write(false, !restoring)?;
+        // SW_SHOWMAXIMIZED activates its target. An undo may move a background
+        // normal window, but must not start a restore that would steal focus.
+        window.before_write(false, !restoring || landing.is_some())?;
         permit.before_write()?;
-        position(window.hwnd, target.rect)?;
-        // SWP_ASYNCWINDOWPOS only posts a request. Spend the remaining command
+        // The native re-maximize requires a stable frame and a responsiveness
+        // probe of its own before the write cutoff. Don't strand a normal window.
+        if landing.is_some() && !permit.has_write_budget(Instant::now() + VERIFY_RESERVE) {
+            return Err(Unavailable);
+        }
+        // Calling SetWindowPos directly on a WS_MAXIMIZE window to relocate it across
+        // monitors leaves Windows 11 DWM's composition and hit-test state broken
+        // (solid blank frame / click-through on Chromium, Electron, and Win32 apps).
+        // Restore onto the destination monitor first, then maximize natively via
+        // SetWindowPlacement so Windows rebuilds the maximized frame cleanly.
+        match landing {
+            Some(normal) => set_placement(window.hwnd, SW_SHOWNOACTIVATE, normal, Failed)?,
+            None => position(window.hwnd, target.rect)?,
+        }
+        // Async placement calls only post a request. Spend the remaining command
         // budget observing the owner, without extending the window for writes.
         let sample = |state: &mut Readback| -> Result<Option<(Step, Placement)>> {
             let now = Placement::read(window.hwnd).map_err(|_| Unknown)?;
-            let step = state.observe(now, Instant::now(), screen.contains(window.hwnd), || {
-                if restoring {
-                    rect_within(now.rect, target.rect, tolerance)
-                } else {
-                    screen.matches_frame(window.hwnd, now, target.rect, self.screen)
-                }
-            });
+            let maximize = target
+                .restore
+                .zip(landing)
+                .map(|(restore, land)| screen.maximize_restore(restore, land, now.rect));
+            let step = state.observe(
+                now,
+                Instant::now(),
+                screen.contains(window.hwnd),
+                maximize,
+                || {
+                    if restoring {
+                        rect_within(now.rect, target.rect, tolerance)
+                    } else {
+                        screen.matches_frame(window.hwnd, now, target.rect, self.screen)
+                    }
+                },
+            );
             // A late native transition can still finish on its own after the
             // cutoff for follow-up writes. Only observation is allowed then.
             Ok(step
@@ -452,9 +494,10 @@ impl Location {
             // A resize handler may still be busy even after GetWindowRect changes.
             // Recheck the complete candidate and sample again after the probe: the
             // owner's response can itself finish a pending DPI or restore transition.
-            let writing = step != Step::Confirm;
+            let requires_focus =
+                matches!(step, Step::Maximize(_)) || (step != Step::Confirm && !restoring);
             if !window
-                .responsive(true, writing && !restoring)
+                .responsive(true, requires_focus)
                 .map_err(|_| Unknown)?
             {
                 continue;
@@ -466,6 +509,13 @@ impl Location {
                 continue;
             }
             match step {
+                Step::Maximize(normal) => {
+                    permit.before_write().map_err(|_| Unknown)?;
+                    window.poll(true, true).map_err(|_| Unknown)?;
+                    set_placement(window.hwnd, SW_SHOWMAXIMIZED, normal, Unknown)?;
+                    readback.maximized = true;
+                    readback.first = None;
+                }
                 Step::Confirm => {
                     window.settle(now, readback.tolerance);
                     return Ok(now);
@@ -474,11 +524,13 @@ impl Location {
                     permit.before_write().map_err(|_| Unknown)?;
                     position(window.hwnd, target.rect).map_err(|_| Unknown)?;
                     readback.corrected = true;
+                    readback.first = None;
                 }
                 Step::SaveRestore(normal) => {
                     permit.before_write().map_err(|_| Unknown)?;
                     save_restore_position(window.hwnd, normal)?;
                     readback.restore_posted = true;
+                    readback.first = None;
                 }
             }
         }
@@ -486,25 +538,35 @@ impl Location {
     }
 }
 
-fn save_restore_position(hwnd: HWND, normal: RECT) -> Result<()> {
+fn set_placement(
+    hwnd: HWND,
+    show_cmd: SHOW_WINDOW_CMD,
+    normal: RECT,
+    error: WindowMoveError,
+) -> Result<()> {
     let saved = WINDOWPLACEMENT {
         length: size_of::<WINDOWPLACEMENT>() as u32,
         flags: WPF_ASYNCWINDOWPLACEMENT,
-        showCmd: SW_SHOWNA.0 as u32,
+        showCmd: show_cmd.0 as u32,
         ptMinPosition: POINT { x: -1, y: -1 },
         ptMaxPosition: POINT { x: -1, y: -1 },
         rcNormalPosition: normal,
     };
-    // SAFETY: Same verified top-level window. SW_SHOWNA keeps its existing
-    // maximized state without activating it or issuing a minimize/restore.
-    // Windows copies the workspace placement before posting to the owner.
-    unsafe { SetWindowPlacement(hwnd, &saved).map_err(|_| Unknown) }
+    // SAFETY: Same verified top-level window. Windows copies the workspace
+    // placement before posting to the owner, never blocking this thread.
+    unsafe { SetWindowPlacement(hwnd, &saved).map_err(|_| error) }
+}
+
+fn save_restore_position(hwnd: HWND, normal: RECT) -> Result<()> {
+    // SW_SHOWNA keeps the existing maximized state without activating it or
+    // issuing a minimize/restore, updating only rcNormalPosition.
+    set_placement(hwnd, SW_SHOWNA, normal, Unknown)
 }
 
 fn position(hwnd: HWND, rect: RECT) -> Result<()> {
     let (width, height) = size(rect)?;
-    // SAFETY: Only the validated HWND is addressed. Keep the maximized style,
-    // z-order and focus. Use physical screen coordinates, not WINDOWPLACEMENT's
+    // SAFETY: Only the validated HWND is addressed (non-maximized windows only).
+    // Keep z-order and focus. Use physical screen coordinates, not WINDOWPLACEMENT's
     // workspace coordinates. Do not block the caller on another process's queue.
     unsafe {
         SetWindowPos(
@@ -588,7 +650,7 @@ mod tests {
         let mut observe = |ms, at, on_screen| {
             let when = start + Duration::from_millis(ms);
             assert!(permit.can_observe(when));
-            readback.observe(frame(at), when, on_screen, || true)
+            readback.observe(frame(at), when, on_screen, None, || true)
         };
         assert_eq!(observe(0, 0, false), None);
         assert_eq!(observe(640, 0, false), None);
@@ -604,7 +666,13 @@ mod tests {
         let start = Instant::now();
         let mut readback = Readback::new(frame(1920), 96, 96);
         let mut observe = |ms, at, valid| {
-            readback.observe(frame(at), start + Duration::from_millis(ms), true, || valid)
+            readback.observe(
+                frame(at),
+                start + Duration::from_millis(ms),
+                true,
+                None,
+                || valid,
+            )
         };
         assert_eq!(observe(0, 1918, true), None);
         assert_eq!(observe(30, 1920, true), None);
@@ -627,8 +695,15 @@ mod tests {
             ..target
         };
         let mut readback = Readback::new(target, 96, 96);
+        readback.maximized = true;
         let mut observe = |ms, placement| {
-            readback.observe(placement, start + Duration::from_millis(ms), true, || true)
+            readback.observe(
+                placement,
+                start + Duration::from_millis(ms),
+                true,
+                Some(normal),
+                || true,
+            )
         };
         assert_eq!(observe(0, stale), None);
         assert_eq!(observe(30, stale), Some(Step::SaveRestore(normal)));
@@ -638,7 +713,7 @@ mod tests {
         assert_eq!(observe(170, target), Some(Step::Confirm));
         assert_eq!(observe(200, frame(1920)), None);
         readback.restore_posted = true;
-        assert_eq!(readback.next(stale, true, || true), None);
+        assert_eq!(readback.next(stale, true, Some(normal), || true), None);
     }
 
     #[test]
@@ -653,15 +728,18 @@ mod tests {
             },
             restore: None,
         };
-        assert_eq!(readback.next(frame(2200), true, || false), None);
-        assert_eq!(readback.next(twice_scaled, false, || false), None);
+        assert_eq!(readback.next(frame(2200), true, None, || false), None);
+        assert_eq!(readback.next(twice_scaled, false, None, || false), None);
         assert_eq!(
-            readback.next(twice_scaled, true, || false),
+            readback.next(twice_scaled, true, None, || false),
             Some(Step::CorrectScale)
         );
         readback.corrected = true;
-        assert_eq!(readback.next(twice_scaled, true, || false), None);
-        assert_eq!(readback.next(target, true, || true), Some(Step::Confirm));
+        assert_eq!(readback.next(twice_scaled, true, None, || false), None);
+        assert_eq!(
+            readback.next(target, true, None, || true),
+            Some(Step::Confirm)
+        );
     }
 
     #[test]
@@ -682,5 +760,267 @@ mod tests {
         signal.store(true, Ordering::Release);
         permit.deadline = Instant::now();
         assert_eq!(permit.before_write(), Err(Unavailable));
+    }
+
+    #[test]
+    fn maximized_move_restores_then_maximizes_without_calling_scale_correction() {
+        let start = Instant::now();
+        let landing = frame(2000).rect;
+        let target = Placement {
+            rect: RECT {
+                left: 1912,
+                top: -8,
+                right: 3848,
+                bottom: 1040,
+            },
+            restore: Some(landing),
+        };
+        let old_maximized = Placement {
+            rect: RECT {
+                left: -8,
+                top: -8,
+                right: 1928,
+                bottom: 1040,
+            },
+            restore: Some(frame(80).rect),
+        };
+        let restored_on_dest = Placement {
+            rect: landing,
+            restore: None,
+        };
+        let mut readback = Readback::new(target, 96, 144);
+        let observe = |rb: &mut Readback, ms, placement, on_screen, matches_frame| {
+            rb.observe(
+                placement,
+                start + Duration::from_millis(ms),
+                on_screen,
+                Some(landing),
+                || matches_frame,
+            )
+        };
+        // Still maximized on the source monitor while Phase 1 is queued.
+        assert_eq!(observe(&mut readback, 0, old_maximized, false, false), None);
+        assert_eq!(
+            observe(&mut readback, 30, old_maximized, false, false),
+            None
+        );
+        // Once unmaximized, wait 20ms of stability before posting SW_SHOWMAXIMIZED.
+        assert_eq!(
+            observe(&mut readback, 40, restored_on_dest, true, false),
+            None
+        );
+        assert_eq!(
+            observe(&mut readback, 65, restored_on_dest, true, false),
+            Some(Step::Maximize(landing))
+        );
+        readback.maximized = true;
+        // While SW_SHOWMAXIMIZED is still queued, unmaximized samples reset settling.
+        assert_eq!(
+            observe(&mut readback, 75, restored_on_dest, true, false),
+            None
+        );
+        // Maximized frame with wrong size must never trigger SetWindowPos CorrectScale.
+        let wrong_scale_max = Placement {
+            rect: RECT {
+                left: 1912,
+                top: -8,
+                right: 4816,
+                bottom: 1564,
+            },
+            restore: Some(landing),
+        };
+        assert_eq!(
+            readback.next(wrong_scale_max, true, Some(landing), || false),
+            None
+        );
+        // Once maximized on the destination with matching restore bounds, confirm after settle.
+        assert_eq!(observe(&mut readback, 90, target, true, true), None);
+        assert_eq!(
+            observe(&mut readback, 215, target, true, true),
+            Some(Step::Confirm)
+        );
+    }
+
+    #[test]
+    fn maximized_undo_with_foreign_restore_lands_on_screen_then_restores_saved_bounds() {
+        let start = Instant::now();
+        let foreign_restore = frame(2000).rect;
+        let clamped_landing = frame(100).rect;
+        let target = Placement {
+            rect: RECT {
+                left: -8,
+                top: -8,
+                right: 1928,
+                bottom: 1040,
+            },
+            restore: Some(foreign_restore),
+        };
+        let mut readback = Readback::new(target, 96, 96);
+        let restored = Placement {
+            rect: clamped_landing,
+            restore: None,
+        };
+        assert_eq!(
+            readback.observe(restored, start, true, Some(clamped_landing), || false),
+            None
+        );
+        assert_eq!(
+            readback.observe(
+                restored,
+                start + Duration::from_millis(25),
+                true,
+                Some(clamped_landing),
+                || false
+            ),
+            Some(Step::Maximize(clamped_landing))
+        );
+        readback.maximized = true;
+        let max_with_clamped = Placement {
+            restore: Some(clamped_landing),
+            ..target
+        };
+        assert_eq!(
+            readback.observe(
+                max_with_clamped,
+                start + Duration::from_millis(40),
+                true,
+                Some(clamped_landing),
+                || true
+            ),
+            None
+        );
+        assert_eq!(
+            readback.observe(
+                max_with_clamped,
+                start + Duration::from_millis(65),
+                true,
+                Some(clamped_landing),
+                || true
+            ),
+            Some(Step::SaveRestore(foreign_restore))
+        );
+        readback.restore_posted = true;
+        assert_eq!(
+            readback.observe(
+                target,
+                start + Duration::from_millis(80),
+                true,
+                Some(clamped_landing),
+                || true
+            ),
+            None
+        );
+        assert_eq!(
+            readback.observe(
+                target,
+                start + Duration::from_millis(205),
+                true,
+                Some(clamped_landing),
+                || true
+            ),
+            Some(Step::Confirm)
+        );
+    }
+
+    #[test]
+    fn maximized_move_waits_for_destination_monitor_and_never_skips_phase2() {
+        let start = Instant::now();
+        let target_restore = frame(2000).rect;
+        let target = Placement {
+            rect: RECT {
+                left: 1912,
+                top: -8,
+                right: 3848,
+                bottom: 1040,
+            },
+            restore: Some(target_restore),
+        };
+        let mut readback = Readback::new(target, 96, 144);
+        // Unmaximized on the source monitor (e.g. Electron's nested WM_GETMINMAXINFO
+        // restore or a window refusing to leave source) must NOT trigger SW_SHOWMAXIMIZED.
+        let restored_on_source = Placement {
+            rect: frame(80).rect,
+            restore: None,
+        };
+        assert_eq!(
+            readback.observe(
+                restored_on_source,
+                start,
+                false,
+                Some(target_restore),
+                || false
+            ),
+            None
+        );
+        assert_eq!(
+            readback.observe(
+                restored_on_source,
+                start + Duration::from_millis(50),
+                false,
+                Some(target_restore),
+                || false
+            ),
+            None
+        );
+        // Still maximized before Phase 2 must never fall through to Step::Confirm.
+        assert_eq!(
+            readback.next(target, true, Some(target_restore), || true),
+            None
+        );
+
+        // Once unmaximized on the destination monitor (even at a pre-DPI landing rect
+        // different from target.restore), Phase 2 posts target.restore directly and
+        // confirms without an extra Step::SaveRestore write.
+        let pre_dpi_landing = Placement {
+            rect: RECT {
+                left: 1920,
+                top: 0,
+                right: 2453,
+                bottom: 400,
+            },
+            restore: None,
+        };
+        assert_eq!(
+            readback.observe(
+                pre_dpi_landing,
+                start + Duration::from_millis(60),
+                true,
+                Some(target_restore),
+                || false
+            ),
+            None
+        );
+        assert_eq!(
+            readback.observe(
+                pre_dpi_landing,
+                start + Duration::from_millis(85),
+                true,
+                Some(target_restore),
+                || false
+            ),
+            Some(Step::Maximize(target_restore))
+        );
+        readback.maximized = true;
+        readback.first = None;
+        assert_eq!(
+            readback.observe(
+                target,
+                start + Duration::from_millis(100),
+                true,
+                Some(target_restore),
+                || true
+            ),
+            None
+        );
+        assert_eq!(
+            readback.observe(
+                target,
+                start + Duration::from_millis(225),
+                true,
+                Some(target_restore),
+                || true
+            ),
+            Some(Step::Confirm)
+        );
     }
 }

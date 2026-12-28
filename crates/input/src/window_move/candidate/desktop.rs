@@ -3,7 +3,7 @@
 use super::{Candidate, Identity};
 use crate::window_move::{
     geometry::{connected_screens, Screen},
-    Location, Permit, WindowMoveError, COMMAND_TIMEOUT,
+    Location, Permit, WindowMoveError, COMMAND_TIMEOUT, WRITE_RESERVE,
 };
 use std::{
     cell::Cell,
@@ -19,18 +19,20 @@ use std::{
 use windows::{
     core::{w, HSTRING},
     Win32::{
-        Foundation::{HANDLE, HWND, RECT},
+        Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         System::Threading::GetCurrentThreadId,
         UI::{
             Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled},
             WindowsAndMessaging::{
-                CreateWindowExW, DestroyWindow, DispatchMessageW, GetAncestor, GetClientRect,
-                IsIconic, IsWindowVisible, IsZoomed, PeekMessageW, SetWindowDisplayAffinity,
-                SetWindowLongPtrW, ShowWindow, GA_ROOT, GA_ROOTOWNER, GWLP_HWNDPARENT, MSG,
-                PM_REMOVE, SHOW_WINDOW_CMD, SW_MINIMIZE, SW_RESTORE, SW_SHOWMAXIMIZED,
-                SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WDA_MONITOR, WDA_NONE, WINDOW_EX_STYLE,
-                WINDOW_STYLE, WS_DISABLED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
-                WS_OVERLAPPEDWINDOW, WS_POPUP,
+                CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetAncestor,
+                GetClientRect, GetWindowPlacement, IsIconic, IsWindowVisible, IsZoomed,
+                PeekMessageW, RegisterClassW, SetWindowDisplayAffinity, SetWindowLongPtrW,
+                SetWindowPlacement, ShowWindow, WindowFromPoint, GA_ROOT, GA_ROOTOWNER,
+                GWLP_HWNDPARENT, MINMAXINFO, MSG, PM_REMOVE, SHOW_WINDOW_CMD, SIZE_MAXIMIZED,
+                SW_MINIMIZE, SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWNA, SW_SHOWNOACTIVATE,
+                SW_SHOWNORMAL, WDA_MONITOR, WDA_NONE, WINDOWPLACEMENT, WINDOW_EX_STYLE,
+                WINDOW_STYLE, WM_GETMINMAXINFO, WM_SIZE, WNDCLASSW, WS_DISABLED, WS_EX_NOACTIVATE,
+                WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW, WS_POPUP,
             },
         },
     },
@@ -76,11 +78,107 @@ fn real_owned_popup_moves_without_its_owner() {
     on_private_desktop(Scenario::OwnedPopup);
 }
 
+#[test]
+#[ignore = "needs two monitors and a non-elevated Windows console; never switches the active desktop"]
+fn real_maximized_undo_with_foreign_restore_and_min_track_size() {
+    on_private_desktop(Scenario::ForeignRestoreMinTrack);
+}
+
+#[test]
+#[ignore = "needs two monitors and a non-elevated Windows console; never switches the active desktop"]
+fn real_maximized_electron_reentrant_minmax_move_and_undo() {
+    on_private_desktop(Scenario::ElectronMinMax);
+}
+
 enum Scenario {
     Maximized,
     DelayedNormal,
     BusyAfterMove,
     OwnedPopup,
+    ForeignRestoreMinTrack,
+    ElectronMinMax,
+}
+
+#[derive(Clone, Copy, Default)]
+struct HookState {
+    min_track: Option<POINT>,
+    electron_reentrant: bool,
+    last_normal: Option<RECT>,
+    setting_placement: bool,
+    reentrant_hits: usize,
+}
+
+thread_local! {
+    static HOOK: Cell<HookState> = const { Cell::new(HookState {
+        min_track: None,
+        electron_reentrant: false,
+        last_normal: None,
+        setting_placement: false,
+        reentrant_hits: 0,
+    }) };
+}
+
+unsafe extern "system" fn custom_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let mut state = HOOK.get();
+    if state.setting_placement {
+        // SAFETY: Forward messages during nested SetWindowPlacement just like Electron's
+        // NativeWindowViews::PreHandleMSG guard.
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+    if msg == WM_GETMINMAXINFO {
+        if state.electron_reentrant {
+            if let Some(saved) = state.last_normal {
+                let mut wp = WINDOWPLACEMENT {
+                    length: size_of::<WINDOWPLACEMENT>() as u32,
+                    ..Default::default()
+                };
+                // SAFETY: Runs on the window's own thread with valid stack storage.
+                let visible_or_iconic =
+                    unsafe { IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() };
+                if visible_or_iconic && unsafe { GetWindowPlacement(hwnd, &mut wp) }.is_ok() {
+                    wp.rcNormalPosition = saved;
+                    state.setting_placement = true;
+                    state.reentrant_hits += 1;
+                    HOOK.set(state);
+                    // SAFETY: Replicates Electron's nested SetWindowPlacement inside WM_GETMINMAXINFO.
+                    let _ = unsafe { SetWindowPlacement(hwnd, &wp) };
+                    state = HOOK.get();
+                    state.setting_placement = false;
+                    state.last_normal = None;
+                    HOOK.set(state);
+                }
+            }
+        }
+        // SAFETY: Let DefWindowProcW populate default track limits before applying min_track.
+        let result = unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        if let Some(min_track) = HOOK.get().min_track {
+            // SAFETY: lparam points to a live MINMAXINFO for WM_GETMINMAXINFO.
+            let mmi = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
+            mmi.ptMinTrackSize.x = mmi.ptMinTrackSize.x.max(min_track.x);
+            mmi.ptMinTrackSize.y = mmi.ptMinTrackSize.y.max(min_track.y);
+        }
+        return result;
+    }
+    // SAFETY: Standard window message forwarding for our private-desktop test window.
+    let result = unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    if msg == WM_SIZE && wparam.0 as u32 == SIZE_MAXIMIZED && HOOK.get().electron_reentrant {
+        let mut wp = WINDOWPLACEMENT {
+            length: size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: Query our own test window's placement on its owning thread.
+        if unsafe { GetWindowPlacement(hwnd, &mut wp) }.is_ok() {
+            let mut updated = HOOK.get();
+            updated.last_normal = Some(wp.rcNormalPosition);
+            HOOK.set(updated);
+        }
+    }
+    result
 }
 
 const CHAT_SIZE: (i32, i32) = (360, 440);
@@ -164,11 +262,16 @@ fn check_placement(id: usize, scenario: Scenario) {
     let owned = matches!(scenario, Scenario::OwnedPopup);
     let delayed = matches!(scenario, Scenario::DelayedNormal | Scenario::BusyAfterMove);
     let pause_after_move = matches!(scenario, Scenario::BusyAfterMove);
+    let foreign_min_track = matches!(scenario, Scenario::ForeignRestoreMinTrack);
+    let electron_reentrant = matches!(scenario, Scenario::ElectronMinMax);
+    let custom_class = foreign_min_track || electron_reentrant;
     let _dpi = attach(id);
     let monitors = connected_screens();
     let source = monitors.iter().find(|m| m.is_primary).unwrap();
     let destination = monitors.iter().find(|m| !m.is_primary).unwrap();
     let dest = Screen::resolve(destination).unwrap();
+    let reentrant_hits = Arc::new(AtomicUsize::new(0));
+    let hits_out = reentrant_hits.clone();
     thread::scope(|threads| {
         let (ready, frame) = mpsc::channel();
         let (show, commands) = mpsc::channel();
@@ -177,9 +280,33 @@ fn check_placement(id: usize, scenario: Scenario) {
             // SAFETY: Only our private desktop receives this ordinary top-level
             // test window. This thread owns and pumps its queue through teardown.
             unsafe {
+                let class_name = if custom_class {
+                    let min_track = foreign_min_track.then(|| {
+                        let min_w = (source.width.min(destination.width) as i32 * 2 / 3).max(400);
+                        let min_h = (source.height.min(destination.height) as i32 * 2 / 3).max(300);
+                        POINT { x: min_w, y: min_h }
+                    });
+                    HOOK.set(HookState {
+                        min_track,
+                        electron_reentrant,
+                        last_normal: None,
+                        setting_placement: false,
+                        reentrant_hits: 0,
+                    });
+                    let name = w!("TailnetDeskMoveTestCustom");
+                    let wc = WNDCLASSW {
+                        lpfnWndProc: Some(custom_wndproc),
+                        lpszClassName: name,
+                        ..Default::default()
+                    };
+                    let _ = RegisterClassW(&wc);
+                    name
+                } else {
+                    w!("STATIC")
+                };
                 let main = CreateWindowExW(
                     Default::default(),
-                    w!("STATIC"),
+                    class_name,
                     w!("TailnetDesk placement test"),
                     WS_OVERLAPPEDWINDOW,
                     source.origin_x + 60,
@@ -195,6 +322,29 @@ fn check_placement(id: usize, scenario: Scenario) {
                 let _ = ShowWindow(main, SW_SHOWNORMAL);
                 if !delayed && !owned {
                     let _ = ShowWindow(main, SW_SHOWMAXIMIZED);
+                    if foreign_min_track {
+                        // Store a small foreign rcNormalPosition on the destination monitor
+                        // while keeping the window maximized on source. On Undo, a right-flushed
+                        // landing rect would expand past source into the neighboring monitor
+                        // due to ptMinTrackSize, whereas an origin-anchored landing stays inside.
+                        let min_w = HOOK.get().min_track.unwrap().x;
+                        let min_h = HOOK.get().min_track.unwrap().y;
+                        let foreign = RECT {
+                            left: destination.origin_x + 40,
+                            top: destination.origin_y + 40,
+                            right: destination.origin_x + 40 + (min_w / 3).max(200),
+                            bottom: destination.origin_y + 40 + (min_h / 3).max(160),
+                        };
+                        let wp = WINDOWPLACEMENT {
+                            length: size_of::<WINDOWPLACEMENT>() as u32,
+                            flags: Default::default(),
+                            showCmd: SW_SHOWNA.0 as u32,
+                            ptMinPosition: POINT { x: -1, y: -1 },
+                            ptMaxPosition: POINT { x: -1, y: -1 },
+                            rcNormalPosition: foreign,
+                        };
+                        SetWindowPlacement(main, &wp).unwrap();
+                    }
                 }
                 ready.send(main.0 as usize).unwrap();
                 // No caption or resize frame: the popup owns its entire client
@@ -282,6 +432,7 @@ fn check_placement(id: usize, scenario: Scenario) {
                 }
                 // Destroying the frame also destroys its remaining owned popups.
                 DestroyWindow(main).unwrap();
+                hits_out.store(HOOK.get().reentrant_hits, Ordering::Relaxed);
             }
         });
         let receive = || HWND(frame.recv_timeout(Duration::from_secs(5)).unwrap() as *mut _);
@@ -306,12 +457,13 @@ fn check_placement(id: usize, scenario: Scenario) {
         };
         let bind = || {
             assert_eq!(Identity::read(hwnd).unwrap().pid, std::process::id());
-            let window = Candidate::bind(hwnd).unwrap();
+            let mut window = Candidate::bind(hwnd).unwrap();
+            window.private_desktop = true;
             assert_eq!(window.hwnd, hwnd);
             window.check(false).unwrap();
             window
         };
-        let window = bind();
+        let mut window = bind();
         let start = Location::capture(&monitors, hwnd).unwrap();
         assert_eq!(start.display.id, source.id);
         start.verify(&window, false).unwrap();
@@ -340,8 +492,22 @@ fn check_placement(id: usize, scenario: Scenario) {
         } else {
             permit()
         };
-        // Undo uses the same placement path without requiring the test window
-        // to own the user's foreground. It also requires an exact rectangle.
+        // An expired follow-up budget must leave the original maximized frame intact.
+        if target.restore.is_some() {
+            let late = Permit {
+                deadline: Instant::now() + WRITE_RESERVE + Duration::from_millis(10),
+                ..permit()
+            };
+            assert_eq!(
+                start.apply(&window, dest, target, true, &late),
+                Err(WindowMoveError::Unavailable)
+            );
+            assert_eq!(
+                Location::capture(&monitors, hwnd).unwrap().placement,
+                start.placement
+            );
+        }
+        // Use the exact-rectangle readback required by Undo in both directions.
         let confirmed = start.apply(&window, dest, target, true, &outbound).unwrap();
         if pause_after_move {
             // A later capture or undo must not mask a premature success.
@@ -351,11 +517,39 @@ fn check_placement(id: usize, scenario: Scenario) {
         assert_eq!(moved.display.id, destination.id);
         assert_eq!(moved.placement, target);
         assert_eq!(confirmed, moved.placement);
+        let check_hit = |rect: RECT| {
+            let center = POINT {
+                x: rect.left + (rect.right - rect.left) / 2,
+                y: rect.top + (rect.bottom - rect.top) / 2,
+            };
+            // SAFETY: Query only our own private-desktop test window's hit-testing.
+            let hit = unsafe { GetAncestor(WindowFromPoint(center), GA_ROOT) };
+            assert_eq!(
+                hit, hwnd,
+                "moved window must remain hit-testable at {center:?}"
+            );
+        };
+        check_hit(moved.placement.rect);
         check_owner();
+        if moved.placement.restore.is_some() {
+            // The test frame is not the interactive foreground. A normal
+            // selection must reject Undo before restoring or activating it.
+            window.private_desktop = false;
+            assert_eq!(
+                moved.undo(&window, &start, &permit()),
+                Err(WindowMoveError::Changed)
+            );
+            assert_eq!(
+                Location::capture(&monitors, hwnd).unwrap().placement,
+                moved.placement
+            );
+            window.private_desktop = true;
+        }
         moved.undo(&window, &start, &permit()).unwrap();
         let undone = Location::capture(&monitors, hwnd).unwrap();
         assert_eq!(undone.placement, start.placement);
         assert_eq!(undone.display.id, source.id);
+        check_hit(undone.placement.rect);
         check_owner();
         if owned {
             let enable_owner = |enabled| {
@@ -423,6 +617,11 @@ fn check_placement(id: usize, scenario: Scenario) {
         if delayed {
             return;
         }
+        if foreign_min_track || electron_reentrant {
+            drop(window);
+            drop(show);
+            return;
+        }
         start.apply(&window, dest, target, true, &permit()).unwrap();
         window.check(false).unwrap();
         // SAFETY: Only our own desktop's frame receives state changes.
@@ -457,8 +656,9 @@ fn check_placement(id: usize, scenario: Scenario) {
         }
         drop(window);
 
-        // Simulate revocation after the visual move but before a second
-        // Win32 write. The old restore position must not be altered on denial.
+        // Simulate revocation after the initial restore onto the source monitor
+        // but before the second Win32 write (SW_SHOWMAXIMIZED). The window must
+        // not be re-maximized after permission is denied.
         let window = bind();
         let restored = Location::capture(&monitors, hwnd).unwrap();
         restored.verify(&window, false).unwrap();
@@ -473,11 +673,19 @@ fn check_placement(id: usize, scenario: Scenario) {
         assert_eq!(result, Err(WindowMoveError::Unknown));
         let partial = Location::capture(&monitors, hwnd).unwrap();
         assert_eq!(partial.display.id, source.id);
-        assert_eq!(partial.placement.restore, restored.placement.restore);
+        assert_eq!(partial.placement.restore, None);
+        // SAFETY: Read-only query on our own private-desktop test window.
+        assert!(!unsafe { IsZoomed(hwnd) }.as_bool());
         eprintln!(
             "Verified visible move, undo, minimize/restore, re-maximize and revocation on {} monitors",
             monitors.len()
         );
         drop(show);
     });
+    if electron_reentrant {
+        assert!(
+            reentrant_hits.load(Ordering::Relaxed) >= 2,
+            "expected Electron WM_GETMINMAXINFO nested SetWindowPlacement hook to fire on move and undo"
+        );
+    }
 }

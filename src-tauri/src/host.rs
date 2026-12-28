@@ -2763,6 +2763,7 @@ impl PointerPlace {
             InputEvent::MouseButton {
                 button,
                 pressed: true,
+                ..
             } => {
                 self.dropped.retain(|b| b != button);
                 // The release of a button that is down has to arrive in any case.
@@ -2774,6 +2775,7 @@ impl PointerPlace {
             InputEvent::MouseButton {
                 button,
                 pressed: false,
+                ..
             } => {
                 self.down.retain(|b| b != button);
                 let known = self.dropped.len();
@@ -2808,6 +2810,7 @@ impl PointerPlace {
             InputEvent::MouseButton {
                 button,
                 pressed: true,
+                ..
             } if arrived && !self.down.contains(button) => self.down.push(*button),
             _ => {}
         }
@@ -2880,6 +2883,7 @@ async fn control_loop(
     let mut view = info.view_only;
     let multi = negotiated(info, EXT_MULTI_MONITOR_STREAM);
     let can_move = multi && desktop_state && negotiated(info, EXT_MOVE_WINDOW);
+    let can_suppress_edge_snap = negotiated(info, EXT_SUPPRESS_EDGE_SNAP);
     let mut actions = std::collections::VecDeque::new();
     let mut failed_inputs = 0;
     let mut pointer = PointerPlace::default();
@@ -3001,7 +3005,7 @@ async fn control_loop(
             }
             continue;
         }
-        let Some(message) = session_message(&bytes)? else {
+        let Some(mut message) = session_message(&bytes)? else {
             io.reject_clipboard(commits.begin(), clipboard_answer::REFUSED)
                 .await?;
             continue;
@@ -3013,7 +3017,10 @@ async fn control_loop(
             continue;
         }
         io.received();
-        if let WireMessage::Input(event) = &message {
+        if let WireMessage::Input(event) = &mut message {
+            event.restrict_edge_snap(
+                can_suppress_edge_snap && !held && current.desktop == DesktopKind::Default,
+            );
             input.3.asked(event);
             pointer.asked(event, &current.active_ids);
         }
@@ -5414,6 +5421,7 @@ mod tests {
                 let event = InputEvent::MouseButton {
                     button: tailnet_desk_protocol::MouseButtonKind::Left,
                     pressed: false,
+                    suppress_edge_snap: false,
                 };
                 write(&mut tx, WireMessage::Input(event)).await.unwrap();
             }
@@ -5470,7 +5478,11 @@ mod tests {
             norm_x,
             norm_y: 0.5,
         };
-        let button = |button, pressed| InputEvent::MouseButton { button, pressed };
+        let button = |button, pressed| InputEvent::MouseButton {
+            button,
+            pressed,
+            suppress_edge_snap: false,
+        };
         let wheel = || InputEvent::MouseWheel {
             delta_x: 0,
             delta_y: 120,
@@ -5553,6 +5565,7 @@ mod tests {
         let right = |pressed| InputEvent::MouseButton {
             button: MouseButtonKind::Right,
             pressed,
+            suppress_edge_snap: false,
         };
         // The viewer lost the focus, or this PC let everything go, as for a pause.
         for by_viewer in [true, false] {
@@ -5639,6 +5652,7 @@ mod tests {
         let click = |pressed| InputEvent::MouseButton {
             button: MouseButtonKind::Left,
             pressed,
+            suppress_edge_snap: false,
         };
         let wire = encode_wire_message(&WireMessage::Ping { timestamp_ms: 42 }).unwrap();
         for (cut, recovered) in [(4, false), (FRAME_HEADER_LEN + 1, true)] {
@@ -5745,6 +5759,7 @@ mod tests {
         let click = |pressed| InputEvent::MouseButton {
             button: MouseButtonKind::Left,
             pressed,
+            suppress_edge_snap: false,
         };
         let wheel = || InputEvent::MouseWheel {
             delta_x: 0,
@@ -5985,6 +6000,7 @@ mod tests {
         let button = |pressed| InputEvent::MouseButton {
             button: MouseButtonKind::Left,
             pressed,
+            suppress_edge_snap: false,
         };
         let mut info = sample_info();
         info.capabilities.push(EXT_DESKTOP_STATE.into());
@@ -6148,6 +6164,45 @@ mod tests {
         }
         fn release_all_stuck_keys(&mut self) -> Result<usize, InputError> {
             Ok(0)
+        }
+    }
+
+    #[tokio::test]
+    async fn host_restricts_edge_snap_before_injection_without_dropping_clicks() {
+        let button = |pressed, suppress_edge_snap| InputEvent::MouseButton {
+            button: MouseButtonKind::Left,
+            pressed,
+            suppress_edge_snap,
+        };
+        for negotiated in [false, true] {
+            let mut info = sample_info();
+            if negotiated {
+                info.capabilities.push(EXT_SUPPRESS_EDGE_SNAP.into());
+            }
+            let (mut tx, mut rx) = tokio::io::duplex(8192);
+            for pressed in [true, false] {
+                write(&mut tx, WireMessage::Input(button(pressed, true)))
+                    .await
+                    .unwrap();
+            }
+            write(
+                &mut tx,
+                WireMessage::SessionControl(ControlCommand::Disconnect {
+                    reason: "done".into(),
+                }),
+            )
+            .await
+            .unwrap();
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let guard = HostSessionGuard::new(RecordInput(events.clone()));
+            let (ctl, _commands) = mpsc::channel(1);
+            read_controls(&mut rx, &info, ctl, guard, || true)
+                .await
+                .unwrap();
+            assert_eq!(
+                *events.lock().unwrap(),
+                [button(true, negotiated), button(false, false)]
+            );
         }
     }
 
