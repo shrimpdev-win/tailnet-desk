@@ -874,6 +874,8 @@ const peerTagAccess = browser => scenario(launcher(browser, {
   await row(p, PARENTS).locator('.pin-mark').waitFor();
   await settings(p);
   assert.equal(await tagToggle(p).isDisabled(), true);
+  assert.equal(await tagInput(p).inputValue(), '');
+  assert.equal(await tagInput(p).getAttribute('placeholder'), null, 'do not suggest a tag on an unconfigured tailnet');
   assert.equal(await p.locator('#peer-tag-status').innerText(), '비활성');
   const heightBefore = (await p.locator('#peer-tag-access').boundingBox()).height;
   for (const invalid of ['tag:*', 'tag:office*', 'tag:1dev', 'tag:ok, tag:dev', 'office dev', 'bad_name', 'tag:' + 'x'.repeat(64)]) {

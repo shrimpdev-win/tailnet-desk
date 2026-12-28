@@ -36,7 +36,6 @@
     ['등록된 태그', 'Registered tags', '已注册的标签', '登録済みのタグ'],
     ['태그를 하나씩 추가하고 각 스위치로 켜거나 끄세요.', 'Add one tag at a time. Use each switch to turn its rule on or off.', '每次添加一个标签，用各自的开关启用或停用规则。', 'タグを1つずつ追加し、個別のスイッチでオン・オフを切り替えます。'],
     ['새 태그 규칙', 'New tag rule', '新标签规则', '新しいタグのルール'],
-    ['studio 또는 tag:studio', 'studio or tag:studio', 'studio 或 tag:studio', 'studio または tag:studio'],
     ['등록 {n}/32', 'Saved: {n}/32', '已添加 {n}/32', '登録済み {n}/32'],
     ['허용과 차단이 겹치면 차단이 우선합니다.', 'Block takes priority over Allow.', '阻止优先于允许。', '許可とブロックが重なる場合はブロックが優先されます。'],
     ['이미 등록된 태그입니다', 'Tag is already registered', '该标签已注册', 'すでに登録されているタグです'],

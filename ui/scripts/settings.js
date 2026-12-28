@@ -648,7 +648,6 @@
     const input = h('input', {
       type: 'text', class: 'field', id: 'peer-tag-allow', disabled: pending || state.unavailable,
       attrs: {
-        placeholder: t('studio 또는 tag:studio'),
         'aria-label': t('태그 추가'),
         'aria-describedby': 'peer-tag-scope peer-tag-feedback',
         autocomplete: 'off', spellcheck: 'false', autocapitalize: 'none',
