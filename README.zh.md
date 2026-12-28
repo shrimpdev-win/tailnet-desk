@@ -4,7 +4,7 @@
 
 # TailnetDesk
 
-无需外部账号、无需自建中继服务器，仅在你自己的 Tailscale 私有网络中安全控制 Windows 电脑，并按你的工作方式灵活排布多台显示器的开源远程桌面。
+在同一 Tailscale 网络内选择可以连接的 Windows 电脑，并排查看和控制多个显示器。无需另注册 TailnetDesk 账号或自建中继服务器。
 
 [![Download — shrimpdev.win](https://img.shields.io/badge/Download-shrimpdev.win-087f75)](https://shrimpdev.win/zh/programs/tailnet-desk/)
 [![Checks](https://github.com/shrimpdev-win/tailnet-desk/actions/workflows/check.yml/badge.svg)](https://github.com/shrimpdev-win/tailnet-desk/actions/workflows/check.yml)
@@ -26,14 +26,11 @@
 
 </div>
 
-## 1.4.1 的变化
-
-- **连续编辑多个标签不必逐次确认。** 每次更改都会立即保存。如果关闭设置后保存失败，设置图标上会出现标记，可在**设备管理**中查看错误。
-- **减少 Windows 管理员审批。** 更改剪贴板共享和虚拟显示器设置或撤销一次性访问代码时不再需要管理员审批。远程访问 PIN 和 OTP 的更改仍受保护。
-
 ## TailnetDesk 核心安全架构（6 层防护）
 
-TailnetDesk 基于你现有的 Tailscale 私有网络打造 **本地优先信任** 机制。远程接收 **默认关闭**，无需云端账号登录，同时支持 **Windows 10/11 家庭版与专业版** 作为宿主机和查看端运行。
+安装后，**远程访问默认关闭**。你可以选择允许谁连接以及使用何种认证方式。Windows 10/11 家庭版与专业版均可作为宿主机或查看端。
+
+![连接指纹、离线 OTP、标签规则、设置锁、屏幕保护和文件发送确认六项安全功能概览](docs/screenshots/sec-card-summary-zh.png)
 
 1. **仅限 Tailscale 的 TLS 1.3 与 TOFU 指纹固定。** 仅在已验证的 Tailscale IPv4 网段（`100.64.0.0/10`、`TCP 41730`）监听连接，拒绝局域网、公网、外部共享节点及子网路由访问。所有会话均采用 **TLS 1.3** 端到端加密，首次信任时固定宿主机 **SHA-256 安全指纹**（TOFU），一旦指纹变化会在认证前立即中止连接。
 2. **离线 OTP 两步验证与仅查看一次性代码。** 支持每次人工审批、无人值守 **仅 PIN**、**PIN + OTP** 或 **仅 OTP** 四种方式。使用常见离线验证器 App 扫描二维码即可配置，不依赖外部认证服务器；还可签发用后即毁的期限型 **一次性访问代码**（支持锁定 **仅查看** 且永不保存 24 小时授权）。
@@ -43,6 +40,8 @@ TailnetDesk 基于你现有的 Tailscale 私有网络打造 **本地优先信任
 6. **显式复制文件确认发送与按电脑分组的加密安全记录。** 自动剪贴板同步和 **`Ctrl+V`** 绝不会静默发送本地文件。必须通过 **剪贴板 → 发送已复制的文件** 核对目标电脑与文件名后再发送；折叠后的顶部工具栏也不暴露文件名或剪贴板文本。本地加密保存的 **安全记录** 支持 **按电脑** 或 **时间线** 查看，默认隐藏 IP 地址并支持一键阻止。
 
 ![离线 6 位 OTP 验证、二维码配置以及期限型仅查看一次性访问代码](docs/screenshots/sec-card-02-otp-auth-zh.png)
+
+![在设置 → 设备管理中注册自己选择的 Tailscale 标签，并设置允许或阻止规则](docs/screenshots/sec-card-03-tag-access-zh.png)
 
 ## 多显示器工作空间与自适应流式传输
 
@@ -76,7 +75,12 @@ TailnetDesk 基于你现有的 Tailscale 私有网络打造 **本地优先信任
 3. 在**查看端**（当前电脑）选择目标电脑，首次连接时核对宿主机显示的 **SHA-256 安全指纹** 再信任。应用会固定首次指纹（TOFU），后续如有变动立即中止连接。
 4. 在宿主机批准连接，或预先设置无人值守 PIN、离线 OTP、期限型一次性访问代码进行连接。
 
-**如需按 Tailscale 标签限制访问**，请在本机的**设置 → 设备管理**中注册已分配给对方电脑的标签。若设置已锁定，请先用 PIN 或 OTP 解锁。Windows 不会在每次编辑时要求管理员审批。停用所有规则会暂停筛选，已注册的标签仍会保留。这些规则不会更改 Tailscale 侧的标签设置。
+**如需按 Tailscale 标签限制访问**，请在本机的**设置 → 设备管理**中注册已分配给对方电脑的标签。停用所有规则会暂停筛选，已注册的标签仍会保留。这些规则不会更改 Tailscale 侧的标签设置。
+
+### 1.4.1 的变化
+
+- **连续编辑多个标签不必逐次确认。** 每次更改都会立即保存。如果关闭设置后保存失败，设置图标上会出现标记，可在**设备管理**中查看错误。
+- **减少 Windows 管理员审批。** 更改剪贴板共享和虚拟显示器设置或撤销一次性访问代码时不再需要管理员审批。远程访问 PIN 和 OTP 的更改仍受保护。
 
 ## 剪贴板与安全文件传输
 
@@ -117,7 +121,7 @@ TailnetDesk 基于你现有的 Tailscale 私有网络打造 **本地优先信任
 
 ## 从源码构建
 
-在 Windows x64 上安装 Rust 1.92+（MSVC 工具链）、Visual Studio C++ 生成工具、Windows SDK、WebView2、Node.js 22+ 与 npm，以及策略检查所需的 Python 3.11+，在仓库根目录执行：
+在 Windows x64 上安装 rustup（MSVC）、Visual Studio C++ 生成工具、Windows SDK、WebView2、Node.js 22+ 与 npm，以及策略检查所需的 Python 3.11+。[rust-toolchain.toml](rust-toolchain.toml) 为本项目指定 Rust 1.101.0，最低支持版本仍为 1.92。在仓库根目录执行：
 
 ```powershell
 npm ci --ignore-scripts

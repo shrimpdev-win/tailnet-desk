@@ -2,6 +2,10 @@ name: Checks
 on: [push, pull_request]
 permissions: { contents: read }
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   check:
     runs-on: windows-latest
@@ -9,25 +13,51 @@ jobs:
       fail-fast: false
       matrix:
         rust: ["1.92.0", "stable"]
+    env:
+      # Exercise both compatibility endpoints instead of the local build pin.
+      RUSTUP_TOOLCHAIN: ${{ matrix.rust }}
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install Rust with format and lint tools
-        run: rustup toolchain install ${{ matrix.rust }} --profile minimal --component rustfmt,clippy
-      - run: rustup override set ${{ matrix.rust }}
-      - name: Check browser, logging and dependency policies
-        run: python -B src-tauri/ci/check-policy.py
-      - name: Restore pinned browser test dependencies
-        if: matrix.rust == 'stable'
-        run: npm ci --ignore-scripts --no-audit --no-fund
-      - name: Test the viewer and launcher with isolated peers
-        if: matrix.rust == 'stable'
-        run: npm run test:workspace
-      - run: cargo fmt --all -- --check
+      - run: rustup toolchain install ${{ matrix.rust }} --profile minimal --component clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.rust }}
+          cache-bin: false
       - run: cargo check --workspace --locked
-      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
-      # cargo-deny 0.22.3 requires a newer compiler than the project's minimum.
-      - run: cargo +stable install cargo-deny --version 0.22.3 --locked
-      - run: cargo deny --locked check advisories bans licenses
+
+  workspace:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Test the viewer and launcher with isolated peers
+        run: node tests/run-all.cjs 2 --shard=${{ matrix.shard }}/5
+
+  policy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check browser, logging and dependency policies
+        run: python3 -B src-tauri/ci/check-policy.py
+      - run: cargo fmt --all -- --check
+      - name: Check advisories, bans and licenses for the Windows target in deny.toml
+        shell: bash
+        run: |
+          package=cargo-deny-0.22.3-x86_64-unknown-linux-musl
+          archive="$RUNNER_TEMP/$package.tar.gz"
+          curl -fsSL --proto '=https' -o "$archive" "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/$package.tar.gz"
+          echo "f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c  $archive" | sha256sum --check --strict
+          tar -xzf "$archive" -C "$RUNNER_TEMP" "$package/cargo-deny"
+          PATH="$RUNNER_TEMP/$package:$PATH" cargo deny --locked check advisories bans licenses

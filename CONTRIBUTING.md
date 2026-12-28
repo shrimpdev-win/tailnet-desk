@@ -8,10 +8,10 @@ Include the app and Windows versions on each PC, which PC hosted the session, wh
 
 ## Set up a Windows development environment
 
-Follow the [build prerequisites](README.md#build-from-source). Use Rust 1.92.0 or newer with the MSVC target, Node.js 22+, Python 3.11+ and Windows PowerShell. Install the Rust formatting and lint components, then restore the locked npm dependencies.
+Follow the [build prerequisites](README.md#build-from-source). Install rustup with the MSVC host, Node.js 22+, Python 3.11+ and Windows PowerShell. In this repository, rustup selects the compiler, rustfmt and Clippy from [rust-toolchain.toml](rust-toolchain.toml) without changing your global default. The minimum supported compiler is still Rust 1.92.0.
 
 ```powershell
-rustup component add rustfmt clippy
+rustup show active-toolchain
 npm ci --ignore-scripts
 ```
 
@@ -27,13 +27,12 @@ cargo test -p tailnet-desk-service --locked --lib manage::
 powershell -ExecutionPolicy Bypass -File src-tauri/nsis/check-hooks.ps1
 cargo fmt --all -- --check
 cargo check --workspace --locked
-cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
-cargo +stable install cargo-deny --version 0.22.3 --locked
 cargo deny --locked check advisories bans licenses
 ```
 
-The license checker builds with stable even when the project uses Rust 1.92.0. Install a current stable toolchain with `rustup toolchain install stable --profile minimal` if needed.
+Install [cargo-deny 0.22.3](https://github.com/EmbarkStudios/cargo-deny/releases/tag/0.22.3) once before the first dependency check. CI verifies the prebuilt binary and checks the Windows target specified in `deny.toml`. Windows builds, Clippy and Rust tests run on both 1.92.0 and stable.
 
 ### Where to make a change
 
@@ -44,7 +43,11 @@ The license checker builds with stable even when the project uses Rust 1.92.0. I
 
 ### Viewer and launcher regression tests
 
-After `npm ci --ignore-scripts`, run `npm run test:workspace`. The tests use Playwright's headless shell. Install it once with `npx playwright-core install chromium-headless-shell`; without it the tests stop with an error. They do not switch to the installed Chrome, because each start with a new profile counts as a failed Windows sign-in, so a full run can lock your account for several minutes. Only CI falls back to the installed Chrome or Microsoft Edge. The stable Windows CI job runs this suite once. Set `CHROME_PATH` to use another Chromium executable; full Chrome, Chromium and Edge can add failed sign-ins in the same way. The tests use a temporary browser profile, the local UI and mock peers. They exercise keyboard and pointer isolation, monitor identity, splitting and rejoining, toolbar geometry, hidden command execution, dock recovery, file tabs, live theme changes, action editing, consent, expiry and revocation. Use `node tests/workspace-layout.cjs` for just the layout logic, and run targeted Node regression suites (`tests/v13-settings-auth.cjs`, `tests/v13-loupe-filters.cjs`, `tests/v13-integration-wiring.cjs`, `tests/uac-settings.cjs`, `tests/prelogin-settings.cjs`, `tests/update-check.cjs`, `tests/paste-sync-order.cjs`, `crates/installer/tests/wizard.cjs`) when modifying those areas.
+After `npm ci --ignore-scripts`, run `npm run test:workspace`. The tests use Playwright's headless shell. Install it once with `npx playwright-core install chromium-headless-shell`; without it the tests stop with an error. They do not switch to the installed Chrome, because each start with a new profile counts as a failed Windows sign-in, so a full run can lock your account for several minutes. Only CI falls back to the installed Chrome or Microsoft Edge. Set `CHROME_PATH` to use another Chromium executable; full Chrome, Chromium and Edge can add failed sign-ins in the same way.
+
+CI distributes the same files across five Windows runners. To reproduce one group locally, run `node tests/run-all.cjs 2 --shard=1/5` with the shard number from the failed job. Append `--list` to see the selected files without launching a browser.
+
+The tests use a temporary browser profile, the local UI and mock peers. They exercise keyboard and pointer isolation, monitor identity, splitting and rejoining, toolbar geometry, hidden command execution, dock recovery, file tabs, live theme changes, action editing, consent, expiry and revocation. Use `node tests/workspace-layout.cjs` for just the layout logic, and run targeted Node regression suites (`tests/v13-settings-auth.cjs`, `tests/v13-loupe-filters.cjs`, `tests/v13-integration-wiring.cjs`, `tests/uac-settings.cjs`, `tests/prelogin-settings.cjs`, `tests/update-check.cjs`, `tests/paste-sync-order.cjs`, `crates/installer/tests/wizard.cjs`) when modifying those areas.
 
 For an isolated Windows check on an interactive desktop with two or more displays, run the following command. It moves a hidden test window between real displays, checks normal and maximized restoration and tests protection flags.
 

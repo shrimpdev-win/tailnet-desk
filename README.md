@@ -4,7 +4,7 @@
 
 # TailnetDesk
 
-Security-first Windows remote desktop over your private Tailscale network—with zero external accounts, zero TailnetDesk relay servers, and multi-monitor layouts built around the way you work.
+Choose which Windows PCs can connect over your Tailscale network and arrange their monitors side by side. No separate TailnetDesk account or relay server is required.
 
 [![Download — shrimpdev.win](https://img.shields.io/badge/Download-shrimpdev.win-087f75)](https://shrimpdev.win/en/programs/tailnet-desk/)
 [![Checks](https://github.com/shrimpdev-win/tailnet-desk/actions/workflows/check.yml/badge.svg)](https://github.com/shrimpdev-win/tailnet-desk/actions/workflows/check.yml)
@@ -26,14 +26,11 @@ Security-first Windows remote desktop over your private Tailscale network—with
 
 </div>
 
-## What's new in 1.4.1
-
-- **Edit several tags without repeated prompts.** Each change saves immediately. If a save fails after you close Settings, reopen **Devices** to see the error.
-- **Fewer Windows approval prompts.** Clipboard sharing, virtual display settings and revoking a one-time code no longer need administrator approval. Changes to remote access credentials remain protected.
-
 ## Security in TailnetDesk
 
-TailnetDesk is designed around local-first trust on your existing Tailscale network. Remote access starts **off by default**, requires no cloud sign-in, and runs on both **Windows 10/11 Home and Pro**.
+Remote access starts **off by default**. You choose who can connect and how they sign in. Both Windows 10/11 Home and Pro can host or view a session.
+
+![Six security controls: connection fingerprints, offline OTP, tag rules, settings protection, screen privacy and file transfer confirmation](docs/screenshots/sec-card-summary-en.png)
 
 1. **Tailscale-only TLS 1.3 & TOFU fingerprint pinning.** Listens exclusively on your verified Tailscale IPv4 address (`100.64.0.0/10`, `TCP 41730`), rejecting LAN, public internet, external shared nodes, and subnet-router traffic. Every session uses strict **TLS 1.3** and pins the host's **SHA-256 certificate fingerprint** on first use (TOFU), aborting before sign-in if a fingerprint ever changes.
 2. **Offline OTP 2FA & view-only one-time codes.** Choose live host approval, unattended **PIN only**, **PIN + OTP**, or **OTP only** using any standard offline authenticator app—with no cloud auth server and automatic rate-limit lockouts. Issue expiring single-use **One-time access codes** (with an optional **View only** lock) that burn immediately after sign-in and never save 24-hour grants.
@@ -43,6 +40,8 @@ TailnetDesk is designed around local-first trust on your existing Tailscale netw
 6. **Explicit file confirmation & encrypted per-PC security log.** Auto clipboard sync and **`Ctrl+V`** never send local files silently. Review destination PC and exact filenames in **Clipboard → Send copied files** first, keep filenames and copied text off the folded toolbar, and inspect locally encrypted **Security logs** grouped **By PC** or **Timeline** with IP addresses masked by default and one-click blocking.
 
 ![Offline 6-digit OTP sign-in prompt, QR setup, and expiring view-only one-time access codes](docs/screenshots/sec-card-02-otp-auth-en.png)
+
+![Settings → Devices: add a Tailscale tag of your choice and set its rule to allow or block](docs/screenshots/sec-card-03-tag-access-en.png)
 
 ## Multi-Monitor Workspace & Adaptive Streaming
 
@@ -76,7 +75,12 @@ Get the Windows 10/11 x64 installer exclusively from the official site in your l
 3. On the **viewer** (the PC in front of you), select the host and compare the **SHA-256 fingerprint** with the one shown on the host before trusting it. TailnetDesk pins that fingerprint (TOFU) and stops the connection if it ever changes.
 4. Approve the request on the host—or configure an unattended PIN, offline TOTP 2FA, or expiring one-time access code in advance. End any session from the app or host system tray, or turn off **Allow remote access** to stop new connections.
 
-**To restrict access by Tailscale tag**, open **Settings → Devices** and register tags already assigned to the other PCs. If Settings is locked, unlock it with your PIN or OTP. Windows won’t ask for administrator approval on each edit. Turn off all the rules to pause filtering without deleting your tags. These local rules don’t assign tags in Tailscale or change what other PCs see.
+**To restrict access by Tailscale tag**, open **Settings → Devices** and register tags already assigned to the other PCs. Turn off all the rules to pause filtering without deleting your tags. These local rules don’t assign tags in Tailscale or change what other PCs see.
+
+### What's new in 1.4.1
+
+- **Edit several tags without repeated prompts.** Each change saves immediately. If a save fails after you close Settings, reopen **Devices** to see the error.
+- **Fewer Windows approval prompts.** Clipboard sharing, virtual display settings and revoking a one-time code no longer need administrator approval. Changes to remote access credentials remain protected.
 
 ## Clipboard and Explicit File Transfers
 
@@ -117,7 +121,7 @@ Use TailnetDesk only on computers you own or have explicit permission to control
 
 ## Build from Source
 
-On Windows x64, install Rust 1.92+ (MSVC toolchain), Visual Studio C++ Build Tools, a Windows SDK, WebView2, Node.js 22+ with npm, and Python 3.11+ for policy checks. Run from the repository root:
+On Windows x64, install rustup (MSVC), Visual Studio C++ Build Tools, a Windows SDK, WebView2, Node.js 22+ with npm, and Python 3.11+ for policy checks. The project selects Rust 1.101.0 via [rust-toolchain.toml](rust-toolchain.toml). The minimum supported version remains 1.92. Run from the repository root:
 
 ```powershell
 npm ci --ignore-scripts
