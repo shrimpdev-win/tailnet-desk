@@ -4,7 +4,9 @@
 
 # TailnetDesk
 
-控制同一 Tailscale 网络中的 Windows 电脑，并按你的工作方式自由排布多台显示器。
+**一块笔记本屏幕，同时查看三台远程显示器。**
+
+通过 Tailscale 连接 Windows 电脑，既能并排查看多个屏幕，也能只移来需要的窗口。
 
 [![Download — shrimpdev.win](https://img.shields.io/badge/Download-shrimpdev.win-087f75)](https://shrimpdev.win/zh/programs/tailnet-desk/)
 [![Checks](https://github.com/shrimpdev-win/tailnet-desk/actions/workflows/check.yml/badge.svg)](https://github.com/shrimpdev-win/tailnet-desk/actions/workflows/check.yml)
@@ -18,13 +20,15 @@
 
 [English](README.md) | [한국어](README.ko.md) | [日本語](README.ja.md) | **简体中文**
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/tailnet-desk-launcher-dark.png" />
-  <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/tailnet-desk-launcher-light.png" />
-  <img src="docs/screenshots/tailnet-desk-launcher-light.png" alt="显示同一 tailnet 中电脑与连接状态的 TailnetDesk 启动界面" />
-</picture>
+<img src="docs/screenshots/tailnet-desk-launcher-dark.png" alt="显示同一 tailnet 中电脑与连接状态的 TailnetDesk 启动界面" />
 
 </div>
+
+## 要找的窗口开在了 3 号屏上？
+
+查看 1 号屏时，按 **F8** 确认窗口标题，再按 **Enter**。无需打开 3 号屏的视频流，就能把活动窗口移到当前屏幕。
+
+![F8 选择界面显示 VS Code 位于 3 号屏，已选中 1 号屏作为目标](docs/screenshots/tailnet-desk-f8.png)
 
 ## 1.4.0 新功能
 

@@ -4,7 +4,9 @@
 
 # TailnetDesk
 
-같은 Tailscale 네트워크에 있는 Windows PC를 제어하고 여러 모니터를 원하는 위치에 배치하세요.
+**노트북 한 화면에서 원격 PC의 모니터 세 대를 한눈에.**
+
+Tailscale로 Windows PC에 연결해 화면을 나란히 놓거나 필요한 창만 가져오세요.
 
 [![Download — shrimpdev.win](https://img.shields.io/badge/Download-shrimpdev.win-087f75)](https://shrimpdev.win/ko/programs/tailnet-desk/)
 [![Checks](https://github.com/shrimpdev-win/tailnet-desk/actions/workflows/check.yml/badge.svg)](https://github.com/shrimpdev-win/tailnet-desk/actions/workflows/check.yml)
@@ -18,13 +20,15 @@
 
 [English](README.md) | **한국어** | [日本語](README.ja.md) | [简体中文](README.zh.md)
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/tailnet-desk-launcher-dark.png" />
-  <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/tailnet-desk-launcher-light.png" />
-  <img src="docs/screenshots/tailnet-desk-launcher-light.png" alt="같은 테일넷의 PC와 연결 상태를 표시하는 TailnetDesk 시작 화면" />
-</picture>
+<img src="docs/screenshots/tailnet-desk-launcher-dark.png" alt="같은 테일넷의 PC와 연결 상태를 표시하는 TailnetDesk 시작 화면" />
 
 </div>
+
+## 찾던 창이 3번 모니터에 열렸나요?
+
+1번 화면을 보고 있다면 **F8**로 창 제목을 확인하고 **Enter**를 누르세요. 3번 화면을 따로 열지 않아도 활성 창이 지금 보는 화면으로 이동합니다.
+
+![3번에 열린 VS Code 창을 1번 ‘이 화면’으로 가져오는 F8 선택창](docs/screenshots/tailnet-desk-f8-ko.png)
 
 ## 1.4.0에서 달라진 점
 

@@ -4,7 +4,9 @@
 
 # TailnetDesk
 
-同じ Tailscale ネットワーク上の Windows PC を操作し、複数モニターを自分の作業スタイルに合わせて自在に配置できます。
+**リモートのモニター3台を、ノートPCの1画面に。**
+
+Tailscale 経由で Windows PC に接続し、複数の画面を並べたり、必要なウィンドウだけを手元に移したりできます。
 
 [![Download — shrimpdev.win](https://img.shields.io/badge/Download-shrimpdev.win-087f75)](https://shrimpdev.win/ja/programs/tailnet-desk/)
 [![Checks](https://github.com/shrimpdev-win/tailnet-desk/actions/workflows/check.yml/badge.svg)](https://github.com/shrimpdev-win/tailnet-desk/actions/workflows/check.yml)
@@ -18,13 +20,15 @@
 
 [English](README.md) | [한국어](README.ko.md) | **日本語** | [简体中文](README.zh.md)
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/tailnet-desk-launcher-dark.png" />
-  <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/tailnet-desk-launcher-light.png" />
-  <img src="docs/screenshots/tailnet-desk-launcher-light.png" alt="同じ tailnet 上の PC と接続状態を表示する TailnetDesk ランチャー" />
-</picture>
+<img src="docs/screenshots/tailnet-desk-launcher-dark.png" alt="同じ tailnet 上の PC と接続状態を表示する TailnetDesk ランチャー" />
 
 </div>
+
+## 探していたウィンドウがモニター3に開いたら？
+
+モニター1を表示したまま **F8** でウィンドウのタイトルを確認し、**Enter** を押します。モニター3の映像を開かずに、アクティブなウィンドウを今の画面に移せます。
+
+![モニター3にある VS Code の移動先としてモニター1を選択した F8 画面](docs/screenshots/tailnet-desk-f8.png)
 
 ## 1.4.0 の新機能
 

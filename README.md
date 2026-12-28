@@ -4,7 +4,9 @@
 
 # TailnetDesk
 
-Control Windows PCs on your Tailscale network and arrange their monitors around the way you work.
+**Three remote monitors. One laptop screen.**
+
+Connect to a Windows PC over Tailscale. Arrange its displays side by side or bring just one window into view.
 
 [![Download — shrimpdev.win](https://img.shields.io/badge/Download-shrimpdev.win-087f75)](https://shrimpdev.win/en/programs/tailnet-desk/)
 [![Checks](https://github.com/shrimpdev-win/tailnet-desk/actions/workflows/check.yml/badge.svg)](https://github.com/shrimpdev-win/tailnet-desk/actions/workflows/check.yml)
@@ -18,13 +20,15 @@ Control Windows PCs on your Tailscale network and arrange their monitors around 
 
 **English** | [한국어](README.ko.md) | [日本語](README.ja.md) | [简体中文](README.zh.md)
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/tailnet-desk-launcher-dark.png" />
-  <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/tailnet-desk-launcher-light.png" />
-  <img src="docs/screenshots/tailnet-desk-launcher-light.png" alt="TailnetDesk launcher with PCs on the tailnet and their connection status" />
-</picture>
+<img src="docs/screenshots/tailnet-desk-launcher-dark.png" alt="TailnetDesk launcher with PCs on the tailnet and their connection status" />
 
 </div>
+
+## Did your window open on monitor 3?
+
+While viewing monitor 1, press **F8** to check the window title, then **Enter**. The active window moves to your screen without starting a video stream for monitor 3.
+
+![The F8 picker shows VS Code on monitor 3 and highlights monitor 1 as the destination](docs/screenshots/tailnet-desk-f8.png)
 
 ## What's new in 1.4.0
 
