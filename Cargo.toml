@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/protocol", "crates/tailnet", "crates/capture", "crates/input", "crates/service", "crates/installer", "src-tauri", "compat/v110-protocol", "compat/g2-e2e"]
 
 [workspace.package]
-version = "1.4.2"
+version = "1.4.3"
 edition = "2021"
 rust-version = "1.92"
 license = "GPL-3.0-only"

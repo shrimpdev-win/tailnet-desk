@@ -6,29 +6,24 @@ use crate::tests::desktop::{dock_moving, set_dock_moving};
 #[cfg(not(test))]
 use windows::Win32::{
     Foundation::BOOL,
-    UI::WindowsAndMessaging::{
-        SystemParametersInfoW, SPI_GETDOCKMOVING, SPI_GETWINARRANGING, SPI_SETDOCKMOVING,
-    },
+    UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETDOCKMOVING, SPI_SETDOCKMOVING},
 };
 
 #[cfg(not(test))]
 fn dock_moving() -> windows::core::Result<bool> {
-    for action in [SPI_GETWINARRANGING, SPI_GETDOCKMOVING] {
-        let mut enabled = BOOL::default();
-        // SAFETY: Both queries write one BOOL and retain no pointer.
-        unsafe {
-            SystemParametersInfoW(
-                action,
-                0,
-                Some((&raw mut enabled).cast()),
-                Default::default(),
-            )?;
-        }
-        if !enabled.as_bool() {
-            return Ok(false);
-        }
+    // Save the individual flag we change, not its conjunction with the master
+    // switch. The two settings can differ and must be restored independently.
+    let mut enabled = BOOL::default();
+    // SAFETY: The query writes one BOOL and retains no pointer.
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETDOCKMOVING,
+            0,
+            Some((&raw mut enabled).cast()),
+            Default::default(),
+        )?;
     }
-    Ok(true)
+    Ok(enabled.as_bool())
 }
 
 #[cfg(not(test))]
@@ -48,46 +43,71 @@ fn set_dock_moving(enabled: bool) -> windows::core::Result<()> {
     }
 }
 
+// A successful SPI call need not have changed the live value. Correct a
+// confirmed mismatch once, never spin or broadcast a settings change.
+fn verify_write(enabled: bool) -> windows::core::Result<()> {
+    if dock_moving()? != enabled {
+        set_dock_moving(enabled)?;
+        if dock_moving()? != enabled {
+            return Err(windows::core::Error::new(
+                windows::Win32::Foundation::E_FAIL,
+                "Windows ignored the edge docking change",
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Default)]
-pub(super) enum EdgeSnap {
-    #[default]
-    Idle,
-    Armed,
-    Paused,
+pub(super) struct EdgeSnap {
+    check_first_motion: bool,
+    restore: bool,
 }
 
 impl EdgeSnap {
-    pub(super) fn arm(&mut self) {
-        if matches!(self, Self::Idle) {
-            *self = Self::Armed;
+    // Windows can latch docking as soon as a caption starts moving, before the
+    // next remote motion arrives. Hold the override through the matching UP.
+    pub(super) fn before_press() -> Self {
+        if !scope::active_desktop_allowed(false) {
+            return Self::default();
         }
+        let mut guard = Self {
+            check_first_motion: true,
+            restore: false,
+        };
+        if let Err(error) = guard.suspend(true) {
+            tracing::warn!(%error, "Cannot suspend window edge docking before press");
+        }
+        guard
     }
 
-    // The press has reached Windows. Wait for movement so plain clicks never
-    // touch system parameters. Do not query Windows on subsequent samples.
+    fn suspend(&mut self, refresh: bool) -> windows::core::Result<()> {
+        let enabled = dock_moving()?;
+        // Reassert even an initially disabled value without ever turning it on.
+        if enabled || refresh {
+            set_dock_moving(false)?;
+            // A failed read-back must not lose the obligation to restore.
+            self.restore |= enabled;
+            verify_write(false)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn before_motion(&mut self) {
-        if !matches!(self, Self::Armed) {
-            return;
-        }
-        *self = Self::Idle;
-        if !scope::active_desktop_allowed(false) {
-            return;
-        }
-        match dock_moving() {
-            Ok(false) => (),
-            Ok(true) => match set_dock_moving(false) {
-                Ok(()) => *self = Self::Paused,
-                Err(error) => tracing::warn!(%error, "Cannot suspend window edge docking"),
-            },
-            Err(error) => tracing::warn!(%error, "Cannot query window edge docking"),
+        // Catch a settings refresh or a failed initial query before the first
+        // injected move. Subsequent samples do not call SystemParametersInfo.
+        if std::mem::take(&mut self.check_first_motion) && scope::active_desktop_allowed(false) {
+            if let Err(error) = self.suspend(false) {
+                tracing::warn!(%error, "Cannot suspend window edge docking before motion");
+            }
         }
     }
 }
 
 impl Drop for EdgeSnap {
     fn drop(&mut self) {
-        if matches!(self, Self::Paused) {
-            if let Err(error) = set_dock_moving(true) {
+        if self.restore {
+            if let Err(error) = set_dock_moving(true).and_then(|()| verify_write(true)) {
                 tracing::warn!(%error, "Cannot restore window edge docking");
             }
         }

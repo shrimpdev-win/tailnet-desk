@@ -345,7 +345,7 @@ impl ModifierTracker {
     }
 
     fn forget_held(&mut self) {
-        self.edge_snap = EdgeSnap::Idle;
+        self.edge_snap = EdgeSnap::default();
         self.held.clear();
         self.on_winlogon.clear();
     }
@@ -379,7 +379,7 @@ impl ModifierTracker {
 
     fn remove_held(&mut self, key: Held) -> bool {
         if key == Held::Button(MouseButtonKind::Left) {
-            self.edge_snap = EdgeSnap::Idle;
+            self.edge_snap = EdgeSnap::default();
         }
         self.held.remove(&key)
     }
@@ -508,7 +508,7 @@ impl ModifierTracker {
 
     pub fn drain_into_queue(&mut self, queue: &PendingReleaseQueue) -> usize {
         // Pending UPs outlive gestures and must never acquire a settings override.
-        self.edge_snap = EdgeSnap::Idle;
+        self.edge_snap = EdgeSnap::default();
         let mut pending = queue.lock();
         if (self.owner.is_some() && !pending.owns(self))
             || (self.owner.is_none() && self.first_down_serial < pending.last_transition)

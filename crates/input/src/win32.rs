@@ -1,6 +1,7 @@
 #[cfg(not(test))]
 use super::scope::keys_unheard;
 use super::{
+    edge_snap::EdgeSnap,
     tracking::{Held, SmallPair},
     InputError, InputEvent, ModifierTracker, MouseButtonKind, VirtualDesktopBounds,
 };
@@ -430,27 +431,29 @@ pub(super) fn submit_with_policy(
         // Its press was dropped, or it was let go already. The person at the PC may hold it.
         return require_active_desktop(allow_secure_desktop);
     }
-    if matches!(event, InputEvent::MouseMove { .. }) {
-        tracker.edge_snap.before_motion();
-    }
+    let drag = match event {
+        InputEvent::MouseButton {
+            button: MouseButtonKind::Left,
+            pressed: true,
+            suppress_edge_snap: true,
+        } if !tracker.holds(Held::Button(MouseButtonKind::Left)) => Some(EdgeSnap::before_press()),
+        InputEvent::MouseMove { .. } => {
+            tracker.edge_snap.before_motion();
+            None
+        }
+        _ => None,
+    };
     let result = send(&inputs, allow_secure_desktop);
     let sent = result
         .as_ref()
         .err()
         .map_or(inputs.len(), |(count, _)| *count);
     let on_winlogon = allow_secure_desktop && super::scope::thread_on_winlogon();
-    if sent > 0
-        && !on_winlogon
-        && matches!(
-            event,
-            InputEvent::MouseButton {
-                button: MouseButtonKind::Left,
-                pressed: true,
-                suppress_edge_snap: true,
-            }
-        )
-    {
-        tracker.edge_snap.arm();
+    // A rejected press or a desktop switch drops the local guard immediately.
+    if sent > 0 && !on_winlogon {
+        if let Some(drag) = drag {
+            tracker.edge_snap = drag;
+        }
     }
     for (key, pressed) in changes.into_iter().take(sent) {
         tracker.record_on(key, pressed, on_winlogon);

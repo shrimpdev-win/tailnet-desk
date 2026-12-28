@@ -9,7 +9,7 @@
 [![Download — shrimpdev.win](https://img.shields.io/badge/Download-shrimpdev.win-087f75)](https://shrimpdev.win/ja/programs/tailnet-desk/)
 [![Checks](https://github.com/shrimpdev-win/tailnet-desk/actions/workflows/check.yml/badge.svg)](https://github.com/shrimpdev-win/tailnet-desk/actions/workflows/check.yml)
 [![License — GPL-3.0-only](https://img.shields.io/badge/License-GPL--3.0--only-365a92)](LICENSE)
-[![Version — 1.4.2](https://img.shields.io/badge/Version-1.4.2-365a92)](https://shrimpdev.win/ja/programs/tailnet-desk/)
+[![Version — 1.4.3](https://img.shields.io/badge/Version-1.4.3-365a92)](https://shrimpdev.win/ja/programs/tailnet-desk/)
 ![Stack — Tauri 2 · Rust](https://img.shields.io/badge/Stack-Tauri_2_%C2%B7_Rust-485260)
 ![Platform — Windows 10/11 x64](https://img.shields.io/badge/Platform-Windows_10%2F11_x64-485260)
 ![Languages — KO · EN · ZH · JA](https://img.shields.io/badge/Languages-KO_%C2%B7_EN_%C2%B7_ZH_%C2%B7_JA-485260)
@@ -70,17 +70,16 @@
 
 [English](https://shrimpdev.win/en/programs/tailnet-desk/) · [한국어](https://shrimpdev.win/ko/programs/tailnet-desk/) · [简体中文](https://shrimpdev.win/zh/programs/tailnet-desk/) · [日本語](https://shrimpdev.win/ja/programs/tailnet-desk/)
 
-1. 両方の PC に Tailscale と **TailnetDesk 1.4.2** をインストールし、同じ tailnet にサインインします。
+1. 両方の PC に Tailscale と **TailnetDesk 1.4.3** をインストールし、同じ tailnet にサインインします。
 2. **ホスト**（操作される PC）で **設定 → 受信セキュリティ → リモートを許可** をオンにします（既定はオフ）。必要に応じて **ファイアウォール規則** をオンにすると、Tailscale アドレス帯域とホストポート用の規則を Windows ファイアウォール COM API で自動構成します。
 3. **ビューアー**（手元の PC）からホストを選択し、初回接続時にホスト側へ表示される **SHA-256 フィンガープリント** と照合してから信頼してください。初回指紋を固定（TOFU）し、変化した場合は接続を中止します。
 4. ホストで接続を承認するか、事前に無人 PIN・オフライン OTP・期限付きワンタイム接続コードを設定して接続します。
 
 **Tailscale タグで接続先を制限するには**、この PC の **設定 → デバイス管理** で相手に割り当て済みのタグを登録します。すべてのルールを無効にしても、登録したタグは残ります。Tailscale 側のタグ設定は変更しません。
 
-### 1.4.2 の変更点
+### 1.4.3 の変更点
 
-- **最大化したウィンドウを別のモニターに移すとき**、一部のアプリが白くなったり操作できなくなったりする問題を修正しました。表示倍率が異なる場合でも F8 で移動や取り消しができます。
-- **ドラッグ中の自動整列を防ぐには**、両方の PC を更新して **ツールバーのカスタマイズ → スナップを防ぐ** をオンにします。設定はリモート PC ごとに保存され、Windows の設定は変わりません。
+- **最初のドラッグからスナップを防げます。** リモート PC を更新し、**ツールバーのカスタマイズ → スナップを防ぐ** をオンにしてください。マウスボタンを離すか接続を切ると、Windows の元の設定に戻ります。
 
 ## クリップボードと安全なファイル転送
 

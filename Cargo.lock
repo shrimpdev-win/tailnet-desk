@@ -2873,7 +2873,7 @@ dependencies = [
 
 [[package]]
 name = "tailnet-desk"
-version = "1.4.2"
+version = "1.4.3"
 dependencies = [
  "base64 0.22.1",
  "png",
@@ -2898,7 +2898,7 @@ dependencies = [
 
 [[package]]
 name = "tailnet-desk-capture"
-version = "1.4.2"
+version = "1.4.3"
 dependencies = [
  "flate2",
  "serde",
@@ -2912,7 +2912,7 @@ dependencies = [
 
 [[package]]
 name = "tailnet-desk-g2-e2e"
-version = "1.4.2"
+version = "1.4.3"
 dependencies = [
  "tailnet-desk-protocol",
  "tailnet-desk-protocol-v110",
@@ -2922,7 +2922,7 @@ dependencies = [
 
 [[package]]
 name = "tailnet-desk-input"
-version = "1.4.2"
+version = "1.4.3"
 dependencies = [
  "png",
  "serde",
@@ -2937,7 +2937,7 @@ dependencies = [
 
 [[package]]
 name = "tailnet-desk-installer"
-version = "1.4.2"
+version = "1.4.3"
 dependencies = [
  "rand",
  "serde",
@@ -2952,7 +2952,7 @@ dependencies = [
 
 [[package]]
 name = "tailnet-desk-protocol"
-version = "1.4.2"
+version = "1.4.3"
 dependencies = [
  "bytes",
  "serde",
@@ -2974,7 +2974,7 @@ dependencies = [
 
 [[package]]
 name = "tailnet-desk-service"
-version = "1.4.2"
+version = "1.4.3"
 dependencies = [
  "rand",
  "serde",
@@ -2995,7 +2995,7 @@ dependencies = [
 
 [[package]]
 name = "tailnet-desk-tailnet"
-version = "1.4.2"
+version = "1.4.3"
 dependencies = [
  "hmac",
  "rand",

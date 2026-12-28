@@ -32,6 +32,9 @@ struct Native {
     unheard: bool,
     dock_disabled: bool,
     dock_writes: Vec<bool>,
+    ignored_dock_writes: usize,
+    fail_dock_read: Option<usize>,
+    dock_reads: usize,
 }
 
 thread_local! {
@@ -77,14 +80,25 @@ pub(crate) fn keys_unheard() -> bool {
 }
 
 pub(crate) fn dock_moving() -> windows::core::Result<bool> {
-    Ok(OS.with_borrow(|os| !os.as_ref().unwrap().dock_disabled))
+    OS.with_borrow_mut(|os| {
+        let os = os.as_mut().unwrap();
+        os.dock_reads += 1;
+        if os.fail_dock_read == Some(os.dock_reads) {
+            return Err(windows::Win32::Foundation::E_FAIL.into());
+        }
+        Ok(!os.dock_disabled)
+    })
 }
 
 pub(crate) fn set_dock_moving(enabled: bool) -> windows::core::Result<()> {
     OS.with_borrow_mut(|os| {
         let os = os.as_mut().unwrap();
-        os.dock_disabled = !enabled;
         os.dock_writes.push(enabled);
+        if os.ignored_dock_writes > 0 {
+            os.ignored_dock_writes -= 1;
+        } else {
+            os.dock_disabled = !enabled;
+        }
     });
     Ok(())
 }
@@ -272,13 +286,12 @@ fn edge_snap_is_suspended_only_for_a_requested_drag_and_restored_on_every_exit()
         let mut input = Win32InputInjector::with_release_queue(PendingReleaseQueue::new());
         let inject =
             |input: &mut Win32InputInjector, ev: &InputEvent| input.inject(ev, &screens, &bounds);
-        inject(&mut input, &FREE_DRAG).unwrap();
-        inject(&mut input, &LEFT_UP).unwrap();
         inject(&mut input, &CLICK).unwrap();
         inject(&mut input, &move_to(1, 0.0)).unwrap();
         inject(&mut input, &LEFT_UP).unwrap();
-        inject(&mut input, &FREE_DRAG).unwrap();
         OS.with_borrow(|os| assert!(os.as_ref().unwrap().dock_writes.is_empty()));
+        inject(&mut input, &FREE_DRAG).unwrap();
+        assert!(!dock_moving().unwrap());
         for x in [0.5, 0.9, 1.0] {
             inject(&mut input, &move_to(1, x)).unwrap();
             assert!(!dock_moving().unwrap());
@@ -307,7 +320,60 @@ fn edge_snap_is_suspended_only_for_a_requested_drag_and_restored_on_every_exit()
 }
 
 #[test]
-fn edge_snap_leaves_disabled_docking_secure_desktops_and_failed_presses_alone() {
+fn edge_snap_is_off_at_press_and_rolls_back_rejected_presses_and_clicks() {
+    let _desktop = default_desktop();
+    let mut tracker = ModifierTracker::new();
+    OS.with_borrow_mut(|os| os.as_mut().unwrap().ignored_dock_writes = 1);
+    let failed = win32::submit(&FREE_DRAG, None, &mut tracker, |_, _| {
+        assert!(!dock_moving().unwrap());
+        Err((0, InputError::Win32("rejected press".into())))
+    });
+    assert!(failed.is_err());
+    assert!(dock_moving().unwrap());
+    assert!(!tracker.has_pressed_inputs());
+
+    for _ in 0..2 {
+        win32::submit(&FREE_DRAG, None, &mut tracker, |_, _| {
+            assert!(!dock_moving().unwrap());
+            Ok(())
+        })
+        .unwrap();
+        OS.with_borrow_mut(|os| os.as_mut().unwrap().ignored_dock_writes = 1);
+        win32::submit(&LEFT_UP, None, &mut tracker, |_, _| {
+            assert!(!dock_moving().unwrap());
+            Ok(())
+        })
+        .unwrap();
+        assert!(dock_moving().unwrap());
+    }
+}
+
+#[test]
+fn edge_snap_recovers_before_the_first_move_and_keeps_the_original_setting() {
+    let screens = [screen(1, (0, 0), (1920, 1080))];
+    let bounds = VirtualDesktopBounds::from_monitors(&screens).unwrap();
+    let _layout = layout(&screens);
+    for failed_read in [None, Some(1), Some(2)] {
+        let _desktop = default_desktop();
+        OS.with_borrow_mut(|os| os.as_mut().unwrap().fail_dock_read = failed_read);
+        let mut input = Win32InputInjector::with_release_queue(PendingReleaseQueue::new());
+        input.inject(&FREE_DRAG, &screens, &bounds).unwrap();
+        if failed_read.is_none() {
+            // A Windows settings refresh between DOWN and the first move.
+            OS.with_borrow_mut(|os| os.as_mut().unwrap().dock_disabled = false);
+        }
+        input.inject(&move_to(1, 0.5), &screens, &bounds).unwrap();
+        assert!(!dock_moving().unwrap());
+        input.inject(&FREE_DRAG, &screens, &bounds).unwrap();
+        input.inject(&move_to(1, 1.0), &screens, &bounds).unwrap();
+        assert!(!dock_moving().unwrap());
+        input.inject(&LEFT_UP, &screens, &bounds).unwrap();
+        assert!(dock_moving().unwrap());
+    }
+}
+
+#[test]
+fn edge_snap_preserves_disabled_docking_and_skips_secure_desktops() {
     let screens = [screen(1, (0, 0), (1920, 1080))];
     let bounds = VirtualDesktopBounds::from_monitors(&screens).unwrap();
     let _layout = layout(&screens);
@@ -325,7 +391,14 @@ fn edge_snap_leaves_disabled_docking_secure_desktops_and_failed_presses_alone() 
         input.inject(&move_to(1, 1.0), &screens, &bounds).unwrap();
         input.release_all_stuck_keys().unwrap();
         assert_eq!(dock_moving().unwrap(), !disabled);
-        OS.with_borrow(|os| assert!(os.as_ref().unwrap().dock_writes.is_empty()));
+        OS.with_borrow(|os| {
+            let writes = &os.as_ref().unwrap().dock_writes;
+            if disabled {
+                assert_eq!(writes, &[false]);
+            } else {
+                assert!(writes.is_empty());
+            }
+        });
     }
 }
 

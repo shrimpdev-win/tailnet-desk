@@ -19,7 +19,7 @@
     { id: 'display', label: '화면 · 언어', icon: 'globe' },
     { id: 'about', label: '정보', icon: 'info' },
   ];
-  const APP_VERSION = '1.4.2';
+  const APP_VERSION = '1.4.3';
   const SOURCE_URL = 'https://github.com/shrimpdev-win/tailnet-desk';
   const LAST_KEY = 'td.settingsTab';
   const LANGS = ['system', 'ko', 'en', 'zh', 'ja'];

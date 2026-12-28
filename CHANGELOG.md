@@ -1,5 +1,9 @@
 # Changelog
 
+## [1.4.3] - 2026-12-29
+
+- Fixed a timing issue that could let Windows snap a window on the first remote drag even with **Block Snap** turned on. Update the PC you control. TailnetDesk restores its previous docking setting when the gesture or connection ends.
+
 ## [1.4.2] - 2026-12-29
 
 - Fixed an issue where moving a maximized window to another monitor with **Move window** (F8) could leave the app blank or unresponsive. Moving and undoing a move now account for differences in display scaling and minimum window size.

@@ -236,7 +236,7 @@
   function formatDiagExport(diags, opts) {
     const o = opts || {};
     const t = makeTranslator(o.t);
-    const version = safeDisplay(o.version || '1.4.2').replace(/[\r\n]+/g, '').trim() || '1.4.2';
+    const version = safeDisplay(o.version || '1.4.3').replace(/[\r\n]+/g, '').trim() || '1.4.3';
     const list = Array.isArray(diags) ? diags : [];
     const lines = [
       t('# TailnetDesk 진단 요약 (v{version})', { version }),
@@ -569,7 +569,7 @@
       diagError: s.diagError ? safeDisplay(s.diagError) : '',
       error: s.error ? safeDisplay(s.error) : '',
       busy: s.busy && typeof s.busy === 'object' ? s.busy : {},
-      version: s.version || '1.4.2',
+      version: s.version || '1.4.3',
       showTitle: s.showTitle !== false,
     };
   }
