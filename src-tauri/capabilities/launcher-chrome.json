@@ -1,9 +1,12 @@
 {
   "identifier": "launcher-chrome",
-  "description": "Title bar dragging and double-click maximize for the frameless launcher",
+  "description": "Launcher title bar, visibility for received-file notices, and focus on reconnect",
   "windows": ["main"],
   "permissions": [
     "core:window:allow-start-dragging",
-    "core:window:allow-internal-toggle-maximize"
+    "core:window:allow-internal-toggle-maximize",
+    "core:window:allow-is-visible",
+    "core:window:allow-is-minimized",
+    "core:window:allow-set-focus"
   ]
 }

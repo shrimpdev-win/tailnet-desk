@@ -56,7 +56,10 @@ impl Candidate {
     }
 }
 
-pub(super) fn checked_root(path: Option<&Path>) -> R<Downloads> {
+/// The folder, once it is known that files can be written there. A change that is not
+/// `allowed` writes nothing.
+pub(super) fn checked_root(path: Option<&Path>, allowed: impl FnOnce() -> R<()>) -> R<Downloads> {
+    allowed()?;
     let downloads = Downloads::open_configured(path)?;
     downloads.root.probe()?;
     Ok(downloads)
@@ -138,7 +141,7 @@ fn select(owner: usize, folder: bool) -> R<Vec<PathBuf>> {
 
 pub(super) async fn pick(window: &WebviewWindow, folder: bool) -> R<(usize, Vec<PathBuf>)> {
     let hwnd = owner(window, folder)?;
-    if !window.is_focused().unwrap_or(false) {
+    if !crate::focus::hwnd_is_foreground(hwnd) {
         return Err(UNAVAILABLE.into());
     }
     let guard = DIALOG.try_lock().map_err(|_| "File picker already open")?;

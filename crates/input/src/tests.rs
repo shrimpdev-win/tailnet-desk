@@ -40,7 +40,7 @@ mod chord {
         static LOG:RefCell<SenderLog>=RefCell::new(SenderLog::default());
     }
 
-    fn record(inputs: &[INPUT]) -> Result<(), (usize, InputError)> {
+    fn record(inputs: &[INPUT], _: bool) -> Result<(), (usize, InputError)> {
         let batch: Vec<_> = inputs
             .iter()
             .map(|record| {
@@ -352,7 +352,7 @@ mod chord {
     #[test]
     fn ime_steps_are_not_expanded_and_partial_up_uses_the_same_vk() {
         let b = VirtualDesktopBounds::from_monitors(&monitors()).unwrap();
-        for vk in [0x15, 0x19] {
+        for vk in [0x13, 0x15, 0x19] {
             let mut changes = steps(&[(0x2a, false), (0, false)]);
             changes[1].virtual_key = Some(vk);
             changes[2].virtual_key = Some(vk);
@@ -713,7 +713,7 @@ fn drop_retains_failed_ups_and_retries_only_rejected_inputs() {
     thread_local! {
         static ATTEMPTS: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
     }
-    fn mock_send(batch: &[INPUT]) -> Result<(), (usize, InputError)> {
+    fn mock_send(batch: &[INPUT], _: bool) -> Result<(), (usize, InputError)> {
         assert_eq!(batch.len(), 1);
         let k = if batch[0].r#type == INPUT_KEYBOARD {
             // SAFETY: Checked the keyboard tag above.
@@ -760,7 +760,7 @@ fn shared_queue_merges_repeated_key_and_button_releases() {
         assert_eq!(t.drain_into_queue(&queue), expected);
         assert!(!t.has_pressed_inputs());
     }
-    assert_eq!(queue.retry_with(|_| Ok(())).unwrap(), 2);
+    assert_eq!(queue.retry_with(|_, _| Ok(())).unwrap(), 2);
     assert!(queue.is_empty());
 }
 
@@ -770,7 +770,7 @@ fn partial_input_moves_only_unreleased_units_to_the_owners_queue() {
     for down in [true, false] {
         let queue = PendingReleaseQueue::new();
         let mut injector = Win32InputInjector::with_release_queue(queue.clone());
-        injector.send = |_| Ok(());
+        injector.send = |_, _| Ok(());
         injector
             .inject(&key((0x1d, false), true), &[], &bounds)
             .unwrap();
@@ -780,12 +780,12 @@ fn partial_input_moves_only_unreleased_units_to_the_owners_queue() {
         if !down {
             injector.inject(&unicode(true), &[], &bounds).unwrap();
         }
-        injector.send = |items| {
+        injector.send = |items, _| {
             assert_eq!(items.len(), 2);
             Err((1, InputError::Win32("partial".into())))
         };
         assert!(injector.inject(&unicode(down), &[], &bounds).is_err());
-        injector.send = |_| Ok(());
+        injector.send = |_, _| Ok(());
         assert_eq!(queue.len(), 1);
         assert_eq!(injector.retry_pending().unwrap(), 1);
         assert!(queue.is_empty());
@@ -799,19 +799,161 @@ fn resending_a_failed_up_does_not_duplicate_the_pending_release() {
     thread_local! { static SENT: Cell<usize> = const { Cell::new(0) }; }
     let b = VirtualDesktopBounds::from_monitors(&monitors()).unwrap();
     let mut injector = Win32InputInjector::with_release_queue(PendingReleaseQueue::new());
-    injector.send = |_| Ok(());
+    injector.send = |_, _| Ok(());
     injector.inject(&key((0x1d, false), true), &[], &b).unwrap();
-    injector.send = |_| Err((0, InputError::Win32("desktop switch".into())));
+    injector.send = |_, _| Err((0, InputError::Win32("desktop switch".into())));
     let up = key((0x1d, false), false);
     assert!(injector.inject(&up, &[], &b).is_err());
     assert_eq!(injector.pending_release_queue().len(), 1);
-    injector.send = |items| {
+    injector.send = |items, _| {
         SENT.with(|count| count.set(count.get() + items.len()));
         Ok(())
     };
     injector.inject(&up, &[], &b).unwrap();
     drop(injector);
     assert_eq!(SENT.get(), 1);
+}
+
+#[test]
+fn letting_go_of_one_key_keeps_the_others_down() {
+    use std::cell::Cell;
+    thread_local! { static SENT: Cell<usize> = const { Cell::new(0) }; }
+    let count: win32::Sender = |items, _| {
+        SENT.set(SENT.get() + items.len());
+        Ok(())
+    };
+    let b = VirtualDesktopBounds::from_monitors(&monitors()).unwrap();
+    let left = |pressed| InputEvent::MouseButton {
+        button: MouseButtonKind::Left,
+        pressed,
+    };
+    for refused in [false, true] {
+        let mut injector = Win32InputInjector::with_release_queue(PendingReleaseQueue::new());
+        injector.send = |_, _| Ok(());
+        injector.inject(&key((0x1d, false), true), &[], &b).unwrap();
+        injector.inject(&key((0x1e, false), true), &[], &b).unwrap();
+        injector
+            .tracker
+            .record_mouse_button(MouseButtonKind::Left, true);
+        for up in [key((0x1e, false), false), left(false)] {
+            if refused {
+                injector.send = |_, _| Err((0, InputError::Win32("desktop switch".into())));
+                assert!(injector.let_go(&up).is_err());
+                assert_eq!(injector.pending_release_queue().len(), 1);
+            }
+            injector.send = count;
+            SENT.set(0);
+            // Ctrl stays down in any case. The second time the other one is not down any more. Somebody at this PC may hold it.
+            let _ = injector.let_go(&up).unwrap();
+            let _ = injector.let_go(&up).unwrap();
+            assert_eq!(SENT.get(), 1);
+            assert_eq!(injector.tracker.pressed_key_count(), 1);
+        }
+        injector.send = |_, _| Ok(());
+    }
+}
+
+/// The person at the PC may hold the same key.
+#[test]
+fn a_release_sends_nothing_unless_the_press_was_ours() {
+    use std::cell::{Cell, RefCell};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_KEYBOARD, KEYEVENTF_KEYUP};
+    thread_local! {
+        static REFUSES: Cell<bool> = const { Cell::new(false) };
+        static UPS: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
+    }
+    fn windows(batch: &[INPUT], _: bool) -> Result<(), (usize, InputError)> {
+        if REFUSES.get() {
+            return Err((0, InputError::Win32("desktop switch".into())));
+        }
+        for input in batch {
+            if input.r#type != INPUT_KEYBOARD {
+                UPS.with_borrow_mut(|ups| ups.push(0));
+                continue;
+            }
+            // SAFETY: The tag above identifies a keyboard record.
+            let data = unsafe { input.Anonymous.ki };
+            if data.dwFlags.contains(KEYEVENTF_KEYUP) {
+                UPS.with_borrow_mut(|ups| ups.push(data.wScan));
+            }
+        }
+        Ok(())
+    }
+    const CTRL: (u16, bool) = (0x1d, false);
+    const A: (u16, bool) = (0x1e, false);
+    const SHIFTS: [(u16, bool); 2] = [(0x2a, false), (0x36, false)];
+    let b = VirtualDesktopBounds::from_monitors(&monitors()).unwrap();
+    let ups = || UPS.take();
+    let queue = PendingReleaseQueue::new();
+    let mut injector = Win32InputInjector::with_release_queue(queue.clone());
+    injector.send = windows;
+    let send = |injector: &mut Win32InputInjector, which, pressed| {
+        injector.inject(&key(which, pressed), &[], &b)
+    };
+
+    // Never pressed, and pressed but refused.
+    let left = InputEvent::MouseButton {
+        button: MouseButtonKind::Left,
+        pressed: false,
+    };
+    send(&mut injector, CTRL, false).unwrap();
+    injector.inject(&left, &[], &b).unwrap();
+    REFUSES.set(true);
+    assert!(send(&mut injector, CTRL, true).is_err());
+    REFUSES.set(false);
+    send(&mut injector, CTRL, false).unwrap();
+    assert!(ups().is_empty());
+
+    // Ours, and only once.
+    send(&mut injector, CTRL, true).unwrap();
+    injector
+        .tracker
+        .record_mouse_button(MouseButtonKind::Left, true);
+    for _ in 0..2 {
+        send(&mut injector, CTRL, false).unwrap();
+        injector.inject(&left, &[], &b).unwrap();
+    }
+    assert_eq!(ups(), [CTRL.0, 0]);
+
+    // Let go by somebody else, or forgotten with its desktop.
+    send(&mut injector, CTRL, true).unwrap();
+    injector.release_all_stuck_keys().unwrap();
+    assert_eq!(ups(), [CTRL.0]);
+    send(&mut injector, CTRL, false).unwrap();
+    send(&mut injector, CTRL, true).unwrap();
+    queue.set_desktop_epoch(1);
+    send(&mut injector, CTRL, false).unwrap();
+    assert!(ups().is_empty());
+
+    // Both Shift keys are one key here, so only the last release counts.
+    for shift in SHIFTS {
+        send(&mut injector, shift, true).unwrap();
+    }
+    send(&mut injector, SHIFTS[1], false).unwrap();
+    assert!(ups().is_empty());
+    send(&mut injector, SHIFTS[0], false).unwrap();
+    assert_eq!(ups(), [SHIFTS[0].0]);
+    for shift in SHIFTS {
+        send(&mut injector, shift, false).unwrap();
+    }
+    assert!(ups().is_empty());
+
+    // A refused release is an error until it is sent, and nothing else goes with it.
+    for (held, sent) in [(A, A), (SHIFTS[1], SHIFTS[0])] {
+        send(&mut injector, CTRL, true).unwrap();
+        send(&mut injector, held, true).unwrap();
+        REFUSES.set(true);
+        for _ in 0..2 {
+            assert!(send(&mut injector, held, false).is_err());
+        }
+        REFUSES.set(false);
+        assert_eq!(queue.retry_with(windows).unwrap(), 1);
+        send(&mut injector, held, false).unwrap();
+        assert_eq!(ups(), [sent.0]);
+        assert_eq!(injector.tracker.pressed_key_count(), 1);
+        send(&mut injector, CTRL, false).unwrap();
+        assert_eq!(ups(), [CTRL.0]);
+    }
 }
 
 #[test]
@@ -824,11 +966,11 @@ fn failed_retry_preserves_another_keys_incoming_up() {
     let b = VirtualDesktopBounds::from_monitors(&monitors()).unwrap();
     let queue = PendingReleaseQueue::new();
     let mut injector = Win32InputInjector::with_release_queue(queue.clone());
-    injector.send = |_| Ok(());
+    injector.send = |_, _| Ok(());
     for scan in [0x1e, 0x30] {
         injector.inject(&key((scan, false), true), &[], &b).unwrap();
     }
-    injector.send = |_| Err((0, InputError::Win32("desktop switch".into())));
+    injector.send = |_, _| Err((0, InputError::Win32("desktop switch".into())));
     for scan in [0x1e, 0x30] {
         assert!(injector
             .inject(&key((scan, false), false), &[], &b)
@@ -836,7 +978,7 @@ fn failed_retry_preserves_another_keys_incoming_up() {
     }
     assert_eq!(queue.len(), 2);
     assert!(!injector.tracker.has_pressed_inputs());
-    injector.send = |inputs| {
+    injector.send = |inputs, _| {
         for input in inputs {
             assert_eq!(input.r#type, INPUT_KEYBOARD);
             // SAFETY: The tag above identifies a keyboard record.
@@ -853,9 +995,9 @@ fn failed_retry_preserves_another_keys_incoming_up() {
 }
 
 #[test]
-fn ime_toggle_with_followup_up_never_sticks() {
+fn a_key_that_is_only_a_virtual_key_never_sticks() {
     let b = VirtualDesktopBounds::from_monitors(&monitors()).unwrap();
-    for vk in [0x15, 0x19] {
+    for vk in [0x13, 0x15, 0x19] {
         let mut mock = MockInputInjector::new();
         for pressed in [true, false] {
             mock.inject(
@@ -873,4 +1015,34 @@ fn ime_toggle_with_followup_up_never_sticks() {
         assert_eq!(mock.events.len(), 2);
         assert_eq!(mock.release_all_stuck_keys().unwrap(), 0);
     }
+}
+
+#[test]
+fn pause_and_num_lock_stay_two_keys_although_they_share_a_scan_code() {
+    let b = VirtualDesktopBounds::from_monitors(&monitors()).unwrap();
+    let key = |scancode, virtual_key, pressed| InputEvent::Key {
+        scancode,
+        extended: false,
+        virtual_key,
+        pressed,
+    };
+    let mut mock = MockInputInjector::new();
+    for event in [
+        key(0x45, None, true),
+        key(0x45, Some(0x13), true),
+        key(0x45, Some(0x13), false),
+    ] {
+        mock.inject(&event, &[], &b).unwrap();
+    }
+    assert_eq!(
+        mock.events,
+        [
+            key(0x45, None, true),
+            key(0, Some(0x13), true),
+            key(0, Some(0x13), false),
+        ]
+    );
+    // Releasing Pause has left Num Lock down.
+    assert_eq!(mock.release_all_stuck_keys().unwrap(), 1);
+    assert_eq!(mock.events.last(), Some(&key(0x45, None, false)));
 }

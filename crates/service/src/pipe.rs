@@ -1,28 +1,27 @@
 use super::{
-    build_pipe_sddl, caller, query_active_console_session_id, requests, PipeSecurityConfig,
-    ServiceError,
+    build_pipe_sddl, caller, pipe_io, query_active_console_session_id, requests,
+    PipeSecurityConfig, ServiceError,
 };
 use std::{
     fs::{File, OpenOptions},
     os::windows::{
         fs::OpenOptionsExt,
-        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        io::{AsRawHandle, FromRawHandle},
     },
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     thread::{self, sleep},
     time::{Duration, Instant},
 };
-use tailnet_desk_protocol::{
-    decode_ipc_message, encode_ipc_message, ErrorCode, ServiceIpcRequest, ServiceIpcResponse,
-    MAX_IPC_MESSAGE_BYTES, PIPE_NAME,
-};
+#[cfg(test)]
+use tailnet_desk_protocol::{encode_ipc_message, MAX_IPC_MESSAGE_BYTES};
+use tailnet_desk_protocol::{ErrorCode, ServiceIpcRequest, ServiceIpcResponse, PIPE_NAME};
 use windows::{
     core::HSTRING,
     Win32::{
-        Foundation::{
-            LocalFree, ERROR_ACCESS_DENIED, ERROR_IO_PENDING, ERROR_PIPE_BUSY,
-            ERROR_PIPE_CONNECTED, HANDLE, HLOCAL, WAIT_OBJECT_0, WAIT_TIMEOUT,
-        },
+        Foundation::{LocalFree, ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY, HANDLE, HLOCAL},
         Security::{
             Authorization::{
                 ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -30,17 +29,15 @@ use windows::{
             PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
         },
         Storage::FileSystem::{
-            ReadFile, WriteFile, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_FIRST_PIPE_INSTANCE,
-            FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION,
-            SECURITY_SQOS_PRESENT, WRITE_DAC,
+            FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
+            PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, WRITE_DAC,
         },
         System::{
             Pipes::{
                 ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, SetNamedPipeHandleState,
                 PIPE_READMODE_MESSAGE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE, PIPE_WAIT,
             },
-            Threading::{CreateEventW, WaitForSingleObject},
-            IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
+            IO::OVERLAPPED,
         },
     },
 };
@@ -53,7 +50,6 @@ use windows::Win32::{
         Services::*,
     },
 };
-use zeroize::Zeroizing;
 
 fn verify_service(pipe: HANDLE) -> Result<(), ServiceError> {
     let (mut pid, mut session, mut needed) = (0, 0, 0);
@@ -109,8 +105,13 @@ impl Limit {
 }
 
 const TIMEOUT: Duration = Duration::from_secs(5);
+/// Generous finite ceiling for `ConfigureFirewall` helper IPC reads (strictly > 45s
+/// parent timeout so slow COM operations stay tracked, yet bounded against hung pipes).
+const FIREWALL_IPC_MAX_WAIT: Duration = Duration::from_secs(180);
+const PIPE_STOP_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(10);
-const BUFFER: u32 = (MAX_IPC_MESSAGE_BYTES + 4) as u32;
+/// What Windows reserves per direction. A longer message waits for its reader.
+const BUFFER: u32 = 64 * 1024 + 4;
 
 fn pipe_error(e: impl std::fmt::Display) -> ServiceError {
     ServiceError::PipeIo(e.to_string())
@@ -134,49 +135,44 @@ fn handle(file: &File) -> HANDLE {
     HANDLE(file.as_raw_handle())
 }
 
+fn set_message_read_mode(pipe: &File) -> Result<(), ServiceError> {
+    // SAFETY: The opened handle has FILE_WRITE_ATTRIBUTES and the mode is live.
+    unsafe {
+        SetNamedPipeHandleState(handle(pipe), Some(&PIPE_READMODE_MESSAGE), None, None)?;
+    }
+    Ok(())
+}
+
+const CANCELLED_MSG: &str = "pipe operation cancelled or timed out";
+
 // Pin the OVERLAPPED record, event and caller's buffers until completion,
-// including the cancellation race. A new manual-reset event is used per call.
+// including the cancellation race.
 fn operation(
     pipe: &File,
     stop: &AtomicBool,
     limit: Limit,
     start: impl FnOnce(HANDLE, *mut OVERLAPPED) -> windows::core::Result<()>,
 ) -> Result<u32, ServiceError> {
-    let pipe = handle(pipe);
-    // SAFETY: The private event has a single owner and no shared name.
-    let owned = unsafe { OwnedHandle::from_raw_handle(CreateEventW(None, true, false, None)?.0) };
-    let event = HANDLE(owned.as_raw_handle());
-    let mut ov = OVERLAPPED {
-        hEvent: event,
-        ..Default::default()
-    };
-    let mut count = 0;
-    if let Err(err) = start(pipe, &mut ov) {
-        if err.code() == ERROR_PIPE_CONNECTED.to_hresult() {
-            return Ok(0);
-        }
-        if err.code() != ERROR_IO_PENDING.to_hresult() {
-            return Err(pipe_error(err));
-        }
-        loop {
-            // SAFETY: The event remains owned until the kernel releases ov.
-            let state = unsafe { WaitForSingleObject(event, 25) };
-            if state == WAIT_OBJECT_0 {
-                break;
-            }
-            if state != WAIT_TIMEOUT || stop.load(Ordering::Acquire) || limit.expired() {
-                // SAFETY: Cancel this operation only and wait before releasing its buffer.
-                unsafe {
-                    let _ = CancelIoEx(pipe, Some(&ov));
-                    let _ = GetOverlappedResult(pipe, &ov, &mut count, true);
-                }
-                return Err(pipe_error("pipe operation cancelled or timed out"));
-            }
-        }
-    }
-    // SAFETY: The operation completed synchronously or its event was signalled.
-    unsafe { GetOverlappedResult(pipe, &ov, &mut count, true) }.map_err(pipe_error)?;
-    Ok(count)
+    pipe_io::overlapped_io(
+        pipe,
+        || stop.load(Ordering::Acquire) || limit.expired(),
+        Some(CANCELLED_MSG),
+        start,
+    )
+}
+
+fn receive_with_limit<T: serde::de::DeserializeOwned>(
+    pipe: &File,
+    stop: &AtomicBool,
+    limit: Limit,
+) -> Result<T, ServiceError> {
+    pipe_io::read_message(
+        pipe,
+        || stop.load(Ordering::Acquire) || limit.expired(),
+        Some(CANCELLED_MSG),
+        "invalid pipe message",
+        "trailing pipe message data",
+    )
 }
 
 fn receive<T: serde::de::DeserializeOwned>(
@@ -184,27 +180,12 @@ fn receive<T: serde::de::DeserializeOwned>(
     stop: &AtomicBool,
     timeout: Duration,
 ) -> Result<T, ServiceError> {
-    let mut bytes = Zeroizing::new(vec![0; BUFFER as usize]);
-    let n = operation(
-        pipe,
-        stop,
-        Limit::Deadline(Instant::now() + timeout),
-        |h, ov| {
-            // SAFETY: operation waits through completion. ERROR_MORE_DATA aborts the message.
-            unsafe { ReadFile(h, Some(&mut bytes), None, Some(ov)) }
-        },
-    )? as usize;
-    decode_frame(&bytes[..n])
+    receive_with_limit(pipe, stop, Limit::Deadline(Instant::now() + timeout))
 }
 
+#[cfg(test)]
 fn decode_frame<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, ServiceError> {
-    // Serde diagnostics can include user-controlled strings. Keep them off the log.
-    let (value, used) =
-        decode_ipc_message(bytes).map_err(|_| pipe_error("invalid pipe message"))?;
-    if used != bytes.len() {
-        return Err(pipe_error("trailing pipe message data"));
-    }
-    Ok(value)
+    pipe_io::decode_frame(bytes, "invalid pipe message", "trailing pipe message data")
 }
 
 fn send<T: serde::Serialize>(
@@ -212,20 +193,37 @@ fn send<T: serde::Serialize>(
     stop: &AtomicBool,
     value: &T,
 ) -> Result<(), ServiceError> {
-    let bytes = Zeroizing::new(encode_ipc_message(value)?);
-    let n = operation(
+    let deadline = Instant::now() + TIMEOUT;
+    pipe_io::write_message(
         pipe,
-        stop,
-        Limit::Deadline(Instant::now() + TIMEOUT),
-        |h, ov| {
-            // SAFETY: bytes remains valid until operation completes or cancellation drains.
-            unsafe { WriteFile(h, Some(&bytes), None, Some(ov)) }
-        },
-    )?;
-    if n as usize != bytes.len() {
-        return Err(pipe_error("incomplete pipe write"));
+        || stop.load(Ordering::Acquire) || Instant::now() >= deadline,
+        Some(CANCELLED_MSG),
+        "incomplete pipe write",
+        value,
+    )
+}
+
+/// How long to wait for the answer. A change that was made must not be reported as
+/// failed because the PC is busy, so only plain queries keep the short limit.
+fn answer_timeout(req: &ServiceIpcRequest) -> Duration {
+    use ServiceIpcRequest as Request;
+    match req {
+        // Allow for status, rule creation, readback and bounded rollback.
+        Request::ConfigureFirewall { .. } => Duration::from_secs(35),
+        Request::GetStatus
+        | Request::QueryDesktop
+        | Request::SendSas { .. }
+        | Request::GetHostSnapshot
+        | Request::RefreshPreLoginStatus
+        | Request::GetSecurityLog
+        | Request::GetDiagSummary
+        | Request::GetTotpStatus
+        | Request::ListOneTimeCodes
+        | Request::GetSettingsAccess
+        | Request::GetSettingsProtection => TIMEOUT,
+        // Allow for a host worker launch, PIN KDF derivation and Tailscale.
+        _ => Duration::from_secs(15),
     }
-    Ok(())
 }
 
 pub struct ServiceIpcClient {
@@ -242,6 +240,40 @@ impl ServiceIpcClient {
         Self::new(PIPE_NAME)
     }
     pub fn request(&self, req: &ServiceIpcRequest) -> Result<ServiceIpcResponse, ServiceError> {
+        self.request_with_receive_timeout(req, answer_timeout(req))
+    }
+
+    /// Sends a request with bounded connect/send timeouts, then waits up to
+    /// `FIREWALL_IPC_MAX_WAIT` (180s) for the service response or pipe close.
+    /// Used by the elevated `ConfigureFirewall` helper so slow COM mutations stay
+    /// synchronized with parent tracking without risking an indefinite pipe hang.
+    pub fn request_until_response(
+        &self,
+        req: &ServiceIpcRequest,
+    ) -> Result<ServiceIpcResponse, ServiceError> {
+        self.request_with_receive_timeout(req, FIREWALL_IPC_MAX_WAIT)
+    }
+
+    /// `None`: the service has the request and gave no answer, so it may still carry it out.
+    pub(crate) fn request_change(
+        &self,
+        req: &ServiceIpcRequest,
+    ) -> Result<Option<ServiceIpcResponse>, ServiceError> {
+        let pipe = self.start_request(req)?;
+        Ok(receive(&pipe, &AtomicBool::new(false), answer_timeout(req)).ok())
+    }
+
+    fn request_with_receive_timeout(
+        &self,
+        req: &ServiceIpcRequest,
+        receive_timeout: Duration,
+    ) -> Result<ServiceIpcResponse, ServiceError> {
+        let pipe = self.start_request(req)?;
+        // Start the receive deadline only after connect and send succeed (F-001).
+        receive(&pipe, &AtomicBool::new(false), receive_timeout)
+    }
+
+    fn start_request(&self, req: &ServiceIpcRequest) -> Result<File, ServiceError> {
         validate_name(&self.pipe_name)?;
 
         let stop = AtomicBool::new(false);
@@ -271,24 +303,9 @@ impl ServiceIpcClient {
         if self.pipe_name == PIPE_NAME {
             verify_service(handle(&pipe))?;
         }
-        // SAFETY: The opened handle has FILE_WRITE_ATTRIBUTES and the mode is live.
-        unsafe {
-            SetNamedPipeHandleState(handle(&pipe), Some(&PIPE_READMODE_MESSAGE), None, None)?;
-        }
+        set_message_read_mode(&pipe)?;
         send(&pipe, &stop, req)?;
-        // Allow for status, rule creation, readback and bounded rollback,
-        // as well as host worker launch and PIN KDF derivation.
-        let timeout = if matches!(req, ServiceIpcRequest::ConfigureFirewall { .. }) {
-            Duration::from_secs(35)
-        } else if matches!(
-            req,
-            ServiceIpcRequest::SetHostEnabled { .. } | ServiceIpcRequest::SetUnattendedPin { .. }
-        ) {
-            Duration::from_secs(15)
-        } else {
-            TIMEOUT
-        };
-        receive(&pipe, &stop, timeout)
+        Ok(pipe)
     }
 }
 
@@ -354,22 +371,47 @@ fn exchange(
     epoch: u64,
 ) -> Result<(), ServiceError> {
     let req: requests::PipeRequest = receive(&pipe, stop, TIMEOUT)?;
-    let auth = caller::identify(handle(&pipe))
-        .and_then(|client| client.authorize(security, query_active_console_session_id(), &req.0));
     if stop.load(Ordering::Acquire) {
         return Ok(());
     }
-    let response = if let Some(scope) = auth.ok().filter(|_| epoch == EPOCH.load(Ordering::Acquire))
+    let auth = caller::identify(handle(&pipe)).and_then(|client| {
+        let scope = client.authorize(security, query_active_console_session_id(), &req.0)?;
+        Ok((scope, client))
+    });
+    if stop.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let mut response = if let Some((scope, client)) =
+        auth.ok().filter(|_| epoch == EPOCH.load(Ordering::Acquire))
     {
-        // Dispatch is synchronous on this connection's thread. Bind writes to
-        // the authenticated SID, never to the service token or a later login.
-        scope.with_request(|| requests::authorized(&req.0))
+        // Admin scope alone identifies neither the user nor the logon session.
+        let recipient =
+            (security.allowed_user_sid.as_ref() == Some(&client.sid)).then_some(&client);
+        let run = || scope.with_request(|| requests::from_pipe(&req.0, recipient));
+        if crate::settings_access::void_without_caller(&req.0) {
+            let client = pipe.try_clone().map_err(pipe_error)?;
+            caller::while_asked(move || caller::client_waits(&client), run)
+        } else {
+            run()
+        }
     } else {
         ServiceIpcResponse::Error {
             code: ErrorCode::Unauthorized,
             message: "client identity or permission denied".into(),
         }
     };
+    if stop.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    if let ServiceIpcResponse::HostSnapshot {
+        recent_receives, ..
+    } = &mut response
+    {
+        // The worker exchange can outlast a user switch.
+        if epoch != EPOCH.load(Ordering::Acquire) {
+            recent_receives.clear();
+        }
+    }
     send(&pipe, stop, &response)?;
     // Closing the instance lets its peer drain pending data without an
     // unbounded FlushFileBuffers or a premature DisconnectNamedPipe.
@@ -507,69 +549,107 @@ impl ServiceIpcServer {
     }
 
     pub fn serve_until(&mut self, stop: &AtomicBool) -> Result<(), ServiceError> {
-        thread::scope(|scope| {
-            let mut workers: Vec<thread::ScopedJoinHandle<'_, ()>> = Vec::new();
-            while !stop.load(Ordering::Acquire) {
-                workers.retain(|w| !w.is_finished());
-                if workers.len() >= 8 {
-                    sleep(POLL);
-                    continue;
-                }
-                if let Err(error) = self.refresh_session() {
+        struct SignalStopOnDrop(Arc<AtomicBool>);
+        impl Drop for SignalStopOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let worker_stop = Arc::new(AtomicBool::new(false));
+        let _worker_stop_guard = SignalStopOnDrop(worker_stop.clone());
+        let mut workers: Vec<thread::JoinHandle<()>> = Vec::new();
+        while !stop.load(Ordering::Acquire) {
+            reap_finished_workers(&mut workers);
+            if workers.len() >= 8 {
+                sleep(POLL);
+                continue;
+            }
+            if let Err(error) = self.refresh_session() {
+                self.recover_listener(stop, error);
+                continue;
+            }
+            let accepted_epoch = self.epoch;
+            let result = operation(
+                &self.pipe,
+                stop,
+                Limit::Session(self.epoch, self.retry_sid),
+                |h, ov| {
+                    // SAFETY: operation keeps the overlapped record alive.
+                    unsafe { ConnectNamedPipe(h, Some(ov)) }
+                },
+            );
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
+            let next = match self
+                .refresh_session()
+                .and_then(|()| create(&self.name, &self.sddl, false))
+            {
+                Ok(next) => next,
+                Err(error) => {
                     self.recover_listener(stop, error);
                     continue;
                 }
-                let accepted_epoch = self.epoch;
-                let result = operation(
-                    &self.pipe,
-                    stop,
-                    Limit::Session(self.epoch, self.retry_sid),
-                    |h, ov| {
-                        // SAFETY: operation keeps the overlapped record alive.
-                        unsafe { ConnectNamedPipe(h, Some(ov)) }
-                    },
-                );
-                if stop.load(Ordering::Acquire) {
-                    break;
-                }
-                let next = match self
-                    .refresh_session()
-                    .and_then(|()| create(&self.name, &self.sddl, false))
-                {
-                    Ok(next) => next,
-                    Err(error) => {
-                        self.recover_listener(stop, error);
-                        continue;
-                    }
-                };
-                let connected = std::mem::replace(&mut self.pipe, next);
-                if let Err(e) = result {
-                    tracing::debug!(error=%e,"pipe connection closed");
-                    continue;
-                }
-                if self.epoch != accepted_epoch {
-                    continue;
-                }
-                let security = self.security.clone();
-                let epoch = self.epoch;
-                let worker =
-                    thread::Builder::new()
-                        .name("svc-pipe".into())
-                        .spawn_scoped(scope, move || {
-                            if let Err(err) = exchange(connected, &security, stop, epoch) {
-                                tracing::debug!(error=%err,"pipe exchange closed");
-                            }
-                        });
-                track_worker(&mut workers, worker);
+            };
+            let connected = std::mem::replace(&mut self.pipe, next);
+            if let Err(e) = result {
+                tracing::debug!(error=%e,"pipe connection closed");
+                continue;
             }
-            Ok(())
-        })
+            if self.epoch != accepted_epoch {
+                continue;
+            }
+            let security = self.security.clone();
+            let epoch = self.epoch;
+            let child_stop = worker_stop.clone();
+            let worker = thread::Builder::new()
+                .name("svc-pipe".into())
+                .spawn(move || {
+                    if let Err(err) = exchange(connected, &security, &child_stop, epoch) {
+                        tracing::debug!(error=%err,"pipe exchange closed");
+                    }
+                });
+            track_worker(&mut workers, worker);
+        }
+
+        // Propagate stop to active workers and drain within a bounded window so a
+        // wedged synchronous COM/Tailscale CLI dispatch cannot hang service shutdown.
+        worker_stop.store(true, Ordering::Release);
+        let remaining = drain_workers(&mut workers, PIPE_STOP_DRAIN_TIMEOUT);
+        if remaining > 0 {
+            tracing::warn!(remaining, "pipe workers still draining during service stop");
+        }
+        Ok(())
     }
 }
 
-fn track_worker<'scope>(
-    workers: &mut Vec<thread::ScopedJoinHandle<'scope, ()>>,
-    worker: std::io::Result<thread::ScopedJoinHandle<'scope, ()>>,
+fn reap_finished_workers(workers: &mut Vec<thread::JoinHandle<()>>) {
+    let mut i = 0;
+    while i < workers.len() {
+        if workers[i].is_finished() {
+            let handle = workers.swap_remove(i);
+            let _ = handle.join();
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn drain_workers(workers: &mut Vec<thread::JoinHandle<()>>, timeout: Duration) -> usize {
+    let deadline = Instant::now() + timeout;
+    loop {
+        reap_finished_workers(workers);
+        if workers.is_empty() || Instant::now() >= deadline {
+            return workers.len();
+        }
+        sleep(POLL);
+    }
+}
+
+fn track_worker(
+    workers: &mut Vec<thread::JoinHandle<()>>,
+    worker: std::io::Result<thread::JoinHandle<()>>,
 ) {
     match worker {
         Ok(handle) => workers.push(handle),
@@ -584,17 +664,45 @@ fn track_worker<'scope>(
 
 #[test]
 fn failed_worker_start_preserves_capacity_for_the_next_client() {
-    thread::scope(|scope| {
-        let mut workers = Vec::new();
-        track_worker(&mut workers, Err(std::io::Error::other("spawn failed")));
-        assert!(workers.is_empty());
-        track_worker(
-            &mut workers,
-            thread::Builder::new().spawn_scoped(scope, || {}),
-        );
-        assert_eq!(workers.len(), 1);
-        workers.pop().unwrap().join().unwrap();
-    });
+    let mut workers = Vec::new();
+    track_worker(&mut workers, Err(std::io::Error::other("spawn failed")));
+    assert!(workers.is_empty());
+    track_worker(&mut workers, thread::Builder::new().spawn(|| {}));
+    assert_eq!(workers.len(), 1);
+    workers.pop().unwrap().join().unwrap();
+}
+
+#[test]
+fn drain_workers_joins_fast_workers_and_bounds_blocked_workers() {
+    let release = Arc::new(AtomicBool::new(false));
+    let fast_started = Arc::new(AtomicBool::new(false));
+    let fast_flag = fast_started.clone();
+    let blocker_flag = release.clone();
+    let mut workers = vec![
+        thread::Builder::new()
+            .spawn(move || {
+                fast_flag.store(true, Ordering::Release);
+            })
+            .unwrap(),
+        thread::Builder::new()
+            .spawn(move || {
+                while !blocker_flag.load(Ordering::Acquire) {
+                    sleep(Duration::from_millis(10));
+                }
+            })
+            .unwrap(),
+    ];
+    // Wait until the fast worker has actually been scheduled under heavy parallel test load.
+    let spin_deadline = Instant::now() + Duration::from_secs(2);
+    while !fast_started.load(Ordering::Acquire) && Instant::now() < spin_deadline {
+        sleep(Duration::from_millis(5));
+    }
+    let started = Instant::now();
+    let remaining = drain_workers(&mut workers, Duration::from_millis(150));
+    assert_eq!(remaining, 1);
+    assert!(started.elapsed() < Duration::from_secs(2));
+    release.store(true, Ordering::Release);
+    assert_eq!(drain_workers(&mut workers, Duration::from_secs(2)), 0);
 }
 
 #[cfg(test)]
@@ -676,6 +784,57 @@ fn idle_connection_does_not_block_second_client() {
 
 #[cfg(test)]
 #[test]
+fn changes_get_more_time_than_queries() {
+    use ServiceIpcRequest as Request;
+    for req in [
+        Request::SetPreLoginAccess {
+            enabled: true,
+            state: None,
+        },
+        Request::UnlockSettings {
+            pin: None,
+            otp: None,
+            pause: None,
+        },
+        Request::RecoverSettingsProtection {
+            clear_credentials: false,
+        },
+        Request::SetAllowHevc { enabled: true },
+        Request::SetHostEnabled {
+            enabled: true,
+            initial_options: None,
+            state: None,
+        },
+    ] {
+        assert_eq!(answer_timeout(&req), Duration::from_secs(15), "{req:?}");
+    }
+    for req in [Request::GetStatus, Request::GetHostSnapshot] {
+        assert_eq!(answer_timeout(&req), TIMEOUT, "{req:?}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn the_longest_message_passes_through_the_smaller_pipe_buffer() {
+    let name = format!(r"\\.\pipe\TailnetDesk-Long-{:032x}", rand::random::<u128>());
+    let server = create(&name, "D:P(A;;GA;;;OW)", true).unwrap();
+    let client = OpenOptions::new()
+        .access_mode(super::CLIENT_ACCESS)
+        .custom_flags(FILE_FLAG_OVERLAPPED.0)
+        .open(&name)
+        .unwrap();
+    set_message_read_mode(&client).unwrap();
+    let stop = AtomicBool::new(false);
+    let text = "a".repeat(MAX_IPC_MESSAGE_BYTES - 2);
+    thread::scope(|scope| {
+        let sent = scope.spawn(|| send(&server, &stop, &text));
+        assert!(receive::<String>(&client, &stop, TIMEOUT).unwrap() == text);
+        sent.join().unwrap().unwrap();
+    });
+}
+
+#[cfg(test)]
+#[test]
 fn pipe_exhaustion_recovers_without_releasing_the_name() {
     let name = format!(
         r"\\.\pipe\TailnetDesk-Retry-{:032x}",
@@ -712,4 +871,38 @@ fn pipe_exhaustion_recovers_without_releasing_the_name() {
         recovery.join().unwrap();
     });
     assert_ne!(server.pipe.as_raw_handle() as usize, old);
+}
+
+#[cfg(test)]
+#[test]
+fn expired_pipe_read_cancels_cleanly_and_preserves_subsequent_messages() {
+    let name = format!(
+        r"\\.\pipe\TailnetDesk-Cancel-{:032x}",
+        rand::random::<u128>()
+    );
+    let server = create(&name, "D:P(A;;GA;;;OW)", true).unwrap();
+    let client = OpenOptions::new()
+        .access_mode(super::CLIENT_ACCESS)
+        .custom_flags(FILE_FLAG_OVERLAPPED.0)
+        .open(&name)
+        .unwrap();
+    set_message_read_mode(&client).unwrap();
+    let stop = AtomicBool::new(false);
+
+    // An already-queued message completes even when the deadline has already elapsed.
+    send(&server, &stop, &"queued").unwrap();
+    let got: String = receive_with_limit(&client, &stop, Limit::Deadline(Instant::now())).unwrap();
+    assert_eq!(got, "queued");
+
+    // An idle pipe cancels cleanly on expiration without corrupting subsequent reads.
+    let err =
+        receive_with_limit::<String>(&client, &stop, Limit::Deadline(Instant::now())).unwrap_err();
+    let ServiceError::PipeIo(detail) = err else {
+        panic!("expected pipe timeout error");
+    };
+    assert!(detail.contains("timed out"), "{detail}");
+
+    send(&server, &stop, &"after-cancel").unwrap();
+    let next: String = receive(&client, &stop, TIMEOUT).unwrap();
+    assert_eq!(next, "after-cancel");
 }

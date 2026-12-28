@@ -10,21 +10,26 @@
 //!   with `FILE_FLAG_OPEN_REPARSE_POINT`, verifies full SHA-256 before atomic `FileRenameInfo`
 //!   publication (never overwriting existing files), and removes `.part` on any failure/cancel.
 mod console;
+mod leftovers;
 mod reveal;
 mod selection;
-pub(super) use reveal::handle_reveal_received_file;
 use reveal::CompletedReceive;
+pub(super) use reveal::{handle_hand_off, handle_reveal_received_file, HandOff};
 pub use selection::serve_local_selection;
 
 use super::{
+    clipboard::{ClipboardWorker, PathCopy},
     constant_time_eq, random_hex_128,
-    session::{now_unix, read_packet, SessionShared, SessionSnapshot},
+    session::{now_unix, read_packet, Packet, SessionShared, SessionSnapshot},
 };
 use crate::console_desktop;
+use crate::partial_files;
+use crate::worker_ipc::WorkerReceive;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, VecDeque},
     fs::{self, File, OpenOptions},
+    future::Future,
     io::{ErrorKind, Write},
     net::Ipv4Addr,
     os::windows::{
@@ -33,14 +38,15 @@ use std::{
         io::{AsRawHandle, OwnedHandle},
     },
     path::{Component, Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{atomic::AtomicBool, Arc, Mutex, MutexGuard},
     time::Duration,
 };
+use tailnet_desk_input::clipboard_sequence;
 use tailnet_desk_protocol::{
-    decode_file_chunk, sanitize_transfer_filename, transfer_reason, DesktopKind, WireMessage,
+    decode_file_chunk_ref, sanitize_transfer_filename, transfer_reason, DesktopKind, WireMessage,
     EXT_FILE_TRANSFER, FILE_CHUNK_SIZE, MAX_FILE_TRANSFER_BYTES,
 };
-use tailnet_desk_tailnet::{TailnetTlsStream, VerifiedPeer};
+use tailnet_desk_tailnet::{CliTailscaleClient, TailnetTlsStream, TailscaleClient, VerifiedPeer};
 use tokio::{
     sync::{mpsc, oneshot, watch},
     time::{timeout, Instant},
@@ -48,16 +54,15 @@ use tokio::{
 use windows::{
     core::{GUID, PCWSTR},
     Win32::{
-        Foundation::{GetLastError, BOOLEAN, HANDLE},
+        Foundation::{GetLastError, HANDLE},
         Security::{ImpersonateLoggedOnUser, RevertToSelf},
         Storage::FileSystem::{
-            FileDispositionInfo, FileIdInfo, FileRenameInfo, GetDriveTypeW,
-            GetFileInformationByHandle, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
-            SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE,
-            FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-            FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE, FILE_ID_INFO, FILE_NAME_NORMALIZED,
-            FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_READ, FILE_SHARE_WRITE,
-            FILE_TRAVERSE,
+            FileIdInfo, FileRenameInfo, GetDriveTypeW, GetFileInformationByHandle,
+            GetFileInformationByHandleEx, GetFinalPathNameByHandleW, SetFileInformationByHandle,
+            BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_REPARSE_POINT,
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE,
+            FILE_ID_INFO, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO,
+            FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
         },
         System::Com::CoTaskMemFree,
         UI::Shell::{
@@ -70,6 +75,8 @@ use windows::{
 use zeroize::Zeroizing;
 
 const MAX_CONCURRENT_RECEIVES: usize = 2;
+// Bound the active tasks plus those waiting for clipboard or control queue capacity.
+const MAX_TRACKED_RECEIVES: usize = 32;
 const ATTACH_EXPIRY: Duration = Duration::from_secs(30);
 const STREAM_IDLE: Duration = Duration::from_secs(30);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(3);
@@ -179,9 +186,21 @@ pub(crate) enum FileActor {
     CurrentProcessForTest(PathBuf),
 }
 
+pub(super) fn active_console_user() -> Result<OwnedHandle, FileError> {
+    console::query()
+}
+
 impl FileActor {
     fn query_active_console_user() -> Result<Self, FileError> {
-        console::query().map(|token| Self::ConsoleUser(Arc::new(token)))
+        active_console_user().map(|token| Self::ConsoleUser(Arc::new(token)))
+    }
+
+    fn console_token(&self) -> Option<&OwnedHandle> {
+        match self {
+            Self::ConsoleUser(token) => Some(token),
+            #[cfg(test)]
+            Self::CurrentProcessForTest(_) => None,
+        }
     }
 
     fn token_handle(&self) -> Option<HANDLE> {
@@ -687,19 +706,8 @@ impl VerifiedDownloads {
             let candidate = if n == 0 {
                 safe.clone()
             } else {
-                let suffix = format!(" ({n}){ext}");
-                let mut utf16 = suffix.encode_utf16().count();
-                let count = 200usize.saturating_sub(suffix.chars().count());
-                let base: String = stem
-                    .chars()
-                    .take(count)
-                    .take_while(|ch| {
-                        utf16 += ch.len_utf16();
-                        utf16 <= 255
-                    })
-                    .collect();
-                let built = format!("{base}{suffix}");
-                sanitize_transfer_filename(&built).map_err(|_| "Invalid collision name")?
+                sanitize_transfer_filename(&numbered_file_name(stem, ext, n))
+                    .map_err(|_| "Invalid collision name")?
             };
             match fs::symlink_metadata(self.final_dir_path.join(&candidate)) {
                 Ok(_) => continue,
@@ -721,6 +729,33 @@ impl VerifiedDownloads {
     }
 }
 
+/// The start of `text` that fits into this many characters and UTF-16 units.
+fn fitting(text: &str, chars: usize, units: usize) -> &str {
+    let mut used = 0;
+    let end = text.char_indices().enumerate().find(|(count, (_, ch))| {
+        used += ch.len_utf16();
+        *count == chars || used > units
+    });
+    end.map_or(text, |(_, (index, _))| &text[..index])
+}
+
+/// Adds a number to a name that is taken. A name that gets too long loses the end of its
+/// stem first, and the end of its extension only if one character of the stem is left.
+/// Used for every received file, also for those that the app receives itself.
+pub fn numbered_file_name(stem: &str, ext: &str, n: u32) -> String {
+    let mark = format!(" ({n})");
+    // The mark is plain ASCII, so its characters, units and bytes are the same number.
+    let (chars, units) = (200 - mark.len(), 255 - mark.len());
+    let first = stem.chars().next().map_or(0, char::len_utf16);
+    let ext = fitting(ext, chars - 1, units - first).trim_end_matches(['.', ' ']);
+    let stem = fitting(
+        stem,
+        chars - ext.chars().count(),
+        units - ext.encode_utf16().count(),
+    );
+    format!("{stem}{mark}{ext}")
+}
+
 pub(crate) struct PartialFile {
     downloads: VerifiedDownloads,
     part_path: PathBuf,
@@ -729,6 +764,8 @@ pub(crate) struct PartialFile {
     written: u64,
     expected: u64,
     published: bool,
+    // After the file, so that the entry goes only when the file is closed.
+    note: Option<leftovers::Note>,
 }
 
 fn verify_partial_in_dir(file: &File, expected_dir: &Path) -> Result<(), FileError> {
@@ -767,6 +804,7 @@ impl PartialFile {
                 .access_mode(FILE_GENERIC_WRITE.0 | FILE_READ_ATTRIBUTES.0 | DELETE.0)
                 .create_new(true)
                 .share_mode(0)
+                .attributes(partial_files::UNTOUCHED)
                 .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
                 .open(&part_path)
                 .map_err(|e| {
@@ -787,9 +825,18 @@ impl PartialFile {
                 written: 0,
                 expected,
                 published: false,
+                note: None,
             },
             saved,
         ))
+    }
+
+    /// Lets the next start remove the file if this process ends in the middle.
+    fn noted(mut self, store: &crate::store::HostStore) -> Self {
+        let file = self.file.as_ref();
+        self.note = file
+            .and_then(|f| leftovers::Note::new(store, &self.part_path, f, &self.downloads.actor));
+        self
     }
 
     pub(crate) fn append(&mut self, offset: u64, data: &[u8]) -> Result<(), FileError> {
@@ -847,7 +894,10 @@ impl PartialFile {
             verify_partial_in_dir(file, &self.downloads.final_dir_path)?;
             let saved = self.downloads.available_name(file_name)?;
             let dest = self.downloads.final_dir_path.join(&saved);
-            let wide: Vec<u16> = dest.as_os_str().encode_wide().collect();
+            // Without the prefix Windows refuses a path of more than 259 characters here.
+            // `final_path` has removed it.
+            let mut wide: Vec<u16> = r"\\?\".encode_utf16().collect();
+            wide.extend(dest.as_os_str().encode_wide());
             let name_len = wide.len() * size_of::<u16>();
             let size = size_of::<FILE_RENAME_INFO>() + name_len;
             // Zeroed ReplaceIfExists ensures we never overwrite an existing file.
@@ -856,6 +906,9 @@ impl PartialFile {
             record[0].FileNameLength = name_len as u32;
             let base = record.as_mut_ptr().cast::<u8>();
 
+            partial_files::complete(file).map_err(|e| {
+                FileError::stage("Cannot write partial file", "complete_part", io_win32(&e))
+            })?;
             begin_commit()?;
 
             // SAFETY: record is aligned for FILE_RENAME_INFO and sized to hold the full
@@ -866,12 +919,15 @@ impl PartialFile {
                     .cast::<u16>();
                 std::ptr::copy_nonoverlapping(wide.as_ptr(), target, wide.len());
                 target.add(wide.len()).write(0);
-                SetFileInformationByHandle(
-                    HANDLE(file.as_raw_handle()),
-                    FileRenameInfo,
-                    base.cast(),
-                    size as u32,
-                )
+                // A refusal here would delete the complete, verified file.
+                crate::store::while_busy(|| {
+                    SetFileInformationByHandle(
+                        HANDLE(file.as_raw_handle()),
+                        FileRenameInfo,
+                        base.cast(),
+                        size as u32,
+                    )
+                })
             }
             .map_err(|err| {
                 FileError::stage(
@@ -893,39 +949,8 @@ impl PartialFile {
 }
 
 fn mark_for_deletion(file: &File) -> Result<(), FileError> {
-    let info = FILE_DISPOSITION_INFO {
-        DeleteFile: BOOLEAN(1),
-    };
-    // SAFETY: The open file grants DELETE. The disposition is applied to this handle only.
-    unsafe {
-        SetFileInformationByHandle(
-            HANDLE(file.as_raw_handle()),
-            FileDispositionInfo,
-            std::ptr::from_ref(&info).cast(),
-            size_of::<FILE_DISPOSITION_INFO>() as u32,
-        )
-    }
-    .map_err(|err| {
-        FileError::stage(
-            "Partial cleanup failed",
-            "mark_delete",
-            crate::helper::console_user::win32_code(Some(&err)),
-        )
-    })
-}
-
-fn delete_matching_partial(path: &Path, expected: FileIdentity) -> Result<(), FileError> {
-    let file = OpenOptions::new()
-        .access_mode(FILE_READ_ATTRIBUTES.0 | DELETE.0)
-        .share_mode(0)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
-        .open(path)
-        .map_err(|_| "Partial unavailable")?;
-    if FileIdentity::from_handle(&file)? != expected {
-        return Err("Partial identity changed".into());
-    }
-    // Do not resolve the path a second time after verifying the reopened handle.
-    mark_for_deletion(&file)
+    partial_files::delete(file)
+        .map_err(|e| FileError::stage("Partial cleanup failed", "mark_delete", io_win32(&e)))
 }
 
 impl Drop for PartialFile {
@@ -934,43 +959,24 @@ impl Drop for PartialFile {
             return;
         }
         let result = self.downloads.actor.with_context(|| {
-            let Some(file) = self.file.take() else {
-                return Ok(());
-            };
-            if mark_for_deletion(&file).is_ok() {
-                return Ok(());
-            }
-            let expected = FileIdentity::from_handle(&file)?;
-            drop(file);
-            delete_matching_partial(&self.part_path, expected)
+            let file = self.file.take();
+            file.as_ref().map_or(Ok(()), mark_for_deletion)
         });
         if result.is_err() {
+            // Once the handle is closed, the path or the file can belong to somebody else.
+            // The next start looks at that before it removes the file.
             tracing::warn!("partial cleanup incomplete");
+            if let Some(note) = &mut self.note {
+                note.left = true;
+            }
         }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct FileIdentity {
-    volume: u32,
-    high: u32,
-    low: u32,
-}
-
-impl FileIdentity {
-    fn from_handle(file: &File) -> Result<Self, FileError> {
-        let info = check_handle_not_reparse(file)?;
-        Ok(Self {
-            volume: info.dwVolumeSerialNumber,
-            high: info.nFileIndexHigh,
-            low: info.nFileIndexLow,
-        })
     }
 }
 
 struct PendingTransfer {
     instance_id: u64,
     session_id: String,
+    scope_held: Arc<AtomicBool>,
     peer_id: String,
     tailnet_name: String,
     peer_ip: Ipv4Addr,
@@ -979,15 +985,60 @@ struct PendingTransfer {
     attach_tx: Option<oneshot::Sender<TailnetTlsStream>>,
     cancel_tx: watch::Sender<bool>,
     sealed: bool,
+    copy_cancelled: bool,
+    recorded: bool,
     session_ended: bool,
 }
 
 impl PendingTransfer {
+    fn awaiting_attachment(&self) -> bool {
+        self.token_digest.is_some()
+            && self.attach_tx.as_ref().is_some_and(|tx| !tx.is_closed())
+            && !self.sealed
+            && !self.session_ended
+            && !*self.cancel_tx.borrow()
+            && Instant::now() < self.expires_at
+    }
+
     fn request_cancel(&mut self) {
         self.token_digest.take();
-        if !self.sealed {
+        if self.sealed {
+            // A committed file stays saved. Its optional clipboard write is still revocable.
+            self.copy_cancelled = true;
+        } else {
             let _ = self.cancel_tx.send_replace(true);
         }
+    }
+}
+
+/// This exact transfer and transport authenticated the auxiliary socket. A
+/// lookup can outlive either, and a competing socket can consume the token.
+pub(super) struct PendingAttachment<'a> {
+    registry: &'a FileTransferRegistry,
+    transfer_id: &'a str,
+    instance_id: u64,
+    pub(super) scope_held: Arc<AtomicBool>,
+}
+
+impl PendingAttachment<'_> {
+    fn with_pending<T>(&self, action: impl FnOnce(&mut PendingTransfer) -> T) -> Option<T> {
+        let mut state = self.registry.lock();
+        let entry = state.active.get_mut(self.transfer_id)?;
+        (entry.instance_id == self.instance_id && entry.awaiting_attachment())
+            .then(|| action(entry))
+    }
+
+    /// The worker lock is already held. Only mutate the in-memory evidence
+    /// here; no worker lock acquisition, policy reads or teardown under this lock.
+    pub(super) fn publish(&self, update: impl FnOnce()) -> bool {
+        self.with_pending(|_| update()).is_some()
+    }
+
+    pub(super) fn claim(self) -> Option<oneshot::Sender<TailnetTlsStream>> {
+        self.with_pending(|entry| {
+            entry.token_digest.take();
+            entry.attach_tx.take()
+        })?
     }
 }
 
@@ -996,18 +1047,85 @@ pub(crate) struct FileTransferRegistry {
     state: Arc<Mutex<RegistryState>>,
 }
 
+struct ReceiveOwner {
+    instance_id: u64,
+    session_id: String,
+}
+
 #[derive(Default)]
 struct RegistryState {
     last_instance: u64,
     active: HashMap<String, PendingTransfer>,
+    // A queued terminal reply still names this ID, but no longer needs a receive slot.
+    replying: HashMap<String, ReceiveOwner>,
+    // A slower, older receive must not supersede a newer successful path request.
+    latest_copy: u64,
+    // An explicit request has its own order but expires with the original receive.
+    copying: Option<(ReceiveOwner, PathCopy)>,
     completed: VecDeque<CompletedReceive>,
+    // Notifications survive disconnect briefly, independently of reveal authority.
+    recent_receives: VecDeque<(Instant, WorkerReceive)>,
     reveal_times: HashMap<String, VecDeque<Instant>>,
+}
+
+impl RegistryState {
+    fn next_instance(&mut self) -> Option<u64> {
+        self.last_instance = self.last_instance.checked_add(1)?;
+        Some(self.last_instance)
+    }
+
+    fn start_copy(&mut self, receive: u64, request: u64, sequence: u32) -> Option<PathCopy> {
+        // A record can expire while waiting for reply capacity. Check it before
+        // withdrawing the current grant, under the same lock as eviction.
+        let record = self
+            .completed
+            .iter()
+            .rev()
+            .find(|r| r.instance_id == receive)?;
+        let previous = self.copying.take().and_then(|(owner, copy)| {
+            if owner.session_id == record.session_id {
+                Some(copy)
+            } else {
+                copy.cancel();
+                None
+            }
+        });
+        let copy = PathCopy::new(sequence, previous);
+        let owner = ReceiveOwner {
+            instance_id: receive,
+            session_id: record.session_id.clone(),
+        };
+        self.latest_copy = request;
+        self.copying = Some((owner, copy.clone()));
+        Some(copy)
+    }
+
+    fn cancel_copy(&mut self, session_id: Option<&str>) {
+        if let Some((_, copy)) = self
+            .copying
+            .take_if(|(owner, _)| session_id.is_none_or(|id| owner.session_id == id))
+        {
+            copy.cancel();
+        }
+    }
 }
 
 pub(crate) struct RegisteredTransfer {
     slot: ReceiveSlot,
     pub(crate) attach_rx: oneshot::Receiver<TailnetTlsStream>,
     pub(crate) cancel_rx: watch::Receiver<bool>,
+}
+
+impl RegisteredTransfer {
+    fn into_reply(self) -> ReceiveReply {
+        self.slot.into_reply(false)
+    }
+}
+
+struct ReceiveReply {
+    slot: ReceiveSlot,
+    cancelled: bool,
+    copy: Option<PathCopy>,
 }
 
 // Only the async owner releases the reservation. A detached disk task keeps
@@ -1018,14 +1136,61 @@ struct ReceiveSlot {
     instance_id: u64,
 }
 
+impl ReceiveSlot {
+    fn take_active(&self, state: &mut RegistryState) -> Option<(String, PendingTransfer)> {
+        if state.active.get(&self.transfer_id)?.instance_id != self.instance_id {
+            return None;
+        }
+        state.active.remove_entry(&self.transfer_id)
+    }
+
+    // Move cancellation authority from the file to the optional path write under one lock.
+    fn into_reply(self, wants_copy: bool) -> ReceiveReply {
+        let mut state = self.registry.lock();
+        let (id, entry) = self
+            .take_active(&mut state)
+            .expect("only the slot owner can retire a receive");
+        let cancelled = *entry.cancel_tx.borrow();
+        let copy = if wants_copy
+            && entry.recorded
+            && !entry.copy_cancelled
+            && !entry.session_ended
+            && self.instance_id > state.latest_copy
+        {
+            // Sample before the previous owner can retire. This query never opens the clipboard.
+            state.start_copy(self.instance_id, self.instance_id, clipboard_sequence())
+        } else {
+            None
+        };
+        state.replying.insert(
+            id,
+            ReceiveOwner {
+                instance_id: self.instance_id,
+                session_id: entry.session_id,
+            },
+        );
+        drop(state);
+        ReceiveReply {
+            slot: self,
+            cancelled,
+            copy,
+        }
+    }
+}
+
 impl Drop for ReceiveSlot {
     fn drop(&mut self) {
-        let active = &mut self.registry.lock().active;
-        if active
-            .get(&self.transfer_id)
-            .is_some_and(|e| e.instance_id == self.instance_id)
+        let mut state = self.registry.lock();
+        if self.take_active(&mut state).is_none()
+            && state
+                .replying
+                .get(&self.transfer_id)
+                .is_some_and(|owner| owner.instance_id == self.instance_id)
         {
-            active.remove(&self.transfer_id);
+            state.replying.remove(&self.transfer_id);
+            if state.latest_copy == self.instance_id {
+                state.cancel_copy(None);
+            }
         }
     }
 }
@@ -1039,6 +1204,7 @@ impl FileTransferRegistry {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    #[cfg(test)]
     pub(crate) fn register(
         &self,
         session_id: &str,
@@ -1046,18 +1212,30 @@ impl FileTransferRegistry {
         transfer_id: String,
         token: Zeroizing<String>,
     ) -> Result<RegisteredTransfer, String> {
+        self.register_on(session_id, peer, Arc::default(), transfer_id, token)
+    }
+
+    pub(super) fn register_on(
+        &self,
+        session_id: &str,
+        peer: &VerifiedPeer,
+        scope_held: Arc<AtomicBool>,
+        transfer_id: String,
+        token: Zeroizing<String>,
+    ) -> Result<RegisteredTransfer, String> {
         let mut state = self.lock();
         let now = Instant::now();
         // Keep cancelled IDs reserved until their owning task has released them.
-        if state.active.len() >= MAX_CONCURRENT_RECEIVES || state.active.contains_key(&transfer_id)
+        if state.active.len() >= MAX_CONCURRENT_RECEIVES
+            || state.active.len() + state.replying.len() >= MAX_TRACKED_RECEIVES
+            || state.active.contains_key(&transfer_id)
+            || state.replying.contains_key(&transfer_id)
         {
             return Err("File transfer busy".into());
         }
         let instance_id = state
-            .last_instance
-            .checked_add(1)
+            .next_instance()
             .ok_or_else(|| "Transfer instance limit reached".to_owned())?;
-        state.last_instance = instance_id;
         let (attach_tx, attach_rx) = oneshot::channel();
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let token_digest = Zeroizing::new(<[u8; 32]>::from(Sha256::digest(token.as_bytes())));
@@ -1066,6 +1244,7 @@ impl FileTransferRegistry {
             PendingTransfer {
                 instance_id,
                 session_id: session_id.to_owned(),
+                scope_held,
                 peer_id: peer.peer_id.clone(),
                 tailnet_name: peer.tailnet_name.clone(),
                 peer_ip: peer.tailscale_ip,
@@ -1074,6 +1253,8 @@ impl FileTransferRegistry {
                 attach_tx: Some(attach_tx),
                 cancel_tx,
                 sealed: false,
+                copy_cancelled: false,
+                recorded: false,
                 session_ended: false,
             },
         );
@@ -1088,6 +1269,37 @@ impl FileTransferRegistry {
         })
     }
 
+    pub(super) fn pending_attachment<'a>(
+        &'a self,
+        session_id: &str,
+        transfer_id: &'a str,
+        token: &str,
+        peer: &VerifiedPeer,
+    ) -> Option<PendingAttachment<'a>> {
+        if peer.is_expired(now_unix()) {
+            return None;
+        }
+        let digest = Zeroizing::new(<[u8; 32]>::from(Sha256::digest(token.as_bytes())));
+        let state = self.lock();
+        let entry = state.active.get(transfer_id)?;
+        if entry.session_id != session_id
+            || entry.peer_id != peer.peer_id
+            || entry.tailnet_name != peer.tailnet_name
+            || entry.peer_ip != peer.tailscale_ip
+            || !entry.awaiting_attachment()
+            || !constant_time_eq(&entry.token_digest.as_ref()?[..], &digest[..])
+        {
+            return None;
+        }
+        Some(PendingAttachment {
+            registry: self,
+            transfer_id,
+            instance_id: entry.instance_id,
+            scope_held: entry.scope_held.clone(),
+        })
+    }
+
+    #[cfg(test)]
     fn claim_attach(
         &self,
         session_id: &str,
@@ -1096,74 +1308,66 @@ impl FileTransferRegistry {
         peer: &VerifiedPeer,
         desktop_default: bool,
     ) -> Result<oneshot::Sender<TailnetTlsStream>, String> {
-        if !desktop_default || peer.is_expired(now_unix()) {
-            return Err("File stream not allowed in current desktop state".into());
-        }
-        let active = &mut self.lock().active;
-        let entry = active
-            .get_mut(transfer_id)
-            .ok_or_else(|| "Unknown transfer".to_owned())?;
-        if entry.session_id != session_id
-            || entry.peer_id != peer.peer_id
-            || entry.tailnet_name != peer.tailnet_name
-            || entry.peer_ip != peer.tailscale_ip
-            || entry.sealed
-            || *entry.cancel_tx.borrow()
-            || Instant::now() >= entry.expires_at
-        {
-            return Err("Unauthorized or expired file stream".into());
-        }
-        let supplied_digest = Zeroizing::new(<[u8; 32]>::from(Sha256::digest(token.as_bytes())));
-        let valid_token = entry
-            .token_digest
-            .as_ref()
-            .is_some_and(|expected| constant_time_eq(&expected[..], &supplied_digest[..]));
-        if !valid_token {
-            return Err("Invalid file transfer token".into());
-        }
-        // Single-use: consume token digest immediately upon first valid attach.
-        entry.token_digest.take();
-        entry
-            .attach_tx
-            .take()
-            .ok_or_else(|| "Stream already attached".to_owned())
+        self.pending_attachment(session_id, transfer_id, token, peer)
+            .filter(|_| desktop_default)
+            .and_then(PendingAttachment::claim)
+            .ok_or_else(|| "Unauthorized or expired file stream".into())
     }
 
-    /// Validates peer identity, desktop/session state, expiry, and constant-time one-use token,
-    /// then delivers the auxiliary TLS stream to the waiting receive task.
-    pub(crate) fn attach_stream(
-        &self,
-        session_id: &str,
-        transfer_id: &str,
-        token: &str,
-        peer: &VerifiedPeer,
-        desktop_default: bool,
-        stream: TailnetTlsStream,
-    ) -> Result<(), String> {
-        let tx = self.claim_attach(session_id, transfer_id, token, peer, desktop_default)?;
-        tx.send(stream)
-            .map_err(|_| "File receive task already ended".to_owned())
-    }
-
+    // A legacy pull refusal must not cancel the receive while its final reply is pending.
     pub(super) fn has_receive(&self, session_id: &str, transfer_id: &str) -> bool {
-        self.lock()
+        let state = self.lock();
+        state
             .active
             .get(transfer_id)
             .is_some_and(|entry| entry.session_id == session_id)
+            || state
+                .replying
+                .get(transfer_id)
+                .is_some_and(|owner| owner.session_id == session_id)
+    }
+
+    // Order an explicit copy with offers before asynchronous target verification begins.
+    fn hand_off_copy(&self, receive: u64, sequence: u32) -> Option<PathCopy> {
+        let mut state = self.lock();
+        let request = state.next_instance()?;
+        state.start_copy(receive, request, sequence)
     }
 
     pub(crate) fn cancel_transfer(&self, session_id: &str, transfer_id: &str) {
-        let active = &mut self.lock().active;
-        if let Some(entry) = active
+        let mut state = self.lock();
+        if let Some(entry) = state
+            .active
             .get_mut(transfer_id)
+            .filter(|e| e.session_id == session_id)
+        {
+            entry.request_cancel();
+        } else if state
+            .replying
+            .get(transfer_id)
+            .is_some_and(|owner| owner.instance_id == state.latest_copy)
+        {
+            state.cancel_copy(Some(session_id));
+        }
+    }
+
+    /// Stops running transfers while the session is paused. Files that already
+    /// arrived stay known, and so does the limit on opening their folders.
+    pub(crate) fn cancel_session(&self, session_id: &str) {
+        let mut state = self.lock();
+        state.cancel_copy(Some(session_id));
+        for entry in state
+            .active
+            .values_mut()
             .filter(|e| e.session_id == session_id)
         {
             entry.request_cancel();
         }
     }
 
-    pub(crate) fn cancel_session(&self, session_id: &str) {
+    pub(crate) fn end_session(&self, session_id: &str) {
         let mut state = self.lock();
+        state.cancel_copy(Some(session_id));
         state.completed.retain(|e| e.session_id != session_id);
         state.reveal_times.remove(session_id);
         for entry in state
@@ -1178,6 +1382,7 @@ impl FileTransferRegistry {
 
     pub(crate) fn cancel_all(&self) {
         let mut state = self.lock();
+        state.cancel_copy(None);
         state.completed.clear();
         state.reveal_times.clear();
         for entry in state.active.values_mut() {
@@ -1236,11 +1441,47 @@ pub(crate) fn validate_file_offer(
     sanitize_transfer_filename(&offer.file_name).map_err(|_| "Unsafe file name".to_owned())
 }
 
-async fn send_control(tx: &mpsc::Sender<WireMessage>, message: WireMessage) -> Result<(), String> {
-    timeout(CONTROL_TIMEOUT, tx.send(message))
+fn file_refusal(transfer_id: String, reason: &'static str) -> WireMessage {
+    WireMessage::FileAccept {
+        transfer_id,
+        accepted: false,
+        reason: Some(reason.into()),
+        saved_name: None,
+        diag: None,
+    }
+}
+
+pub(super) async fn refuse_file(
+    responses: &mpsc::Sender<WireMessage>,
+    transfer_id: String,
+    reason: &'static str,
+) -> Result<(), String> {
+    responses
+        .send(file_refusal(transfer_id, reason))
         .await
-        .map_err(|_| "File control queue timed out".to_owned())?
-        .map_err(|_| "File control channel closed".to_owned())
+        .map_err(|_| "Session ended".into())
+}
+
+async fn registered_or_refuse(
+    shared: &SessionShared,
+    generation: u64,
+    responses: &mpsc::Sender<WireMessage>,
+    transfer_id: &str,
+    registration: Result<RegisteredTransfer, String>,
+) -> Result<Option<RegisteredTransfer>, String> {
+    let permitted = shared.privacy.permits(generation);
+    let _reply_id = match registration {
+        Ok(registered) if permitted => return Ok(Some(registered)),
+        Ok(registered) => Some(registered.into_reply()),
+        Err(_) => None,
+    };
+    let reason = if permitted {
+        transfer_reason::BUSY
+    } else {
+        transfer_reason::DESKTOP
+    };
+    refuse_file(responses, transfer_id.into(), reason).await?;
+    Ok(None)
 }
 
 async fn accept_and_attach(
@@ -1249,37 +1490,27 @@ async fn accept_and_attach(
     initial_saved: String,
     attach_rx: oneshot::Receiver<TailnetTlsStream>,
     accepted_sent: &mut bool,
+    permitted: impl FnOnce() -> bool,
 ) -> Result<TailnetTlsStream, String> {
-    send_control(
-        responses,
-        WireMessage::FileAccept {
-            transfer_id: slot.transfer_id.clone(),
-            accepted: true,
-            reason: None,
-            saved_name: Some(initial_saved),
-            diag: None,
-        },
-    )
-    .await?;
+    let permit = timeout(CONTROL_TIMEOUT, responses.reserve())
+        .await
+        .map_err(|_| "File control queue timed out".to_owned())?
+        .map_err(|_| "File control channel closed".to_owned())?;
+    if !permitted() {
+        return Err("Receive not permitted".into());
+    }
+    permit.send(WireMessage::FileAccept {
+        transfer_id: slot.transfer_id.clone(),
+        accepted: true,
+        reason: None,
+        saved_name: Some(initial_saved),
+        diag: None,
+    });
     *accepted_sent = true;
     timeout(ATTACH_EXPIRY, attach_rx)
         .await
         .map_err(|_| "File stream attach timed out".to_owned())?
         .map_err(|_| "File stream attach cancelled".to_owned())
-}
-
-async fn read_file_chunk(
-    stream: &mut (impl tokio::io::AsyncRead + Unpin),
-) -> Result<(u64, Vec<u8>), String> {
-    let wire = timeout(STREAM_IDLE, read_packet(stream, FILE_CHUNK_SIZE * 2 + 8))
-        .await
-        .map_err(|_| "File stream read timeout".to_owned())??;
-    let (offset, bytes, consumed) =
-        decode_file_chunk(&wire).map_err(|_| "Invalid file chunk frame".to_owned())?;
-    if consumed != wire.len() {
-        return Err("Trailing file chunk data".into());
-    }
-    Ok((offset, bytes))
 }
 
 fn receive_permitted(
@@ -1288,66 +1519,194 @@ fn receive_permitted(
 ) -> bool {
     shared.has_ext(EXT_FILE_TRANSFER)
         && !shared.is_view_only()
-        && !shared.is_held()
+        && !shared.files_held()
         && snapshot.borrow().desktop == DesktopKind::Default
         && console_desktop() == DesktopKind::Default
 }
 
+// An offer precedes the separately verified attachment. Don't create a partial
+// file or disclose a collision name based on the session's original tags.
+fn offer_tags_permitted(
+    shared: &SessionShared,
+    instance_id: u64,
+    verify: impl FnOnce(Ipv4Addr) -> Option<VerifiedPeer>,
+) -> bool {
+    let Some(policy) = shared.file_policy() else {
+        return false;
+    };
+    let required = policy.is_restricted();
+    let mut checked = if required {
+        verify(shared.peer.tailscale_ip)
+    } else {
+        None
+    };
+    if !shared.with_file_slot(|active| {
+        // A cancelled blocking task can outlive its slot, even on the same
+        // transport. Keep worker -> registry lock order through publication.
+        let registry = shared.file_registry();
+        let state = registry.lock();
+        if !state.active.values().any(|entry| {
+            entry.instance_id == instance_id
+                && Arc::ptr_eq(&entry.scope_held, &active.scope_held)
+                && if entry.attach_tx.is_some() {
+                    entry.awaiting_attachment()
+                } else {
+                    !entry.sealed && !entry.session_ended && !*entry.cancel_tx.borrow()
+                }
+        }) {
+            return false;
+        }
+        if !required {
+            return true;
+        }
+        let now = now_unix();
+        let Some(fresh) = checked
+            .as_mut()
+            .filter(|p| super::same_peer(&active.peer, p) && !p.is_expired(now))
+        else {
+            active.tag_history.invalidate(&mut active.peer, now);
+            return false;
+        };
+        if fresh.verified_at_unix < shared.peer.verified_at_unix {
+            return false;
+        }
+        // Publish even a loss of membership. If a newer renewal won the
+        // race, neither its tags nor the offer's can stand in for the other.
+        active.publish_peer(fresh);
+        super::permits_tags(&policy, fresh) && super::permits_tags(&policy, &active.peer)
+    }) {
+        return false;
+    }
+    // A policy edit concurrent with the lookup either saw the new evidence
+    // or is reflected in this read. A skipped lookup cannot prove membership.
+    shared.live_file_policy().is_some_and(|current| {
+        !current.is_restricted()
+            || checked
+                .as_ref()
+                .is_some_and(|peer| super::permits_tags(&current, peer))
+    })
+}
+
+async fn picker_tags_permitted(shared: &Arc<SessionShared>, instance_id: u64) -> bool {
+    let owner = shared.clone();
+    tokio::task::spawn_blocking(move || {
+        offer_tags_permitted(&owner, instance_id, |ip| {
+            CliTailscaleClient::new().verify_peer(ip).ok()
+        })
+    })
+    .await
+    .unwrap_or(false)
+}
+
+async fn approve_host_pick(
+    mut registered: RegisteredTransfer,
+    shared: &SessionShared,
+    snapshot: &watch::Receiver<Arc<SessionSnapshot>>,
+    responses: &mpsc::Sender<WireMessage>,
+    generation: u64,
+    check_tags: impl Future<Output = bool>,
+) -> Result<Option<RegisteredTransfer>, String> {
+    // Keep the original place in the response queue even if approval becomes a refusal.
+    let reserve = responses.reserve();
+    tokio::pin!(reserve);
+    let mut privacy = shared.privacy.subscribe();
+    let available = tokio::select! {
+        biased;
+        _ = registered.cancel_rx.wait_for(|v| *v) => None,
+        _ = privacy.wait_for(|_| !shared.privacy.permits(generation)) => None,
+        result = &mut reserve => Some(result.map_err(|_| "Session ended")?),
+    };
+    let tags_ok = available.is_some()
+        && tokio::select! {
+            biased;
+            _ = registered.cancel_rx.wait_for(|v| *v) => false,
+            _ = privacy.wait_for(|_| !shared.privacy.permits(generation)) => false,
+            _ = responses.closed() => false,
+            allowed = check_tags => allowed,
+        };
+    let cancelled = *registered.cancel_rx.borrow();
+    let permit = match available {
+        Some(permit)
+            if tags_ok
+                && !cancelled
+                && shared.privacy.permits(generation)
+                && !shared.is_held()
+                && receive_permitted(shared, snapshot) =>
+        {
+            permit
+        }
+        pending => {
+            let reply = registered.into_reply();
+            let permit = match pending {
+                Some(permit) => permit,
+                None => reserve.await.map_err(|_| "Session ended")?,
+            };
+            permit.send(file_refusal(
+                reply.slot.transfer_id.clone(),
+                transfer_reason::DESKTOP,
+            ));
+            return Ok(None);
+        }
+    };
+    permit.send(WireMessage::FileAccept {
+        transfer_id: registered.slot.transfer_id.clone(),
+        accepted: true,
+        reason: None,
+        saved_name: None,
+        diag: None,
+    });
+    Ok(Some(registered))
+}
+
 /// A picker request only reserves a one-use, peer-bound auxiliary stream. It
 /// contains no path. Only the attached stream can initiate the local dialog.
-pub(super) fn handle_host_pick(
+pub(super) async fn handle_host_pick(
     transfer_id: String,
     token: Zeroizing<String>,
     shared: Arc<SessionShared>,
     mut snapshot: watch::Receiver<Arc<SessionSnapshot>>,
     responses: mpsc::Sender<WireMessage>,
-) {
-    let epoch = snapshot.borrow().epoch;
-    let generation = shared.privacy.generation();
-    let allowed = shared.has_ext(tailnet_desk_protocol::EXT_HOST_FILE_PICKER)
-        && shared.has_ext(tailnet_desk_protocol::EXT_DESKTOP_STATE)
-        && receive_permitted(&shared, &snapshot);
-    let reg = if allowed {
-        shared.file_registry().register(
-            &shared.session_id,
-            &shared.peer,
-            transfer_id.clone(),
-            token,
-        )
-    } else {
-        Err(transfer_reason::DESKTOP.into())
+    generation: u64,
+) -> Result<(), String> {
+    if !shared.has_ext(tailnet_desk_protocol::EXT_HOST_FILE_PICKER)
+        || !shared.has_ext(tailnet_desk_protocol::EXT_DESKTOP_STATE)
+        || !shared.privacy.permits(generation)
+        || !receive_permitted(&shared, &snapshot)
+    {
+        drop(token);
+        return refuse_file(&responses, transfer_id, transfer_reason::DESKTOP).await;
+    }
+    let registration = shared.file_registry().register_on(
+        &shared.session_id,
+        &shared.peer,
+        shared.scope_held.clone(),
+        transfer_id.clone(),
+        token,
+    );
+    let Some(registered) =
+        registered_or_refuse(&shared, generation, &responses, &transfer_id, registration).await?
+    else {
+        return Ok(());
+    };
+    let instance_id = registered.slot.instance_id;
+    let Some(registered) = approve_host_pick(
+        registered,
+        &shared,
+        &snapshot,
+        &responses,
+        generation,
+        picker_tags_permitted(&shared, instance_id),
+    )
+    .await?
+    else {
+        return Ok(());
     };
     let RegisteredTransfer {
         slot,
         attach_rx,
         mut cancel_rx,
-    } = match reg {
-        Ok(reg) => reg,
-        Err(_) => {
-            let _ = responses.try_send(WireMessage::FileAccept {
-                transfer_id,
-                accepted: false,
-                reason: Some(
-                    if allowed {
-                        transfer_reason::BUSY
-                    } else {
-                        transfer_reason::DESKTOP
-                    }
-                    .into(),
-                ),
-                saved_name: None,
-                diag: None,
-            });
-            return;
-        }
-    };
-    if !shared.privacy.permits(generation) {
-        shared.cancel_file_transfer(&transfer_id);
-        return;
-    }
+    } = registered;
     tokio::spawn(async move {
-        // The slot and its cancellation channel remain live throughout the dialog and I/O.
-        let _slot = slot;
         let starting = snapshot.clone();
         let revoked = async {
             loop {
@@ -1355,31 +1714,25 @@ pub(super) fn handle_host_pick(
                     change = snapshot.changed() => if change.is_err() { break; },
                     _ = tokio::time::sleep(Duration::from_millis(100)) => {}
                 }
-                if snapshot.borrow().epoch != epoch || !receive_permitted(&shared, &snapshot) {
+                if !shared.privacy.permits(generation) || !receive_permitted(&shared, &snapshot) {
                     break;
                 }
             }
         };
         let picker = async {
-            send_control(
-                &responses,
-                WireMessage::FileAccept {
-                    transfer_id: transfer_id.clone(),
-                    accepted: true,
-                    reason: None,
-                    saved_name: None,
-                    diag: None,
-                },
-            )
-            .await?;
             let stream = timeout(ATTACH_EXPIRY, attach_rx)
                 .await
                 .map_err(|_| "File stream attach timed out")?
                 .map_err(|_| "File stream attach cancelled")?;
-            if starting.borrow().epoch != epoch || !receive_permitted(&shared, &starting) {
+            if !shared.privacy.permits(generation) || !receive_permitted(&shared, &starting) {
                 return Err("Receive not permitted".to_owned());
             }
-            selection::serve_service_selection(stream, transfer_id.clone()).await
+            selection::serve_service_selection(stream, transfer_id.clone(), || async {
+                picker_tags_permitted(&shared, instance_id).await
+                    && shared.privacy.permits(generation)
+                    && receive_permitted(&shared, &starting)
+            })
+            .await
         };
         tokio::select! {
             biased;
@@ -1388,11 +1741,16 @@ pub(super) fn handle_host_pick(
             _ = revoked => (),
             _ = picker => return,
         }
-        let _ = responses.try_send(WireMessage::FileCancel {
-            transfer_id,
-            reason: "Cancelled".into(),
-        });
+        drop(cancel_rx);
+        let _reply = slot.into_reply(false);
+        let _ = responses
+            .send(WireMessage::FileCancel {
+                transfer_id,
+                reason: "Cancelled".into(),
+            })
+            .await;
     });
+    Ok(())
 }
 
 pub(super) struct IncomingOffer {
@@ -1401,83 +1759,58 @@ pub(super) struct IncomingOffer {
     pub(super) size_bytes: u64,
     pub(super) sha256_hex: String,
     pub(super) token: Zeroizing<String>,
+    pub(super) copy_path_to_clipboard: bool,
 }
 
-/// Admits a `WireMessage::FileOffer` from the main control loop without blocking it.
-pub(super) fn handle_file_offer(
+/// Admit the offer in stream order and leave disk I/O to the transfer task.
+pub(super) async fn handle_file_offer(
     offer: IncomingOffer,
     shared: Arc<SessionShared>,
     snapshot: watch::Receiver<Arc<SessionSnapshot>>,
     responses: mpsc::Sender<WireMessage>,
-    registry: FileTransferRegistry,
-) {
-    let current_desktop = snapshot.borrow().desktop;
-    let live_default = console_desktop() == DesktopKind::Default;
-    let effective_desktop = if live_default {
-        current_desktop
-    } else {
-        DesktopKind::Unknown
-    };
-    let generation = shared.privacy.generation();
-    let validated = validate_file_offer(
-        &offer,
-        effective_desktop,
-        shared.is_view_only(),
-        shared.is_held(),
-    );
-    let safe_name = match validated {
+    generation: u64,
+    clipboard: Arc<ClipboardWorker>,
+) -> Result<(), String> {
+    let desktop = snapshot.borrow().desktop;
+    let held = shared.files_held() || !shared.privacy.permits(generation);
+    let view_only = shared.is_view_only();
+    let default = desktop == DesktopKind::Default && console_desktop() == DesktopKind::Default;
+    if held || view_only || !default {
+        drop(offer.token);
+        return refuse_file(&responses, offer.transfer_id, transfer_reason::DESKTOP).await;
+    }
+    let safe_name = match validate_file_offer(&offer, desktop, view_only, held) {
         Ok(name) => name,
         Err(_) => {
-            let _ = responses.try_send(WireMessage::FileAccept {
-                transfer_id: offer.transfer_id,
-                accepted: false,
-                reason: Some(
-                    if effective_desktop != DesktopKind::Default
-                        || shared.is_view_only()
-                        || shared.is_held()
-                    {
-                        transfer_reason::DESKTOP
-                    } else {
-                        transfer_reason::METADATA
-                    }
-                    .into(),
-                ),
-                saved_name: None,
-                diag: None,
-            });
-            return;
+            drop(offer.token);
+            return refuse_file(&responses, offer.transfer_id, transfer_reason::METADATA).await;
         }
     };
-    let registered = match registry.register(
+    let registry = shared.file_registry();
+    let registration = registry.register_on(
         &shared.session_id,
         &shared.peer,
+        shared.scope_held.clone(),
         offer.transfer_id.clone(),
         offer.token,
-    ) {
-        Ok(reg) => reg,
-        Err(_) => {
-            let _ = responses.try_send(WireMessage::FileAccept {
-                transfer_id: offer.transfer_id,
-                accepted: false,
-                reason: Some(transfer_reason::BUSY.into()),
-                saved_name: None,
-                diag: None,
-            });
-            return;
-        }
+    );
+    let Some(registered) = registered_or_refuse(
+        &shared,
+        generation,
+        &responses,
+        &offer.transfer_id,
+        registration,
+    )
+    .await?
+    else {
+        return Ok(());
     };
-
-    if !shared.privacy.permits(generation) {
-        shared.cancel_file_transfer(&offer.transfer_id);
-        return;
-    }
     tokio::spawn(async move {
         let RegisteredTransfer {
             slot,
             attach_rx,
             mut cancel_rx,
         } = registered;
-        let transfer_id = &slot.transfer_id;
         let mut accepted_sent = false;
         let result = tokio::select! {
             biased;
@@ -1492,44 +1825,49 @@ pub(super) fn handle_file_offer(
                 &snapshot,
                 &responses,
                 &mut accepted_sent,
+                generation,
             ) => res,
         };
-        let cancelled = registry.is_cancelled(transfer_id, slot.instance_id);
+        drop(cancel_rx);
+        let transfer_id = offer.transfer_id;
         let saved = result.is_ok();
+        let mut reply = slot.into_reply(saved && offer.copy_path_to_clipboard);
         let notice = match result {
-            Ok(saved_name) => WireMessage::FileComplete {
-                transfer_id: transfer_id.clone(),
-                ok: true,
-                saved_path_label: Some(saved_name),
-                reason: None,
-                diag: None,
-            },
-            Err(_) if cancelled => WireMessage::FileCancel {
-                transfer_id: transfer_id.clone(),
+            Ok(saved) => {
+                let epoch = (reply.copy.as_ref().is_some_and(PathCopy::pending)
+                    && shared.privacy.permits(generation)
+                    && receive_permitted(&shared, &snapshot))
+                .then(|| shared.clipboard_epoch());
+                reply.completed(transfer_id, saved, &clipboard, epoch).await
+            }
+            Err(_)
+                if !accepted_sent
+                    && (!shared.privacy.permits(generation)
+                        || !receive_permitted(&shared, &snapshot)) =>
+            {
+                file_refusal(transfer_id, transfer_reason::DESKTOP)
+            }
+            Err(_) if reply.cancelled => WireMessage::FileCancel {
+                transfer_id,
                 reason: "Cancelled".into(),
             },
             Err(error) if !accepted_sent => WireMessage::FileAccept {
-                transfer_id: transfer_id.clone(),
+                transfer_id,
                 accepted: false,
                 reason: Some(transfer_reason::from_local(&error.reason, false).into()),
                 saved_name: None,
                 diag: transfer_reason::sanitize_diag(error.diag.as_deref()),
             },
             Err(error) => WireMessage::FileComplete {
-                transfer_id: transfer_id.clone(),
+                transfer_id,
                 ok: false,
                 saved_path_label: None,
                 reason: Some(transfer_reason::from_local(&error.reason, true).into()),
                 diag: transfer_reason::sanitize_diag(error.diag.as_deref()),
+                path_copied: false,
             },
         };
-        // A failed approval must not hold the slot for a second queue timeout.
-        let delivered = if accepted_sent {
-            send_control(&responses, notice).await.is_ok()
-        } else {
-            responses.try_send(notice).is_ok()
-        };
-        if !delivered {
+        if !reply.queue(&responses, notice, accepted_sent).await {
             tracing::warn!(
                 saved,
                 accepted_sent,
@@ -1537,13 +1875,103 @@ pub(super) fn handle_file_offer(
             );
         }
     });
+    Ok(())
+}
+
+impl ReceiveReply {
+    async fn completed(
+        &mut self,
+        transfer_id: String,
+        (saved_name, path): (String, PathBuf),
+        clipboard: &ClipboardWorker,
+        epoch: Option<u64>,
+    ) -> WireMessage {
+        let path_copied = match (self.copy.take(), epoch, path.to_str()) {
+            (Some(copy), Some(epoch), Some(raw)) => {
+                let clean = raw.strip_prefix(r"\\?\").unwrap_or(raw);
+                // Once writing starts, wait for the actual result before reporting FileComplete.
+                clipboard
+                    .write_received_file_path(epoch, clean.to_owned(), copy)
+                    .await
+            }
+            _ => false,
+        };
+        WireMessage::FileComplete {
+            transfer_id,
+            ok: true,
+            saved_path_label: Some(saved_name),
+            reason: None,
+            diag: None,
+            path_copied,
+        }
+    }
+
+    async fn queue(
+        self,
+        responses: &mpsc::Sender<WireMessage>,
+        notice: WireMessage,
+        accepted_sent: bool,
+    ) -> bool {
+        // Keep the ID until delivery. An admission failure must reach the viewer even
+        // if approval itself timed out; accepted transfers keep their completion deadline.
+        if !accepted_sent {
+            return responses.send(notice).await.is_ok();
+        }
+        matches!(
+            timeout(CONTROL_TIMEOUT, responses.send(notice)).await,
+            Ok(Ok(()))
+        )
+    }
+}
+
+/// Removes what the last run was still receiving for the user who is here now or signs in next.
+pub(super) fn remove_leftovers(store: &crate::store::HostStore) {
+    leftovers::sweep_later(store);
 }
 
 // A closed producer means cancellation, including for an empty transfer.
 // Only an explicit Finish can authorize verification and publication.
 enum DiskWrite {
-    Chunk(u64, Vec<u8>),
+    Chunk {
+        offset: u64,
+        wire: Packet,
+        payload_start: usize,
+    },
     Finish,
+}
+
+async fn receive_chunks(
+    stream: &mut (impl tokio::io::AsyncRead + Unpin),
+    size_bytes: u64,
+    tx: mpsc::Sender<DiskWrite>,
+) -> Result<(), FileError> {
+    let mut received = 0;
+    while received < size_bytes {
+        let wire = timeout(STREAM_IDLE, read_packet(stream, FILE_CHUNK_SIZE * 2 + 8))
+            .await
+            .map_err(|_| "File stream read timeout")??;
+        let (offset, bytes, consumed) =
+            decode_file_chunk_ref(&wire).map_err(|_| "Invalid file chunk frame")?;
+        if consumed != wire.len() {
+            return Err("Trailing file chunk data".into());
+        }
+        let n = bytes.len() as u64;
+        if offset != received || n == 0 || n > size_bytes - received {
+            return Err("Invalid file chunk".into());
+        }
+        // Transfer the packet to the writer, not a second copy of its payload.
+        let chunk = DiskWrite::Chunk {
+            offset,
+            payload_start: consumed - bytes.len(),
+            wire,
+        };
+        if tx.send(chunk).await.is_err() {
+            return Ok(());
+        }
+        received += n;
+    }
+    let _ = tx.send(DiskWrite::Finish).await;
+    Ok(())
 }
 
 fn consume_writes(
@@ -1552,7 +1980,11 @@ fn consume_writes(
 ) -> Result<(), FileError> {
     while let Some(write) = rx.blocking_recv() {
         match write {
-            DiskWrite::Chunk(offset, bytes) => append(offset, &bytes)?,
+            DiskWrite::Chunk {
+                offset,
+                wire,
+                payload_start,
+            } => append(offset, &wire[payload_start..])?,
             DiskWrite::Finish => return Ok(()),
         }
     }
@@ -1570,11 +2002,12 @@ async fn run_receive_transfer(
     snapshot: &watch::Receiver<Arc<SessionSnapshot>>,
     responses: &mpsc::Sender<WireMessage>,
     accepted_sent: &mut bool,
-) -> Result<String, FileError> {
+    generation: u64,
+) -> Result<(String, PathBuf), FileError> {
     let transfer_id = &slot.transfer_id;
     let instance_id = slot.instance_id;
     let registry = &slot.registry;
-    if !receive_permitted(shared, snapshot) {
+    if !shared.privacy.permits(generation) || !receive_permitted(shared, snapshot) {
         return Err("Receive not permitted".into());
     }
     let (ready, init) = oneshot::channel();
@@ -1594,8 +2027,18 @@ async fn run_receive_transfer(
             }
         };
         check()?;
+        let store = owner.store();
+        if !offer_tags_permitted(&owner, instance_id, |ip| {
+            CliTailscaleClient::new().verify_peer(ip).ok()
+        }) {
+            return Err("Receive not permitted".into());
+        }
+        check()?;
         let actor = FileActor::query_active_console_user()?;
-        let (mut partial, saved) = PartialFile::create(actor, &name, size_bytes)?;
+        // The tries after the start of the worker may be over.
+        leftovers::sweep_later(store);
+        let (partial, saved) = PartialFile::create(actor, &name, size_bytes)?;
+        let mut partial = partial.noted(store);
         ready.send(saved).map_err(|_| "Transfer stopped")?;
         consume_writes(rx, |offset, bytes| {
             check()?;
@@ -1604,7 +2047,7 @@ async fn run_receive_transfer(
         check()?;
         partial.verify(&hash)?;
         let dir = &partial.downloads;
-        let user_sid = dir.actor.user_sid()?;
+        let owner_identity = dir.actor.owner_identity()?;
         let (path, final_path) = (dir.dir_path.clone(), dir.final_dir_path.clone());
         let saved = partial.publish(&name, || {
             check()?;
@@ -1612,7 +2055,7 @@ async fn run_receive_transfer(
                 .begin_commit(&owner.session_id, &id, instance_id)
                 .map_err(FileError::from)
         })?;
-        Ok((path, final_path, saved, user_sid))
+        Ok((path, final_path, saved, owner_identity))
     });
 
     let feed = async {
@@ -1624,28 +2067,22 @@ async fn run_receive_transfer(
             return Err("Receive cancelled".into());
         }
         let mut stream =
-            accept_and_attach(slot, responses, saved, attach_rx, accepted_sent).await?;
-        let mut received = 0;
-        while received < size_bytes {
-            let (offset, bytes) = read_file_chunk(&mut stream).await?;
-            let n = bytes.len() as u64;
-            if offset != received || n == 0 || n > size_bytes - received {
-                return Err("Invalid file chunk".into());
-            }
-            if tx.send(DiskWrite::Chunk(offset, bytes)).await.is_err() {
-                return Ok(());
-            }
-            received += n;
-        }
-        let _ = tx.send(DiskWrite::Finish).await;
-        Ok(())
+            accept_and_attach(slot, responses, saved, attach_rx, accepted_sent, || {
+                shared.privacy.permits(generation)
+                    && receive_permitted(shared, snapshot)
+                    && !registry.is_cancelled(transfer_id, instance_id)
+            })
+            .await?;
+        receive_chunks(&mut stream, size_bytes, tx).await
     };
-    let ((), (dir_path, final_dir_path, saved, user_sid)) = tokio::try_join!(feed, async {
+    let ((), (dir_path, final_dir_path, saved, identity)) = tokio::try_join!(feed, async {
         worker
             .await
             .map_err(|_| FileError::new("File worker stopped"))?
     })?;
-    registry.record_completed(CompletedReceive {
+    let saved_path = final_dir_path.join(&saved);
+    let (user_sid, windows_session) = identity.unzip();
+    let record = CompletedReceive {
         session_id: shared.session_id.clone(),
         peer_id: shared.peer.peer_id.clone(),
         transfer_id: transfer_id.clone(),
@@ -1654,13 +2091,438 @@ async fn run_receive_transfer(
         final_dir_path,
         saved_name: saved.clone(),
         user_sid,
-    });
-    Ok(saved)
+    };
+    registry.record_completed(record, windows_session, size_bytes);
+    Ok((saved, saved_path))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tailnet_desk_protocol::{encode_file_chunk, encode_wire_message, AuthMode, PeerTagPolicy};
+
+    #[tokio::test]
+    async fn file_registration_refuses_stale_and_busy_once_under_backpressure() {
+        let (shared, dir) = super::super::session::clipboard_fixture();
+        let registry = shared.file_registry();
+        let register = || {
+            registry.register(
+                &shared.session_id,
+                &shared.peer,
+                "request".into(),
+                Zeroizing::new("a".repeat(64)),
+            )
+        };
+        for stale in [true, false] {
+            let existing = (!stale).then(|| register().unwrap());
+            let generation = shared.privacy.generation();
+            let registration = register();
+            assert_eq!(registration.is_ok(), stale);
+            if stale {
+                shared.privacy.set(true);
+                shared.privacy.set(false);
+            }
+            let (tx, mut rx) = mpsc::channel(1);
+            tx.send(WireMessage::Pong { timestamp_ms: 1 })
+                .await
+                .unwrap();
+            let admission = registered_or_refuse(&shared, generation, &tx, "request", registration);
+            tokio::pin!(admission);
+            tokio::select! {
+                biased;
+                _ = &mut admission => panic!("refusal must wait for capacity"),
+                _ = std::future::ready(()) => {}
+            }
+            assert!(registry.has_receive(&shared.session_id, "request"));
+            assert!(!registry.has_receive("other", "request"));
+            assert!(matches!(rx.try_recv(), Ok(WireMessage::Pong { .. })));
+            assert!(admission.await.unwrap().is_none());
+            assert_eq!(registry.has_receive(&shared.session_id, "request"), !stale);
+            let reason = if stale {
+                transfer_reason::DESKTOP
+            } else {
+                transfer_reason::BUSY
+            };
+            assert_eq!(
+                rx.try_recv().unwrap(),
+                WireMessage::FileAccept {
+                    transfer_id: "request".into(),
+                    accepted: false,
+                    reason: Some(reason.into()),
+                    saved_name: None,
+                    diag: None,
+                }
+            );
+            assert!(rx.is_empty());
+            if let Some(existing) = existing {
+                assert!(!*existing.cancel_rx.borrow());
+            }
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn terminal_file_notices_release_capacity_without_reusing_a_pending_id() {
+        let registry = FileTransferRegistry::new();
+        let peer = sample_peer();
+        let register =
+            |id: &str| registry.register("s", &peer, id.into(), Zeroizing::new("x".repeat(64)));
+        let active = register("active").unwrap();
+        for accepted in [false, true] {
+            let slot = register("file").unwrap().slot;
+            let stale = slot.instance_id;
+            let (tx, mut rx) = mpsc::channel(1);
+            tx.try_send(WireMessage::Pong { timestamp_ms: 1 }).unwrap();
+            let notice = if accepted {
+                WireMessage::FileCancel {
+                    transfer_id: "file".into(),
+                    reason: "Cancelled".into(),
+                }
+            } else {
+                file_refusal("file".into(), transfer_reason::DESKTOP)
+            };
+            let queued = slot.into_reply(false).queue(&tx, notice.clone(), accepted);
+            tokio::pin!(queued);
+            tokio::select! {
+                biased;
+                _ = &mut queued => panic!("notice must wait for capacity"),
+                _ = std::future::ready(()) => {}
+            }
+            assert!(registry.has_receive("s", "file"));
+            assert!(!registry.has_receive("other", "file"));
+            assert!(register("file").is_err());
+            let next = register("next").unwrap();
+            assert!(register("overflow").is_err());
+            registry.cancel_transfer("s", "file");
+            assert!(!*active.cancel_rx.borrow() && !*next.cancel_rx.borrow());
+            drop(next);
+            assert!(matches!(rx.try_recv(), Ok(WireMessage::Pong { .. })));
+            assert!(queued.await);
+            assert!(!registry.has_receive("s", "file"));
+            assert_eq!(rx.try_recv().unwrap(), notice);
+            assert!(rx.is_empty());
+            let fresh = Zeroizing::new("y".repeat(64));
+            let replacement = registry
+                .register("s", &peer, "file".into(), fresh.clone())
+                .unwrap();
+            assert!(registry.is_cancelled("file", stale));
+            assert!(registry.begin_commit("s", "file", stale).is_err());
+            assert!(registry
+                .claim_attach("s", "file", &"x".repeat(64), &peer, true)
+                .is_err());
+            assert!(registry
+                .claim_attach("s", "file", &fresh, &peer, true)
+                .is_ok());
+            assert!(!*replacement.cancel_rx.borrow());
+        }
+    }
+
+    fn saved_receive(registry: &FileTransferRegistry, id: &str) -> RegisteredTransfer {
+        let peer = sample_peer();
+        let receive = registry
+            .register("s", &peer, id.into(), Zeroizing::new("x".repeat(64)))
+            .unwrap();
+        let instance_id = receive.slot.instance_id;
+        registry.begin_commit("s", id, instance_id).unwrap();
+        registry.record_completed(
+            CompletedReceive {
+                session_id: "s".into(),
+                peer_id: peer.peer_id,
+                transfer_id: id.into(),
+                instance_id,
+                dir_path: PathBuf::new(),
+                final_dir_path: PathBuf::new(),
+                saved_name: "saved.txt".into(),
+                user_sid: None,
+            },
+            None,
+            1,
+        );
+        receive
+    }
+
+    #[tokio::test]
+    async fn saved_file_releases_capacity_during_path_copy_and_blocked_completion() {
+        let (shared, dir) = super::super::session::clipboard_fixture();
+        let (clipboard, jobs) = super::super::clipboard::HeldJobs::worker(&shared);
+        let registry = shared.file_registry();
+        let register = |id: &str| {
+            registry.register("s", &shared.peer, id.into(), Zeroizing::new("x".repeat(64)))
+        };
+        let active = register("active").unwrap();
+        let mut reply = saved_receive(&registry, "saved").slot.into_reply(true);
+        let copy = reply.copy.clone().unwrap();
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.try_send(WireMessage::Pong { timestamp_ms: 1 }).unwrap();
+        let finish = async {
+            let notice = reply
+                .completed(
+                    "saved".into(),
+                    ("saved.txt".into(), PathBuf::from(r"C:\saved.txt")),
+                    &clipboard,
+                    Some(shared.clipboard_epoch()),
+                )
+                .await;
+            reply.queue(&tx, notice, true).await
+        };
+        tokio::pin!(finish);
+        tokio::select! {
+            biased;
+            _ = &mut finish => panic!("the clipboard job has not answered"),
+            _ = std::future::ready(()) => {}
+        }
+        assert!(!clipboard.commits().is_idle());
+        assert!(registry.has_receive("s", "saved"));
+        assert!(!registry.has_receive("other", "saved"));
+        assert!(register("saved").is_err());
+        let next = register("next").unwrap();
+        assert!(register("overflow").is_err());
+        registry.cancel_transfer("other", "saved");
+        assert!(copy.pending());
+        registry.cancel_transfer("s", "saved");
+        assert!(!copy.pending());
+        assert!(!*next.cancel_rx.borrow() && !*active.cancel_rx.borrow());
+        drop(next);
+        drop(jobs);
+        tokio::select! {
+            biased;
+            _ = &mut finish => panic!("completion must wait for the writer"),
+            _ = std::future::ready(()) => {}
+        }
+        assert!(clipboard.commits().is_idle());
+        assert!(registry.has_receive("s", "saved"));
+        assert!(register("saved").is_err());
+        let following = register("following").unwrap();
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            WireMessage::Pong { timestamp_ms: 1 }
+        );
+        assert!(finish.await);
+        assert!(!registry.has_receive("s", "saved"));
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            WireMessage::FileComplete {
+                transfer_id: "saved".into(),
+                ok: true,
+                saved_path_label: Some("saved.txt".into()),
+                reason: None,
+                diag: None,
+                path_copied: false,
+            }
+        );
+        assert!(rx.is_empty());
+        drop(following);
+        assert!(register("saved").is_ok());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cancellation_after_sealing_withdraws_only_the_saved_path() {
+        let registry = FileTransferRegistry::new();
+        let saved = saved_receive(&registry, "saved");
+        registry.cancel_transfer("s", "saved");
+        assert!(!*saved.cancel_rx.borrow());
+        let reply = saved.slot.into_reply(true);
+        assert!(!reply.cancelled);
+        assert!(reply.copy.is_none());
+    }
+
+    #[test]
+    fn newer_saved_path_survives_late_completion_and_cancellation_of_older_receives() {
+        let registry = FileTransferRegistry::new();
+        let older = saved_receive(&registry, "older");
+        let current = saved_receive(&registry, "current").slot.into_reply(true);
+        let late = older.slot.into_reply(true);
+        assert!(late.copy.is_none());
+        registry.cancel_transfer("s", "older");
+        assert!(current.copy.as_ref().unwrap().pending());
+
+        let newer = saved_receive(&registry, "newer").slot.into_reply(true);
+        assert!(!current.copy.as_ref().unwrap().pending());
+        registry.cancel_transfer("s", "current");
+        drop(current);
+        registry.cancel_session("other");
+        assert!(newer.copy.as_ref().unwrap().pending());
+        registry.end_session("s");
+        assert!(!newer.copy.as_ref().unwrap().pending());
+    }
+
+    #[test]
+    fn explicit_path_and_automatic_copies_follow_request_order_not_io_completion() {
+        let registry = FileTransferRegistry::new();
+        let slow = saved_receive(&registry, "slow");
+        let pending = saved_receive(&registry, "pending").slot.into_reply(true);
+        let manual = registry.hand_off_copy(pending.slot.instance_id, 7).unwrap();
+        assert!(!pending.copy.as_ref().unwrap().pending());
+        assert!(slow.slot.into_reply(true).copy.is_none());
+        registry.cancel_transfer("s", "pending");
+        drop(pending);
+        assert!(manual.pending());
+
+        let newer = saved_receive(&registry, "newer").slot.into_reply(true);
+        assert!(!manual.pending());
+        assert!(newer.copy.as_ref().unwrap().pending());
+        let last = registry.hand_off_copy(newer.slot.instance_id, 8).unwrap();
+        assert!(!newer.copy.as_ref().unwrap().pending());
+        drop(newer);
+        assert!(last.pending());
+        registry.cancel_session("s");
+        assert!(!last.pending());
+    }
+
+    #[tokio::test]
+    async fn stalled_refusals_are_bounded_and_aborting_one_releases_its_id() {
+        let registry = FileTransferRegistry::new();
+        let peer = sample_peer();
+        let register =
+            |id: String| registry.register("s", &peer, id, Zeroizing::new("x".repeat(64)));
+        let (tx, _rx) = mpsc::channel(1);
+        tx.try_send(WireMessage::Pong { timestamp_ms: 1 }).unwrap();
+        let mut blocked = Vec::new();
+        for n in 0..MAX_TRACKED_RECEIVES {
+            let id = n.to_string();
+            let reply = register(id.clone()).unwrap().into_reply();
+            let notice = file_refusal(id, transfer_reason::DESKTOP);
+            let mut wait = Box::pin(reply.queue(&tx, notice, false));
+            tokio::select! {
+                biased;
+                _ = &mut wait => panic!("refusal must wait for capacity"),
+                _ = std::future::ready(()) => {}
+            }
+            blocked.push(wait);
+        }
+        assert!(register("overflow".into()).is_err());
+        drop(blocked.pop());
+        assert!(register((MAX_TRACKED_RECEIVES - 1).to_string()).is_ok());
+        assert!(register("0".into()).is_err());
+    }
+
+    #[tokio::test]
+    async fn revoked_pick_releases_attachment_and_keeps_its_response_order() {
+        let (shared, dir) = super::super::session::clipboard_fixture();
+        let registry = shared.file_registry();
+        let (_layout, snapshot) = watch::channel(Arc::new(SessionSnapshot::initial(vec![], false)));
+        let token = Zeroizing::new("a".repeat(64));
+        let register = |id: &str| {
+            registry.register(&shared.session_id, &shared.peer, id.into(), token.clone())
+        };
+        let active = register("active").unwrap();
+        for pause in [true, false] {
+            let picker = register("picker").unwrap();
+            let attachment = registry
+                .claim_attach(&shared.session_id, "picker", &token, &shared.peer, true)
+                .unwrap();
+            let (tx, mut rx) = mpsc::channel(1);
+            tx.try_send(WireMessage::Pong { timestamp_ms: 1 }).unwrap();
+            let approval = approve_host_pick(
+                picker,
+                &shared,
+                &snapshot,
+                &tx,
+                shared.privacy.generation(),
+                std::future::ready(true),
+            );
+            tokio::pin!(approval);
+            tokio::select! {
+                biased;
+                _ = &mut approval => panic!("approval must wait for capacity"),
+                _ = std::future::ready(()) => {}
+            }
+            assert!(register("next").is_err());
+            let later = tx.send(WireMessage::Pong { timestamp_ms: 2 });
+            tokio::pin!(later);
+            tokio::select! {
+                biased;
+                _ = &mut later => panic!("later reply must also wait"),
+                _ = std::future::ready(()) => {}
+            }
+            if pause {
+                shared.privacy.set(true);
+                shared.privacy.set(false);
+            } else {
+                shared.cancel_file_transfer("picker");
+            }
+            tokio::select! {
+                biased;
+                _ = &mut approval => panic!("refusal must wait for capacity"),
+                _ = std::future::ready(()) => {}
+            }
+            assert!(attachment.is_closed());
+            assert!(register("picker").is_err());
+            let next = register("next").unwrap();
+            shared.cancel_file_transfer("picker");
+            assert!(!*next.cancel_rx.borrow() && !*active.cancel_rx.borrow());
+            assert_eq!(
+                rx.try_recv().unwrap(),
+                WireMessage::Pong { timestamp_ms: 1 }
+            );
+            tokio::select! {
+                biased;
+                result = &mut approval => assert!(result.unwrap().is_none()),
+                _ = std::future::ready(()) => panic!("refusal lost its queue position"),
+            }
+            assert_eq!(
+                rx.try_recv().unwrap(),
+                file_refusal("picker".into(), transfer_reason::DESKTOP)
+            );
+            later.await.unwrap();
+            assert_eq!(
+                rx.try_recv().unwrap(),
+                WireMessage::Pong { timestamp_ms: 2 }
+            );
+            assert!(rx.is_empty());
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_picker_during_tag_verification_releases_its_stream_and_slot() {
+        let (shared, dir) = super::super::session::clipboard_fixture();
+        let registry = shared.file_registry();
+        let (_layout, snapshot) = watch::channel(Arc::new(SessionSnapshot::initial(vec![], false)));
+        let token = Zeroizing::new("a".repeat(64));
+        let register = || {
+            registry.register(
+                &shared.session_id,
+                &shared.peer,
+                "picker".into(),
+                token.clone(),
+            )
+        };
+        let picker = register().unwrap();
+        let attachment = registry
+            .claim_attach(&shared.session_id, "picker", &token, &shared.peer, true)
+            .unwrap();
+        let (tx, mut rx) = mpsc::channel(1);
+        let approval = approve_host_pick(
+            picker,
+            &shared,
+            &snapshot,
+            &tx,
+            shared.privacy.generation(),
+            std::future::pending(),
+        );
+        tokio::pin!(approval);
+        tokio::select! {
+            biased;
+            _ = &mut approval => panic!("approval did not wait for tag verification"),
+            _ = std::future::ready(()) => {}
+        }
+        assert!(rx.is_empty());
+        shared.cancel_file_transfer("picker");
+        tokio::select! {
+            biased;
+            result = &mut approval => assert!(result.unwrap().is_none()),
+            _ = std::future::ready(()) => panic!("cancellation waited on tag verification"),
+        }
+        assert!(attachment.is_closed());
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            file_refusal("picker".into(), transfer_reason::DESKTOP)
+        );
+        assert!(register().is_ok());
+        let _ = fs::remove_dir_all(dir);
+    }
 
     #[tokio::test]
     async fn disk_worker_preserves_order_and_requires_explicit_finish() {
@@ -1675,19 +2537,71 @@ mod tests {
                 })?;
                 Ok::<_, FileError>(received)
             });
+            let mut wire = Vec::new();
             for i in 0..32 {
-                tx.send(DiskWrite::Chunk(i, vec![i as u8])).await.unwrap();
+                wire.extend(encode_file_chunk(i, &[i as u8]).unwrap());
             }
-            if finish {
-                tx.send(DiskWrite::Finish).await.unwrap();
-            }
-            drop(tx);
+            let expected = if finish { 32 } else { 33 };
+            let read = receive_chunks(&mut wire.as_slice(), expected, tx).await;
+            assert_eq!(read.is_ok(), finish);
             let result = writer.await.unwrap();
             if finish {
                 assert_eq!(result.unwrap(), (0..32).collect::<Vec<_>>());
             } else {
                 assert!(result.is_err());
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn receive_chunks_writes_the_short_last_payload_and_stops_at_the_offered_size() {
+        let first = vec![0xab; FILE_CHUNK_SIZE];
+        let mut wire = encode_file_chunk(0, &first).unwrap();
+        wire.extend(encode_file_chunk(first.len() as u64, b"end").unwrap());
+        let trailing = encode_file_chunk(0, b"next").unwrap();
+        wire.extend_from_slice(&trailing);
+        let mut stream = wire.as_slice();
+        let (tx, rx) = mpsc::channel(3);
+        receive_chunks(&mut stream, first.len() as u64 + 3, tx)
+            .await
+            .unwrap();
+        assert_eq!(stream, trailing);
+        tokio::task::spawn_blocking(move || {
+            let mut written = 0;
+            consume_writes(rx, |offset, payload| {
+                assert_eq!(offset, written);
+                if offset == 0 {
+                    assert_eq!(payload, first);
+                } else {
+                    assert_eq!(payload, b"end");
+                }
+                written += payload.len() as u64;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(written, FILE_CHUNK_SIZE as u64 + 3);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn receive_chunks_rejects_malformed_frames_and_invalid_extents_before_writing() {
+        let mut truncated = encode_file_chunk(0, b"x").unwrap();
+        truncated.pop();
+        let control = encode_wire_message(&WireMessage::Pong { timestamp_ms: 1 }).unwrap();
+        for (wire, reason) in [
+            (truncated, "Truncated frame"),
+            (control, "Invalid file chunk frame"),
+            (encode_file_chunk(1, b"x").unwrap(), "Invalid file chunk"),
+            (encode_file_chunk(0, b"xy").unwrap(), "Invalid file chunk"),
+        ] {
+            let (tx, rx) = mpsc::channel(2);
+            let error = receive_chunks(&mut wire.as_slice(), 1, tx)
+                .await
+                .unwrap_err();
+            assert_eq!(error.reason, reason);
+            assert!(rx.is_empty());
         }
     }
 
@@ -1704,6 +2618,8 @@ mod tests {
         VerifiedPeer {
             peer_id: "viewer-peer".into(),
             tailnet_name: "office.ts.net".into(),
+            tags: vec![],
+            tags_verified: true,
             tailscale_ip: Ipv4Addr::new(100, 64, 0, 15),
             host_name: "laptop".into(),
             dns_name: "laptop.office.ts.net".into(),
@@ -1740,27 +2656,6 @@ mod tests {
         assert!(VerifiedDownloads::open(nested).is_err());
         assert!(!root.join("absent").exists());
         fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn partial_cleanup_only_deletes_the_original_file() {
-        let (dir, actor) = temp_actor("cleanup-identity");
-        let path = dir.join("test.part");
-        let saved = dir.join("original.part");
-        actor
-            .with_context(|| {
-                fs::write(&path, b"old").unwrap();
-                let id = FileIdentity::from_handle(&File::open(&path).unwrap())?;
-                fs::rename(&path, &saved).unwrap();
-                fs::write(&path, b"new").unwrap();
-                assert!(delete_matching_partial(&path, id).is_err());
-                assert_eq!(fs::read(&path).unwrap(), b"new");
-                delete_matching_partial(&saved, id)?;
-                assert!(!saved.exists());
-                Ok(())
-            })
-            .unwrap();
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1808,6 +2703,7 @@ mod tests {
             size_bytes: size,
             sha256_hex: valid_hash.clone(),
             token: Zeroizing::new(tok.into()),
+            copy_path_to_clipboard: false,
         };
 
         // Default + control allowed succeeds.
@@ -1903,7 +2799,7 @@ mod tests {
         p1.verify(&expected_hash).unwrap();
         let final1 = p1.publish("report.txt", || Ok(())).unwrap();
         assert_eq!(final1, "report.txt");
-        assert!(!part1.exists());
+        assert!(gone(&part1));
         assert_eq!(
             fs::read(dir.join("TailnetDesk").join("report.txt")).unwrap(),
             payload
@@ -1930,7 +2826,7 @@ mod tests {
         assert!(p3.verify(&"0".repeat(64)).is_err());
         assert!(part3.exists());
         drop(p3);
-        assert!(!part3.exists());
+        assert!(gone(&part3));
         assert!(!dir.join("TailnetDesk").join("bad.bin").exists());
 
         // Wrong offset / oversized chunk rejected.
@@ -1940,9 +2836,115 @@ mod tests {
         assert!(p4.append(0, b"abcde").is_err());
         assert!(p4.append(0, b"").is_err());
         drop(p4);
-        assert!(!part4.exists());
+        assert!(gone(&part4));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A deleted file keeps its name until every program has closed it. A file
+    /// that was never deleted still fails the test.
+    pub(super) fn gone(path: &Path) -> bool {
+        (0..100).any(|_| {
+            let gone = fs::symlink_metadata(path)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+            if !gone {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            gone
+        })
+    }
+
+    #[test]
+    fn a_deleted_partial_keeps_its_name_only_while_another_program_has_it_open() {
+        let (dir, actor) = temp_actor("held-part");
+        let (partial, _) = PartialFile::create(actor, "held.bin", 4).unwrap();
+        let part = partial.part_path().to_path_buf();
+        // Opening only the attributes is allowed although the part is not shared.
+        let other = OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES.0)
+            .open(&part)
+            .unwrap();
+        drop(partial);
+        assert!(part.exists());
+        assert!(File::open(&part).is_err());
+        drop(other);
+        assert!(gone(&part));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_received_file_survives_a_folder_that_is_busy_for_a_moment() {
+        use crate::store::refused;
+        let (dir, actor) = temp_actor("busy-folder");
+        let folder = dir.join("TailnetDesk");
+        let received = || {
+            let (mut part, _) = PartialFile::create(actor.clone(), "report.txt", 4).unwrap();
+            part.append(0, b"data").unwrap();
+            part.verify(&format!("{:x}", Sha256::digest(b"data")))
+                .unwrap();
+            part
+        };
+        // Without write sharing nobody else can add a name to the folder.
+        let hold = || {
+            OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ.0)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+                .open(&folder)
+                .unwrap()
+        };
+        let part = received();
+        let other = hold();
+        refused::then(move || drop(other));
+        assert_eq!(part.publish("report.txt", || Ok(())).unwrap(), "report.txt");
+        assert!(!refused::is_waiting());
+        assert_eq!(fs::read(folder.join("report.txt")).unwrap(), b"data");
+
+        // It does not wait forever, and a failure still leaves nothing behind.
+        let part = received();
+        let other = hold();
+        assert!(part.publish("report.txt", || Ok(())).is_err());
+        drop(other);
+        assert!((0..100).any(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            fs::read_dir(&folder).unwrap().count() == 1
+        }));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_taken_name_with_a_very_long_extension_still_gets_a_number() {
+        // The whole path gets longer than 259 characters with most of these names.
+        let (dir, actor) = temp_actor("long-extension");
+        let folder = dir.join("TailnetDesk");
+        let long = |stem: &str, ch: &str, count| format!("{stem}.{}", ch.repeat(count));
+        for name in [
+            long("a", "x", 198),
+            long("보고서", "x", 196),
+            // Two UTF-16 units each, so this one is at the other limit.
+            long("😀", "😀", 126),
+            // The cut must not leave a space at the end.
+            format!("a.{} {}", "x".repeat(192), "y".repeat(5)),
+            // An ordinary extension stays whole, and only the stem gets shorter.
+            format!("{}.txt", "b".repeat(196)),
+        ] {
+            let receive = |expected: &str| {
+                let (partial, saved) = PartialFile::create(actor.clone(), &name, 0).unwrap();
+                assert_eq!(partial.publish(&name, || Ok(())).unwrap(), saved);
+                assert!(folder.join(&saved).exists(), "{expected}");
+                saved
+            };
+            assert_eq!(receive("first"), name);
+            let saved = receive("second");
+            assert_ne!(saved, name);
+            let (stem, rest) = saved.split_once(" (1)").unwrap();
+            assert!(!stem.is_empty() && name.starts_with(stem), "{saved}");
+            assert!(rest.starts_with('.') && name.contains(rest), "{saved}");
+            assert_eq!(saved.ends_with(".txt"), name.ends_with(".txt"));
+        }
+        assert_eq!(numbered_file_name("파일", ".bin", 12), "파일 (12).bin");
+        assert_eq!(numbered_file_name(".hidden", "", 1), ".hidden (1)");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -2006,7 +3008,8 @@ mod tests {
             })
             .is_err());
         let final_path = dir.join("TailnetDesk").join("file.txt");
-        assert!(!part.exists() && !final_path.exists());
+        assert!(!final_path.exists());
+        assert!(gone(&part));
         assert!(reg.begin_commit("other", "tx", current).is_err());
         assert!(reg.begin_commit("s", "other", current).is_err());
         assert!(reg.is_cancelled("tx", stale));
@@ -2052,6 +3055,7 @@ mod tests {
                 name,
                 registered.attach_rx,
                 &mut accepted_sent,
+                || true,
             )
             .await
         };
@@ -2073,7 +3077,7 @@ mod tests {
         );
         assert!(!accepted_sent);
         assert!(!reg.has_receive("s", "tx"));
-        assert!(!path.exists());
+        assert!(gone(&path));
         if !closed {
             assert!(matches!(rx.try_recv(), Ok(WireMessage::Pong { .. })));
         }
@@ -2089,6 +3093,307 @@ mod tests {
     #[tokio::test]
     async fn closed_control_channel_aborts_approval_and_releases_receive() {
         check_failed_approval(true).await;
+    }
+
+    pub(super) fn file_session(
+        mode: AuthMode,
+    ) -> (PathBuf, Arc<super::super::WorkerState>, SessionShared) {
+        use super::super::tests::{temp_worker_state, ticketed_session};
+        let (dir, state) = temp_worker_state("file-offer");
+        let mut peer = sample_peer();
+        peer.tags.push("tag:office".into());
+        peer.verified_at_unix -= 10;
+        let (shared, _) = ticketed_session(
+            &state,
+            &peer,
+            mode,
+            vec![
+                EXT_FILE_TRANSFER.into(),
+                tailnet_desk_protocol::EXT_REMOTE_FILE_REVEAL.into(),
+                tailnet_desk_protocol::EXT_REMOTE_FILE_HANDOFF.into(),
+            ],
+        );
+        (dir, state, shared.with_auth_context(mode, false))
+    }
+
+    fn register_offer(shared: &SessionShared) -> RegisteredTransfer {
+        shared
+            .file_registry()
+            .register_on(
+                &shared.session_id,
+                &shared.peer,
+                shared.scope_held.clone(),
+                "offer".into(),
+                Zeroizing::new("a".repeat(64)),
+            )
+            .unwrap()
+    }
+
+    fn office_policy() -> PeerTagPolicy {
+        PeerTagPolicy {
+            network: "office.ts.net".into(),
+            dns_suffix: "office.ts.net".into(),
+            tags: vec!["tag:office".into()],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn file_offer_rejects_lost_tags_or_a_reassigned_tailnet_address() {
+        let mut peer = sample_peer();
+        peer.tags.push("tag:office".into());
+        for invalid in [
+            None,
+            Some(VerifiedPeer {
+                dns_name: "laptop.other.ts.net".into(),
+                ..peer.clone()
+            }),
+            Some(VerifiedPeer {
+                peer_id: "other".into(),
+                ..peer.clone()
+            }),
+            Some(VerifiedPeer {
+                ttl_secs: 0,
+                ..peer.clone()
+            }),
+        ] {
+            let (dir, state, shared) = file_session(AuthMode::UnattendedPin);
+            let offer = register_offer(&shared);
+            let key = offer.slot.instance_id;
+            let no_lookup = || offer_tags_permitted(&shared, key, |_| panic!("unexpected CLI"));
+            assert!(no_lookup());
+            state
+                .store
+                .change_peer_tag_policy(&office_policy())
+                .unwrap();
+            let mut current = shared.peer.clone();
+            current.verified_at_unix += 1;
+            assert!(offer_tags_permitted(&shared, key, |_| Some(
+                current.clone()
+            )));
+            assert!(!offer_tags_permitted(&shared, key, |_| invalid));
+            assert!(shared.live_file_policy().is_none());
+            // An in-flight success predating the failure cannot restore proof.
+            current.verified_at_unix += 1;
+            assert!(!offer_tags_permitted(&shared, key, |_| Some(current)));
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn peer_tag_policy_file_offer_publishes_tag_loss_and_conflicting_answers() {
+        let (dir, state, shared) = file_session(AuthMode::HostApprovalPopup);
+        let offer = register_offer(&shared);
+        let admit = |peer| offer_tags_permitted(&shared, offer.slot.instance_id, |_| Some(peer));
+        let mut policy = office_policy();
+        state.store.change_peer_tag_policy(&policy).unwrap();
+        let mut untagged = shared.peer.clone();
+        untagged.verified_at_unix += 1;
+        untagged.tags.clear();
+        assert!(!admit(untagged.clone()));
+        assert!(shared.live_file_policy().is_none());
+        assert!(!admit(shared.peer.clone()));
+
+        policy.inactive_tags.clone_from(&policy.tags);
+        policy.blocked_tags.push("tag:guest".into());
+        state.store.change_peer_tag_policy(&policy).unwrap();
+        assert!(admit(untagged.clone()));
+        let mut conflicting = untagged.clone();
+        conflicting.tags.push("tag:office".into());
+        assert!(!admit(conflicting));
+        assert!(shared.live_file_policy().is_none());
+        assert!(!admit(untagged.clone()));
+        untagged.verified_at_unix += 1;
+        assert!(admit(untagged.clone()));
+        untagged.invalidate_tags();
+        assert!(!admit(untagged));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn peer_tag_policy_file_offer_rechecks_both_proofs_after_a_concurrent_renewal() {
+        let (dir, state, shared) = file_session(AuthMode::HostApprovalPopup);
+        let offer = register_offer(&shared);
+        let mut both = office_policy();
+        both.tags.push("tag:lab".into());
+        for excluded in [Some("tag:lab"), Some("tag:office"), None] {
+            state.store.change_peer_tag_policy(&both).unwrap();
+            let allowed = offer_tags_permitted(&shared, offer.slot.instance_id, |_| {
+                let mut renewed = shared.peer.clone();
+                renewed.verified_at_unix += 2;
+                renewed.tags = vec!["tag:lab".into()];
+                assert!(state.record_peer_check(&shared, Some(&mut renewed), now_unix()));
+                let mut policy = both.clone();
+                policy.inactive_tags.extend(excluded.map(str::to_owned));
+                state.store.change_peer_tag_policy(&policy).unwrap();
+                let mut fresh = shared.peer.clone();
+                fresh.verified_at_unix += 1;
+                Some(fresh)
+            });
+            assert_eq!(allowed, excluded.is_none());
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn peer_tag_policy_file_offer_cannot_publish_after_cancellation_or_transport_replacement() {
+        let (dir, state, shared) = file_session(AuthMode::UnattendedPin);
+        state
+            .store
+            .change_peer_tag_policy(&office_policy())
+            .unwrap();
+        let offer = register_offer(&shared);
+        assert!(!offer_tags_permitted(
+            &shared,
+            offer.slot.instance_id,
+            |_| {
+                shared.cancel_file_transfer("offer");
+                None
+            }
+        ));
+        assert!(shared.live_file_policy().is_some());
+        drop(offer);
+        let offer = register_offer(&shared);
+        let old = offer.slot.instance_id;
+        drop(offer);
+        let replacement = register_offer(&shared);
+        assert!(!offer_tags_permitted(&shared, old, |_| None));
+        assert!(shared.live_file_policy().is_some());
+        let replaced_key = replacement.slot.instance_id;
+        assert!(!offer_tags_permitted(&shared, replaced_key, |_| {
+            let mut inner = state.inner.lock().unwrap();
+            inner.active.as_mut().unwrap().scope_held = Arc::default();
+            None
+        }));
+        let inner = state.inner.lock().unwrap();
+        assert_eq!(inner.active.as_ref().unwrap().peer, shared.peer);
+        drop(inner);
+        assert!(shared.live_file_policy().is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn peer_tag_policy_paused_files_reject_revocation_and_expired_node_proof() {
+        use super::super::tests::remember_active_device;
+        for revoke in [true, false] {
+            let (dir, state, shared) = file_session(AuthMode::RememberedDevice);
+            let devices = remember_active_device(&state, now_unix(), false);
+            let shared = shared.with_devices(devices, None);
+            let mut policy = office_policy();
+            policy.inactive_tags.clone_from(&policy.tags);
+            state.store.change_peer_tag_policy(&policy).unwrap();
+            let offer = register_offer(&shared);
+            let allowed = |expected| {
+                assert_eq!(shared.live_file_policy().is_some(), expected);
+                assert_eq!(
+                    offer_tags_permitted(&shared, offer.slot.instance_id, |_| panic!(
+                        "unexpected CLI"
+                    )),
+                    expected
+                );
+                assert_eq!(
+                    state
+                        .file_stream_scope(&shared.session_id, &shared.peer)
+                        .is_some(),
+                    expected
+                );
+                assert_eq!(state.record_peer_check(&shared, None, now_unix()), expected);
+            };
+            allowed(true);
+            if revoke {
+                let id = &state.store.device_access(now_unix()).unwrap().devices[0].id;
+                state.store.revoke_remembered_device(id).unwrap();
+            } else {
+                state
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .active
+                    .as_mut()
+                    .unwrap()
+                    .peer
+                    .ttl_secs = 0;
+            }
+            allowed(false);
+            state.finish_session(&shared.session_id);
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn peer_tag_policy_paused_file_offers_and_actions_obey_per_pc_rules() {
+        use super::super::tests::{set_cap, set_rule};
+        use tailnet_desk_protocol::PeerInboundPolicy;
+        for mode in [AuthMode::UnattendedPin, AuthMode::HostApprovalPopup] {
+            let (dir, state, shared) = file_session(mode);
+            let offer = register_offer(&shared);
+            let session = &shared.peer;
+            let store = shared.store();
+            let mut policy = office_policy();
+            policy.inactive_tags.clone_from(&policy.tags);
+            store.change_peer_tag_policy(&policy).unwrap();
+            let key = offer.slot.instance_id;
+            let no_lookup = || offer_tags_permitted(&shared, key, |_| panic!("unexpected CLI"));
+            for (rule, allowed) in [
+                (PeerInboundPolicy::Blocked, false),
+                (
+                    PeerInboundPolicy::AlwaysApprove,
+                    mode == AuthMode::HostApprovalPopup,
+                ),
+                (PeerInboundPolicy::Trusted, true),
+            ] {
+                set_rule(&state, session, rule);
+                assert_eq!(no_lookup(), allowed);
+                assert_eq!(shared.live_file_policy().is_some(), allowed);
+            }
+            for capped in [true, false] {
+                set_cap(&state, session, capped);
+                assert_eq!(no_lookup(), !capped);
+                assert_eq!(shared.live_file_policy().is_some(), !capped);
+            }
+            assert!(state.record_peer_check(&shared, None, now_unix()));
+            assert!(no_lookup());
+            policy.blocked_tags.push("tag:guest".into());
+            store.change_peer_tag_policy(&policy).unwrap();
+            assert!(shared.live_file_policy().is_none());
+            assert!(!offer_tags_permitted(&shared, key, |_| Some(
+                session.clone()
+            )));
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn peer_tag_policy_expired_consumed_or_replaced_attachment_cannot_publish() {
+        let registry = FileTransferRegistry::new();
+        let peer = sample_peer();
+        let register = || {
+            registry
+                .register("s", &peer, "file".into(), Zeroizing::new("token".into()))
+                .unwrap()
+        };
+        let check = || {
+            registry
+                .pending_attachment("s", "file", "token", &peer)
+                .unwrap()
+        };
+        let pending = register();
+        let expired = check();
+        registry.lock().active.get_mut("file").unwrap().expires_at = Instant::now();
+        assert!(!expired.publish(|| panic!("expired attachment")));
+        assert!(expired.claim().is_none());
+        drop(pending);
+
+        let pending = register();
+        let replaced = check();
+        drop(pending);
+        let _next = register();
+        assert!(!replaced.publish(|| panic!("reused transfer ID")));
+        assert!(replaced.claim().is_none());
+        let duplicate = check();
+        let _claimed = check().claim().unwrap();
+        assert!(!duplicate.publish(|| panic!("token already consumed")));
+        assert!(duplicate.claim().is_none());
     }
 
     #[test]
@@ -2227,7 +3532,7 @@ mod tests {
         assert!(verify_partial_in_dir(&file, &actual_b).is_err());
         mark_for_deletion(&file).unwrap();
         drop(file);
-        assert!(!file_path.exists());
+        assert!(gone(&file_path));
         let _ = fs::remove_dir_all(&dir_a);
         let _ = fs::remove_dir_all(&dir_b);
 

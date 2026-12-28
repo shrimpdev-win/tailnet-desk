@@ -1,15 +1,27 @@
+#[cfg(not(test))]
+use super::scope::keys_unheard;
 use super::{
-    tracking::Held, InputError, InputEvent, ModifierTracker, MouseButtonKind, VirtualDesktopBounds,
+    tracking::{Held, SmallPair},
+    InputError, InputEvent, ModifierTracker, MouseButtonKind, VirtualDesktopBounds,
 };
-use windows::Win32::UI::{
-    HiDpi::{
-        SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT,
-        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
-    },
-    Input::KeyboardAndMouse::*,
-    WindowsAndMessaging::{
-        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-        SM_YVIRTUALSCREEN, XBUTTON1, XBUTTON2,
+#[cfg(test)]
+use crate::tests::desktop::{keys_unheard, send as insert};
+#[cfg(not(test))]
+use std::sync::{Mutex, PoisonError};
+use tailnet_desk_protocol::MonitorInfo;
+use windows::Win32::{
+    Foundation::POINT,
+    Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFOEXW, MONITOR_DEFAULTTONULL},
+    UI::{
+        HiDpi::{
+            SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT,
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        },
+        Input::KeyboardAndMouse::*,
+        WindowsAndMessaging::{
+            GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+            SM_YVIRTUALSCREEN, XBUTTON1, XBUTTON2,
+        },
     },
 };
 
@@ -97,11 +109,14 @@ pub(super) fn physical_dpi() -> Result<DpiGuard, InputError> {
     Ok(DpiGuard(previous))
 }
 
-pub(super) fn validate_desktop(bounds: &VirtualDesktopBounds) -> Result<DpiGuard, InputError> {
-    let guard = physical_dpi()?;
+fn desktop_bounds() -> Result<VirtualDesktopBounds, InputError> {
+    #[cfg(test)]
+    if let Some(bounds) = crate::tests::desktop::layout_bounds() {
+        return Ok(bounds);
+    }
     // SAFETY: These constant metric indices return physical bounds in the active DPI context.
-    let current = unsafe {
-        VirtualDesktopBounds {
+    unsafe {
+        Ok(VirtualDesktopBounds {
             left: GetSystemMetrics(SM_XVIRTUALSCREEN),
             top: GetSystemMetrics(SM_YVIRTUALSCREEN),
             width: GetSystemMetrics(SM_CXVIRTUALSCREEN)
@@ -110,13 +125,50 @@ pub(super) fn validate_desktop(bounds: &VirtualDesktopBounds) -> Result<DpiGuard
             height: GetSystemMetrics(SM_CYVIRTUALSCREEN)
                 .try_into()
                 .map_err(|_| InputError::InvalidBounds)?,
-        }
-    };
-    if current != *bounds {
+        })
+    }
+}
+
+fn screen_at(origin: POINT) -> Option<MONITORINFOEXW> {
+    #[cfg(test)]
+    if let Some(screen) = crate::tests::desktop::layout_screen(origin) {
+        return screen;
+    }
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    // SAFETY: Read-only queries. `cbSize` announces the extended structure, and a point without
+    // a screen never falls back to the primary one.
+    unsafe {
+        let monitor = MonitorFromPoint(origin, MONITOR_DEFAULTTONULL);
+        (!monitor.is_invalid() && GetMonitorInfoW(monitor, (&raw mut info).cast()).as_bool())
+            .then_some(info)
+    }
+}
+
+fn unchanged(monitor: &MonitorInfo) -> bool {
+    let (x, y) = (monitor.origin_x, monitor.origin_y);
+    screen_at(POINT { x, y }).is_some_and(|info| {
+        let now = info.monitorInfo.rcMonitor;
+        let name = info.szDevice.iter().copied().take_while(|&unit| unit != 0);
+        (now.left, now.top) == (x, y)
+            && now.right.abs_diff(now.left) == monitor.width
+            && now.bottom.abs_diff(now.top) == monitor.height
+            && name.eq(monitor.name.encode_utf16())
+    })
+}
+
+/// Every listed screen must still have its name and place, or a click could land on another
+/// one. Windows may have more screens: the list lacks those that cannot be captured. So
+/// absolute positions need the returned bounds of the whole desktop, not those of the list.
+pub(super) fn validate_desktop(
+    monitors: &[MonitorInfo],
+) -> Result<(DpiGuard, VirtualDesktopBounds), InputError> {
+    let guard = physical_dpi()?;
+    if !monitors.iter().all(unchanged) {
         tracing::warn!("Virtual desktop changed, refresh monitor list before pointer input");
         return Err(InputError::InvalidBounds);
     }
-    Ok(guard)
+    Ok((guard, desktop_bounds()?))
 }
 
 pub(super) fn native(key: Held, pressed: bool) -> INPUT {
@@ -152,29 +204,36 @@ pub(super) fn native(key: Held, pressed: bool) -> INPUT {
 fn translate(
     event: &InputEvent,
     point: Option<(i32, i32)>,
-    changes: &[(Held, bool)],
-) -> Result<Vec<INPUT>, InputError> {
-    let mut inputs = Vec::with_capacity(2);
-    match *event {
-        InputEvent::MouseMove { .. } => inputs.push(mouse(
+    changes: &SmallPair<(Held, bool)>,
+) -> Result<SmallPair<INPUT>, InputError> {
+    let inputs = match *event {
+        InputEvent::MouseMove { .. } => SmallPair::One([mouse(
             MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
             0,
             point.ok_or(InputError::InvalidBounds)?,
-        )),
+        )]),
         InputEvent::MouseWheel { delta_x, delta_y } => {
+            let mut wheel = SmallPair::Empty;
             for (delta, flag) in [(delta_y, MOUSEEVENTF_WHEEL), (delta_x, MOUSEEVENTF_HWHEEL)] {
                 if delta != 0 {
-                    inputs.push(mouse(flag, i32::from(delta) as u32, (0, 0)));
+                    wheel.push(mouse(flag, i32::from(delta) as u32, (0, 0)));
                 }
             }
+            wheel
         }
-
-        _ => inputs.extend(changes.iter().map(|&(key, pressed)| native(key, pressed))),
-    }
+        _ => match changes {
+            SmallPair::Empty => SmallPair::Empty,
+            SmallPair::One([(key, pressed)]) => SmallPair::One([native(*key, *pressed)]),
+            SmallPair::Two([(k0, p0), (k1, p1)]) => {
+                SmallPair::Two([native(*k0, *p0), native(*k1, *p1)])
+            }
+        },
+    };
     Ok(inputs)
 }
 
-pub(super) type Sender = fn(&[INPUT]) -> Result<(), (usize, InputError)>;
+/// The flag tells whether these inputs may reach the secure desktop.
+pub(super) type Sender = fn(&[INPUT], bool) -> Result<(), (usize, InputError)>;
 
 pub(super) fn chord_clear(changes: &[(Held, bool)]) -> bool {
     // The session owner separately checks the current desktop and user consent.
@@ -220,12 +279,15 @@ pub(super) fn submit_chord(
     tracker: &mut ModifierTracker,
     queue: &super::PendingReleaseQueue,
     send: Sender,
+    allow_secure_desktop: bool,
 ) -> Result<(), InputError> {
     let inputs: Vec<_> = changes
         .iter()
         .map(|&(key, pressed)| native(key, pressed))
         .collect();
-    queue.run_chord(tracker, changes, || send(&inputs))
+    queue.run_chord(tracker, changes, allow_secure_desktop, || {
+        send(&inputs, allow_secure_desktop)
+    })
 }
 
 pub(super) fn require_active_desktop(allow_secure_desktop: bool) -> Result<(), InputError> {
@@ -236,21 +298,107 @@ pub(super) fn require_active_desktop(allow_secure_desktop: bool) -> Result<(), I
     }
 }
 
-fn send_input_with_policy(
+/// Keys that this process let go of while a window of an administrator was in front. Windows
+/// drops them then, but answers that it took them. So they are still down, and nobody else
+/// knows: for the session they are released, and it goes on as if they were.
+#[derive(Default)]
+struct Unheard(Vec<KEYBDINPUT>);
+
+#[cfg(not(test))]
+fn with_unheard<T>(action: impl FnOnce(&mut Unheard) -> T) -> T {
+    static UNHEARD: Mutex<Unheard> = Mutex::new(Unheard(Vec::new()));
+    action(&mut UNHEARD.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
+/// Tests run side by side, each with its own Windows.
+#[cfg(test)]
+fn with_unheard<T>(action: impl FnOnce(&mut Unheard) -> T) -> T {
+    thread_local!(static UNHEARD: std::cell::RefCell<Unheard> = Default::default());
+    UNHEARD.with_borrow_mut(action)
+}
+
+impl Unheard {
+    fn note(&mut self, inputs: &[INPUT], heard: bool) {
+        for key in inputs.iter().filter_map(key_of) {
+            // Whatever comes after it counts instead: a new press has its own release.
+            self.0.retain(|old| {
+                (old.wVk, old.wScan, old.dwFlags | KEYEVENTF_KEYUP)
+                    != (key.wVk, key.wScan, key.dwFlags | KEYEVENTF_KEYUP)
+            });
+            if !heard && key.dwFlags.contains(KEYEVENTF_KEYUP) {
+                self.0.push(key);
+            }
+        }
+    }
+
+    fn let_go(&mut self) {
+        if self.0.is_empty() || keys_unheard() || require_active_desktop(false).is_err() {
+            return;
+        }
+        let inputs: Vec<_> = self
+            .0
+            .iter()
+            .map(|&ki| INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 { ki },
+            })
+            .collect();
+        let sent = insert(&inputs).min(inputs.len());
+        self.0.drain(..sent);
+    }
+}
+
+/// Characters have no key that could stay down.
+fn key_of(input: &INPUT) -> Option<KEYBDINPUT> {
+    if input.r#type != INPUT_KEYBOARD {
+        return None;
+    }
+    // SAFETY: The tag says that this is the keyboard field.
+    let key = unsafe { input.Anonymous.ki };
+    (!key.dwFlags.contains(KEYEVENTF_UNICODE)).then_some(key)
+}
+
+pub fn has_unheard_keys() -> bool {
+    with_unheard(|unheard| !unheard.0.is_empty())
+}
+
+/// Lets go of what Windows dropped, once an ordinary window is in front. Call it now and then,
+/// also after a session.
+pub fn let_go_of_unheard_keys() {
+    with_unheard(Unheard::let_go);
+}
+
+#[cfg(not(test))]
+fn insert(inputs: &[INPUT]) -> usize {
+    // SAFETY: Each tag matches its initialized union field, and the slice lives through the call.
+    unsafe { SendInput(inputs, size_of::<INPUT>() as i32) as usize }
+}
+
+pub(super) fn send_input(
     inputs: &[INPUT],
     allow_secure_desktop: bool,
 ) -> Result<(), (usize, InputError)> {
     // Check every native insertion, including Drop, partial chord cleanup and retries.
     require_active_desktop(allow_secure_desktop).map_err(|error| (0, error))?;
-    #[cfg(not(test))]
-    // SAFETY: Each tag matches its initialized union field, and the slice lives through the call.
-    let sent = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) } as usize;
-    #[cfg(test)]
-    let sent = crate::tests::desktop::send(inputs);
+    let send = || (insert(inputs), std::io::Error::last_os_error());
+    let (sent, error) = if inputs.iter().any(|input| key_of(input).is_some()) {
+        // Locked until the keys are sent, or an old release could still come after a new press.
+        with_unheard(|unheard| {
+            unheard.let_go();
+            // Asked before: what arrived must not be sent again, the person at the PC may press
+            // it too.
+            let lets_go = |key: KEYBDINPUT| key.dwFlags.contains(KEYEVENTF_KEYUP);
+            let heard = !(inputs.iter().filter_map(key_of).any(lets_go) && keys_unheard());
+            let result = send();
+            unheard.note(&inputs[..result.0.min(inputs.len())], heard);
+            result
+        })
+    } else {
+        send()
+    };
     if sent == inputs.len() {
         return Ok(());
     }
-    let error = std::io::Error::last_os_error();
     Err((
         sent,
         InputError::Win32(format!(
@@ -258,14 +406,6 @@ fn send_input_with_policy(
             inputs.len()
         )),
     ))
-}
-
-pub(super) fn send_input(inputs: &[INPUT]) -> Result<(), (usize, InputError)> {
-    send_input_with_policy(inputs, false)
-}
-
-pub(super) fn send_input_secure(inputs: &[INPUT]) -> Result<(), (usize, InputError)> {
-    send_input_with_policy(inputs, true)
 }
 
 pub(super) fn submit_with_policy(
@@ -285,13 +425,19 @@ pub(super) fn submit_with_policy(
     if inputs.is_empty() {
         return Ok(());
     }
-    let result = send(&inputs);
+    let allow_secure_desktop = allow_secure_desktop && tracker.may_reach_winlogon(&changes);
+    if matches!(changes[..], [(key, false)] if !tracker.holds(key)) {
+        // Its press was dropped, or it was let go already. The person at the PC may hold it.
+        return require_active_desktop(allow_secure_desktop);
+    }
+    let result = send(&inputs, allow_secure_desktop);
     let sent = result
         .as_ref()
         .err()
         .map_or(inputs.len(), |(count, _)| *count);
+    let on_winlogon = allow_secure_desktop && super::scope::thread_on_winlogon();
     for (key, pressed) in changes.into_iter().take(sent) {
-        tracker.record(key, pressed);
+        tracker.record_on(key, pressed, on_winlogon);
     }
     result.map_err(|(_, error)| error)
 }
@@ -310,7 +456,10 @@ pub(super) fn submit(
 mod tests {
     use super::*;
 
-    fn translate(event: &InputEvent, point: Option<(i32, i32)>) -> Result<Vec<INPUT>, InputError> {
+    fn translate(
+        event: &InputEvent,
+        point: Option<(i32, i32)>,
+    ) -> Result<SmallPair<INPUT>, InputError> {
         super::translate(event, point, &ModifierTracker::new().changes(event))
     }
 
@@ -429,8 +578,73 @@ mod tests {
     }
 
     #[test]
+    fn left_drag_crosses_offset_mixed_dpi_seam_on_the_requested_pixels() {
+        let screen = |id, (origin_x, origin_y), (width, height), dpi_scale_percent| MonitorInfo {
+            id,
+            name: format!(r"\\.\DISPLAY{id}"),
+            origin_x,
+            origin_y,
+            width,
+            height,
+            dpi_scale_percent,
+            is_primary: id == 2,
+            is_virtual: false,
+        };
+        let screens = [
+            screen(1, (-480, -160), (480, 800), 100),
+            screen(2, (0, 0), (7680, 4320), 175),
+        ];
+        let bounds = VirtualDesktopBounds::from_monitors(&screens).unwrap();
+        thread_local! {
+            static SENT: std::cell::Cell<Option<MOUSEINPUT>> = const { std::cell::Cell::new(None) };
+        }
+        let mut tracker = ModifierTracker::new();
+        let mut inject = |event: InputEvent| {
+            let point = crate::position(&event, &screens, &bounds, &bounds).unwrap();
+            submit(&event, point, &mut tracker, |inputs, _| {
+                assert_eq!(inputs.len(), 1);
+                assert_eq!(inputs[0].r#type, INPUT_MOUSE);
+                // SAFETY: The mouse tag identifies the initialized union field.
+                let mouse = unsafe { inputs[0].Anonymous.mi };
+                assert!(SENT.replace(Some(mouse)).is_none());
+                Ok(())
+            })
+            .unwrap();
+            SENT.take().unwrap()
+        };
+        let left = |pressed| InputEvent::MouseButton {
+            button: MouseButtonKind::Left,
+            pressed,
+        };
+        // Click, then drag both ways and release on the first pixel across the seam.
+        // At x=0, rounding to 3855 would still place the cursor at x=-1.
+        for path in [&[0][..], &[-24, -2, -1, 0], &[24, 1, 0, -1]] {
+            for (index, &x) in path.iter().enumerate() {
+                let m = &screens[usize::from(x >= 0)];
+                let moved = inject(InputEvent::MouseMove {
+                    monitor_id: m.id,
+                    norm_x: (x - m.origin_x) as f32 / (m.width - 1) as f32,
+                    norm_y: (120 - m.origin_y) as f32 / (m.height - 1) as f32,
+                });
+                assert_eq!(
+                    moved.dwFlags,
+                    MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK
+                );
+                let actual_x = bounds.left + ((moved.dx * bounds.width as i32) >> 16);
+                let actual_y = bounds.top + ((moved.dy * bounds.height as i32) >> 16);
+                assert_eq!((actual_x, actual_y), (x, 120));
+                if index == 0 {
+                    assert_eq!(inject(left(true)).dwFlags, MOUSEEVENTF_LEFTDOWN);
+                }
+            }
+            assert_eq!(inject(left(false)).dwFlags, MOUSEEVENTF_LEFTUP);
+        }
+        assert!(!tracker.has_pressed_inputs());
+    }
+
+    #[test]
     fn explicit_ime_toggle_pairs_are_virtual_keys_only() {
-        for vk in [0x15, 0x19] {
+        for vk in [0x13, 0x15, 0x19] {
             let event = InputEvent::Key {
                 scancode: 0x38,
                 extended: true,
@@ -454,7 +668,7 @@ mod tests {
             }
             let queue = crate::PendingReleaseQueue::new();
             let mut tracker = ModifierTracker::new();
-            assert!(submit(&event, None, &mut tracker, |_| Err((
+            assert!(submit(&event, None, &mut tracker, |_, _| Err((
                 1,
                 InputError::Win32("partial".into())
             )))
@@ -462,10 +676,10 @@ mod tests {
             tracker.drain_into_queue(&queue);
             assert_eq!(
                 queue
-                    .retry_with(|input| {
+                    .retry_with(|input, _| {
                         // SAFETY: Only a partially inserted virtual key is in this queue.
                         let data = unsafe { input[0].Anonymous.ki };
-                        assert!(matches!(data.wVk.0, 0x15 | 0x19));
+                        assert!(matches!(data.wVk.0, 0x13 | 0x15 | 0x19));
                         assert_eq!(data.dwFlags, KEYEVENTF_KEYUP);
                         Ok(())
                     })
@@ -503,9 +717,9 @@ mod tests {
             ch: '🦀', pressed
         };
         let senders: [Sender; 3] = [
-            |_| Err((0, InputError::Win32("none".into()))),
-            |_| Err((1, InputError::Win32("partial".into()))),
-            |_| Ok(()),
+            |_, _| Err((0, InputError::Win32("none".into()))),
+            |_, _| Err((1, InputError::Win32("partial".into()))),
+            |_, _| Ok(()),
         ];
         for (n, &send) in senders.iter().enumerate() {
             let mut tracker = ModifierTracker::new();

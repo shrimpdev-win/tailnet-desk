@@ -1,24 +1,53 @@
 /* Group current-session transfers from the local user perspective. IPC uses client directions ('send': local->remote, 'receive': remote->local). */
 (() => {
   'use strict';
-  const { $, h, t, ipc } = window.TD;
+  const { $, h, t, ipc, transferProgress } = window.TD;
   const stages = ['queued', 'selecting', 'hashing', 'offered', 'transferring'];
   const activeState = state => stages.includes(state);
 
   function create({ sessionId, peerName, canRequest, canFile, sendBlock, acceptsDrops, fmtSize, focusCanvas, open, close,
-    canRemoteReveal = () => false, revealBlock = () => '' }) {
+    onTransfer, showTransfer = () => true,
+    canRemoteReveal = () => false, revealBlock = () => '', canHandOff = () => false, handOffBlock = () => '',
+    dropTarget = () => null, releaseInput = () => {} }) {
     const fcard = $('#fcard'), drop = $('#drop'), badge = $('#flist-n'), manager = $('#b-file');
     const send = $('#file-send'), input = $('#file-pick'), request = $('#file-request');
     const sendTab = $('#file-received'), receiveTab = $('#file-sent');
-    const records = new Map(), dismissed = new Set(), revealing = new Set();
+    const records = new Map(), dismissed = new Set(), revealing = new Set(), copying = new Set();
+    // A reconnect can remove an active row before its old completion arrives.
+    // A transfer ID never regains remote actions during this viewer session.
+    const expiredUploads = new Set();
+    const expired = r => r.direction === 'send' && expiredUploads.has(r.id);
     let snapshot = 0, picking = false, requesting = false, manual = false, reading = false, readError = false, dragError = false;
     const receiving = () => !$('#sent-panel').hidden;
     const direction = () => receiving() ? 'receive' : 'send';
     const items = () => Array.from(records.values()).reverse();
-    const activeCount = () => items().filter(r => activeState(r.state)).length;
+    let browserPick = null, nativePause = '';
+
+    function blockPicker(reason) {
+      if (browserPick) browserPick.block ||= reason;
+      if (picking) nativePause ||= reason;
+    }
 
     function refresh() {
-      const count = activeCount();
+      // A browser chooser can outlive a pause, even with the file panel closed.
+      if (browserPick && !canFile()) browserPick.block ||= sendBlock();
+      let count = 0, bytes = 0, total = 0, known = true, inbound;
+      for (const r of records.values()) {
+        if (!activeState(r.state)) continue;
+        if (r.direction === 'receive') inbound = r;
+        count++;
+        if (known && !transferProgress.measurable(r.state, r.sent, r.total)) known = false;
+        if (known) {
+          // Both directions use bytesSent. Do not average percentages across unequal files.
+          bytes += Math.min(r.sent, r.total);
+          total += r.total;
+        }
+      }
+      if (onTransfer && !destroyed) {
+        const percent = known && total ? transferProgress.percent(bytes, total) : null;
+        if (showTransfer()) onTransfer(count, percent);
+        else onTransfer(0, null);
+      }
       badge.hidden = !count;
       badge.textContent = count > 99 ? '99+' : String(count);
       const suffix = count ? ' · ' + t('진행 중 {n}건', { n: count }) : '';
@@ -35,7 +64,6 @@
       $('#file-send-hint').textContent = !allowed ? sendBlock()
         : picking ? t('처리 중…')
         : dragError ? t('드래그 앤 드롭을 사용할 수 없습니다') : '';
-      const inbound = items().find(r => r.direction === 'receive' && activeState(r.state));
       const selecting = requesting || inbound?.state === 'selecting';
       request.disabled = !allowed || !canRequest() || selecting || !!inbound;
       request.setAttribute('aria-busy', String(selecting));
@@ -44,50 +72,103 @@
       $('#file-refresh').disabled = reading;
       for (const pane of [$('#sent-panel'), $('#received-panel')]) pane.setAttribute('aria-busy', String(reading));
       for (const button of fcard.querySelectorAll('.file-retry')) button.disabled = receiving() ? request.disabled : send.disabled;
-      const tip = revealLabel();
-      for (const button of fcard.querySelectorAll('.file-remote-reveal')) {
-        syncReveal(button);
-        button.setAttribute('aria-label', tip);
-        button.dataset.tip = tip;
-      }
+      for (const button of fcard.querySelectorAll('.file-remote-reveal, .file-remote-copy')) syncRemote(button);
     }
 
+    const expiredHint = () => ipc.errText('Remote transfer expired');
+    const current = r => !destroyed && !expired(r) && records.get(r.id) === r;
     const revealLabel = () => (!canRemoteReveal() && revealBlock()) || t('원격 PC에서 파일 위치 열기');
-    function syncReveal(button) {
-      const busy = revealing.has(button.dataset.tid);
-      button.disabled = !canRemoteReveal() || busy;
+    const copyLabel = () => (!canHandOff() && handOffBlock()) || t('원격 PC 경로 복사');
+    function syncRemote(button) {
+      const r = records.get(button.dataset.tid);
+      const copy = button.classList.contains('file-remote-copy');
+      const revoked = expired(r);
+      const busy = !revoked && (copy ? copying : revealing).has(r);
+      const label = revoked ? expiredHint() : copy ? copyLabel() : revealLabel();
+      button.disabled = revoked || !(copy ? canHandOff() : canRemoteReveal()) || busy;
       button.setAttribute('aria-busy', String(busy));
+      button.setAttribute('aria-label', label);
+      button.dataset.tip = label;
     }
-    async function revealRemote(id) {
-      if (!canRemoteReveal() || revealing.has(id)) return;
-      revealing.add(id);
+    // A resume retains the session ID, not the host's grants for earlier uploads.
+    function remoteDisconnected() {
+      ++snapshot;
+      reading = false;
+      for (const r of records.values()) if (r.direction === 'send') expiredUploads.add(r.id);
+      if (rowDrag?.record.direction === 'send') endRowDrag();
+      dropping = null;
+      revealing.clear();
+      copying.clear();
+      renderList();
+      refresh();
+    }
+    function remoteError(r, e, key) {
+      if (destroyed || expired(r)) return;
+      if (ipc.rawErr(e) === 'Remote transfer expired') {
+        expiredUploads.add(r.id);
+        renderList();
+        if (records.get(r.id) === r) TD.toast(expiredHint(), 'warn', { key });
+      } else if (!current(r)) return;
+      else if (key === 'remote-reveal') TD.toast(t('폴더를 열 수 없습니다') + ' · ' + ipc.errText(e), 'err');
+      else TD.toast(ipc.errText(e), 'err', { key });
+    }
+    async function copyRemote(r) {
+      if (!current(r) || !canHandOff() || copying.has(r)) return;
+      copying.add(r);
       refresh();
       try {
-        await ipc.revealRemoteTransfer(sessionId, id);
+        await ipc.copyRemoteTransferPath(sessionId, r.id);
+        if (current(r)) TD.toast(t('원격 PC에 경로를 복사했습니다'), 'ok', { key: 'remote-copy' });
+      } catch (e) { remoteError(r, e, 'remote-copy'); }
+      finally { if (copying.delete(r)) refresh(); }
+    }
+    async function revealRemote(r) {
+      if (!current(r) || !canRemoteReveal() || revealing.has(r)) return;
+      revealing.add(r);
+      refresh();
+      try {
+        await ipc.revealRemoteTransfer(sessionId, r.id);
+        if (!current(r)) return;
         focusCanvas();
         TD.toast(t('원격 PC에서 폴더를 열었습니다'), 'ok', { key: 'remote-reveal' });
-      } catch (e) { TD.toast(t('폴더를 열 수 없습니다') + ' · ' + ipc.errText(e), 'err'); }
-      finally { revealing.delete(id); refresh(); }
+      } catch (e) { remoteError(r, e, 'remote-reveal'); }
+      finally { if (revealing.delete(r)) refresh(); }
     }
 
     // A picker result or a second event channel may trail a more recent progress notification.
-    function update(x, quiet = false) {
-      if (!x || x.isHost || x.sessionId !== sessionId || !x.transferId || dismissed.has(x.transferId)) return;
+    function update(x, quiet = false, stale = false) {
+      if (destroyed || !x || x.isHost || x.sessionId !== sessionId || !x.transferId || dismissed.has(x.transferId)) return;
       const old = records.get(x.transferId);
-      const r = { id: x.transferId, direction: x.direction || 'send', name: x.savedName || x.fileName || t('파일 선택'), total: x.totalBytes || 0,
-        sent: x.bytesSent || 0, bps: x.bytesPerSec || 0, state: x.state, error: x.error || null };
+      // A duplicate, older progress event or superseded snapshot can still withdraw a grant.
+      if (x.remoteExpired && !expiredUploads.has(x.transferId)) {
+        expiredUploads.add(x.transferId);
+        if (!quiet && old?.state === 'done') renderList();
+      }
+      if (stale || (old && !activeState(old.state))) return;
+      const r = { id: x.transferId, direction: x.direction || 'send', name: x.savedName || x.fileName || t('파일 선택'), total: x.totalBytes,
+        sent: x.bytesSent, bps: x.bytesPerSec || 0, state: x.state, error: x.error || null, pathCopied: !!x.pathCopied };
       if (old) {
         const oldStage = stages.indexOf(old.state), nextStage = stages.indexOf(r.state);
-        if (!activeState(old.state) || (activeState(r.state) &&
-            (oldStage > nextStage || (old.state === r.state && old.sent > r.sent)))) return;
-        if (old.state === r.state && old.sent === r.sent && old.bps === r.bps && old.total === r.total && old.name === r.name) return;
+        if (activeState(r.state) && (oldStage > nextStage || (old.state === r.state && old.sent > r.sent))) return;
+        if (old.state === r.state && old.sent === r.sent && old.bps === r.bps && old.total === r.total && old.name === r.name && old.pathCopied === r.pathCopied) return;
       }
       records.set(r.id, r);
-      const completed = items().filter(item => !activeState(item.state));
-      if (completed.length > 20) records.delete(completed.at(-1).id);
+      let removed;
+      if (!activeState(r.state) && records.size > 20) {
+        let first, completed = 0;
+        for (const item of records.values()) {
+          if (activeState(item.state)) continue;
+          first ??= item;
+          if (++completed > 20) { removed = first; records.delete(first.id); break; }
+        }
+      }
       if (quiet) return;
-      if (r.direction === direction()) {
-        if (old && old.state === r.state && activeState(r.state)) tickRow(r);
+      if (r.direction === 'send' && r.state === 'done' && r.pathCopied && !expired(r)) {
+        TD.toast(t('보낸 파일 경로를 원격 클립보드에 복사했습니다'), 'ok', { key: 'sent-file-path-copied' });
+      }
+      // A completion on the other tab can evict a visible row, including its actions.
+      if (r.direction === direction() || removed?.direction === direction()) {
+        if (old && old.state === r.state && old.name === r.name && old.total === r.total && activeState(r.state)) tickRow(r);
         else renderList();
       }
       refresh();
@@ -98,12 +179,28 @@
       reading = true; readError = false; refresh();
       try {
         const list = await ipc.listSessionTransfers(sessionId);
-        if (revision !== snapshot || !Array.isArray(list)) return;
-        for (const x of list.slice().reverse()) {
-          if (records.get(x.transferId) === previous.get(x.transferId)) update(x, true);
+        if (!Array.isArray(list)) return;
+        if (revision !== snapshot) {
+          for (const x of list) if (x.remoteExpired) update(x, false, true);
+          return;
+        }
+        const listed = new Set();
+        for (let i = list.length - 1; i >= 0; i--) {
+          const x = list[i];
+          if (x.isHost || x.sessionId !== sessionId) continue;
+          listed.add(x.transferId);
+          // A terminal snapshot can repair a lost completion even when a
+          // progress event arrived during the read. Never undo newer progress.
+          const stale = activeState(x.state) && records.get(x.transferId) !== previous.get(x.transferId);
+          update(x, true, stale);
+        }
+        // The native list includes every live job but only recent history.
+        for (const [id, old] of previous) {
+          if (activeState(old.state) && !listed.has(id) && records.get(id) === old) records.delete(id);
         }
         // Keep live events newer than the request ahead of restored history.
-        const newer = items().reverse().filter(r => !previous.has(r.id) && !list.some(x => x.transferId === r.id));
+        const newer = [];
+        for (const [id, r] of records) if (!previous.has(id) && !listed.has(id)) newer.push(r);
         for (const r of newer) { records.delete(r.id); records.set(r.id, r); }
       } catch {
         if (revision === snapshot) readError = true;
@@ -112,42 +209,46 @@
       }
     }
 
-    const pctOf = (r) => (r.total ? Math.min(100, Math.floor((r.sent / r.total) * 100)) : r.state === 'done' ? 100 : 0);
-    function metaOf(r) {
-      if (r.state === 'selecting') return t('원격 PC에서 선택 중…');
-      if (activeState(r.state)) return `${pctOf(r)}% · ${r.bps ? fmtSize(r.bps) + '/s' : r.state === 'hashing' ? t('확인 중') : r.state === 'queued' ? t('대기') : '…'}`;
-      if (r.state === 'done') return fmtSize(r.total) + ' · ' + t(r.direction === 'send' ? '보냄' : '받음');
+    function resultOf(r) {
+      if (r.state === 'done') return fmtSize(r.total) + ' · ' + t(r.direction === 'send' ? (r.pathCopied ? '보냄 · 경로 복사됨' : '보냄') : '받음')
+        + (expired(r) ? ' · ' + t('이전 연결') : '') + (r.error ? ' · ' + ipc.errText(r.error) : '');
+      if (r.state === 'failed' && /^Completion unconfirmed/.test(r.error)) return ipc.errText(r.error); // 상대가 저장했을 수도 있어 실패라고 하지 않음
       if (r.state === 'failed') return t('실패') + (r.error ? ' · ' + ipc.errText(r.error) : '');
       return t('취소됨');
     }
     function tickRow(r) {
       const row = fcard.querySelector(`[data-tid="${CSS.escape(r.id)}"]`); if (!row) return;
-      row.querySelector('.fr-meta').textContent = TD.safeDisplay(metaOf(r));
-      const pb = row.querySelector('.fbar'); if (pb) { pb.value = pctOf(r); pb.setAttribute('aria-label', `${TD.safeDisplay(r.name)} ${pctOf(r)}%`); }
+      transferProgress.paint(row.querySelector('.fr-meta'), row.querySelector('.fbar'), r.name, r.state, r.sent, r.total, r.bps);
     }
     function rowEl(r) {
-      const btns = [];
-      if (activeState(r.state)) btns.push(TD.ib('close', t(r.direction === 'receive' ? '{file} 받기 취소' : '{file} 전송 취소', { file: r.name }), () => ipc.cancelFileTransfer(r.id).catch((e) => TD.toast(ipc.errText(e), 'err')), { sm: true, tip: t('취소') }));
+      const btns = [], active = activeState(r.state);
+      if (active) btns.push(TD.ib('close', t(r.direction === 'receive' ? '{file} 받기 취소' : '{file} 전송 취소', { file: r.name }), () => ipc.cancelFileTransfer(r.id).catch((e) => TD.toast(ipc.errText(e), 'err')), { sm: true, tip: t('취소') }));
       else if (r.state === 'done' && r.direction === 'send') {
-        const btn = TD.ib('folder', revealLabel(), () => revealRemote(r.id), { sm: true, cls: 'file-remote-reveal', data: { tid: r.id } });
-        syncReveal(btn);
-        btns.push(btn);
+        const own = [TD.ib('copy', copyLabel(), () => copyRemote(r), { sm: true, cls: 'file-remote-copy', data: { tid: r.id } }),
+          TD.ib('folder', revealLabel(), () => revealRemote(r), { sm: true, cls: 'file-remote-reveal', data: { tid: r.id } })];
+        own.forEach(syncRemote);
+        btns.push(...own);
       } else if (r.state === 'done') {
-        btns.push(TD.ib('folder', t('내 PC에서 파일 위치 열기'), () => ipc.openTransferFolder(r.id).catch((e) => TD.toast(t('폴더를 열 수 없습니다') + ' · ' + ipc.errText(e), 'err')), { sm: true }));
         btns.push(TD.ib('copy', t('내 PC 경로 복사'), () => ipc.copyTransferPath(r.id).then(() => TD.toast(t('경로를 복사했습니다'), 'ok', { key: 'copy-path' })).catch((e) => TD.toast(ipc.errText(e), 'err')), { sm: true }));
+        btns.push(TD.ib('folder', t('내 PC에서 파일 위치 열기'), () => ipc.openTransferFolder(r.id).catch((e) => TD.toast(t('폴더를 열 수 없습니다') + ' · ' + ipc.errText(e), 'err')), { sm: true }));
       } else if (r.state === 'failed') {
         // Drop authorization is single-use. A retry starts a new selection and keeps the failed row.
         const isReceive = r.direction === 'receive';
         btns.push(TD.ib('retry', t(isReceive ? '{file} 다시 가져오기' : '{file} 다시 보내기', { file: r.name }), isReceive ? requestFiles : pickFiles, { sm: true, cls: 'file-retry', tip: t(isReceive ? '다시 가져오기' : '다시 보내기') }));
       }
-      if (!activeState(r.state)) btns.push(TD.ib('close', t('목록에서 지우기'), () => forget(r.id), { sm: true }));
+      if (!active) btns.push(TD.ib('close', t('목록에서 지우기'), () => forget(r.id), { sm: true }));
+      const result = active ? null : resultOf(r);
+      const meta = h('span', { class: 'fr-meta ell', text: result, attrs: { 'data-tip': expired(r) && r.state === 'done' ? expiredHint() : r.error ? result : null } });
+      const bar = active ? h('progress', { class: 'fbar', attrs: { max: '100' } }) : null;
+      if (bar) transferProgress.paint(meta, bar, r.name, r.state, r.sent, r.total, r.bps);
+      const showSize = r.state !== 'done' && Number.isFinite(r.total) && r.total >= 0;
       return h('li', { class: 'frow ' + r.state, data: { tid: r.id } }, [
         TD.icon(r.direction === 'send' ? 'upload' : 'download', true),
         h('span', { class: 'fr-tx' }, [
-          h('span', { class: 'fr-name ell', text: r.name, attrs: { 'data-tip': r.name + ' · ' + fmtSize(r.total), 'data-tip-one': '' } }),
-          h('span', { class: 'fr-meta ell', text: metaOf(r), attrs: r.error ? { 'data-tip': metaOf(r) } : {} })]),
+          h('span', { class: 'fr-name ell', text: r.name, attrs: { 'data-tip': showSize ? r.name + ' · ' + fmtSize(r.total) : r.name, 'data-tip-one': '' } }),
+          meta]),
         h('span', { class: 'fr-acts' }, btns),
-        activeState(r.state) ? h('progress', { class: 'fbar', attrs: { max: '100', value: String(pctOf(r)), 'aria-label': `${r.name} ${pctOf(r)}%` } }) : null,
+        bar,
       ]);
     }
 
@@ -161,9 +262,17 @@
       const index = focused ? Array.from(focused.parentElement.children).indexOf(focused) : -1;
       const offset = list.scrollTop;
       list.hidden = !rows.length;
-      empty.hidden = !!rows.length;
-      empty.textContent = t(readError ? '전송 기록을 불러오지 못했습니다' : reading ? '확인 중'
-        : receiving() ? '아직 받은 파일이 없습니다' : '아직 보낸 파일이 없습니다');
+      empty.hidden = !!rows.length && !readError; // Old rows stay, with a note that they may be out of date.
+      const retryFocused = empty.contains(document.activeElement);
+      empty.classList.toggle('is-error', readError);
+      if (readError) {
+        const retry = h('button', { class: 'btn sm', type: 'button', text: t('다시 시도'), on: { click: sync } });
+        empty.replaceChildren(h('span', { text: t('전송 기록을 불러오지 못했습니다') }), retry);
+        if (retryFocused && !empty.hidden) retry.focus({ preventScroll: true });
+      } else {
+        empty.textContent = t(reading ? '확인 중' : receiving() ? '아직 받은 파일이 없습니다' : '아직 보낸 파일이 없습니다');
+      }
+      if (retryFocused && (!readError || empty.hidden)) (receiving() ? receiveTab : sendTab).focus({ preventScroll: true });
       list.replaceChildren(...rows.map(rowEl));
       list.scrollTop = offset;
       if (id) {
@@ -197,6 +306,7 @@
       switchTab(false, false);
     }
     function closed() {
+      endRowDrag();
       showDrop(false);
       $('#received-list').replaceChildren();
       $('#sent-list').replaceChildren();
@@ -248,29 +358,129 @@
         catch (e) { fail(e); }
       }));
     }
-    function fail(e) {
-      TD.toast(t('파일 보내기 실패') + ' · ' + ipc.errText(e), 'err', { key: 'file-fail' });
+    function fail(e, fallback) {
+      TD.toast(t('파일 보내기 실패') + ' · ' + ipc.errText(e, fallback), 'err', { key: 'file-fail' });
     }
     async function pickFiles() {
       if (picking || denied()) return;
-      if (!ipc.isTauri) { input.click(); return; }
+      if (!ipc.isTauri) { browserPick = { block: '' }; input.click(); return; }
       picking = true;
       refresh();
       try {
         const list = await ipc.pickAndSendFiles(sessionId);
         if (Array.isArray(list)) list.forEach(x => update(x));
-      } catch (e) { fail(e); }
-      finally { picking = false; refresh(); }
+      } catch (e) {
+        // Only permit failures can be explained by a pause during this pick.
+        // A changed connection alone can also mean a desktop or socket change.
+        const raw = ipc.rawErr(e);
+        const changed = raw === 'Connection changed during file selection';
+        if (nativePause && (changed || raw === 'File transfer is unavailable')) {
+          TD.toast(canFile() ? nativePause : sendBlock(), 'warn', { key: 'file-deny' });
+        } else fail(e, changed ? '파일 전송을 사용할 수 없습니다' : undefined);
+      } finally { picking = false; nativePause = ''; refresh(); }
     }
     send.addEventListener('click', pickFiles);
+    input.addEventListener('cancel', () => { browserPick = null; });
     input.addEventListener('change', () => {
-      sendFiles(Array.from(input.files || [], f => f.name));
+      const block = browserPick?.block;
+      browserPick = null;
+      if (block) TD.toast(canFile() ? block : sendBlock(), 'warn', { key: 'file-deny' });
+      else sendFiles(Array.from(input.files || [], f => f.name));
       input.value = '';
     });
 
+    /* Drag a finished row. A received file joins a real Windows drag, so any local app can take it.
+     * A sent file lives on the remote PC, so the drop point goes there and the host drops it. */
+    const ghost = $('#pane-drag-ghost');
+    let rowDrag = null, outbound = false, dropping = null;
+    function markTarget(next) {
+      if (rowDrag.target?.pane !== next?.pane) {
+        rowDrag.target?.pane.classList.remove('file-target');
+        next?.pane.classList.add('file-target');
+      }
+      rowDrag.target = next;
+    }
+    function endRowDrag() {
+      const d = rowDrag;
+      if (!d) return false;
+      markTarget(null);
+      rowDrag = null;
+      if (!d.moving) return false;
+      fcard.classList.remove('row-dragging');
+      ghost.hidden = true;
+      ghost.replaceChildren();
+      if (fcard.hasPointerCapture(d.pointer)) fcard.releasePointerCapture(d.pointer);
+      return true;
+    }
+    async function dragOut(id) {
+      if (outbound) return;
+      outbound = true;
+      try { await ipc.dragTransferOut(id); }
+      catch (e) { TD.toast(ipc.errText(e), 'err', { key: 'row-drag' }); }
+      // The drop event for our own window can trail the answer.
+      finally { setTimeout(() => { outbound = false; }, 300); }
+    }
+    async function dropRemote(r, target) {
+      if (dropping || !current(r) || !canHandOff()) return;
+      // Our own pointer must not pull the remote one away during the drop.
+      dropping = r;
+      try {
+        await releaseInput();
+        if (!current(r) || !canHandOff()) return;
+        await ipc.dropRemoteTransfer(sessionId, r.id, target.mid, target.x, target.y);
+        if (!current(r)) return;
+        focusCanvas();
+        TD.toast(t('원격 PC에 파일을 놓았습니다'), 'ok', { key: 'row-drag' });
+      } catch (e) { remoteError(r, e, 'row-drag'); }
+      finally { if (dropping === r) dropping = null; }
+    }
+    function moveRowDrag(e) {
+      const d = rowDrag;
+      if (!d || e.pointerId !== d.pointer) return;
+      if (!(e.buttons & 1)) { endRowDrag(); return; }
+      if (!d.moving) {
+        if (Math.hypot(e.clientX - d.x, e.clientY - d.y) < 6) return;
+        TD.tooltip.hide();
+        if (d.record.direction === 'receive') { rowDrag = null; dragOut(d.record.id); return; }
+        if (expired(d.record) || !canHandOff()) {
+          rowDrag = null;
+          TD.toast(expired(d.record) ? expiredHint() : handOffBlock(), 'warn', { key: 'row-drag' });
+          return;
+        }
+        d.moving = true;
+        fcard.setPointerCapture(d.pointer);
+        fcard.classList.add('row-dragging');
+        d.hint = h('span');
+        ghost.replaceChildren(TD.icon('upload', true), h('span', { class: 'drag-caption' }, [h('strong', { class: 'ell', text: d.record.name }), d.hint]));
+        ghost.hidden = false;
+      }
+      markTarget(dropTarget(e.clientX, e.clientY));
+      d.hint.textContent = t(d.target ? '여기에 놓기' : '원격 화면에 놓으세요');
+      ghost.style.setProperty('--drag-x', e.clientX + 'px');
+      ghost.style.setProperty('--drag-y', e.clientY + 'px');
+      ghost.classList.toggle('flip-x', e.clientX > innerWidth - 238);
+      ghost.classList.toggle('flip-y', e.clientY > innerHeight - 98);
+    }
+    fcard.addEventListener('pointerdown', e => {
+      const row = e.target.closest('.frow.done');
+      if (!row || !e.isPrimary || e.button !== 0 || e.target.closest('button') || dropping || outbound) return;
+      const record = records.get(row.dataset.tid);
+      if (record) rowDrag = { record, pointer: e.pointerId, x: e.clientX, y: e.clientY, moving: false, target: null };
+    });
+    // Text selected elsewhere must not start a browser drag, which would cancel this one.
+    fcard.addEventListener('dragstart', e => e.preventDefault());
+    window.addEventListener('pointermove', moveRowDrag);
+    window.addEventListener('pointerup', e => {
+      if (rowDrag?.pointer !== e.pointerId) return;
+      const { record, target } = rowDrag;
+      if (endRowDrag() && target) dropRemote(record, target);
+    });
+    window.addEventListener('pointercancel', endRowDrag);
+    window.addEventListener('blur', endRowDrag);
+
     let highlighting = false;
     function showDrop(on) {
-      const active = on && acceptsDrops();
+      const active = on && !outbound && acceptsDrops();
       highlighting = active;
       const blocked = active && !canFile();
       drop.hidden = !active || !fcard.hidden;
@@ -290,22 +500,42 @@
     window.addEventListener('drop', (e) => {
       if (!hasFiles(e)) return;
       e.preventDefault(); showDrop(false);
-      if (ipc.isTauri || !acceptsDrops()) return;
+      if (ipc.isTauri || outbound || !acceptsDrops()) return;
       sendFiles(Array.from(e.dataTransfer.files || []).map((f) => f.path || f.name));
     });
+    let dragDropOff = null, destroyed = false;
+    function destroy() {
+      if (destroyed) return;
+      destroyed = true;
+      onTransfer?.(0, null);
+      if (typeof dragDropOff === 'function') {
+        const off = dragDropOff;
+        dragDropOff = null;
+        try { off(); } catch { /* ignore */ }
+      }
+    }
     ipc.onDragDrop((ev) => {
-      if (!acceptsDrops()) { showDrop(false); return; }
+      if (destroyed) return;
+      // A row dragged out of this window must not be sent straight back.
+      if (outbound || !acceptsDrops()) { showDrop(false); return; }
       if (ev.type === 'enter' || ev.type === 'over') showDrop(true);
       else if (ev.type === 'leave') showDrop(false);
       else if (ev.type === 'drop') { showDrop(false); sendFiles(Array.isArray(ev.paths) ? ev.paths : []); }
+    }).then((off) => {
+      if (typeof off !== 'function') return;
+      if (destroyed) { try { off(); } catch { /* ignore */ } }
+      else dragDropOff = off;
     }).catch((e) => {
+      if (destroyed) return;
       dragError = true;
       console.warn('file-manager: native drag-drop listener failed', e);
       refresh();
     });
+    window.addEventListener('pagehide', destroy);
 
-    return { opened, closed, refresh, relabel, sync, progress: x => update(x),
-      size: () => records.size, manual: () => manual };
+    return { cancelDrag: endRowDrag, dropping: () => !!dropping, opened, closed, refresh, relabel, sync, destroy, remoteDisconnected, progress: x => update(x),
+      showSent() { if (receiving()) switchTab(false); },
+      blockPicker, size: () => records.size, manual: () => manual };
   }
   window.TD.fileManager = { create };
 })();

@@ -76,6 +76,53 @@ fn embedded_masks_preserve_rgba_and_external_masks_scale_channels() {
     assert_eq!(decode_dib(&data).unwrap().pixels, [255, 128, 0, 255]);
 }
 
+fn windows_bitmap_v5(duplicate: bool) -> Vec<u8> {
+    let mut data = dib(V5, 4, 2, 32, BI_BITFIELDS, &[]);
+    data[20..24].copy_from_slice(&32u32.to_le_bytes());
+    for (at, mask) in [(40, 0xff0000u32), (44, 0xff00), (48, 0xff)] {
+        data[at..at + 4].copy_from_slice(&mask.to_le_bytes());
+    }
+    if duplicate {
+        data.extend_from_within(40..52);
+    }
+    // The bottom row really does begin with the three mask values.
+    data.extend_from_within(40..52);
+    data.extend_from_slice(&[83, 168, 220, 255]);
+    data.extend_from_slice(&[172, 87, 35, 255, 1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255]);
+    data
+}
+
+#[test]
+fn clipboard_bitmap_v5_with_or_without_repeated_masks_keeps_every_pixel() {
+    for duplicate in [true, false] {
+        let png = dib_to_png(&windows_bitmap_v5(duplicate)).unwrap();
+        assert_eq!(
+            decode_png(&png.png_bytes).unwrap().0.pixels,
+            [
+                35, 87, 172, 255, 3, 2, 1, 255, 6, 5, 4, 255, 9, 8, 7, 255, 255, 0, 0, 255, 0, 255,
+                0, 255, 0, 0, 255, 255, 220, 168, 83, 255,
+            ]
+        );
+    }
+}
+
+#[test]
+fn native_v5_with_alpha_or_an_embedded_profile_keeps_mask_colored_pixels() {
+    let mut data = windows_bitmap_v5(false);
+    let end = data.len() as u32;
+    data.extend_from_slice(&[0; 12]);
+    data[52..56].copy_from_slice(&0xff000000u32.to_le_bytes());
+    let pixels = decode_dib(&data).unwrap().pixels;
+    assert_eq!(&pixels[..4], &[35, 87, 172, 255]);
+    assert_eq!(&pixels[16..20], &[255, 0, 0, 0]);
+    data[52..56].fill(0);
+    data[112..116].copy_from_slice(&end.to_le_bytes());
+    data[116..120].copy_from_slice(&12u32.to_le_bytes());
+    let pixels = decode_dib(&data).unwrap().pixels;
+    assert_eq!(&pixels[..4], &[35, 87, 172, 255]);
+    assert_eq!(&pixels[16..20], &[255, 0, 0, 255]);
+}
+
 #[test]
 fn dib_rejects_truncation_overflow_bad_masks_and_invalid_metadata() {
     let valid = masked_dib(INFO, &[0xff, 0xff00, 0xff0000], 0);
@@ -127,6 +174,79 @@ fn opaque_png_dib_png_roundtrip_preserves_every_pixel() {
     let result = dib_to_png(&data).unwrap();
     assert_eq!((result.width, result.height), (w, h));
     assert_eq!(decode_png(&result.png_bytes).unwrap().0.pixels, expected);
+}
+
+#[test]
+fn wide_dib_preserves_alpha_across_rows_without_copying_the_profile() {
+    let width = MAX_CLIPBOARD_IMAGE_DIM as usize;
+    let mut data = dib(V5, width as i32, 2, 32, BI_BITFIELDS, &[]);
+    for (offset, mask) in (40..)
+        .step_by(4)
+        .zip([0xffu32, 0xff00, 0xff0000, 0xff000000])
+    {
+        data[offset..offset + 4].copy_from_slice(&mask.to_le_bytes());
+    }
+    data.resize(V5 + 2 * width * 4, 0);
+    data[V5..V5 + 4].copy_from_slice(&[1, 2, 3, 0]);
+    let end = data.len();
+    data[end - 4..].copy_from_slice(&[4, 5, 6, 255]);
+    data[112..116].copy_from_slice(&(end as u32).to_le_bytes());
+    data[116..120].copy_from_slice(&65536u32.to_le_bytes());
+    data.resize(end + 65536, 0);
+    let snapshot = Snapshot::copy(ImageFormat::DibV5, &data).unwrap();
+    let Snapshot::Dib(copied) = &snapshot else {
+        unreachable!()
+    };
+    assert_eq!(copied.bits.len(), 2 * width * 4);
+    let png = snapshot.decode().unwrap();
+    let pixels = decode_png(&png.png_bytes).unwrap().0.pixels;
+    assert_eq!(
+        &pixels[width * 4 - 4..width * 4 + 4],
+        &[4, 5, 6, 255, 1, 2, 3, 0]
+    );
+}
+
+#[test]
+fn png_preparation_rejects_bad_sizes_and_recovers_after_allocation_failure() {
+    let png = png_sample(ColorType::Rgb, BitDepth::Eight, 1, 1, &[1, 2, 3]);
+    let mut huge = png.clone();
+    huge[16..20].copy_from_slice(&MAX_CLIPBOARD_IMAGE_DIM.to_be_bytes());
+    huge[20..24].copy_from_slice(&MAX_CLIPBOARD_IMAGE_DIM.to_be_bytes());
+    assert!(Snapshot::copy(ImageFormat::Png, &huge).is_err());
+    assert!(write_png_as_dib::<()>(&png[..png.len() - 1], |_, _| {
+        panic!("truncated PNG reached the DIB allocator")
+    })
+    .is_err());
+
+    let failed = write_png_as_dib(&png, |_, _| buffer(usize::MAX));
+    assert!(matches!(failed, Err(InputError::ClipboardMemory)));
+    let (_, _, dib) = png_to_dib(&png).unwrap();
+    let mut output = PngBuffer::default();
+    assert!(output.grow_to(usize::MAX).is_err());
+    assert!(matches!(
+        output.encode(copy_dib(&dib).unwrap()),
+        Err(InputError::ClipboardMemory)
+    ));
+    let recovered = dib_to_png(&dib).unwrap();
+    assert_eq!(
+        decode_png(&recovered.png_bytes).unwrap().0.pixels,
+        [1, 2, 3, 255]
+    );
+}
+
+#[test]
+fn png_allocation_bound_must_include_the_entire_iend() {
+    let mut png = png_sample(ColorType::Rgb, BitDepth::Eight, 1, 1, &[1, 2, 3]);
+    let end = png.len();
+    png.extend_from_slice(b"padding");
+    assert_eq!(complete_png_prefix(&png).unwrap(), &png[..end]);
+    assert_eq!(complete_png_prefix(&png[..end]).unwrap(), &png[..end]);
+    for bound in end - 12..end {
+        assert!(complete_png_prefix(&png[..bound]).is_err());
+    }
+    // A byte pattern inside a chunk is not a terminator, even with a valid IEND CRC.
+    png[8..12].copy_from_slice(&u32::MAX.to_be_bytes());
+    assert!(complete_png_prefix(&png).is_err());
 }
 
 #[test]
@@ -214,10 +334,29 @@ fn oversized_or_incomplete_png_is_rejected_before_publication() {
 
 #[test]
 fn compressed_output_is_capped_before_extending_the_buffer() {
-    let mut output = PngBuffer(vec![0; MAX_CLIPBOARD_IMAGE_BYTES - 1]);
+    let mut output = PngBuffer {
+        bytes: vec![0; MAX_CLIPBOARD_IMAGE_BYTES - 1],
+        ..Default::default()
+    };
     output.write_all(&[1]).unwrap();
-    assert!(output.write_all(&[2]).is_err());
-    assert_eq!(output.0.len(), MAX_CLIPBOARD_IMAGE_BYTES);
+    assert_eq!(
+        output.write_all(&[2]).unwrap_err().kind(),
+        io::ErrorKind::FileTooLarge
+    );
+    assert_eq!(output.bytes.len(), MAX_CLIPBOARD_IMAGE_BYTES);
+    assert!(output.bytes.capacity() <= MAX_CLIPBOARD_IMAGE_BYTES);
+}
+
+#[test]
+fn captures_with_an_unused_alpha_channel_stay_visible() {
+    for header in [V4, V5] {
+        let data = masked_dib(header, &[0xff, 0xff00, 0xff0000, 0xff000000], 0x00112233);
+        let png = dib_to_png(&data).unwrap();
+        let pixels = [0x33, 0x22, 0x11, 255];
+        assert_eq!(decode_png(&png.png_bytes).unwrap().0.pixels, pixels);
+        let (_, _, preview) = png_to_dib(&png.png_bytes).unwrap();
+        assert_eq!(decode_dib(&preview).unwrap().pixels, pixels);
+    }
 }
 
 #[test]

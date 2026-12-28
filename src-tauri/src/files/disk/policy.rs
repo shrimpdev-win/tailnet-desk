@@ -6,7 +6,7 @@ use tailnet_desk_protocol::sanitize_transfer_filename;
 use windows::{
     core::{GUID, PCWSTR},
     Win32::{
-        Foundation::HANDLE,
+        Foundation::{ERROR_SHARING_VIOLATION, HANDLE},
         Storage::FileSystem::{
             FileIdInfo, GetDriveTypeW, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
             DELETE, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE,
@@ -66,7 +66,7 @@ fn final_path(file: &File) -> R<PathBuf> {
     Ok(PathBuf::from(raw.strip_prefix(r"\\?\").ok_or(INVALID)?))
 }
 
-fn identity(file: &File) -> R<FILE_ID_INFO> {
+pub(super) fn identity(file: &File) -> R<FILE_ID_INFO> {
     let mut value = FILE_ID_INFO::default();
     // SAFETY: FileIdInfo takes exactly FILE_ID_INFO, allocated here as an output buffer.
     unsafe {
@@ -262,11 +262,19 @@ impl Root {
             .and_then(|()| file.sync_all())
             .map_err(|_| UNAVAILABLE)?;
         drop(file);
-        match fs::symlink_metadata(path) {
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-            _ => Err(UNAVAILABLE.into()),
-        }
+        wait_until_gone(&path)
     }
+}
+
+/// A deleted file keeps its name while anything else has it open, which is common for a
+/// moment after it was written. That says nothing about the folder.
+fn wait_until_gone(path: &Path) -> R<()> {
+    crate::storage::while_busy(|| match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+        Ok(_) => Err(ERROR_SHARING_VIOLATION.to_hresult().into()),
+    })
+    .map_err(|_| UNAVAILABLE.into())
 }
 
 #[cfg(test)]
@@ -295,6 +303,36 @@ mod tests {
         }
         assert!(spelling(Path::new(r"D:\수신 폴더\문서")).is_ok());
         assert!(!folded(Path::new(r"C:\WindowsOld")).starts_with(folded(Path::new(r"c:\WINDOWS"))));
+    }
+
+    #[test]
+    fn a_folder_is_not_refused_because_the_test_file_is_open_for_a_moment() {
+        use crate::storage::refused;
+        let path = std::env::temp_dir().join(format!("tnd-{}.tmp", crate::files::random_hex()));
+        let deleted_but_open = || {
+            let file = OpenOptions::new()
+                .write(true)
+                .access_mode(FILE_GENERIC_WRITE.0 | DELETE.0)
+                .create_new(true)
+                .share_mode(0)
+                .custom_flags(FILE_FLAG_DELETE_ON_CLOSE.0)
+                .open(&path)
+                .unwrap();
+            // Looking at the attributes is always allowed.
+            let other = OpenOptions::new().access_mode(0x80).open(&path).unwrap();
+            drop(file);
+            other
+        };
+        let other = deleted_but_open();
+        refused::then(move || drop(other));
+        assert_eq!(wait_until_gone(&path), Ok(()));
+        assert!(!refused::is_waiting());
+
+        // A file that stays is still a reason to refuse the folder.
+        let other = deleted_but_open();
+        assert_eq!(wait_until_gone(&path), Err(UNAVAILABLE.into()));
+        drop(other);
+        assert_eq!(wait_until_gone(&path), Ok(()));
     }
 
     #[test]

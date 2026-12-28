@@ -4,7 +4,7 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use windows::{
     core::{w, HSTRING, PCWSTR},
     Win32::{
-        Foundation::{ERROR_CANCELLED, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
+        Foundation::{ERROR_CANCELLED, HANDLE, RPC_E_CHANGED_MODE, WAIT_OBJECT_0, WAIT_TIMEOUT},
         System::{
             Com::{
                 CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
@@ -37,14 +37,20 @@ pub fn start(options: Options) -> Result<Option<OwnedHandle>, Failure> {
         nShow: SW_HIDE.0,
         ..Default::default()
     };
-    // SAFETY: This worker uses a fresh apartment. All strings outlive the
-    // synchronous call. Capture the HRESULT before balancing COM initialization.
+    // SAFETY: All strings outlive the synchronous call. Balance COM initialization
+    // only when CoInitializeEx succeeded on this thread (never on RPC_E_CHANGED_MODE).
     let result = unsafe {
-        CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
-            .ok()
-            .map_err(|_| Failure::Start)?;
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        let needs_uninit = if hr == RPC_E_CHANGED_MODE {
+            false
+        } else {
+            hr.ok().map_err(|_| Failure::Start)?;
+            true
+        };
         let result = ShellExecuteExW(&mut launch);
-        CoUninitialize();
+        if needs_uninit {
+            CoUninitialize();
+        }
         result
     };
     match result {

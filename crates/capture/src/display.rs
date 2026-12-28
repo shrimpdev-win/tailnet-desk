@@ -11,14 +11,17 @@ use windows::{
             GUID_DEVCLASS_DISPLAY, HDEVINFO, SPDRP_HARDWAREID, SP_DEVICE_INTERFACE_DATA,
             SP_DEVINFO_DATA,
         },
-        Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_DATA, ERROR_NO_MORE_ITEMS, RECT},
+        Foundation::{
+            BOOL, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_DATA, ERROR_NO_MORE_ITEMS, LPARAM, RECT,
+        },
         Graphics::{
             Dxgi::{
                 CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput, DXGI_ERROR_NOT_FOUND,
             },
             Gdi::{
-                EnumDisplayDevicesW, GetMonitorInfoW, DISPLAY_DEVICEW,
-                DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISPLAY_DEVICE_MIRRORING_DRIVER, MONITORINFO,
+                EnumDisplayDevicesW, EnumDisplayMonitors, GetMonitorInfoW, DISPLAY_DEVICEW,
+                DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISPLAY_DEVICE_MIRRORING_DRIVER, HDC, HMONITOR,
+                MONITORINFO, MONITORINFOEXW,
             },
         },
         UI::{
@@ -217,6 +220,10 @@ pub(super) fn driver() -> Result<Driver, CaptureError> {
 // Resolve the actual adapter interface to its PnP devnode. HDMI, GDI names and
 // friendly strings cannot prove ownership (MttVDD itself can advertise HDMI).
 pub(super) fn interface_node(path: &[u16]) -> Result<u32, CaptureError> {
+    interface_node_and_flags(path).map(|(node, _)| node)
+}
+
+pub(super) fn interface_node_and_flags(path: &[u16]) -> Result<(u32, u32), CaptureError> {
     if path.first() == Some(&0) || !path.contains(&0) {
         return Err(CaptureError::DisplayModeChanged);
     }
@@ -250,7 +257,7 @@ pub(super) fn interface_node(path: &[u16]) -> Result<u32, CaptureError> {
     if device.DevInst == 0 {
         return Err(CaptureError::DisplayModeChanged);
     }
-    Ok(device.DevInst)
+    Ok((device.DevInst, interface.Flags))
 }
 
 pub(super) fn status(detected: bool, count: u32) -> VirtualDisplayStatus {
@@ -274,7 +281,10 @@ pub(super) fn status(detected: bool, count: u32) -> VirtualDisplayStatus {
         ]
         .map(String::from)
         .into(),
-        can_manage: false,
+        can_add: false,
+        add_unavailable_reason: None,
+        virtual_duplicated: false,
+        can_remove: false,
     }
 }
 
@@ -320,6 +330,16 @@ struct OutputKey {
     targets: Vec<crate::topology::Endpoint>,
 }
 
+/// All capture sessions and VDD APIs share an ID namespace. Serialize enumeration with
+/// assignment so an older snapshot cannot retire new IDs.
+pub(super) static IDS: std::sync::Mutex<Option<OutputIds>> = std::sync::Mutex::new(None);
+
+/// The next ID that a new monitor gets. It is never given back.
+pub(super) fn next_id() -> u32 {
+    let ids = IDS.lock().unwrap_or_else(|p| p.into_inner());
+    ids.as_ref().map_or(0, |ids| ids.next_id)
+}
+
 #[derive(Default)]
 pub(super) struct OutputIds {
     active: HashMap<OutputKey, u32>,
@@ -356,9 +376,6 @@ impl OutputIds {
     }
 
     pub(super) fn outputs(&mut self) -> Result<Vec<Output>, CaptureError> {
-        // All capture sessions and VDD APIs share an ID namespace. Serialize
-        // enumeration with assignment so an older snapshot cannot retire new IDs.
-        static IDS: std::sync::Mutex<Option<OutputIds>> = std::sync::Mutex::new(None);
         let mut shared = IDS
             .lock()
             .map_err(|_| CaptureError::Backend("monitor registry unavailable".into()))?;
@@ -434,7 +451,83 @@ impl DesktopSources {
     }
 }
 
-fn enumerate() -> Result<Vec<Output>, CaptureError> {
+unsafe extern "system" fn add_monitor(
+    monitor: HMONITOR,
+    _: HDC,
+    _: *mut RECT,
+    found: LPARAM,
+) -> BOOL {
+    // SAFETY: `active_screens` passes its own list, which outlives the synchronous call.
+    unsafe { (*(found.0 as *mut Vec<HMONITOR>)).push(monitor) };
+    true.into()
+}
+
+/// Every screen that shows the desktop, without IDs. `enumerate` has only those that can be
+/// captured: a screen on the Microsoft Basic Display Adapter is missing there.
+pub(super) fn active_screens() -> Result<Vec<MonitorInfo>, CaptureError> {
+    let _guard = physical_dpi()?;
+    let mut monitors = Vec::<HMONITOR>::new();
+    let list = LPARAM(&raw mut monitors as isize);
+    // SAFETY: The callback gets the list only during this call.
+    unsafe { EnumDisplayMonitors(None, None, Some(add_monitor), list) }.ok()?;
+    let mut found = Vec::new();
+    for monitor in monitors {
+        let mut mi = MONITORINFOEXW::default();
+        mi.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        // SAFETY: `cbSize` announces the extended structure that the pointer leads to.
+        unsafe { GetMonitorInfoW(monitor, (&raw mut mi).cast()) }.ok()?;
+        let primary = mi.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0;
+        found.push((wide(&mi.szDevice), mi.monitorInfo.rcMonitor, primary));
+    }
+    let active = crate::topology::active_targets()?;
+    screens_of(found, &mirrors(display_adapters()), active.keys())
+}
+
+// Windows lists invisible copies of a screen for these drivers as well.
+fn mirrors(adapters: impl IntoIterator<Item = DISPLAY_DEVICEW>) -> HashSet<String> {
+    adapters
+        .into_iter()
+        .filter(|a| a.StateFlags & DISPLAY_DEVICE_MIRRORING_DRIVER != 0)
+        .map(|a| wide(&a.DeviceName))
+        .collect()
+}
+
+/// Fails unless the list has every `active` screen: a layout can change between the reads.
+fn screens_of<'a>(
+    found: Vec<(String, RECT, bool)>,
+    mirrors: &HashSet<String>,
+    active: impl IntoIterator<Item = &'a String>,
+) -> Result<Vec<MonitorInfo>, CaptureError> {
+    let mut screens = Vec::new();
+    for (name, r, is_primary) in found {
+        if mirrors.contains(&name) {
+            continue;
+        }
+        if r.right <= r.left || r.bottom <= r.top {
+            return Err(CaptureError::DisplayModeChanged);
+        }
+        screens.push(MonitorInfo {
+            id: 0,
+            name,
+            origin_x: r.left,
+            origin_y: r.top,
+            width: r.right.abs_diff(r.left),
+            height: r.bottom.abs_diff(r.top),
+            dpi_scale_percent: 100,
+            is_primary,
+            is_virtual: false,
+        });
+    }
+    for name in active {
+        if !mirrors.contains(name) && !screens.iter().any(|s| s.name == *name) {
+            return Err(CaptureError::DisplayModeChanged);
+        }
+    }
+    Ok(screens)
+}
+
+/// Without IDs, see `OutputIds::outputs`.
+pub(super) fn enumerate() -> Result<Vec<Output>, CaptureError> {
     let _guard = physical_dpi()?;
     let gdi = displays(display_adapters());
     let mut outputs = Vec::new();
@@ -488,11 +581,7 @@ fn enumerate() -> Result<Vec<Output>, CaptureError> {
                 origin_y: r.top,
                 width: r.right.abs_diff(r.left),
                 height: r.bottom.abs_diff(r.top),
-                dpi_scale_percent: if has_dpi {
-                    ((x * 100 + 48) / 96) as u16
-                } else {
-                    100
-                },
+                dpi_scale_percent: if has_dpi { dpi_scale_percent(x) } else { 100 },
                 is_primary: if has_info {
                     mi.dwFlags & MONITORINFOF_PRIMARY != 0
                 } else {
@@ -510,9 +599,77 @@ fn enumerate() -> Result<Vec<Output>, CaptureError> {
     Ok(outputs)
 }
 
+fn dpi_scale_percent(dpi: u32) -> u16 {
+    let scaled = u64::from(dpi).saturating_mul(100).saturating_add(48) / 96;
+    u16::try_from(scaled).unwrap_or(u16::MAX)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_screen_that_cannot_be_captured_is_still_a_screen() {
+        let device = |name: &str, description: &str, flags| {
+            let mut device = DISPLAY_DEVICEW {
+                StateFlags: DISPLAY_DEVICE_ATTACHED_TO_DESKTOP | flags,
+                ..Default::default()
+            };
+            for (to, from) in device.DeviceName.iter_mut().zip(name.encode_utf16()) {
+                *to = from;
+            }
+            for (to, from) in device
+                .DeviceString
+                .iter_mut()
+                .zip(description.encode_utf16())
+            {
+                *to = from;
+            }
+            device
+        };
+        let adapters = [
+            device("A", "NVIDIA GeForce", Default::default()),
+            device("B", "Microsoft Basic Display Adapter", Default::default()),
+            device("M", "Mirror", DISPLAY_DEVICE_MIRRORING_DRIVER),
+        ];
+        assert!(displays(adapters).excluded.contains("B"));
+        let at = |name: &str, left| {
+            let (right, bottom) = (left + 1920, 1080);
+            let place = RECT {
+                left,
+                top: 0,
+                right,
+                bottom,
+            };
+            (name.to_owned(), place, left == 0)
+        };
+        let mirrors = mirrors(adapters);
+        let active = ["A".to_owned(), "B".to_owned()];
+        let found = vec![at("A", 0), at("B", 1920), at("M", 0)];
+        let screens = screens_of(found, &mirrors, &active).unwrap();
+        let places: Vec<_> = screens.iter().map(|s| (&*s.name, s.origin_x)).collect();
+        assert_eq!(places, [("A", 0), ("B", 1920)]);
+        // Not all of them, or one without a size: nobody knows what to cover.
+        assert!(screens_of(vec![at("A", 0), at("M", 0)], &mirrors, &active).is_err());
+        let mut flat = at("B", 1920);
+        flat.1.bottom = 0;
+        assert!(screens_of(vec![at("A", 0), flat], &mirrors, &active).is_err());
+    }
+
+    /// The real screens of this PC, if it has any.
+    #[test]
+    fn every_screen_that_can_be_captured_is_an_active_screen_at_the_same_place() {
+        let place = |m: &MonitorInfo| (m.origin_x, m.origin_y, m.width, m.height);
+        let outputs = enumerate().unwrap_or_default();
+        if outputs.is_empty() {
+            return;
+        }
+        let screens = active_screens().unwrap();
+        for output in outputs {
+            let same = screens.iter().find(|s| s.name == output.info.name);
+            assert_eq!(same.map(place), Some(place(&output.info)));
+        }
+    }
 
     #[test]
     fn cloned_targets_share_one_source_without_hiding_identity_conflicts() {
@@ -648,5 +805,14 @@ mod tests {
         assert_eq!(vendor_name(0x8086), Some("Intel"));
         assert_eq!(vendor_name(0x1002), Some("AMD"));
         assert_eq!(vendor_name(0), None);
+    }
+
+    #[test]
+    fn dpi_scale_percent_rounds_standard_values_and_saturates_extreme_dpi() {
+        assert_eq!(dpi_scale_percent(96), 100);
+        assert_eq!(dpi_scale_percent(120), 125);
+        assert_eq!(dpi_scale_percent(144), 150);
+        assert_eq!(dpi_scale_percent(192), 200);
+        assert_eq!(dpi_scale_percent(u32::MAX), u16::MAX);
     }
 }

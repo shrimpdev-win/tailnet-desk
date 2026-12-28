@@ -4,7 +4,7 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="color-scheme" content="light dark">
-    <link rel="icon" href="assets/icon.svg" type="image/svg+xml">
+    <link rel="icon" href="assets/icon-small.svg" type="image/svg+xml">
     <title>TailnetDesk</title>
     <script src="scripts/theme-boot.js"></script>
     <script src="scripts/i18n.js"></script>
@@ -13,6 +13,7 @@
     <script src="scripts/i18n/zh.js"></script>
     <script src="scripts/i18n/ja.js"></script>
     <script src="scripts/i18n/workspace.js"></script>
+    <script src="scripts/i18n/v13.js"></script>
     <script src="scripts/i18n/actions.js"></script>
     <script src="scripts/i18n/tools.js"></script>
     <script src="scripts/i18n/shortcuts.js"></script>
@@ -24,8 +25,10 @@
     <link rel="stylesheet" href="styles/quick-actions.css">
     <link rel="stylesheet" href="styles/viewer-tools.css">
     <link rel="stylesheet" href="styles/shortcuts.css">
+    <link rel="stylesheet" href="styles/loupe.css">
     <script defer src="scripts/i18n/display-privacy.js"></script>
     <script defer src="scripts/dom.js"></script>
+    <script defer src="scripts/edge-position.js"></script>
     <script defer src="scripts/workspace-layout.js"></script>
     <script defer src="scripts/tooltip.js"></script>
     <script defer src="scripts/monitor-menu.js"></script>
@@ -33,18 +36,20 @@
     <script defer src="scripts/mock.js"></script>
     <script defer src="scripts/ipc.js"></script>
     <script defer src="scripts/scancodes.js"></script>
+    <script defer src="scripts/modifier-keys.js"></script>
     <script defer src="scripts/frame-decoder.js"></script>
     <script defer src="scripts/action-icons.js"></script>
     <script defer src="scripts/quick-actions.js"></script>
     <script defer src="scripts/shortcuts.js"></script>
     <script defer src="scripts/viewer-tools.js"></script>
     <script defer src="scripts/file-manager.js"></script>
+    <script defer src="scripts/loupe.js"></script>
     <script defer src="scripts/viewer.js"></script>
   </head>
   <body class="viewer">
     <div id="stage" class="stage fit">
       <div id="panes" class="panes n1">
-        <div class="pane active" data-mon=""><canvas id="remote-canvas" class="rc" width="1280" height="720" tabindex="0" aria-label="원격 화면" aria-roledescription="원격 데스크톱" data-i18n-attr="aria-label aria-roledescription"></canvas></div>
+        <div class="pane active" data-mon=""><div class="pane-view"><canvas id="remote-canvas" class="rc" width="1280" height="720" tabindex="0" aria-label="원격 화면" aria-roledescription="원격 데스크톱" data-i18n-attr="aria-label aria-roledescription"></canvas></div></div>
       </div>
     </div>
     <div id="pane-drag-ghost" aria-hidden="true" hidden></div>
@@ -52,37 +57,53 @@
     <div id="ov" class="ov idle">
       <button id="handle" class="handle edge-cue" type="button" aria-label="눌러서 툴바 열기 (Ctrl+Alt+Home)" aria-controls="tb" aria-expanded="false" data-tip="눌러서 툴바 열기 (Ctrl+Alt+Home)" data-i18n-attr="aria-label data-tip"></button>
       <div id="tb" class="tb" inert role="toolbar" aria-label="원격 제어" data-i18n-attr="aria-label">
-        <span id="chip" class="chip" tabindex="0"><span id="c-dot" class="dot" aria-hidden="true"></span><span id="c-name" class="c-name ell"></span><span class="c-sep c-sep-ms" aria-hidden="true">·</span><span id="c-ms" class="c-num"></span><span class="c-sep" aria-hidden="true">·</span><span id="c-fps" class="c-num c-fps"></span></span>
+        <span id="chip" class="chip" tabindex="0"><span id="c-dot" class="dot" aria-hidden="true"></span><span id="c-name" class="c-name ell"></span><span class="c-sep c-sep-ms" aria-hidden="true">·</span><span id="c-ms" class="c-num"></span><span class="c-sep" aria-hidden="true">·</span><span id="c-fps" class="c-num c-fps"></span><span class="c-sep c-sep-codec" aria-hidden="true">·</span><span id="c-codec" class="c-num c-codec"></span></span>
         <span class="tsep" aria-hidden="true"></span>
         <div id="mseg" class="mseg" role="radiogroup" aria-label="모니터 전환 (Ctrl+Alt+M)" data-i18n-attr="aria-label"></div>
         <button id="b-vadd" class="ib" type="button" aria-label="원격 PC에 가상 모니터 추가" data-tip="가상 모니터" aria-haspopup="dialog" aria-expanded="false" aria-controls="vdd-pop" data-i18n-attr="aria-label data-tip" hidden><span class="ico i-plus" aria-hidden="true"></span></button>
-        <button id="b-split" class="ib" type="button" data-item="split" aria-haspopup="dialog" aria-expanded="false" aria-controls="split-pop" aria-label="스플릿 보기" data-tip="스플릿 보기" aria-pressed="false" data-i18n-attr="aria-label data-tip"><span class="ico i-split" aria-hidden="true"></span></button>
+        <button id="b-split" class="ib" type="button" data-item="split" aria-haspopup="dialog" aria-expanded="false" aria-controls="split-pop" aria-label="분할 보기" data-tip="분할 보기" aria-pressed="false" data-i18n-attr="aria-label data-tip"><span class="ico i-split" aria-hidden="true"></span></button>
         <button id="b-pop" class="ib" type="button" aria-controls="popout-pop" aria-expanded="false" data-item="popout" aria-label="새 창으로 분리" data-tip="새 창으로 분리" data-i18n-attr="aria-label data-tip"><span class="ico i-popout" aria-hidden="true"></span></button>
         <button id="b-move" data-item="move" class="ib" type="button" aria-haspopup="dialog" aria-label="창 옮기기" data-tip="창 옮기기" data-i18n-attr="aria-label data-tip"><span class="ico i-window" aria-hidden="true"></span></button>
         <span class="tsep" aria-hidden="true"></span>
         <button id="b-q" class="ib" type="button" data-item="quality" aria-label="화질 / FPS" data-tip="화질" aria-haspopup="true" aria-expanded="false" aria-controls="pop" data-i18n-attr="aria-label data-tip"><span class="ico i-quality" aria-hidden="true"></span></button>
-        <button id="b-res" class="ib" type="button" data-item="displayMode" aria-label="원격 해상도" data-tip="원격 해상도" aria-haspopup="dialog" aria-expanded="false" aria-controls="res-pop"><span class="ico i-sliders" aria-hidden="true"></span></button>
+        <button id="b-res" class="ib" type="button" data-item="displayMode" aria-label="원격 해상도" data-tip="원격 해상도" aria-haspopup="dialog" aria-expanded="false" aria-controls="res-pop"><span class="ico i-resolution" aria-hidden="true"></span></button>
         <button id="b-scale" class="ib" type="button" data-item="scale" hidden aria-label="배율 전환 (맞춤 / 1:1)" data-tip="창에 맞춤" aria-pressed="false" data-i18n-attr="aria-label data-tip"><span class="ico i-scale-fit" aria-hidden="true"></span></button>
+        <button id="b-loupe" class="ib" type="button" data-item="loupe" hidden aria-label="4K 확대 렌즈" data-tip="4K 확대 렌즈 · Alt 홀드 / Alt+휠 배율" aria-pressed="false" data-i18n-attr="aria-label data-tip"><span class="ico i-search" aria-hidden="true"></span></button>
+        <button id="b-ping" class="ib" type="button" data-item="pointerPing" hidden aria-label="포인터 표시" data-tip="포인터 표시 · 클릭해서 상대 화면에 3초 포인터 표시" aria-pressed="false" data-i18n-attr="aria-label data-tip"><span class="ico i-sparkle" aria-hidden="true"></span></button>
         <button id="b-clip" class="ib" type="button" data-item="clipboard" aria-label="클립보드" data-tip="클립보드" aria-haspopup="true" aria-expanded="false" aria-controls="clpop" data-i18n-attr="aria-label data-tip"><span class="ico i-clipboard" aria-hidden="true"></span></button>
         <button id="b-file" class="ib" type="button" data-item="file" aria-label="파일 관리" data-tip="파일 관리" aria-haspopup="dialog" aria-controls="fcard" aria-expanded="false" data-i18n-attr="aria-label data-tip"><span class="ico i-folder" aria-hidden="true"></span><span id="flist-n" class="tb-badge" aria-hidden="true" hidden></span></button>
         <button id="b-actions" data-item="actions" class="ib" type="button" aria-label="빠른 액션" aria-controls="rail" aria-expanded="false" data-tip="빠른 액션" data-i18n-attr="aria-label data-tip"><span class="ico i-drawer" aria-hidden="true"></span></button>
         <button id="b-snap" class="ib" type="button" data-item="magnet" hidden aria-label="자석 모드" data-tip="자석 모드 · 분리 창 가장자리 자동 붙이기 (드래그 중 Alt로 일시 해제)" aria-pressed="true" data-i18n-attr="aria-label data-tip"><span class="ico i-magnet" aria-hidden="true"></span></button>
         <button id="b-mode" class="ib" type="button" data-item="viewOnly" hidden aria-label="보기 전용" data-tip="보기 전용" aria-pressed="false" data-i18n-attr="aria-label data-tip"><span class="ico i-eye" aria-hidden="true"></span></button>
-        <button id="b-curtain" class="ib" type="button" data-item="hostCurtain" hidden aria-label="호스트 화면 가리기" data-tip="호스트 화면 가리기" aria-pressed="false"><span class="ico i-eye-off" aria-hidden="true"></span></button>
+        <button id="b-curtain" class="ib" type="button" data-item="hostCurtain" hidden aria-label="상대 모니터 가리기" data-tip="상대 모니터 가리기" aria-pressed="false"><span class="ico i-eye-off" aria-hidden="true"></span></button>
         <button id="b-full" class="ib" type="button" data-item="fullscreen" aria-label="전체화면" data-tip="전체화면" aria-pressed="false" data-i18n-attr="aria-label data-tip"><span class="ico i-fullscreen" aria-hidden="true"></span></button>
         <button id="b-key" class="ib" type="button" data-item="keyframe" hidden aria-label="화면 새로고침" data-tip="화면 새로고침" data-i18n-attr="aria-label data-tip"><span class="ico i-keyframe" aria-hidden="true"></span></button>
         <button id="b-sas" class="ib" type="button" data-item="sas" hidden aria-label="Ctrl+Alt+Del 보내기" data-tip="Ctrl+Alt+Del" data-i18n-attr="aria-label"><span class="ico i-shield" aria-hidden="true"></span></button>
         <span class="tsep" aria-hidden="true"></span>
-        <button id="b-custom" class="ib" type="button" aria-label="툴바 편집" data-tip="툴바 편집" aria-haspopup="true" aria-expanded="false" aria-controls="cpop" data-i18n-attr="aria-label data-tip"><span class="ico i-sliders" aria-hidden="true"></span></button>
-        <button id="b-disc" class="ib danger" type="button" aria-label="연결 끊기" data-tip="연결 끊기" data-i18n-attr="aria-label data-tip"><span class="ico i-disconnect" aria-hidden="true"></span></button>
+        <button id="b-custom" class="ib" type="button" aria-label="툴바 편집" data-tip="툴바 편집" aria-haspopup="true" aria-expanded="false" aria-controls="cpop" data-i18n-attr="aria-label data-tip"><span class="ico i-edit" aria-hidden="true"></span></button>
+        <button id="b-disc" class="ib danger" type="button" aria-label="연결 끊기" data-tip="연결 끊기" data-i18n-attr="aria-label data-tip"><span class="ico i-disconnect" aria-hidden="true"></span><span class="disc-t" data-i18n>끊기</span></button>
       </div>
       <div id="split-pop" class="pop panel-pop split-pop" role="dialog" aria-label="배치 변경" data-i18n-attr="aria-label" hidden></div>
       <div id="popout-pop" class="pop panel-pop monitor-pop" role="dialog" aria-label="새 창으로 분리" data-i18n-attr="aria-label" hidden></div>
       <div id="vdd-pop" class="pop panel-pop monitor-pop" role="dialog" aria-label="가상 모니터" data-i18n-attr="aria-label" hidden></div>
       <div id="res-pop" class="pop panel-pop monitor-pop res-pop" role="dialog" aria-label="원격 해상도" hidden></div>
-      <div id="pop" class="pop" role="group" hidden>
-        <span id="pop-lbl" class="pop-lbl"></span>
-        <div id="pop-opts" class="pop-opts"></div>
+      <div id="pop" class="pop qual-pop" role="group" hidden>
+        <div class="pop-row" role="radiogroup" aria-labelledby="pop-lbl">
+          <span id="pop-lbl" class="pop-lbl"></span>
+          <div id="pop-opts" class="pop-opts"></div>
+        </div>
+        <div id="effective-quality" class="effective-quality" hidden></div>
+        <label class="pop-row remember-quality">
+          <span id="remember-quality-label"></span>
+          <button type="button" class="switch" id="remember-peer-quality" role="switch" aria-checked="false" aria-labelledby="remember-quality-label">
+            <span class="trk" aria-hidden="true"></span>
+          </button>
+        </label>
+        <div id="pop-codec-row" class="pop-row pop-row-sub" role="radiogroup" aria-labelledby="pop-codec-lbl">
+          <span id="pop-codec-lbl" class="pop-lbl"></span>
+          <div id="pop-codec-opts" class="pop-opts"></div>
+        </div>
+        <div id="pop-mons" class="pop-mons" role="group" hidden></div>
       </div>
       <div id="hpop" class="pop guide-pop" role="dialog" aria-label="단축키" data-i18n-attr="aria-label" hidden></div>
       <div id="clpop" class="pop panel-pop clip-pop" role="dialog" aria-label="클립보드" data-i18n-attr="aria-label" hidden></div>

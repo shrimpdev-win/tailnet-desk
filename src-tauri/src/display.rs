@@ -1,10 +1,13 @@
 //! Display management is opt-in. Driver installation never crosses the network.
-use crate::{state::*, transport::blocking};
+use crate::{commands::main_only, host::privacy::ExitWait, state::*, transport::blocking};
 use std::{
-    sync::{Arc, Mutex},
+    sync::{Arc, Condvar, LazyLock, Mutex},
     time::Duration,
 };
-use tailnet_desk_capture::{probe_display_inventory, vdd_control, VirtualDisplayStatus};
+use tailnet_desk_capture::{
+    vdd_control::{self, Leftovers},
+    VirtualDisplayStatus,
+};
 use tailnet_desk_protocol::{
     DesktopKind, DisplayModeOption, WireMessage, EXT_DISPLAY_MODE, EXT_HOST_CURTAIN,
     EXT_VIRTUAL_DISPLAY,
@@ -285,17 +288,34 @@ fn interactive() -> bool {
 }
 
 #[tauri::command]
-pub async fn install_virtual_display(window: WebviewWindow) -> R<VirtualDisplayStatus> {
-    if window.label() != "main" {
-        return Err("Launcher required".into());
-    }
-    blocking(|| {
+pub async fn install_virtual_display(
+    app: AppHandle,
+    window: WebviewWindow,
+) -> R<VirtualDisplayStatus> {
+    main_only(&window)?;
+    blocking(move || {
+        crate::settings_access::ensure_settings_allowed(
+            &app,
+            tailnet_desk_protocol::SettingsOperation::Mutate,
+        )?;
         if !interactive() {
             return Err("Interactive desktop unavailable".into());
         }
-        vdd_control::install_mtt_vdd().map_err(|e| e.to_string())
+        installed(vdd_control::install_mtt_vdd().map_err(|e| e.to_string())?)
     })
     .await
+}
+
+const INSTALL_UNVERIFIED: &str =
+    "[td:vdd.installUnverified] The installer has finished, but no virtual display driver was found";
+
+/// The installer can end without an error although there is no driver. A driver that only
+/// needs a restart is there.
+fn installed(status: VirtualDisplayStatus) -> R<VirtualDisplayStatus> {
+    match status.driver_state.as_str() {
+        "notInstalled" | "enumerationError" => Err(INSTALL_UNVERIFIED.into()),
+        _ => Ok(status),
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -305,6 +325,10 @@ pub(crate) enum Change {
 }
 
 impl Change {
+    fn reserve_cleanup(self, cleanup: bool, pending: &'static Cleanups) -> Option<Owed> {
+        (cleanup && matches!(self, Self::Add(..))).then(|| pending.owe())
+    }
+
     fn allowed(self, s: &Session) -> bool {
         if (s.desktop_held.get() && s.info.display_state != "waitingDisplay")
             || s.info.privacy_paused
@@ -327,6 +351,14 @@ impl Change {
             }
         }
     }
+    /// Why this is not allowed. A full driver only keeps screens from being added.
+    fn refusal(self, info: &crate::state::SessionInfoDto) -> &str {
+        match info.vdd_unavailable_reason.as_deref() {
+            _ if info.view_only => "policyDisabled",
+            Some("noFreeSlot") if matches!(self, Self::Remove(_)) => "displayUnavailable",
+            reason => reason.unwrap_or("displayUnavailable"),
+        }
+    }
     fn message(self, request_id: String, expected_epoch: u64) -> WireMessage {
         match self {
             Self::Add(width, height, refresh_hz) => WireMessage::AddVirtualMonitor {
@@ -343,12 +375,15 @@ impl Change {
             },
         }
     }
-    fn apply(self) -> R<Option<u32>> {
+    fn apply(self, cleanup: bool, cancelled: &dyn Fn() -> bool) -> R<Option<u32>> {
         if !interactive() {
             return Err("Interactive desktop unavailable".into());
         }
         match self {
-            Self::Add(w, h, r) => vdd_control::add_virtual_monitor(w, h, r).map(|m| Some(m.id)),
+            Self::Add(w, h, r) => {
+                vdd_control::add_session_monitor(w, h, r, false, cleanup, cancelled, None)
+                    .map(|added| added.map(|m| m.id))
+            }
             Self::Remove(mid) => vdd_control::remove_virtual_monitor(mid).map(|()| None),
         }
         .map_err(|e| e.to_string())
@@ -365,6 +400,9 @@ pub(crate) fn classify_vdd_error(error: &str) -> &'static str {
         "timeout"
     } else if has(&["restart", "reboot"]) {
         "restartRequired"
+    } else if has(&["driver pipe"]) {
+        // It answers again once it has finished what it does.
+        "busy"
     } else if has(&[
         "four-display",
         "limit reached",
@@ -372,7 +410,6 @@ pub(crate) fn classify_vdd_error(error: &str) -> &'static str {
         "nofreeslot",
         "no unused",
         "no inactive",
-        "no available inactive",
     ]) {
         "noFreeSlot"
     } else if has(&["policy", "disabled"]) {
@@ -403,6 +440,7 @@ fn vdd_error(code: &str) -> String {
         "timeout" => "Virtual display request timed out",
         "primaryMonitor" => "Cannot remove the primary monitor",
         "busy" => "Display change in progress",
+        "paused" => "Sharing was paused before the result arrived",
         _ => return "[td:vdd.unavailable] Display change unavailable".into(),
     };
     format!("[td:vdd.{code}] {message}")
@@ -418,7 +456,15 @@ async fn change(
         if window.label() != "main" {
             return Err(vdd_error("policyDisabled"));
         }
-        return blocking(move || change.apply().map(|_| true))
+        // Checked apart from the change, so a locked refusal keeps its own code.
+        blocking(move || {
+            crate::settings_access::ensure_settings_allowed(
+                &app,
+                tailnet_desk_protocol::SettingsOperation::Mutate,
+            )
+        })
+        .await?;
+        return blocking(move || change.apply(false, &|| false).map(|_| true))
             .await
             .map_err(|e| vdd_error(classify_vdd_error(&e)));
     };
@@ -435,23 +481,14 @@ async fn change(
             return Err(vdd_error("busy"));
         }
         if !change.allowed(session) {
-            let code = if session.info.view_only {
-                "policyDisabled"
-            } else {
-                session
-                    .info
-                    .vdd_unavailable_reason
-                    .as_deref()
-                    .unwrap_or("displayUnavailable")
-            };
-            return Err(vdd_error(code));
+            return Err(vdd_error(change.refusal(&session.info)));
         }
         session
             .send(change.message(request.clone(), session.display_epoch))
             .map_err(|_| vdd_error("unavailable"))?;
         session.vdd_request = Some((request.clone(), tx));
     }
-    let result = wait_for_vdd(rx).await;
+    let result = wait_for_vdd(change, rx).await;
     if let Ok(s) = state
         .lock()
         .map_err(|_| vdd_error("unavailable"))?
@@ -462,8 +499,13 @@ async fn change(
     result
 }
 
-async fn wait_for_vdd(rx: oneshot::Receiver<R<Option<u32>>>) -> R<bool> {
-    match tokio::time::timeout(Duration::from_secs(18), rx).await {
+async fn wait_for_vdd(change: Change, rx: oneshot::Receiver<R<Option<u32>>>) -> R<bool> {
+    let limit = match change {
+        // Leave room for the final inventory probe and the reply after hotplug.
+        Change::Add(..) => vdd_control::ADD_SETTLE_TIME + Duration::from_secs(5),
+        Change::Remove(_) => Duration::from_secs(18),
+    };
+    match tokio::time::timeout(limit, rx).await {
         Ok(Ok(Ok(_))) => Ok(true),
         Ok(Ok(Err(code))) => Err(vdd_error(&code)),
         Err(_) => Err(vdd_error("timeout")),
@@ -501,25 +543,265 @@ pub async fn remove_virtual_monitor(
 
 // Shared across a ticketed reconnect. Never remove an output we didn't create.
 #[derive(Default)]
-pub(crate) struct Temporary(Mutex<Vec<u32>>);
+pub(crate) struct Temporary(Mutex<Vec<(u32, Owed)>>);
+impl Temporary {
+    fn add(&self, id: u32, owed: Owed) -> R<()> {
+        self.0
+            .lock()
+            .map_err(|_| "Display ownership unavailable")?
+            .push((id, owed));
+        Ok(())
+    }
+
+    /// For a session that starts: what an earlier one left is on its screen now.
+    pub(crate) fn take_over_leftovers(&self) {
+        self.take_over(&LEFTOVERS);
+    }
+
+    fn take_over(&self, leftovers: &Leftovers<Owed>) {
+        let mut ids = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        ids.extend(leftovers.take_over());
+    }
+
+    /// The output was removed already. A new one can get the same number, and that one
+    /// is not ours.
+    fn forget(&self, id: u32) {
+        let mut ids = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        ids.retain(|(known, _)| *known != id);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn an_output_that_was_removed_by_hand_is_not_removed_again() {
+    let cleanups: &'static Cleanups = Box::leak(Box::default());
+    // Never dropped: that would remove displays of this PC, also when the test fails.
+    let [first, resumed] = [(); 2].map(|()| &*Box::leak(Box::<Temporary>::default()));
+    first.add(1, cleanups.owe()).unwrap();
+    first.add(2, cleanups.owe()).unwrap();
+    resumed.add(1, cleanups.owe()).unwrap();
+    settle_change(Change::Remove(1), [first, resumed]);
+    let known = |list: &Temporary| -> Vec<u32> {
+        let ids = list.0.lock().unwrap();
+        ids.iter().map(|(id, _)| *id).collect()
+    };
+    assert_eq!((known(first), known(resumed)), (vec![2], vec![]));
+    assert_eq!(*cleanups.owed.lock().unwrap(), 1);
+    settle_change(Change::Add(1920, 1080, 60), [first]);
+    assert_eq!(known(first), [2]);
+}
+
+/// After a change that worked: what the user removed is no longer owed by any session.
+fn settle_change<'a>(change: Change, sessions: impl IntoIterator<Item = &'a Temporary>) {
+    if let Change::Remove(id) = change {
+        for session in sessions {
+            session.forget(id);
+        }
+    }
+}
+static LEFTOVERS: LazyLock<Leftovers<Owed>> = LazyLock::new(Leftovers::default);
+
+/// A session can end on the lock screen. Its outputs go when the desktop is back, and
+/// after its display modes.
+fn removable() -> bool {
+    interactive() && crate::host::privacy::modes_restored(Duration::ZERO)
+}
 impl Drop for Temporary {
     fn drop(&mut self) {
         let Ok(ids) = self.0.get_mut() else { return };
-        if ids.is_empty() {
+        let ids = std::mem::take(ids);
+        LEFTOVERS.remove_later(ids, removable, vdd_control::remove_added_monitor);
+    }
+}
+
+/// Counts temporary outputs that still have to be removed. The removal runs on its own
+/// thread, which ends with the process, so exit has to wait for it.
+#[derive(Default)]
+pub(crate) struct Cleanups {
+    owed: Mutex<usize>,
+    done: Condvar,
+}
+/// One output still to be removed; dropping it settles the count.
+pub(crate) struct Owed(&'static Cleanups);
+impl Drop for Owed {
+    fn drop(&mut self) {
+        *self.0.owed.lock().unwrap_or_else(|p| p.into_inner()) -= 1;
+        self.0.done.notify_all();
+    }
+}
+impl Cleanups {
+    pub(crate) const fn new() -> Self {
+        Self {
+            owed: Mutex::new(0),
+            done: Condvar::new(),
+        }
+    }
+
+    pub(crate) fn owe(&'static self) -> Owed {
+        *self.owed.lock().unwrap_or_else(|p| p.into_inner()) += 1;
+        Owed(self)
+    }
+
+    fn count(&self) -> usize {
+        *self.owed.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Returns false if something was still left at the timeout.
+    pub(crate) fn wait(&self, timeout: Duration) -> bool {
+        let owed = self.owed.lock().unwrap_or_else(|p| p.into_inner());
+        let (owed, _) = self
+            .done
+            .wait_timeout_while(owed, timeout, |n| *n > 0)
+            .unwrap_or_else(|p| p.into_inner());
+        *owed == 0
+    }
+}
+static CLEANUPS: Cleanups = Cleanups::new();
+static EXIT_WAIT: ExitWait = ExitWait::new();
+
+/// Call after the sessions have ended, right before the process does. Signing out comes
+/// here twice, for the end of the Windows session and for the exit, and waits once.
+pub(crate) fn wait_for_cleanup() {
+    // Removing one output waits up to 5 s for Windows to settle.
+    let limit = Duration::from_secs(8);
+    let begun = std::time::Instant::now();
+    let owed = CLEANUPS.count();
+    wait_at_exit(&EXIT_WAIT, &CLEANUPS, &LEFTOVERS, limit, removable);
+    // If an output stays on after signing out, this tells why nothing waited for it.
+    tracing::info!(
+        desktop = ?query_active_input_desktop(),
+        modes_restored = crate::host::privacy::modes_restored(Duration::ZERO),
+        owed_before = owed,
+        owed = CLEANUPS.count(),
+        elapsed_ms = begun.elapsed().as_millis() as u64,
+        "waited for temporary virtual displays"
+    );
+}
+
+fn wait_at_exit(
+    exit: &ExitWait,
+    cleanups: &Cleanups,
+    leftovers: &Leftovers<Owed>,
+    limit: Duration,
+    ready: impl Fn() -> bool,
+) {
+    loop {
+        let left = exit.left(limit);
+        // On a locked PC, or when the display modes are stuck, none can be removed.
+        if !leftovers.wait(left, &ready) {
             return;
         }
-        let ids = std::mem::take(ids);
-        let _ = std::thread::Builder::new()
-            .name("display-cleanup".into())
-            .spawn(move || {
-                for id in ids.into_iter().rev() {
-                    if interactive() && probe_display_inventory().managed_monitor_ids.contains(&id)
-                    {
-                        let _ = vdd_control::remove_virtual_monitor(id);
-                    }
-                }
-            });
+        // One that is still being created is owed, but not in that list yet.
+        let left = exit.left(limit);
+        let settled = cleanups.wait(left.min(Duration::from_millis(20)));
+        if settled || left.is_zero() || !ready() {
+            return;
+        }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn only_temporary_adds_reserve_cleanup_before_the_driver_returns() {
+    let pending: &'static Cleanups = Box::leak(Box::default());
+    let add = Change::Add(1920, 1080, 60);
+    assert!(add.reserve_cleanup(false, pending).is_none());
+    assert!(Change::Remove(1).reserve_cleanup(true, pending).is_none());
+    let creating = add.reserve_cleanup(true, pending).unwrap();
+    assert_eq!(pending.count(), 1);
+    // A failed add releases the reservation without queuing a removal.
+    drop(creating);
+    assert_eq!(pending.count(), 0);
+}
+
+#[cfg(test)]
+#[test]
+fn signing_out_waits_only_once_for_temporary_outputs() {
+    let cleanups: &'static Cleanups = Box::leak(Box::default());
+    let exit = ExitWait::new();
+    let left = cleanups.owe();
+    let leftovers = Leftovers::default();
+    let begun = std::time::Instant::now();
+    for _ in 0..3 {
+        let limit = Duration::from_millis(400);
+        wait_at_exit(&exit, cleanups, &leftovers, limit, || true);
+    }
+    assert!(begun.elapsed() >= Duration::from_millis(400));
+    assert!(begun.elapsed() < Duration::from_millis(800));
+    drop(left);
+}
+
+#[cfg(test)]
+#[test]
+fn exit_waits_only_for_outputs_that_can_be_removed() {
+    let cleanups: &'static Cleanups = Box::leak(Box::default());
+    let leftovers = Leftovers::default();
+    let wait = |ready: bool| {
+        let begun = std::time::Instant::now();
+        let limit = Duration::from_secs(20);
+        wait_at_exit(&ExitWait::new(), cleanups, &leftovers, limit, || ready);
+        begun.elapsed()
+    };
+    // The PC is locked, and the owner may be away for hours.
+    leftovers.remove_later(vec![(1, cleanups.owe())], || false, |_| true);
+    assert!(wait(false) < Duration::from_secs(10));
+    drop(leftovers.take_over());
+
+    // This one gets into the list only after the exit has begun.
+    let created = cleanups.owe();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(Duration::from_millis(100));
+            leftovers.remove_later(vec![(2, created)], || true, |_| true);
+        });
+        assert!(wait(true) < Duration::from_secs(10));
+        assert!(cleanups.wait(Duration::ZERO), "left before it was removed");
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn exit_waits_until_temporary_outputs_are_removed() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    let cleanups: &'static Cleanups = Box::leak(Box::default());
+    assert!(cleanups.wait(Duration::ZERO), "nothing to remove");
+
+    let removed = Arc::new(AtomicU32::new(0));
+    let ids = vec![(1, cleanups.owe()), (2, cleanups.owe())];
+    assert!(!cleanups.wait(Duration::from_millis(10)), "still in use");
+    let seen = Arc::clone(&removed);
+    let any = || true;
+    let leftovers = Leftovers::default();
+    leftovers.remove_later(ids, any, move |_| {
+        std::thread::sleep(Duration::from_millis(100));
+        seen.fetch_add(1, Ordering::SeqCst);
+        true
+    });
+    assert!(cleanups.wait(Duration::from_secs(10)));
+    assert_eq!(removed.load(Ordering::SeqCst), 2);
+
+    // A removal that hangs must not keep the app from closing.
+    let (release, hang) = std::sync::mpsc::channel::<()>();
+    leftovers.remove_later(vec![(3, cleanups.owe())], any, move |_| {
+        let _ = hang.recv();
+        true
+    });
+    assert!(!cleanups.wait(Duration::from_millis(50)));
+    drop(release);
+    assert!(cleanups.wait(Duration::from_secs(10)));
+
+    // The PC is locked. The next session takes the output over and still owes it.
+    let locked = || false;
+    leftovers.remove_later(vec![(4, cleanups.owe())], locked, |_| {
+        panic!("removed under the new session")
+    });
+    let next = Temporary::default();
+    next.take_over(&leftovers);
+    let kept = std::mem::take(&mut *next.0.lock().unwrap());
+    assert_eq!(kept.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [4]);
+    assert!(!cleanups.wait(Duration::ZERO));
+    drop(kept);
+    assert!(cleanups.wait(Duration::ZERO));
 }
 
 pub(crate) struct Request {
@@ -574,7 +856,7 @@ pub(crate) fn perform(
     origin: &Sender<WireMessage>,
     request: Option<&Request>,
 ) -> R<Option<u32>> {
-    let (op, cleanup, owner) = {
+    let (op, owed, owner) = {
         let inner = state.lock()?;
         let prefs = &inner.prefs;
         let cleanup = prefs.cleanup_temp_vdd_on_disconnect;
@@ -597,19 +879,62 @@ pub(crate) fn perform(
             }
             _ => return Err("Display change unavailable".into()),
         };
-        (op, cleanup, Arc::clone(&s.temporary))
+        // Register before shutdown can take the session and observe no pending work.
+        let owed = op.reserve_cleanup(cleanup, &CLEANUPS);
+        (op, owed, Arc::clone(&s.temporary))
     };
-    let added = op.apply()?;
-    if cleanup {
-        if let Some(mid) = added {
-            owner
-                .0
-                .lock()
-                .map_err(|_| "Display ownership unavailable")?
-                .push(mid);
-        }
+    let added = op.apply(owed.is_some(), &|| origin.is_closed())?;
+    if matches!(op, Change::Remove(_)) {
+        // The session can have ended meanwhile, and its list can belong to the next one.
+        let inner = state.lock().ok();
+        let next = inner.as_ref().and_then(|inner| inner.incoming.as_ref());
+        let next = next.map(|s| &*s.temporary);
+        settle_change(op, next.into_iter().chain([&*owner]));
+    }
+    if let (Some(owed), Some(mid)) = (owed, added) {
+        // The session can have ended meanwhile, and the next one shows the output now.
+        let inner = state.lock().ok();
+        let next = inner.as_ref().and_then(|inner| inner.incoming.as_ref());
+        next.map_or(&owner, |s| &s.temporary).add(mid, owed)?;
     }
     Ok(added)
+}
+
+#[cfg(test)]
+#[test]
+fn a_refused_removal_is_not_blamed_on_a_full_driver() {
+    let (add, remove) = (Change::Add(1920, 1080, 60), Change::Remove(1));
+    let mut info = crate::transport::test_session().info;
+    info.vdd_unavailable_reason = Some("noFreeSlot".into());
+    assert_eq!(add.refusal(&info), "noFreeSlot");
+    assert_eq!(remove.refusal(&info), "displayUnavailable");
+    info.vdd_unavailable_reason = Some("restartRequired".into());
+    assert_eq!(remove.refusal(&info), "restartRequired");
+    info.vdd_unavailable_reason = None;
+    assert_eq!(remove.refusal(&info), "displayUnavailable");
+    // Also while the driver does not answer for a moment: then the host gives no reason.
+    assert_eq!(add.refusal(&info), "displayUnavailable");
+    info.view_only = true;
+    assert_eq!(add.refusal(&info), "policyDisabled");
+}
+
+#[cfg(test)]
+#[test]
+fn an_installation_without_a_driver_is_not_reported_as_done() {
+    let after = |state: &str| {
+        let mut status: VirtualDisplayStatus = serde_json::from_value(serde_json::json!({
+            "detected": false, "driverName": null, "displayCount": 1, "headlessDetected": false
+        }))
+        .unwrap();
+        status.driver_state = state.into();
+        installed(status)
+    };
+    for state in ["ready", "restartRequired"] {
+        assert_eq!(after(state).unwrap().driver_state, state);
+    }
+    for state in ["notInstalled", "enumerationError"] {
+        assert_eq!(after(state).unwrap_err(), INSTALL_UNVERIFIED);
+    }
 }
 
 #[cfg(test)]
@@ -618,10 +943,8 @@ fn vdd_codes_are_allowlisted() {
     for (error, code) in [
         ("MttVDD is not installed", "notInstalled"),
         ("MttVDD four-display limit reached", "noFreeSlot"),
-        (
-            "no available inactive MttVDD path or driver pipe",
-            "noFreeSlot",
-        ),
+        ("no available inactive MttVDD path or driver pipe", "busy"),
+        ("MttVDD pipe unavailable or busy", "busy"),
         (
             "MttVDD requires restart or device repair",
             "restartRequired",
@@ -645,22 +968,38 @@ fn vdd_codes_are_allowlisted() {
 #[cfg(test)]
 #[tokio::test(start_paused = true)]
 async fn only_confirmed_display_changes_succeed() {
+    let add = Change::Add(1920, 1080, 60);
+    let remove = Change::Remove(1);
     let (tx, rx) = oneshot::channel();
     tx.send(Ok(None)).unwrap();
-    assert!(wait_for_vdd(rx).await.unwrap());
+    assert!(wait_for_vdd(remove, rx).await.unwrap());
     let (tx, rx) = oneshot::channel();
     tx.send(Err("noFreeSlot".into())).unwrap();
-    assert_eq!(wait_for_vdd(rx).await.unwrap_err(), vdd_error("noFreeSlot"));
+    assert_eq!(
+        wait_for_vdd(add, rx).await.unwrap_err(),
+        vdd_error("noFreeSlot")
+    );
+    assert!(vdd_error("paused").starts_with("[td:vdd.paused]"));
     let (tx, rx) = oneshot::channel();
     drop(tx);
-    assert!(wait_for_vdd(rx)
+    assert!(wait_for_vdd(add, rx)
         .await
         .unwrap_err()
         .starts_with("[td:vdd.unavailable]"));
-    let (_tx, rx) = oneshot::channel();
-    let now = tokio::time::Instant::now();
-    assert_eq!(wait_for_vdd(rx).await.unwrap_err(), vdd_error("timeout"));
-    assert_eq!(now.elapsed(), Duration::from_secs(18));
+    let (tx, rx) = oneshot::channel();
+    let reply = async move {
+        tokio::time::sleep(vdd_control::ADD_SETTLE_TIME + Duration::from_millis(100)).await;
+        tx.send(Ok(Some(1))).unwrap();
+    };
+    let (result, ()) = tokio::join!(wait_for_vdd(add, rx), reply);
+    assert!(result.unwrap());
+    for change in [add, remove] {
+        let (_tx, rx) = oneshot::channel();
+        assert_eq!(
+            wait_for_vdd(change, rx).await.unwrap_err(),
+            vdd_error("timeout")
+        );
+    }
 }
 
 #[test]

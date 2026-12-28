@@ -1,0 +1,3 @@
+# Prevent Windows CRLF line-ending drift on the byte-identical frozen v1.1.0
+# protocol snapshot used by the G2 wire-compatibility gate.
+compat/v110-protocol/** -text

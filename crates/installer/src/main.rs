@@ -38,8 +38,8 @@ fn main() {
         ] {
             std::env::remove_var(key);
         }
-        wizard::run().unwrap_or_else(|_| {
-            platform::unavailable();
+        wizard::run().unwrap_or_else(|error| {
+            platform::unavailable(error.as_ref());
             1603
         })
     };

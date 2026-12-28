@@ -1,28 +1,19 @@
 use super::*;
 use std::cell::Cell;
-use windows::Win32::{
-    Foundation::ERROR_ACCESS_DENIED,
-    UI::{
-        Input::KeyboardAndMouse::*,
-        WindowsAndMessaging::{
-            GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-            SM_YVIRTUALSCREEN,
-        },
-    },
-};
+use windows::Win32::{Foundation::ERROR_ACCESS_DENIED, UI::Input::KeyboardAndMouse::*};
 
 #[test]
 fn failed_repeat_down_does_not_queue_an_up() {
     let bounds = VirtualDesktopBounds::from_monitors(&monitors()).unwrap();
     let mut input = Win32InputInjector::with_release_queue(PendingReleaseQueue::new());
-    input.send = |_| Ok(());
+    input.send = |_, _| Ok(());
     let down = key((0x1e, false), true);
     input.inject(&down, &[], &bounds).unwrap();
-    input.send = |_| Err((0, InputError::Win32("blocked".into())));
+    input.send = |_, _| Err((0, InputError::Win32("blocked".into())));
     assert!(input.inject(&down, &[], &bounds).is_err());
     assert_eq!(input.tracker.pressed_key_count(), 1);
     assert!(input.queue.is_empty());
-    input.send = |_| Ok(());
+    input.send = |_, _| Ok(());
     assert_eq!(input.release_all_stuck_keys().unwrap(), 1);
 }
 
@@ -30,7 +21,7 @@ fn failed_repeat_down_does_not_queue_an_up() {
 fn invalid_scans_and_excess_downs_are_rejected_before_submission() {
     let bounds = VirtualDesktopBounds::from_monitors(&monitors()).unwrap();
     let mut input = Win32InputInjector::with_release_queue(PendingReleaseQueue::new());
-    input.send = |_| panic!("unexpected native insertion");
+    input.send = |_, _| panic!("unexpected native insertion");
     for pressed in [true, false] {
         for virtual_key in [None, Some(0x20)] {
             let event = InputEvent::Key {
@@ -45,8 +36,8 @@ fn invalid_scans_and_excess_downs_are_rejected_before_submission() {
                 .is_err());
         }
     }
-    input.send = |_| Ok(());
-    for vk in [0x15, 0x19] {
+    input.send = |_, _| Ok(());
+    for vk in [0x13, 0x15, 0x19] {
         input
             .inject(
                 &InputEvent::Key {
@@ -75,7 +66,7 @@ fn invalid_scans_and_excess_downs_are_rejected_before_submission() {
     }
     input.inject(&unicode(1), &[], &bounds).unwrap();
     input.inject(&key((1, false), true), &[], &bounds).unwrap();
-    input.send = |_| panic!("over-limit native insertion");
+    input.send = |_, _| panic!("over-limit native insertion");
     assert!(input
         .inject(&key((130, false), true), &[], &bounds)
         .is_err());
@@ -85,7 +76,7 @@ fn invalid_scans_and_excess_downs_are_rejected_before_submission() {
         .record_mouse_button(MouseButtonKind::Left, true);
     input.tracker.record_key(130, false, true);
     assert_eq!(input.tracker.pressed_key_count(), 128 + 32);
-    input.send = |_| Ok(());
+    input.send = |_, _| Ok(());
     input.inject(&key((1, false), false), &[], &bounds).unwrap();
     input
         .inject(&key((130, false), true), &[], &bounds)
@@ -104,7 +95,7 @@ fn denied() -> InputError {
     InputError::Win32(format!("SendInput inserted 0/1 events: {error}"))
 }
 
-fn focus_click(inputs: &[INPUT]) -> Result<(), (usize, InputError)> {
+fn focus_click(inputs: &[INPUT], _: bool) -> Result<(), (usize, InputError)> {
     assert_eq!(inputs.len(), 1);
     if inputs[0].r#type == INPUT_MOUSE {
         MOUSE.set(MOUSE.get() + 1);
@@ -132,7 +123,7 @@ fn queued_mouse_up_reports_uipi_retry_failure() {
     input
         .tracker
         .record_mouse_button(MouseButtonKind::Left, true);
-    input.send = |_| Err((0, denied()));
+    input.send = |_, _| Err((0, denied()));
     let up = InputEvent::MouseButton {
         button: MouseButtonKind::Left,
         pressed: false,
@@ -144,7 +135,7 @@ fn queued_mouse_up_reports_uipi_retry_failure() {
     let error = input.inject(&up, &[], &bounds).unwrap_err();
     assert_eq!(error.to_string(), denied().to_string());
     assert_eq!(queue.len(), 1);
-    input.send = |_| Ok(());
+    input.send = |_, _| Ok(());
     assert_eq!(input.retry_pending().unwrap(), 1);
     assert!(queue.is_empty());
 }
@@ -154,16 +145,8 @@ fn uipi_recovery_allows_only_pointer_and_retries_up_on_focus_change() {
     ELEVATED.set(true);
     MOUSE.set(0);
     RELEASED.set(0);
-    let _dpi = win32::physical_dpi().unwrap();
-    let [first, _] = monitors();
-    let mut ms = [first];
-    // SAFETY: Read the same physical virtual-desktop metrics used by validate_desktop.
-    unsafe {
-        ms[0].origin_x = GetSystemMetrics(SM_XVIRTUALSCREEN);
-        ms[0].origin_y = GetSystemMetrics(SM_YVIRTUALSCREEN);
-        ms[0].width = GetSystemMetrics(SM_CXVIRTUALSCREEN) as u32;
-        ms[0].height = GetSystemMetrics(SM_CYVIRTUALSCREEN) as u32;
-    }
+    let ms = monitors();
+    let _layout = desktop::layout(&ms);
     let bounds = VirtualDesktopBounds::from_monitors(&ms).unwrap();
     let movement = InputEvent::MouseMove {
         monitor_id: ms[0].id,
@@ -206,7 +189,7 @@ fn neither_denial_alone_nor_elevation_alone_allows_pointer_recovery() {
         let queue = PendingReleaseQueue::simulated_process(|| ELEVATED.get());
         let mut input = Win32InputInjector::with_release_queue(queue.clone());
         input.tracker.record_key(0x1d, false, true);
-        input.send = |inputs| {
+        input.send = |inputs, _| {
             assert_eq!(inputs[0].r#type, INPUT_KEYBOARD);
             Err((
                 0,
@@ -229,7 +212,7 @@ fn neither_denial_alone_nor_elevation_alone_allows_pointer_recovery() {
                 &bounds
             )
             .is_err());
-        input.send = |_| Ok(());
+        input.send = |_, _| Ok(());
         assert_eq!(input.retry_pending().unwrap(), 1);
     }
 }

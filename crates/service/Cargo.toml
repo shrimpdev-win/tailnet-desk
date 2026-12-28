@@ -9,6 +9,9 @@ rust-version.workspace = true
 name = "tailnet-desk-svc"
 path = "src/main.rs"
 
+[build-dependencies]
+static_vcruntime.workspace = true
+
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
@@ -19,25 +22,33 @@ tailnet-desk-capture.workspace = true
 tailnet-desk-input.workspace = true
 tokio.workspace = true
 sha2.workspace = true
-zeroize = "1"
+zeroize.workspace = true
 rand.workspace = true
 tracing.workspace = true
+# The implement macro names this crate directly. Keep it in step with windows.
+windows-core = "0.58"
 windows = { workspace = true, features = [
+    "implement",
     "Win32_Foundation",
     "Win32_Globalization",
+    "Win32_Graphics_Gdi",
     "Win32_NetworkManagement_WindowsFirewall",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
     "Win32_System_Console",
     "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Ole",
     "Win32_System_Pipes",
     "Win32_System_Registry",
     "Win32_System_RemoteDesktop",
+    "Win32_System_RestartManager",
     "Win32_System_Services",
+    "Win32_System_Shutdown",
     "Win32_System_StationsAndDesktops",
     "Win32_System_Threading",
     "Win32_System_LibraryLoader",
@@ -47,7 +58,12 @@ windows = { workspace = true, features = [
     "Win32_System_Environment",
     "Win32_System_EventLog",
     "Win32_System_Variant",
+    "Win32_System_SystemServices",
     "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

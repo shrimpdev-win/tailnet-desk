@@ -28,6 +28,8 @@ fn digest(file: &Path) -> String {
 }
 
 fn main() {
+    // A new Windows has no Visual C++ runtime, and the setup must start there.
+    static_vcruntime::metabuild();
     if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg=/DEPENDENTLOADFLAG:0x800");
     }

@@ -4,7 +4,7 @@ use rand::{rngs::OsRng, RngCore};
 use std::{
     collections::VecDeque,
     future::Future,
-    sync::{Arc, Weak},
+    sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
 use tailnet_desk_input::{WindowMoveError, WindowTarget};
@@ -37,7 +37,7 @@ pub struct MoveScope {
 struct Job {
     request: Arc<Request>,
     scope: MoveScope,
-    allowed: Box<dyn Fn() -> bool + Send>,
+    allowed: Arc<Mutex<dyn Fn() -> bool + Send>>,
     lease: watch::Receiver<()>,
     high_water: u64,
     responses: mpsc::Sender<WireMessage>,
@@ -56,39 +56,39 @@ pub struct MoveQueue {
 impl MoveQueue {
     pub fn revoke(&mut self) {
         if self.active {
+            // Keep pending receipts: a placement may already have changed the
+            // user's window, even if the permission to report it was revoked.
             self.active = false;
             self.revoke.send_replace(());
-            self.pending.clear();
         }
     }
 
+    /// The reader sends an immediate refusal under its own idle deadlines.
+    /// `None` means a new or already pending job owns the reply. Its worker
+    /// must keep the real socket queue so it can recheck revocation at send time.
     pub fn submit(
         &mut self,
         request: Request,
         scope: MoveScope,
         responses: &mpsc::Sender<WireMessage>,
         allowed: impl Fn() -> bool + Send + 'static,
-    ) -> Result<(), String> {
+    ) -> Result<Option<Reply>, String> {
         let id = request.request_id;
-        let reject = |code| {
-            responses
-                .try_send(WireMessage::WindowMoveResult {
-                    result: Reply::new(id, code),
-                })
-                .map_err(|_| "Window move response unavailable".to_owned())
-        };
+        let reject = |code| Ok(Some(Reply::new(id, code)));
         let status = matches!(request.operation, Op::Status { .. });
         // Carry the prior watermark in wire order. A rejected ID must never
         // execute on retry, nor preempt earlier operations still in the queue.
         let high_water = self.high_water;
-        if !request.valid() || !scope.allowed {
+        let refusal = if !request.valid() || !scope.allowed {
             self.revoke();
+            Some(Code::Forbidden)
+        } else if request.epoch != scope.epoch {
+            Some(Code::Changed)
+        } else {
+            None
+        };
+        if !status || refusal.is_some() {
             self.high_water = high_water.max(id);
-            return reject(Code::Forbidden);
-        }
-        if request.epoch != scope.epoch {
-            self.high_water = high_water.max(id);
-            return reject(Code::Changed);
         }
         self.pending.retain(|p| p.strong_count() != 0);
         if self.pending.iter().filter_map(Weak::upgrade).any(|p| {
@@ -98,11 +98,12 @@ impl MoveQueue {
                     && p.epoch == request.epoch
                     && p.operation.source() == request.operation.source())
         }) {
-            // A probe must not answer Busy before the actual result arrives.
-            return Ok(());
+            // The viewer consumes the first answer for this ID. A probe must
+            // never overtake the original, even after permission or epoch loss.
+            return Ok(None);
         }
-        if !status {
-            self.high_water = high_water.max(id);
+        if let Some(code) = refusal {
+            return reject(code);
         }
         let request = Arc::new(request);
         let pending = Arc::downgrade(&request);
@@ -110,14 +111,14 @@ impl MoveQueue {
             request,
             scope,
             responses: responses.clone(),
-            allowed: Box::new(allowed),
+            allowed: Arc::new(Mutex::new(allowed)),
             lease: self.revoke.subscribe(),
             high_water,
         }) {
             Ok(()) => {
                 self.active = true;
                 self.pending.push(pending);
-                Ok(())
+                Ok(None)
             }
             Err(mpsc::error::TrySendError::Full(_)) => {
                 reject(if status { Code::Unknown } else { Code::Busy })
@@ -127,7 +128,34 @@ impl MoveQueue {
     }
 }
 
+fn revoked_reply(id: u64, op: &Op, result: &Reply) -> Reply {
+    Reply::new(
+        id,
+        match result.code {
+            // A move or undo that already mutated the host window (or became
+            // uncertain after SetWindowPos) must not be misreported as
+            // Forbidden, yet must strip any post-revocation token.
+            Code::Moved | Code::Undone => Code::Unknown,
+            Code::Unknown if matches!(op, Op::Move { .. } | Op::Undo { .. }) => Code::Unknown,
+            _ => Code::Forbidden,
+        },
+    )
+}
+
 impl WindowMoves {
+    /// Drive placements throughout the control session, including while a
+    /// packet handler awaits unrelated work. Either side ending drops the other.
+    pub async fn with_reader<F: Future<Output = Result<(), String>>>(
+        read: impl FnOnce(MoveQueue) -> F,
+    ) -> Result<(), String> {
+        let (queue, worker) = Self::queue();
+        tokio::select! {
+            biased;
+            result = worker => result,
+            result = read(queue) => result,
+        }
+    }
+
     pub fn queue() -> (MoveQueue, impl Future<Output = Result<(), String>>) {
         let (jobs, rx) = mpsc::channel(4);
         let (revoke, changes) = watch::channel(());
@@ -173,23 +201,41 @@ impl WindowMoves {
             } = job;
             self.0.high_water = self.0.high_water.max(high_water);
             let id = request.request_id;
-            let mut result = if lease.has_changed().unwrap_or(true) {
+            let revoked = lease.has_changed().unwrap_or(true);
+            let permitted = move || {
+                // This job's check is Send, not necessarily Sync. Never wait
+                // for a placement thread still unwinding after a timeout.
+                !lease.has_changed().unwrap_or(true)
+                    && allowed.try_lock().is_ok_and(|check| check())
+                    && !lease.has_changed().unwrap_or(true)
+            };
+            let result = if revoked {
                 Reply::new(id, Code::Forbidden)
             } else {
-                let live = lease.clone();
-                self.process((*request).clone(), scope, move || {
-                    !live.has_changed().unwrap_or(true)
-                        && allowed()
-                        && !live.has_changed().unwrap_or(true)
-                })
-                .await
+                self.process((*request).clone(), scope, permitted.clone())
+                    .await
             };
-            let slot = responses.reserve().await.map_err(|_| "Session ended")?;
-            if lease.has_changed().unwrap_or(true) {
-                result = Reply::new(id, Code::Forbidden);
-            }
-            slot.send(WireMessage::WindowMoveResult { result });
+            self.deliver(&request, result, &responses, permitted)
+                .await?;
         }
+    }
+
+    async fn deliver(
+        &mut self,
+        request: &Request,
+        mut result: Reply,
+        responses: &mpsc::Sender<WireMessage>,
+        permitted: impl Fn() -> bool,
+    ) -> Result<(), String> {
+        let slot = responses.reserve().await.map_err(|_| "Session ended")?;
+        // A layout or access change need not wake the control reader. Check
+        // again after backpressure, before releasing any title or token.
+        if !permitted() {
+            self.revoke();
+            result = revoked_reply(request.request_id, &request.operation, &result);
+        }
+        slot.send(WireMessage::WindowMoveResult { result });
+        Ok(())
     }
 
     // The worker executes requests in wire order. No session lock is held

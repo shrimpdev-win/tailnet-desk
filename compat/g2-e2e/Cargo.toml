@@ -1,0 +1,17 @@
+[package]
+name = "tailnet-desk-g2-e2e"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "G2 gate: socket-level v1.1.0 <-> v1.2 wire compatibility E2E tests"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+tailnet-desk-protocol = { workspace = true }
+tailnet-desk-protocol-v110 = { path = "../v110-protocol" }
+tailnet-desk-service = { workspace = true }
+tokio = { workspace = true }

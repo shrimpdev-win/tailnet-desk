@@ -10,15 +10,27 @@
 !ifndef TAURIDIR
   !define TAURIDIR "${__FILEDIR__}\.."
 !endif
-!ifndef TND_SERVICE_SOURCE
-  !define TND_SERVICE_SOURCE "${TAURIDIR}\..\target\release\tailnet-desk-svc.exe"
+!ifndef TND_GUI_SOURCE
+  !error "The Tauri main binary path is required"
+!endif
+; Anchor the replacement to the final component. A Windows path cannot contain '|'.
+!searchreplace TND_GUI_PATH "${TND_GUI_SOURCE}" "/" "\"
+!searchreplace TND_SERVICE_SOURCE "${TND_GUI_PATH}|" "\tailnet-desk.exe|" "\tailnet-desk-svc.exe"
+!if "${TND_SERVICE_SOURCE}" == "${TND_GUI_PATH}|"
+  !error "Expected tailnet-desk.exe at the Tauri main binary path: ${TND_GUI_SOURCE}"
+!endif
+!if ! /FileExists "${TND_SERVICE_SOURCE}"
+  !error "Missing sibling service: ${TND_SERVICE_SOURCE}"
 !endif
 
 Var TndOptIn
 Var TndDesktop
 Var TndNoShortcuts
 Var TndCheckbox
-Page custom TndConsent TndConsentLeave
+Var TndAutoUpgrade
+Var TndTxMutex
+Var TndTxId
+Var TndDeleteData
 
 ; Two protected CI passes. The uninstaller must be signed before it is embedded.
 !if "$%TND_SIGN_STAGE%" == "extract"
@@ -32,39 +44,38 @@ Page custom TndConsent TndConsentLeave
 Function TndConsent
   SetRegView 64
   StrCpy $TndOptIn ""
-  ReadRegStr $0 HKLM "${UNINSTKEY}" "DisplayVersion"
-  ${If} $0 != ""
-    nsis_tauri_utils::SemverCompare "${VERSION}" $0
-    Pop $1
-    ${If} $1 == 1
-      ; Keep the service, consent baseline and firewall rule on an in-place update.
-      StrCpy $UpdateMode 1
-    ${ElseIf} $1 == -1
-      MessageBox MB_OK|MB_ICONSTOP "$(newerVersionInstalled)" /SD IDOK
-      SetErrorLevel 1
-      Quit
-    ${EndIf}
-  ${EndIf}
   ${If} ${Silent}
   ${OrIf} $PassiveMode == 1
   ${OrIf} $UpdateMode == 1
+  ${OrIf} $TndAutoUpgrade == 1
     Abort
   ${EndIf}
   nsDialogs::Create 1018
   Pop $0
   ${If} $0 == error
-    Abort
+    SetErrorLevel 2
+    Quit
   ${EndIf}
   !insertmacro MUI_HEADER_TEXT "$(tndConsentTitle)" "$(tndConsentCaption)"
-  ${NSD_CreateLabel} 0 8u 100% 52u "$(tndConsentInfo)"
+  ${NSD_CreateLabel} 0 4u 100% 76u "$(tndConsentInfo)"
   Pop $0
-  ${NSD_CreateCheckbox} 0 66u 100% 30u "$(tndConsentCheck)"
+  ${NSD_CreateCheckbox} 0 86u 100% 20u "$(tndConsentCheck)"
   Pop $TndCheckbox
   ${NSD_Uncheck} $TndCheckbox
+  ${If} $WixUninstallKey != ""
+    ${NSD_CreateLabel} 0 108u 100% 28u "$(tndMsiMigration)"
+    Pop $0
+  ${EndIf}
+  ; The installation starts right after this page.
+  GetDlgItem $0 $HWNDPARENT 1
+  SendMessage $0 ${WM_SETTEXT} 0 "STR:$(^InstallBtn)"
   nsDialogs::Show
 FunctionEnd
 
 Function TndConsentLeave
+  ${If} $WixUninstallKey != ""
+    Call RunMaintenanceUninstaller
+  ${EndIf}
   ${NSD_GetState} $TndCheckbox $0
   ${If} $0 == ${BST_CHECKED}
     StrCpy $TndOptIn "--opt-in"
@@ -72,12 +83,39 @@ Function TndConsentLeave
 FunctionEnd
 !macroend
 
+; Compile-time SHA-256 hashes only (never invoked at installer runtime).
 !tempfile TND_DIGEST_FILE
 !system `powershell.exe -NoProfile -NonInteractive -Command "Set-Content -LiteralPath '${TND_DIGEST_FILE}' -Encoding ASCII -NoNewline -Value (Get-FileHash -Algorithm SHA256 -LiteralPath '${TND_SERVICE_SOURCE}').Hash"` = 0
 !define /file TND_SERVICE_SHA256 "${TND_DIGEST_FILE}"
 !delfile "${TND_DIGEST_FILE}"
 
+!tempfile TND_GUI_HASH_FILE
+!system `powershell.exe -NoProfile -NonInteractive -Command "Set-Content -LiteralPath '${TND_GUI_HASH_FILE}' -Encoding ASCII -NoNewline -Value (Get-FileHash -Algorithm SHA256 -LiteralPath '${TND_GUI_SOURCE}').Hash"` = 0
+!define /file TND_GUI_SHA256 "${TND_GUI_HASH_FILE}"
+!delfile "${TND_GUI_HASH_FILE}"
+
 Var TndStage
+Var TndManageExit
+
+; The application directory and service stage share a volume. Leave the app
+; stage before ExecWait: the native manager publishes it by directory rename.
+!macro TND_STAGE_APPLICATION
+  SetOutPath "$TndStage.tnd\app"
+  ${If} ${Errors}
+    SetErrors
+  ${Else}
+    File /oname=tailnet-desk.exe "${TND_GUI_SOURCE}"
+    File /oname=LICENSE "${TAURIDIR}\..\LICENSE"
+    File /oname=THIRD_PARTY_NOTICES.md "${TAURIDIR}\..\THIRD_PARTY_NOTICES.md"
+    WriteUninstaller "$TndStage.tnd\app\uninstall.exe"
+    ${If} ${Errors}
+    ${OrIfNot} ${FileExists} "$TndStage.tnd\app\uninstall.exe"
+      SetErrors
+    ${Else}
+      SetOutPath "$TndStage.tnd"
+    ${EndIf}
+  ${EndIf}
+!macroend
 
 !macro TND_MANAGE ACTION OPTIONS
   SetRegView 64
@@ -121,19 +159,37 @@ Var TndStage
     SetErrorLevel 1
     Abort "Cannot secure service staging directory"
   ${EndIf}
+  StrCpy $0 45
   ClearErrors
   SetOutPath "$TndStage.tnd"
   ${IfNot} ${Errors}
     File /oname=tailnet-desk-svc.exe "${TND_SERVICE_SOURCE}"
-  ${EndIf}
-  StrCpy $0 1
-  ${IfNot} ${Errors}
-    ExecWait '"$TndStage.tnd\tailnet-desk-svc.exe" --manage-service ${ACTION} --expected-hash ${TND_SERVICE_SHA256} ${OPTIONS}' $0
-    ${If} ${Errors}
-      StrCpy $0 1
+    ${IfNot} ${Errors}
+      !if "${ACTION}" == "install"
+        !insertmacro TND_STAGE_APPLICATION
+      !endif
+      ${IfNot} ${Errors}
+        ExecWait '"$TndStage.tnd\tailnet-desk-svc.exe" --manage-service ${ACTION} --expected-hash ${TND_SERVICE_SHA256} ${OPTIONS}' $0
+        ${If} ${Errors}
+          StrCpy $0 1
+        ${EndIf}
+      ${EndIf}
     ${EndIf}
   ${EndIf}
+  ; Preserve the exit code in $TndManageExit before cleanup and Pop $0.
+  StrCpy $TndManageExit $0
   SetOutPath "$PROGRAMFILES64"
+  !if "${ACTION}" == "install"
+    ; On success the whole app directory has already left this stage.
+    Delete "$TndStage.tnd\service.new"
+    Delete "$TndStage.tnd\app\application.json"
+    Delete "$TndStage.tnd\app\rollback.json"
+    Delete "$TndStage.tnd\app\tailnet-desk.exe"
+    Delete "$TndStage.tnd\app\uninstall.exe"
+    Delete "$TndStage.tnd\app\LICENSE"
+    Delete "$TndStage.tnd\app\THIRD_PARTY_NOTICES.md"
+    RMDir "$TndStage.tnd\app"
+  !endif
   Delete "$TndStage.tnd\tailnet-desk-svc.exe"
   RMDir "$TndStage.tnd"
   Delete "$TndStage"
@@ -141,21 +197,153 @@ Var TndStage
   ${If} ${FileExists} "$OUTDIR"
     SetOutPath "$OUTDIR"
   ${EndIf}
-  ${If} $0 == 3010
-    Pop $0
+  Pop $0
+  ${If} $TndManageExit == 3010
     SetRebootFlag true
     SetErrorLevel 3010
     Abort "$(tndServiceRestart)"
-  ${ElseIf} $0 != 0
-    Pop $0
+  ${ElseIf} $TndManageExit == 40
+    SetErrorLevel 40
+    Abort "$(tndPrepLockedError)"
+  ${ElseIf} $TndManageExit == 41
+    SetErrorLevel 41
+    Abort "$(tndPrepOtherSessionError)"
+  ${ElseIf} $TndManageExit == 42
+    SetErrorLevel 42
+    Abort "$(tndPrepStopTimeoutError)"
+  ${ElseIf} $TndManageExit == 43
+    SetErrorLevel 43
+    Abort "$(tndServiceBackupError)"
+  ${ElseIf} $TndManageExit == 44
+    SetErrorLevel 44
+    Abort "$(tndGuiHashError)"
+  ${ElseIf} $TndManageExit == 45
+    SetErrorLevel 45
+    Abort "$(tndServiceAccessError)"
+  ${ElseIf} $TndManageExit == 47
+    SetErrorLevel 47
+    Abort "$(tndDataRemainsError)"
+  ${ElseIf} $TndManageExit != 0
     SetErrorLevel 1
-    !if "${ACTION}" == "install"
-      Abort "$(tndServiceInstallError)"
-    !else
+    !if "${ACTION}" == "remove"
       Abort "$(tndServiceRemoveError)"
+    !else if "${ACTION}" == "delete-data"
+      Abort "$(tndDataRemainsError)"
+    !else if "${ACTION}" == "prepare-remove"
+      Abort "$(tndServiceRemoveError)"
+    !else
+      Abort "$(tndServiceInstallError)"
     !endif
   ${EndIf}
+!macroend
+
+; Unique per-attempt transaction ID (`[A-Za-z0-9]`, 18 chars) initialized on the
+; UI thread in `.onInit`/`un.onInit` so `InstallTx` records are strictly scoped
+; to the originating installer/uninstaller attempt.
+!macro TND_TX_ID_INIT
+  Push $0
+  Push $1
+  System::Call 'kernel32::GetCurrentProcessId() i .r0'
+  System::Call 'kernel32::GetTickCount() i .r1'
+  IntFmt $0 "%08X" $0
+  IntFmt $1 "%08X" $1
+  StrCpy $TndTxId "tx$0$1"
+  Pop $1
   Pop $0
+!macroend
+
+; Full-transaction NSIS mutex (`Global\TailnetDeskSetupTx`) owned exclusively by
+; the main UI thread (`.onInit`/`un.onInit` and `PageLeaveReinstall`) so NSIS's
+; Section worker thread exit never turns the mutex into WAIT_ABANDONED (128)
+; before `.onInstFailed`/`un.onUninstFailed` completes. Distinct from the child
+; CLI mutex (`Global\TailnetDeskManageCli`) so ExecWait never deadlocks.
+!macro TND_TX_LOCK
+  ${If} $TndTxMutex == ""
+  ${OrIf} $TndTxMutex == 0
+    Push $0
+    Push $1
+    System::Call 'kernel32::CreateMutexW(p 0, i 0, w "Global\TailnetDeskSetupTx") p .r0'
+    ${If} $0 == 0
+      Pop $1
+      Pop $0
+      ${IfNot} ${Silent}
+        MessageBox MB_OK|MB_ICONSTOP "$(tndPrepStopTimeoutError)" /SD IDOK
+      ${EndIf}
+      SetErrorLevel 42
+      Quit
+    ${EndIf}
+    System::Call 'kernel32::WaitForSingleObject(p r0, i 0) i .r1'
+    ${If} $1 != 0
+    ${AndIf} $1 != 128
+      System::Call 'kernel32::CloseHandle(p r0)'
+      Pop $1
+      Pop $0
+      ${IfNot} ${Silent}
+        MessageBox MB_OK|MB_ICONSTOP "$(tndPrepStopTimeoutError)" /SD IDOK
+      ${EndIf}
+      SetErrorLevel 42
+      Quit
+    ${EndIf}
+    StrCpy $TndTxMutex $0
+    Pop $1
+    Pop $0
+  ${EndIf}
+!macroend
+
+!macro TND_TX_UNLOCK
+  ${If} $TndTxMutex != ""
+  ${AndIf} $TndTxMutex != 0
+    System::Call 'kernel32::ReleaseMutex(p $TndTxMutex)'
+    System::Call 'kernel32::CloseHandle(p $TndTxMutex)'
+    StrCpy $TndTxMutex 0
+  ${EndIf}
+!macroend
+
+; Non-aborting best-effort service resume for .onInstFailed / un.onUninstFailed.
+; Scoped via --tx-id $TndTxId and never calls Abort or SetErrorLevel so the
+; original NSIS failure exit code is preserved.
+!macro TND_RESUME_SERVICE
+  SetRegView 64
+  Push $0
+  Push $OUTDIR
+  ClearErrors
+  SetOutPath "$PROGRAMFILES64"
+  GetTempFileName $TndStage "$PROGRAMFILES64"
+  ${IfNot} ${Errors}
+    ${IfNot} ${FileExists} "$TndStage.tnd"
+      ClearErrors
+      CreateDirectory "$TndStage.tnd"
+      ${IfNot} ${Errors}
+        ClearErrors
+        SetOutPath "$TndStage.tnd"
+        ${IfNot} ${Errors}
+          File /oname=tailnet-desk-svc.exe "${TND_SERVICE_SOURCE}"
+          ${IfNot} ${Errors}
+            ExecWait '"$TndStage.tnd\tailnet-desk-svc.exe" --manage-service resume-service --expected-hash ${TND_SERVICE_SHA256} --tx-id $TndTxId' $0
+          ${EndIf}
+        ${EndIf}
+        SetOutPath "$PROGRAMFILES64"
+        Delete "$TndStage.tnd\tailnet-desk-svc.exe"
+        RMDir "$TndStage.tnd"
+      ${EndIf}
+    ${EndIf}
+    Delete "$TndStage"
+  ${EndIf}
+  Pop $OUTDIR
+  ${If} ${FileExists} "$OUTDIR"
+    SetOutPath "$OUTDIR"
+  ${EndIf}
+  Pop $0
+!macroend
+
+; Native pre-flight never terminates third-party processes.
+!macro TND_PREPARE ACTION
+  !insertmacro TND_MANAGE prepare-${ACTION} "--tx-id $TndTxId"
+!macroend
+
+!macro TND_INSTALL
+  !insertmacro TND_MANAGE install "--tx-id $TndTxId --gui-hash ${TND_GUI_SHA256} $TndOptIn"
+  SetOutPath "$INSTDIR"
 !macroend
 
 ; The branded installer passes explicit choices to the silent payload.
@@ -186,20 +374,19 @@ Var TndStage
 
 !macro NSIS_HOOK_PREINSTALL
   SetRegView 64
-  ; Tauri already set OUTDIR from the directory page, /D or the previous install.
-  ; Reset both paths before it checks the running app and extracts the main file.
+  ; Keep the current directory outside the live app until the transaction
+  ; succeeds. A failed first install can then remove its empty directories.
   StrCpy $INSTDIR "$PROGRAMFILES64\TailnetDesk"
   ClearErrors
-  SetOutPath "$INSTDIR"
+  SetOutPath "$PROGRAMFILES64"
   ${If} ${Errors}
-    SetErrorLevel 1
-    Abort "$(^ErrorCreating)$INSTDIR"
+    SetErrorLevel 45
+    Abort "$(tndServiceAccessError)"
   ${EndIf}
   !insertmacro TND_OPTIONS
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
-  !insertmacro TND_MANAGE install "$TndOptIn"
   ${If} ${Silent}
     StrCpy $NoShortcutMode $TndNoShortcuts
     Call CreateOrUpdateStartMenuShortcut
@@ -235,8 +422,9 @@ Var TndStage
 !macroend
 
 !macro NSIS_HOOK_POSTUNINSTALL
+  ; Service removal runs earlier in Section Uninstall before deleting uninstall.exe
+  ; and ARP entries so any failure preserves retryability.
   ${If} $UpdateMode != 1
-    !insertmacro TND_MANAGE remove ""
     SetRegView 64
     DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "TailnetDesk"
     ClearErrors
@@ -247,6 +435,7 @@ Var TndStage
     ${If} $0 == 1
       Delete "$DESKTOP\TailnetDesk.lnk"
     ${EndIf}
+    RMDir "$INSTDIR"
     System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
   ${EndIf}
 !macroend

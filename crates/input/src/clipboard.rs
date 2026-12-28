@@ -10,9 +10,9 @@ use windows::{
         Foundation::{GlobalFree, ERROR_ACCESS_DENIED, ERROR_BUSY, HANDLE, HGLOBAL, HWND},
         System::{
             DataExchange::{
-                CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
-                IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
-                SetClipboardData,
+                CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardOwner,
+                GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
+                RegisterClipboardFormatW, SetClipboardData,
             },
             Memory::{
                 GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT,
@@ -23,6 +23,7 @@ use windows::{
         },
     },
 };
+use zeroize::Zeroize;
 
 mod image;
 
@@ -59,6 +60,33 @@ impl fmt::Debug for ClipboardImageData {
 pub enum ClipboardPayload {
     Text(String),
     Image(ClipboardImageData),
+}
+
+impl ClipboardPayload {
+    /// A shared text frame represents a nonempty copy, not a clipboard clear.
+    pub fn from_shared_text(mut bytes: Vec<u8>) -> Result<Self, InputError> {
+        if bytes.is_empty() || bytes.len() > MAX_CLIPBOARD_UTF8_BYTES {
+            bytes.zeroize();
+            return Err(InputError::Clipboard("invalid shared text length".into()));
+        }
+        let mut text = String::from_utf8(bytes).map_err(|error| {
+            error.into_bytes().zeroize();
+            InputError::Clipboard("invalid shared UTF-8 text".into())
+        })?;
+        validate_text(&text).inspect_err(|_| text.zeroize())?;
+        Ok(Self::Text(text))
+    }
+
+    /// Derive dimensions from the stream. Unlike an HGLOBAL, a frame has no padding.
+    pub fn from_shared_png(bytes: Vec<u8>) -> Result<Self, InputError> {
+        let len = bytes.len();
+        let mut image = image::verified_png(bytes)?;
+        if image.png_bytes.len() != len {
+            image.png_bytes.zeroize();
+            return Err(InputError::Clipboard("trailing shared PNG data".into()));
+        }
+        Ok(Self::Image(image))
+    }
 }
 
 impl fmt::Debug for ClipboardPayload {
@@ -108,15 +136,67 @@ fn validate_text(text: &str) -> Result<(), InputError> {
     Ok(())
 }
 
-fn decode_text(units: &[u16]) -> Result<String, InputError> {
-    let text = String::from_utf16(units).map_err(|e| InputError::Clipboard(e.to_string()))?;
-    validate_text(&text)?;
-    Ok(text)
+fn decode_text(units: impl Iterator<Item = u16>) -> Result<String, InputError> {
+    let mut text = String::new();
+    for character in char::decode_utf16(units) {
+        let character = character.map_err(|_| InputError::Clipboard("invalid UTF-16".into()))?;
+        if character == '\0' {
+            return Ok(text);
+        }
+        let len = character.len_utf8();
+        if text.len() + len > MAX_CLIPBOARD_UTF8_BYTES {
+            break;
+        }
+        text.try_reserve(len)
+            .map_err(|_| InputError::ClipboardMemory)?;
+        text.push(character);
+    }
+    Err(InputError::Clipboard(
+        "oversized or unterminated Unicode text".into(),
+    ))
 }
 
 pub(crate) fn parse_dropfiles(bytes: &[u8]) -> Result<Vec<PathBuf>, InputError> {
+    let mut files = Vec::new();
+    visit_dropfiles(bytes, |path| {
+        // Keep validating the list even beyond the legacy retention limit.
+        if files.len() < MAX_CLIPBOARD_FILE_DROP && !path.chars().any(char::is_control) {
+            files.push(PathBuf::from(path));
+        }
+        Ok::<_, InputError>(())
+    })?;
+    Ok(files)
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum StrictFileDropError {
+    #[error("too many files")]
+    Limit,
+    #[error("file drop unavailable")]
+    Input(#[from] InputError),
+}
+
+fn parse_dropfiles_strict(bytes: &[u8], limit: usize) -> Result<Vec<PathBuf>, StrictFileDropError> {
+    let mut files = Vec::new();
+    visit_dropfiles(bytes, |path| {
+        if path.chars().any(char::is_control) {
+            return Err(InputError::Clipboard("invalid file drop".into()).into());
+        }
+        if files.len() >= limit {
+            return Err(StrictFileDropError::Limit);
+        }
+        files.push(PathBuf::from(path));
+        Ok(())
+    })?;
+    Ok(files)
+}
+
+fn visit_dropfiles<E: From<InputError>>(
+    bytes: &[u8],
+    mut visit: impl FnMut(String) -> Result<(), E>,
+) -> Result<(), E> {
     const HEADER: usize = 20;
-    let invalid = || InputError::Clipboard("invalid file drop".into());
+    let invalid = || E::from(InputError::Clipboard("invalid file drop".into()));
     if !(HEADER..=MAX_HDROP_BYTES).contains(&bytes.len()) {
         return Err(invalid());
     }
@@ -125,7 +205,6 @@ pub(crate) fn parse_dropfiles(bytes: &[u8]) -> Result<Vec<PathBuf>, InputError> 
     if !(HEADER..=bytes.len()).contains(&offset) {
         return Err(invalid());
     }
-    let mut files = Vec::new();
     let mut name = Vec::new();
     // Read byte slices so unaligned offsets and trailing allocation padding
     // are harmless. Never guess the source code page of an ANSI path.
@@ -139,14 +218,9 @@ pub(crate) fn parse_dropfiles(bytes: &[u8]) -> Result<Vec<PathBuf>, InputError> 
         if unit != 0 {
             name.push(unit);
         } else if name.is_empty() {
-            return Ok(files);
+            return Ok(());
         } else {
-            let path = String::from_utf16(&name).map_err(|_| invalid())?;
-            // Limit retained paths, but require the list terminator even
-            // when later entries will not be offered to the viewer.
-            if files.len() < MAX_CLIPBOARD_FILE_DROP && !path.chars().any(char::is_control) {
-                files.push(PathBuf::from(path));
-            }
+            visit(String::from_utf16(&name).map_err(|_| invalid())?)?;
             name.clear();
         }
     }
@@ -178,7 +252,21 @@ fn retry_open(
 }
 
 fn clipboard_error(error: Error) -> InputError {
-    InputError::Clipboard(error.to_string())
+    use windows::Win32::Foundation::{
+        ERROR_COMMITMENT_LIMIT, ERROR_NOT_ENOUGH_MEMORY, ERROR_NO_SYSTEM_RESOURCES, E_OUTOFMEMORY,
+    };
+    if [
+        E_OUTOFMEMORY,
+        ERROR_NOT_ENOUGH_MEMORY.to_hresult(),
+        ERROR_NO_SYSTEM_RESOURCES.to_hresult(),
+        ERROR_COMMITMENT_LIMIT.to_hresult(),
+    ]
+    .contains(&error.code())
+    {
+        InputError::ClipboardMemory
+    } else {
+        InputError::Clipboard(error.to_string())
+    }
 }
 
 struct Owner(HWND);
@@ -236,6 +324,14 @@ impl Open {
         Ok(Self)
     }
 
+    fn for_sharing(expected: u32) -> Result<Option<Self>, InputError> {
+        let open = Self::acquire(None)?;
+        if expected == 0 || clipboard_sequence() != expected {
+            return Err(InputError::ClipboardBusy);
+        }
+        Ok(open.ordinary_payload_allowed()?.then_some(open))
+    }
+
     fn available(&self, format: u32) -> bool {
         // SAFETY: This guard keeps format checks and data retrieval in one open interval.
         unsafe { IsClipboardFormatAvailable(format) }.is_ok()
@@ -289,73 +385,82 @@ impl Open {
         }
         let (lock, size) = self.data(CF_UNICODETEXT)?;
         let limit = (size / size_of::<u16>()).min(MAX_CLIPBOARD_UTF8_BYTES + 1);
-        let mut units = Vec::new();
-        for i in 0..limit {
-            // SAFETY: The index is bounded by GlobalSize. Do not interpret padding after NUL.
-            let unit = unsafe { lock.ptr.add(i).read_unaligned() };
-            if unit == 0 {
-                return decode_text(&units).map(Some);
-            }
-            units.push(unit);
-        }
-        Err(InputError::Clipboard(
-            "oversized or unterminated Unicode text".into(),
-        ))
+        // Decode straight from the lock, stopping at NUL without a second UTF-16 buffer.
+        let units = (0..limit).map(|i| {
+            // SAFETY: The index is bounded by GlobalSize and the lock remains held.
+            unsafe { lock.ptr.add(i).read_unaligned() }
+        });
+        decode_text(units).map(Some)
     }
 
-    fn image(self) -> Result<Option<ClipboardImageData>, InputError> {
-        let png = registered(w!("PNG"))?;
-        let seq = clipboard_sequence();
-        let present = [
-            self.available(png),
-            self.available(CF_DIBV5),
-            self.available(CF_DIB),
-        ];
-        if !present.iter().any(|&ok| ok) {
-            return Ok(None);
+    // WM_RENDERFORMAT can advance the number. Only follow it while the same
+    // Open guard still excludes other writers, never after dropping it for a codec.
+    fn after_render(&self, seq: &mut u32) -> Result<(), InputError> {
+        let rendered = clipboard_sequence();
+        if rendered != *seq {
+            if rendered == 0
+                || !self.ordinary_payload_allowed()?
+                || clipboard_sequence() != rendered
+            {
+                return Err(InputError::ClipboardBusy);
+            }
+            *seq = rendered;
         }
+        Ok(())
+    }
+
+    fn image(self, seq: &mut u32) -> Result<Option<ClipboardImageData>, InputError> {
+        self.image_with(seq, |_, snapshot| snapshot.decode())
+    }
+
+    fn image_with(
+        self,
+        seq: &mut u32,
+        decode: impl FnMut(ImageFormat, image::Snapshot) -> Result<ClipboardImageData, InputError>,
+    ) -> Result<Option<ClipboardImageData>, InputError> {
         let mut open = Some(self);
-        let mut aborted = false;
         read_image_with_fallback(
             |fmt| {
-                let (idx, win_fmt, limit) = match fmt {
-                    ImageFormat::Png => (0, png, MAX_CLIPBOARD_IMAGE_BYTES),
-                    ImageFormat::DibV5 => (1, CF_DIBV5, MAX_CLIPBOARD_DIB_BYTES),
-                    ImageFormat::Dib => (2, CF_DIB, MAX_CLIPBOARD_DIB_BYTES),
-                };
-                if aborted || !present[idx] {
-                    return Ok(None);
-                }
                 if open.is_none() {
-                    let reopened = Open::acquire(None)?;
-                    if clipboard_sequence() != seq || !reopened.ordinary_payload_allowed()? {
-                        aborted = true;
-                        return Ok(None);
-                    }
-                    open = Some(reopened);
+                    // A different or newly excluded copy cancels the entire fallback,
+                    // not just this format. Never carry over a previous codec error.
+                    open = Some(Open::for_sharing(*seq)?.ok_or(InputError::ClipboardBusy)?);
                 }
+                let (win_fmt, limit) = match fmt {
+                    ImageFormat::Png => (registered(w!("PNG"))?, MAX_CLIPBOARD_IMAGE_BYTES),
+                    ImageFormat::MimePng => {
+                        (registered(w!("image/png"))?, MAX_CLIPBOARD_IMAGE_BYTES)
+                    }
+                    ImageFormat::DibV5 => (CF_DIBV5, MAX_CLIPBOARD_DIB_BYTES),
+                    ImageFormat::Dib => (CF_DIB, MAX_CLIPBOARD_DIB_BYTES),
+                };
                 let guard = open.as_ref().unwrap();
                 if !guard.available(win_fmt) {
                     return Ok(None);
                 }
-                let bytes = {
-                    let (lock, len) = guard.data(win_fmt)?;
-                    if !(1..=limit).contains(&len) {
+                let snapshot = {
+                    let data = guard.data(win_fmt);
+                    guard.after_render(seq)?;
+                    let (lock, len) = data?;
+                    if len == 0
+                        || (len > limit && matches!(fmt, ImageFormat::DibV5 | ImageFormat::Dib))
+                    {
                         return Err(InputError::Clipboard(
                             "invalid clipboard image length".into(),
                         ));
                     }
-                    // SAFETY: Copy only the bounded locked allocation. No borrowed data escapes.
-                    unsafe { std::slice::from_raw_parts(lock.ptr.cast::<u8>(), len) }.to_vec()
+                    // SAFETY: Even for a larger HGLOBAL, inspect at most the format limit
+                    // while locked. Only a complete PNG may end before the allocation does.
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(lock.ptr.cast::<u8>(), len.min(limit))
+                    };
+                    image::Snapshot::copy(fmt, bytes)?
                 };
                 // Release the Win32 clipboard handle before running image codec work.
                 open.take();
-                Ok(Some(bytes))
+                Ok(Some(snapshot))
             },
-            |fmt, bytes| match fmt {
-                ImageFormat::Png => image::verified_png(bytes),
-                ImageFormat::DibV5 | ImageFormat::Dib => image::dib_to_png(&bytes),
-            },
+            decode,
         )
     }
 }
@@ -363,28 +468,39 @@ impl Open {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ImageFormat {
     Png,
+    MimePng,
     DibV5,
     Dib,
 }
 
-fn read_image_with_fallback(
-    mut fetch: impl FnMut(ImageFormat) -> Result<Option<Vec<u8>>, InputError>,
-    mut decode: impl FnMut(ImageFormat, Vec<u8>) -> Result<ClipboardImageData, InputError>,
+fn read_image_with_fallback<T>(
+    mut fetch: impl FnMut(ImageFormat) -> Result<Option<T>, InputError>,
+    mut decode: impl FnMut(ImageFormat, T) -> Result<ClipboardImageData, InputError>,
 ) -> Result<Option<ClipboardImageData>, InputError> {
     let mut last_err = None;
-    for fmt in [ImageFormat::Png, ImageFormat::DibV5, ImageFormat::Dib] {
-        let bytes = match fetch(fmt) {
-            Ok(Some(bytes)) => bytes,
+    for fmt in [
+        ImageFormat::Png,
+        ImageFormat::MimePng,
+        ImageFormat::DibV5,
+        ImageFormat::Dib,
+    ] {
+        let snapshot = match fetch(fmt) {
+            Ok(Some(snapshot)) => snapshot,
             Ok(None) => continue,
-            Err(err) if err.is_busy_error() => return Err(err),
+            // A failed allocation is not evidence of a broken format. Don't force Windows
+            // to synthesize a larger bitmap or hide the failure behind a later codec error.
+            Err(err @ (InputError::ClipboardBusy | InputError::ClipboardMemory)) => {
+                return Err(err)
+            }
             Err(err) => {
                 tracing::debug!(format = ?fmt, "clipboard image fetch failed; trying next format");
                 last_err = Some(err);
                 continue;
             }
         };
-        match decode(fmt, bytes) {
+        match decode(fmt, snapshot) {
             Ok(image) => return Ok(Some(image)),
+            Err(err @ InputError::ClipboardMemory) => return Err(err),
             Err(err) => {
                 tracing::debug!(format = ?fmt, "clipboard image decode failed; trying fallback format");
                 last_err = Some(err);
@@ -394,6 +510,23 @@ fn read_image_with_fallback(
     match last_err {
         Some(err) => Err(err),
         None => Ok(None),
+    }
+}
+
+/// Text comes first. An image still counts when there is no usable text.
+fn text_or_image(
+    text: Result<Option<String>, InputError>,
+    image: impl FnOnce() -> Result<Option<ClipboardImageData>, InputError>,
+) -> Result<Option<ClipboardPayload>, InputError> {
+    let no_text = match text {
+        Ok(Some(text)) if !text.is_empty() => return Ok(Some(ClipboardPayload::Text(text))),
+        Ok(_) => Ok(None),
+        Err(err @ InputError::ClipboardMemory) => return Err(err),
+        Err(error) => Err(error),
+    };
+    match image()? {
+        Some(image) => Ok(Some(ClipboardPayload::Image(image))),
+        None => no_text,
     }
 }
 
@@ -425,6 +558,25 @@ impl Drop for Open {
     fn drop(&mut self) {
         // SAFETY: Constructed once per successful OpenClipboard on the same thread.
         let _ = unsafe { CloseClipboard() };
+    }
+}
+
+/// What became of a write.
+#[derive(Debug)]
+pub struct ClipboardWrite {
+    /// The number of the clipboard with what was written. Also there if only a part could be
+    /// written. `None` if nothing was changed, or if somebody else has copied since.
+    pub sequence: Option<u32>,
+    /// `false` if it was not allowed.
+    pub result: Result<bool, InputError>,
+}
+
+impl From<InputError> for ClipboardWrite {
+    fn from(error: InputError) -> Self {
+        Self {
+            sequence: None,
+            result: Err(error),
+        }
     }
 }
 
@@ -468,10 +620,10 @@ impl Allocation {
     fn publish_if<const N: usize>(
         formats: [(u32, Self); N],
         allow: impl FnOnce() -> bool,
-    ) -> Result<bool, InputError> {
+    ) -> Result<ClipboardWrite, InputError> {
         let owner = Owner::new()?;
-        let _open = Open::acquire(Some(owner.0))?;
-        commit_if(allow, move || {
+        let open = Open::acquire(Some(owner.0))?;
+        let result = commit_if(allow, || {
             // SAFETY: The live window owns the clipboard after EmptyClipboard succeeds.
             unsafe { EmptyClipboard() }.map_err(clipboard_error)?;
             for (format, allocation) in formats {
@@ -482,6 +634,16 @@ impl Allocation {
                 std::mem::forget(allocation);
             }
             Ok(())
+        });
+        // Closing it changes the number once more, because Windows adds formats of its own.
+        drop(open);
+        let sequence = clipboard_sequence();
+        // The number was read before this, so it is ours if the clipboard still is.
+        // SAFETY: This query takes no handles or pointers and does not open the clipboard.
+        let ours = unsafe { GetClipboardOwner() }.is_ok_and(|now| now == owner.0);
+        Ok(ClipboardWrite {
+            sequence: ours.then_some(sequence),
+            result,
         })
     }
 }
@@ -539,6 +701,18 @@ impl Win32ClipboardBridge {
 
     /// Keep policy and format checks in the same open interval as the read.
     pub fn read_file_drop_detailed(&self) -> Result<FileDropRead, InputError> {
+        self.read_file_drop_with(parse_dropfiles)
+    }
+
+    /// Reject the entire selection if any entry would be skipped or exceed the limit.
+    pub fn read_file_drop_strict(&self, limit: usize) -> Result<FileDropRead, StrictFileDropError> {
+        self.read_file_drop_with(|bytes| parse_dropfiles_strict(bytes, limit))
+    }
+
+    fn read_file_drop_with<E: From<InputError>>(
+        &self,
+        parse: impl FnOnce(&[u8]) -> Result<Vec<PathBuf>, E>,
+    ) -> Result<FileDropRead, E> {
         let open = Open::acquire(None)?;
         if open.excluded()? {
             return Ok(FileDropRead::Excluded);
@@ -551,23 +725,51 @@ impl Win32ClipboardBridge {
         // SAFETY: The clipboard is still held on this thread.
         let size = unsafe { GlobalSize(handle) };
         if !(20..=MAX_HDROP_BYTES).contains(&size) {
-            return Err(InputError::Clipboard("invalid file drop size".into()));
+            return Err(InputError::Clipboard("invalid file drop size".into()).into());
         }
         let lock = Lock::acquire(handle)?;
         // SAFETY: The slice is bounded by GlobalSize and cannot outlive the lock.
         let bytes = unsafe { std::slice::from_raw_parts(lock.ptr.cast::<u8>(), size) };
-        parse_dropfiles(bytes).map(FileDropRead::Files)
+        parse(bytes).map(FileDropRead::Files)
     }
 
-    pub fn read_clipboard(&self) -> Result<Option<ClipboardPayload>, InputError> {
-        let open = Open::acquire(None)?;
-        if !open.ordinary_payload_allowed()? {
-            return Ok(None);
-        }
-        if let Some(text) = open.text()?.filter(|s| !s.is_empty()) {
-            return Ok(Some(ClipboardPayload::Text(text)));
-        }
-        Ok(open.image()?.map(ClipboardPayload::Image))
+    /// Check only the visible privacy metadata and file-drop marker. This is a
+    /// veto, not authorization: the reader must repeat the checks on its desktop.
+    pub fn may_share_at(&self, expected: u32) -> Result<bool, InputError> {
+        Ok(Open::for_sharing(expected)?.is_some())
+    }
+
+    /// Read the copy selected by a watcher, paste or pull. A delayed
+    /// renderer may advance its number while the clipboard is locked. Return
+    /// that number so the sender can still reject a subsequent replacement.
+    pub fn read_clipboard_at(
+        &self,
+        expected: u32,
+    ) -> Result<(Option<ClipboardPayload>, u32), InputError> {
+        self.read_shared_at(expected, true)
+    }
+
+    /// Read an authorized copy in the caller's desktop. A text-only request
+    /// must not trigger delayed rendering or conversion of any image format.
+    pub fn read_shared_at(
+        &self,
+        expected: u32,
+        allow_images: bool,
+    ) -> Result<(Option<ClipboardPayload>, u32), InputError> {
+        let Some(open) = Open::for_sharing(expected)? else {
+            return Ok((None, expected));
+        };
+        let mut seq = expected;
+        let text = open.text();
+        open.after_render(&mut seq)?;
+        let payload = text_or_image(text, || {
+            if allow_images {
+                open.image(&mut seq)
+            } else {
+                Ok(None)
+            }
+        })?;
+        Ok((payload, seq))
     }
 
     pub fn read_image(&self) -> Result<Option<ClipboardImageData>, InputError> {
@@ -575,21 +777,25 @@ impl Win32ClipboardBridge {
         if !open.ordinary_payload_allowed()? {
             return Ok(None);
         }
-        open.image()
+        open.image(&mut clipboard_sequence())
     }
 
     pub fn write_image(&self, png_bytes: &[u8]) -> Result<(u32, u32), InputError> {
-        self.write_image_if(png_bytes, || true)?
+        let (size, written) = Self::publish_image(png_bytes, || true)?;
+        (written.result?.then_some(size))
             .ok_or_else(|| InputError::Clipboard("image write cancelled".into()))
     }
 
     /// Recheck permission after decoding and opening. A denial leaves the clipboard intact.
     /// The callback runs with the clipboard open and must not reenter it.
-    pub fn write_image_if(
-        &self,
+    pub fn write_image_if(&self, png_bytes: &[u8], allow: impl FnOnce() -> bool) -> ClipboardWrite {
+        Self::publish_image(png_bytes, allow).map_or_else(Into::into, |(_, written)| written)
+    }
+
+    fn publish_image(
         png_bytes: &[u8],
         allow: impl FnOnce() -> bool,
-    ) -> Result<Option<(u32, u32)>, InputError> {
+    ) -> Result<((u32, u32), ClipboardWrite), InputError> {
         // Decode directly into the CF_DIB HGLOBAL in-place so large 4K/8K images do not
         // hold duplicate full-frame buffers during clipboard publication.
         let (width, height, preview) =
@@ -597,24 +803,37 @@ impl Win32ClipboardBridge {
         let png = registered(w!("PNG"))?;
         let original = Allocation::copy(png_bytes)?;
         let written = Allocation::publish_if([(png, original), (CF_DIB, preview)], allow)?;
-        Ok(written.then_some((width, height)))
+        Ok(((width, height), written))
     }
 
     /// Recheck permission with the clipboard open, just before clearing it.
-    /// Returns false without changing the clipboard if permission was withdrawn.
-    pub fn write_text_if(
-        &self,
+    /// The result is false, and the clipboard as it was, if permission was withdrawn.
+    pub fn write_text_if(&self, text: &str, allow: impl FnOnce() -> bool) -> ClipboardWrite {
+        Self::publish_text(text, allow).unwrap_or_else(Into::into)
+    }
+
+    fn publish_text(
         text: &str,
         allow: impl FnOnce() -> bool,
-    ) -> Result<bool, InputError> {
+    ) -> Result<ClipboardWrite, InputError> {
         validate_text(text)?;
         // Preserve line endings so the received bytes and echo digest stay in sync.
-        let bytes: Vec<_> = text
-            .encode_utf16()
-            .chain([0])
-            .flat_map(u16::to_le_bytes)
-            .collect();
-        Allocation::publish_if([(CF_UNICODETEXT, Allocation::copy(&bytes)?)], allow)
+        let allocation = Allocation::allocate(utf16_nul_byte_len(text), |dst| {
+            encode_utf16_nul_bytes(text, dst);
+            Ok(())
+        })?;
+        Allocation::publish_if([(CF_UNICODETEXT, allocation)], allow)
+    }
+}
+
+fn utf16_nul_byte_len(text: &str) -> usize {
+    (text.encode_utf16().count() + 1) * 2
+}
+
+fn encode_utf16_nul_bytes(text: &str, dst: &mut [u8]) {
+    let (units, _) = dst.as_chunks_mut::<2>();
+    for (chunk, unit) in units.iter_mut().zip(text.encode_utf16().chain([0])) {
+        *chunk = unit.to_le_bytes();
     }
 }
 
@@ -628,13 +847,17 @@ impl ClipboardBridge for Win32ClipboardBridge {
     }
 
     fn write_text(&self, text: &str) -> Result<(), InputError> {
-        self.write_text_if(text, || true).map(|_| ())
+        self.write_text_if(text, || true).result.map(|_| ())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod delayed_tests {
+        include!("clipboard/delayed_tests.rs");
+    }
 
     fn file_drop(names: &[&str]) -> Vec<u8> {
         let mut data = vec![0; 24];
@@ -644,6 +867,38 @@ mod tests {
             data.extend(s.encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
         }
         data
+    }
+
+    #[test]
+    fn file_drop_strict_rejects_mixed_invalid_entries_and_missing_terminator() {
+        let controls = file_drop(&["first", "bad\nname", "last"]);
+        let mut malformed = file_drop(&["first", "x", "last"]);
+        let second = file_drop(&["first"]).len() - 2;
+        malformed[second..second + 2].copy_from_slice(&0xd800u16.to_le_bytes());
+        let mut incomplete = file_drop(&["valid"; 8]);
+        incomplete.truncate(incomplete.len() - 2);
+        for bytes in [controls, malformed, incomplete] {
+            assert!(matches!(
+                parse_dropfiles_strict(&bytes, 8),
+                Err(StrictFileDropError::Input(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn file_drop_strict_rejects_over_limit_without_truncating() {
+        let names = ["a", "b", "c", "d", "e", "f", "g", "한글"];
+        assert_eq!(
+            parse_dropfiles_strict(&file_drop(&names), 8).unwrap(),
+            names.map(PathBuf::from)
+        );
+        for count in [9, MAX_CLIPBOARD_FILE_DROP + 1] {
+            let bytes = file_drop(&vec!["valid"; count]);
+            assert!(matches!(
+                parse_dropfiles_strict(&bytes, 8),
+                Err(StrictFileDropError::Limit)
+            ));
+        }
     }
 
     #[test]
@@ -771,8 +1026,275 @@ mod tests {
     fn invalid_input_never_reaches_the_write_gate() {
         let bridge = Win32ClipboardBridge::new();
         let unexpected = || panic!("invalid input reached the write gate");
-        assert!(bridge.write_text_if("a\0b", unexpected).is_err());
-        assert!(bridge.write_image_if(b"invalid", unexpected).is_err());
+        for write in [
+            bridge.write_text_if("a\0b", unexpected),
+            bridge.write_image_if(b"invalid", unexpected),
+        ] {
+            assert!(write.result.is_err() && write.sequence.is_none());
+        }
+    }
+
+    /// Runs `test` in a process of its own with a window station without a screen. That has its own
+    /// clipboard, so the one of whoever sits at this PC is never touched.
+    fn with_a_private_clipboard(name: &str, test: impl FnOnce()) {
+        type Handle = *mut std::ffi::c_void;
+        #[link(name = "user32")]
+        extern "system" {
+            fn CreateWindowStationW(n: *const u16, f: u32, a: u32, s: Handle) -> Handle;
+            fn SetProcessWindowStation(station: Handle) -> i32;
+            fn CreateDesktopW(
+                name: *const u16,
+                device: *const u16,
+                mode: *const std::ffi::c_void,
+                flags: u32,
+                access: u32,
+                security: *const std::ffi::c_void,
+            ) -> Handle;
+            fn SetThreadDesktop(desktop: Handle) -> i32;
+        }
+        const CHILD: &str = "TD_PRIVATE_CLIPBOARD";
+        const ALL_ACCESS: u32 = 0x1000_0000;
+        if std::env::var_os(CHILD).is_none() {
+            // An unnamed station is shared by children of the same logon.
+            static STATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let _guard = STATION.lock().unwrap();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success() && text.contains("1 passed"), "{text}");
+            return;
+        }
+        let null = std::ptr::null_mut();
+        let desktop: Vec<u16> = "clipboard-test\0".encode_utf16().collect();
+        // SAFETY: The strings end with NUL, the other pointers may be null, and the handles
+        // stay open until this process ends. This thread has no windows yet.
+        unsafe {
+            let station = CreateWindowStationW(std::ptr::null(), 0, ALL_ACCESS, null);
+            assert!(!station.is_null(), "{:?}", Error::from_win32());
+            assert_ne!(SetProcessWindowStation(station), 0);
+            // Never go on with the clipboard of the person at this PC.
+            assert!(!crate::scope::interactive_station());
+            let desktop = CreateDesktopW(
+                desktop.as_ptr(),
+                std::ptr::null(),
+                null,
+                0,
+                ALL_ACCESS,
+                null,
+            );
+            assert!(!desktop.is_null(), "{:?}", Error::from_win32());
+            assert_ne!(SetThreadDesktop(desktop), 0);
+        }
+        test();
+    }
+
+    // Share the isolated station with the write tests, never race it in another process.
+    fn first_copy_from_a_png_app(bridge: &Win32ClipboardBridge, png: &[u8]) {
+        let registered_png = registered(w!("PNG")).unwrap();
+        let mime = registered(w!("image/png")).unwrap();
+        for (format, with_corrupt_png) in [(registered_png, false), (mime, false), (mime, true)] {
+            let picture = (format, Allocation::copy(png).unwrap());
+            let written = if with_corrupt_png {
+                let broken = (registered_png, Allocation::copy(b"bad").unwrap());
+                Allocation::publish_if([broken, picture], || true)
+            } else {
+                Allocation::publish_if([picture], || true)
+            }
+            .unwrap();
+            assert!(written.result.unwrap());
+            let seq = written.sequence.unwrap();
+            assert!(bridge.may_share_at(seq).unwrap());
+            let (Some(ClipboardPayload::Image(received)), observed) =
+                bridge.read_clipboard_at(seq).unwrap()
+            else {
+                panic!("the first image was not available to automatic sync");
+            };
+            assert_eq!(received.png_bytes, png);
+            assert_eq!(observed, seq);
+            assert_eq!(seq, clipboard_sequence());
+        }
+    }
+
+    #[test]
+    fn a_write_gives_the_number_of_its_own_content() {
+        let name = "clipboard::tests::a_write_gives_the_number_of_its_own_content";
+        with_a_private_clipboard(name, || {
+            let bridge = Win32ClipboardBridge::new();
+            let mut png = Vec::new();
+            let mut encoder = png::Encoder::new(&mut png, 1, 1);
+            encoder.set_color(png::ColorType::Rgba);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&[1, 2, 3, 255]).unwrap();
+            writer.finish().unwrap();
+            first_copy_from_a_png_app(&bridge, &png);
+            // With another number, what came from another PC would be sent back to it.
+            for image in [false, true] {
+                let write = if image {
+                    bridge.write_image_if(&png, || true)
+                } else {
+                    bridge.write_text_if("remote", || true)
+                };
+                assert!(write.result.unwrap());
+                std::thread::sleep(Duration::from_millis(50));
+                assert_eq!(write.sequence, Some(clipboard_sequence()));
+            }
+            // Nothing was written.
+            let before = clipboard_sequence();
+            let denied = bridge.write_text_if("denied", || false);
+            assert!(!denied.result.unwrap() && denied.sequence.is_none());
+            assert_eq!(clipboard_sequence(), before);
+
+            // Another program waits with a copy of its own while this one writes.
+            for _ in 0..200 {
+                let mut other = None;
+                let write = bridge.write_text_if("remote", || {
+                    let start = std::sync::Arc::new(std::sync::Barrier::new(2));
+                    let ready = start.clone();
+                    other = Some(std::thread::spawn(move || {
+                        ready.wait();
+                        // Without a window, so that this thread needs no desktop.
+                        while unsafe { OpenClipboard(HWND::default()) }.is_err() {
+                            std::hint::spin_loop();
+                        }
+                        let _open = Open;
+                        // SAFETY: The clipboard is open here.
+                        unsafe { EmptyClipboard() }.unwrap();
+                        clipboard_sequence()
+                    }));
+                    start.wait();
+                    true
+                });
+                let copied = other.unwrap().join().unwrap();
+                assert!(write.result.unwrap());
+                assert!(
+                    write.sequence < Some(copied),
+                    "took the copy of the other one"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn invalid_image_preserves_the_first_copy_until_recovery() {
+        let name = "clipboard::tests::invalid_image_preserves_the_first_copy_until_recovery";
+        with_a_private_clipboard(name, || {
+            let bridge = Win32ClipboardBridge::new();
+            let first = delayed_tests::rgb_png([1, 2, 3]);
+            let next = delayed_tests::rgb_png([4, 5, 6]);
+            assert_eq!(bridge.write_image(&first).unwrap(), (1, 1));
+            let before = clipboard_sequence();
+            let failed = bridge.write_image_if(&next[..next.len() - 1], || true);
+            assert!(failed.result.is_err() && failed.sequence.is_none());
+            assert_eq!(clipboard_sequence(), before);
+            assert_eq!(bridge.read_image().unwrap().unwrap().png_bytes, first);
+
+            let written = bridge.write_image_if(&next, || true);
+            assert!(written.result.unwrap());
+            let (payload, _) = bridge.read_clipboard_at(written.sequence.unwrap()).unwrap();
+            assert_eq!(
+                payload,
+                Some(ClipboardPayload::from_shared_png(next).unwrap())
+            );
+        });
+    }
+
+    #[test]
+    fn shared_png_accepts_oversized_allocation_not_oversized_data() {
+        let name = "clipboard::tests::shared_png_accepts_oversized_allocation_not_oversized_data";
+        with_a_private_clipboard(name, || {
+            let bridge = Win32ClipboardBridge::new();
+            let png = delayed_tests::rgb_png([1, 2, 3]);
+            let block = Allocation::allocate(MAX_CLIPBOARD_IMAGE_BYTES + 1, |dst| {
+                dst[..png.len()].copy_from_slice(&png);
+                Ok(())
+            })
+            .unwrap();
+            let format = registered(w!("PNG")).unwrap();
+            let written = Allocation::publish_if([(format, block)], || true).unwrap();
+            assert!(written.result.unwrap());
+            let seq = written.sequence.unwrap();
+            let (payload, observed) = bridge.read_shared_at(seq, true).unwrap();
+            assert_eq!(observed, seq);
+            assert_eq!(
+                payload,
+                Some(ClipboardPayload::from_shared_png(png).unwrap())
+            );
+        });
+    }
+
+    #[test]
+    fn shared_reads_reject_private_copies_and_file_drop_alternates() {
+        let name = "clipboard::tests::shared_reads_reject_private_copies_and_file_drop_alternates";
+        with_a_private_clipboard(name, || {
+            let bridge = Win32ClipboardBridge::new();
+            let png = registered(w!("PNG")).unwrap();
+            let picture = delayed_tests::rgb_png([1, 2, 3]);
+            let excluded = registered(w!("ExcludeClipboardContentFromMonitorProcessing")).unwrap();
+            let denied = &0u32.to_le_bytes()[..];
+            let files = file_drop(&["test.txt"]);
+            for (format, marker) in [
+                (excluded, denied),
+                (registered(w!("Clipboard Viewer Ignore")).unwrap(), denied),
+                (
+                    registered(w!("CanIncludeInClipboardHistory")).unwrap(),
+                    denied,
+                ),
+                (registered(w!("CanUploadToCloudClipboard")).unwrap(), denied),
+                (CF_HDROP, files.as_slice()),
+                (CF_HDROP, denied), // A malformed DROPFILES header must also veto sharing.
+            ] {
+                let formats = [
+                    (format, Allocation::copy(marker).unwrap()),
+                    (CF_UNICODETEXT, Allocation::copy(b"o\0k\0\0\0").unwrap()),
+                    (png, Allocation::copy(&picture).unwrap()),
+                ];
+                let written = Allocation::publish_if(formats, || true).unwrap();
+                assert!(written.result.unwrap());
+                let seq = written.sequence.unwrap();
+                assert!(!bridge.may_share_at(seq).unwrap());
+                for images in [false, true] {
+                    assert_eq!(bridge.read_shared_at(seq, images).unwrap(), (None, seq));
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn shared_text_requires_bounded_nonempty_utf8_without_nul() {
+        let text = "한".repeat(MAX_CLIPBOARD_UTF8_BYTES / 3) + "x";
+        let payload = ClipboardPayload::from_shared_text(text.into_bytes()).unwrap();
+        assert!(
+            matches!(payload, ClipboardPayload::Text(s) if s.len() == MAX_CLIPBOARD_UTF8_BYTES)
+        );
+        for bytes in [
+            Vec::new(),
+            vec![0xff],
+            b"a\0b".to_vec(),
+            vec![b'x'; MAX_CLIPBOARD_UTF8_BYTES + 1],
+        ] {
+            assert!(ClipboardPayload::from_shared_text(bytes).is_err());
+        }
+    }
+
+    #[test]
+    fn shared_png_requires_one_complete_stream() {
+        let png = delayed_tests::rgb_png([1, 2, 3]);
+        let mut padded = png.clone();
+        padded.push(0);
+        assert!(ClipboardPayload::from_shared_png(padded).is_err());
+        assert!(ClipboardPayload::from_shared_png(png[..png.len() - 1].to_vec()).is_err());
+        let payload = ClipboardPayload::from_shared_png(png.clone()).unwrap();
+        assert_eq!(
+            payload,
+            ClipboardPayload::Image(ClipboardImageData {
+                width: 1,
+                height: 1,
+                png_bytes: png,
+            })
+        );
     }
 
     #[test]
@@ -823,6 +1345,75 @@ mod tests {
         assert_ne!(digest("a\r\n"), digest("a"));
     }
 
+    // The same steps as write_image_if followed by read_clipboard_at, on private HGLOBALs so
+    // that the test never touches the real clipboard.
+    #[test]
+    fn relayed_image_keeps_its_bytes_and_digest_through_the_clipboard_format() {
+        let digest =
+            |image: &ClipboardImageData| clipboard_digest(&ClipboardPayload::Image(image.clone()));
+        let republish = |png_bytes: &[u8]| {
+            let (width, height, preview) =
+                image::write_png_as_dib(png_bytes, |len, fill| Allocation::allocate(len, fill))
+                    .unwrap();
+            let read = |allocation: &Allocation| {
+                let lock = Lock::acquire(allocation.0).unwrap();
+                // SAFETY: The allocation is live, locked and at least GlobalSize bytes long.
+                unsafe {
+                    std::slice::from_raw_parts(lock.ptr.cast::<u8>(), GlobalSize(allocation.0))
+                }
+                .to_vec()
+            };
+            let stored = read(&Allocation::copy(png_bytes).unwrap());
+            assert!(stored.len() >= png_bytes.len());
+            let image = image::verified_png(stored).unwrap();
+            assert_eq!((image.width, image.height), (width, height));
+            // Apps that only understand CF_DIB get a picture of the same size.
+            let dib = image::dib_to_png(&read(&preview)).unwrap();
+            assert_eq!((dib.width, dib.height), (width, height));
+            image
+        };
+
+        // A capture without a PNG format is encoded once, then relayed unchanged.
+        let (width, height) = (333u32, 101u32);
+        let mut dib = vec![0; 40];
+        dib[0] = 40;
+        dib[4..8].copy_from_slice(&width.to_le_bytes());
+        dib[8..12].copy_from_slice(&height.to_le_bytes());
+        dib[12] = 1;
+        dib[14] = 32;
+        dib.extend((0..width * height * 4).map(|i| (i.wrapping_mul(31) >> 3) as u8));
+        let capture = image::dib_to_png(&dib).unwrap();
+        // Two hops: host 2 to this PC, then this PC to host 1.
+        let first = republish(&capture.png_bytes);
+        let second = republish(&first.png_bytes);
+        assert_eq!(digest(&first), digest(&capture));
+        assert_eq!(digest(&second), digest(&capture));
+
+        // Snipping tools and browsers add metadata, and some leave bytes after IEND.
+        let mut decorated = Vec::new();
+        let mut encoder = png::Encoder::new(&mut decorated, 2, 1);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder
+            .add_text_chunk("Software".into(), "Snipping Tool".into())
+            .unwrap();
+        let mut writer = encoder.write_header().unwrap();
+        writer
+            .write_chunk(png::chunk::iCCP, b"sRGB\0\0not a deflate stream")
+            .unwrap();
+        writer
+            .write_chunk(png::chunk::gAMA, &45455u32.to_be_bytes())
+            .unwrap();
+        writer
+            .write_image_data(&[1, 2, 3, 255, 4, 5, 6, 128])
+            .unwrap();
+        writer.finish().unwrap();
+        let mut padded = decorated.clone();
+        padded.extend_from_slice(b"trailing bytes");
+        let copied = image::verified_png(padded).unwrap();
+        assert_eq!(copied.png_bytes, decorated);
+        assert_eq!(digest(&republish(&copied.png_bytes)), digest(&copied));
+    }
+
     #[test]
     fn digest_is_stable_and_binds_kind_dimensions_and_content() {
         let text = ClipboardPayload::Text("same".into());
@@ -853,15 +1444,12 @@ mod tests {
         ] {
             assert_eq!(text.len(), MAX_CLIPBOARD_UTF8_BYTES);
             validate_text(&text).unwrap();
-            assert_eq!(
-                decode_text(&text.encode_utf16().collect::<Vec<_>>()).unwrap(),
-                text
-            );
+            assert_eq!(decode_text(text.encode_utf16().chain([0])).unwrap(), text);
             text.push('x');
             assert!(validate_text(&text).is_err());
-            assert!(decode_text(&text.encode_utf16().collect::<Vec<_>>()).is_err());
+            assert!(decode_text(text.encode_utf16().chain([0])).is_err());
         }
-        assert!(decode_text(&[0xd800]).is_err());
+        assert!(decode_text([0xd800, 0].into_iter()).is_err());
     }
 
     #[test]
@@ -908,6 +1496,56 @@ mod tests {
     }
 
     #[test]
+    fn an_image_counts_when_the_text_next_to_it_cannot_be_read() {
+        let image = || {
+            Ok(Some(ClipboardImageData {
+                width: 1,
+                height: 1,
+                png_bytes: vec![1],
+            }))
+        };
+        let bad = || Err(InputError::Clipboard("oversized".into()));
+        for text in [bad(), Ok(None), Ok(Some(String::new()))] {
+            let read = text_or_image(text, image).unwrap();
+            assert!(matches!(read, Some(ClipboardPayload::Image(_))));
+        }
+        let unused = || panic!("the image was read although there is text");
+        let read = text_or_image(Ok(Some("text".into())), unused).unwrap();
+        assert_eq!(read, Some(ClipboardPayload::Text("text".into())));
+        // Without an image, what was wrong with the text is still reported.
+        let error = text_or_image(bad(), || Ok(None)).unwrap_err();
+        assert_eq!(error.to_string(), "clipboard error: oversized");
+        assert!(text_or_image(Ok(None), || Ok(None)).unwrap().is_none());
+        let busy = text_or_image(bad(), || Err(InputError::ClipboardBusy));
+        assert!(busy.unwrap_err().is_busy_error());
+    }
+
+    #[test]
+    fn memory_refusal_cannot_be_masked_by_an_alternate_clipboard_format() {
+        use windows::Win32::Foundation::E_OUTOFMEMORY;
+
+        let failed = || clipboard_error(Error::from_hresult(E_OUTOFMEMORY));
+        assert!(matches!(
+            text_or_image(Err(failed()), || panic!("read another format")),
+            Err(InputError::ClipboardMemory)
+        ));
+        for during_fetch in [true, false] {
+            let result = read_image_with_fallback(
+                |fmt| {
+                    assert_eq!(fmt, ImageFormat::Png);
+                    if during_fetch {
+                        Err(failed())
+                    } else {
+                        Ok(Some(()))
+                    }
+                },
+                |_, ()| Err(failed()),
+            );
+            assert!(matches!(result, Err(InputError::ClipboardMemory)));
+        }
+    }
+
+    #[test]
     fn image_read_falls_back_from_corrupt_png_through_dibv5_to_dib() {
         let sample = |tag: u8| ClipboardImageData {
             width: 1,
@@ -916,15 +1554,12 @@ mod tests {
         };
 
         // 1. Corrupt PNG falls back to CF_DIBV5.
-        let mut tried = Vec::new();
         let img = read_image_with_fallback(
-            |fmt| {
-                tried.push(fmt);
-                match fmt {
-                    ImageFormat::Png => Ok(Some(b"not-a-png".to_vec())),
-                    ImageFormat::DibV5 => Ok(Some(b"dibv5-ok".to_vec())),
-                    ImageFormat::Dib => panic!("should stop after DIBV5 succeeds"),
-                }
+            |fmt| match fmt {
+                ImageFormat::Png => Ok(Some(b"not-a-png".to_vec())),
+                ImageFormat::MimePng => Ok(None),
+                ImageFormat::DibV5 => Ok(Some(b"dibv5-ok".to_vec())),
+                ImageFormat::Dib => panic!("should stop after DIBV5 succeeds"),
             },
             |fmt, bytes| match fmt {
                 ImageFormat::Png => Err(InputError::Clipboard("corrupt png".into())),
@@ -935,18 +1570,14 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(img.png_bytes, [5]);
-        assert_eq!(tried, [ImageFormat::Png, ImageFormat::DibV5]);
 
         // 2. Oversized/invalid PNG + corrupt CF_DIBV5 falls back to CF_DIB.
-        tried.clear();
         let img = read_image_with_fallback(
-            |fmt| {
-                tried.push(fmt);
-                match fmt {
-                    ImageFormat::Png => Err(InputError::Clipboard("invalid length".into())),
-                    ImageFormat::DibV5 => Ok(Some(b"bad-v5".to_vec())),
-                    ImageFormat::Dib => Ok(Some(b"dib-ok".to_vec())),
-                }
+            |fmt| match fmt {
+                ImageFormat::Png => Err(InputError::Clipboard("invalid length".into())),
+                ImageFormat::MimePng => Ok(None),
+                ImageFormat::DibV5 => Ok(Some(b"bad-v5".to_vec())),
+                ImageFormat::Dib => Ok(Some(b"dib-ok".to_vec())),
             },
             |fmt, bytes| match fmt {
                 ImageFormat::Dib if bytes == b"dib-ok" => Ok(sample(8)),
@@ -956,10 +1587,6 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(img.png_bytes, [8]);
-        assert_eq!(
-            tried,
-            [ImageFormat::Png, ImageFormat::DibV5, ImageFormat::Dib]
-        );
 
         // 3. All available formats failing returns Err; no formats returns Ok(None).
         assert!(read_image_with_fallback(
@@ -971,9 +1598,23 @@ mod tests {
         )
         .is_err());
         assert!(
-            read_image_with_fallback(|_| Ok(None), |_, _| unreachable!())
+            read_image_with_fallback::<Vec<u8>>(|_| Ok(None), |_, _| unreachable!())
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn encode_utf16_nul_bytes_matches_utf16le_with_terminator() {
+        for text in ["", "hello\r\nworld", "한글 클립보드", "a🦀b"] {
+            let mut actual = vec![0xffu8; utf16_nul_byte_len(text)];
+            encode_utf16_nul_bytes(text, &mut actual);
+            let expected: Vec<u8> = text
+                .encode_utf16()
+                .chain([0])
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            assert_eq!(actual, expected);
+        }
     }
 }

@@ -23,7 +23,7 @@
           const idx = flat.length;
           flat.push(it);
           nodes.push(h('li', { class: 'pal-it', id: 'pal-' + idx, attrs: { role: 'option', 'aria-selected': 'false' }, on: { mousemove: () => select(idx), click: (e) => run(idx, e.shiftKey) } }, [
-            h('span', { class: 'dot ' + (it.dot || ''), attrs: { 'aria-hidden': 'true' } }),
+            it.icon ? TD.icon(it.icon, true) : h('span', { class: 'dot ' + (it.dot || ''), attrs: { 'aria-hidden': 'true' } }), // 명령은 아이콘, PC 는 상태 점
             h('span', { class: 'pal-t' }, [h('strong', { class: 'ell', text: it.label }), h('small', { class: 'ell', text: it.sub || '' })]),
             it.badge || h('span'),
           ]));

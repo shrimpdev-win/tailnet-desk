@@ -1,21 +1,8 @@
 use super::{failure, Result};
-use crate::RawFrame;
+use crate::{memory::try_reserve, RawFrame};
 
-fn extent(frame: &RawFrame) -> Result<(usize, usize)> {
-    let (w, h, stride) = (
-        frame.width as usize,
-        frame.height as usize,
-        frame.stride as usize,
-    );
-    if w == 0
-        || h == 0
-        || w > 16384
-        || h > 16384
-        || stride < w * 4
-        || stride
-            .checked_mul(h)
-            .is_none_or(|len| len > frame.bgra.len())
-    {
+fn coded_size(w: usize, h: usize) -> Result<(usize, usize)> {
+    if w == 0 || h == 0 || w > 16384 || h > 16384 {
         return Err(failure("invalid BGRA extent or stride"));
     }
     let width = w.next_multiple_of(2);
@@ -25,6 +12,31 @@ fn extent(frame: &RawFrame) -> Result<(usize, usize)> {
         return Err(failure("NV12 image too large"));
     }
     Ok((width, height))
+}
+
+fn extent(frame: &RawFrame) -> Result<(usize, usize)> {
+    let (w, h) = (frame.width as usize, frame.height as usize);
+    let coded = coded_size(w, h)?;
+    let stride = frame.stride as usize;
+    if stride < w * 4
+        || stride
+            .checked_mul(h)
+            .is_none_or(|len| len > frame.bgra.len())
+    {
+        return Err(failure("invalid BGRA extent or stride"));
+    }
+    Ok(coded)
+}
+
+// A replacement encoder needs only NV12. Never materialize a second full BGRA desktop.
+pub(super) fn black_nv12(width: u32, height: u32, out: &mut Vec<u8>) -> Result<(u32, u32)> {
+    let (width, height) = coded_size(width as usize, height as usize)?;
+    let pixels = width * height;
+    out.clear();
+    try_reserve(out, pixels + pixels / 2)?;
+    out.resize(pixels, 16);
+    out.resize(pixels + pixels / 2, 128);
+    Ok((width as u32, height as u32))
 }
 
 #[derive(Clone, Copy)]
@@ -60,7 +72,13 @@ fn has_avx2() -> bool {
 pub(super) fn nv12(frame: &RawFrame, out: &mut Vec<u8>) -> Result<(u32, u32)> {
     let (width, height) = extent(frame)?;
     let pixels = width * height;
-    out.resize(pixels + pixels / 2, 0);
+    let len = pixels + pixels / 2;
+    if out.capacity() < len {
+        // The full conversion overwrites every byte. Do not copy an old resolution.
+        *out = Vec::new();
+        try_reserve(out, len)?;
+    }
+    out.resize(len, 0);
     let region = Region {
         x0: 0,
         y0: 0,
@@ -240,6 +258,92 @@ mod avx2 {
 
 const START: [u8; 4] = [0, 0, 0, 1];
 
+/// H.264 Filler Data NAL unit type (ITU-T H.264 Table 7-1).
+pub const H264_NAL_FILLER: u8 = 12;
+/// HEVC Filler Data NAL unit type (`FD_NUT`, ITU-T H.265 Table 7-1).
+pub const HEVC_NAL_FILLER: u8 = 38;
+
+#[inline]
+pub fn h264_nal_type(unit: &[u8]) -> Option<u8> {
+    unit.first().map(|&b| b & 0x1f)
+}
+
+#[inline]
+pub fn hevc_nal_type(unit: &[u8]) -> Option<u8> {
+    (unit.len() >= 2).then(|| (unit[0] >> 1) & 0x3f)
+}
+
+/// Returns `true` when `unit` (without start code) is an H.264 Filler Data NAL (type 12).
+#[inline]
+pub fn is_h264_filler_nal(unit: &[u8]) -> bool {
+    h264_nal_type(unit) == Some(H264_NAL_FILLER)
+}
+
+/// Returns `true` when `unit` (without start code) is an HEVC Filler Data NAL (type 38 / `FD_NUT`).
+#[inline]
+pub fn is_hevc_filler_nal(unit: &[u8]) -> bool {
+    hevc_nal_type(unit) == Some(HEVC_NAL_FILLER)
+}
+
+/// Strips H.264 Filler Data NAL units (type 12) from an Annex-B bitstream,
+/// normalizing all remaining NAL start codes to 4-byte `00 00 00 01`.
+pub fn strip_h264_filler_annex_b(bytes: &[u8]) -> Result<Vec<u8>> {
+    strip_filler_annex_b(bytes, is_h264_filler_nal)
+}
+
+/// Strips HEVC Filler Data NAL units (type 38 / `FD_NUT`) from an Annex-B bitstream,
+/// normalizing all remaining NAL start codes to 4-byte `00 00 00 01`.
+pub fn strip_hevc_filler_annex_b(bytes: &[u8]) -> Result<Vec<u8>> {
+    strip_filler_annex_b(bytes, is_hevc_filler_nal)
+}
+
+fn strip_filler_annex_b(bytes: &[u8], is_filler: impl Fn(&[u8]) -> bool) -> Result<Vec<u8>> {
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut parsed = units(bytes, None)?;
+    parsed.retain(|unit| !is_filler(unit));
+    assemble_annex_b(&[], &parsed, usize::MAX)
+}
+
+// Short length prefixes grow to four bytes and an IDR may need cached headers.
+// Bound the normalized size before allocating rather than growing a full packet twice.
+pub(crate) fn assemble_annex_b(headers: &[&[u8]], body: &[&[u8]], limit: usize) -> Result<Vec<u8>> {
+    let units = headers.iter().chain(body);
+    let len = units
+        .clone()
+        .try_fold(0usize, |n, unit| n.checked_add(START.len() + unit.len()))
+        .filter(|&len| len <= limit)
+        .ok_or_else(|| failure("oversized video access unit"))?;
+    let mut out = Vec::new();
+    try_reserve(&mut out, len)?;
+    for unit in units {
+        out.extend_from_slice(&START);
+        out.extend_from_slice(unit);
+    }
+    Ok(out)
+}
+
+pub(crate) fn split_nal_units(bytes: &[u8], length_width: Option<usize>) -> Result<Vec<&[u8]>> {
+    units(bytes, length_width)
+}
+
+fn push_unit<'a>(units: &mut Vec<&'a [u8]>, unit: &'a [u8]) -> Result<()> {
+    if units.len() == units.capacity() {
+        let additional = units.len().max(4);
+        try_reserve(units, additional)?;
+    }
+    units.push(unit);
+    Ok(())
+}
+
+pub(crate) fn copy_bytes(bytes: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    try_reserve(&mut out, bytes.len())?;
+    out.extend_from_slice(bytes);
+    Ok(out)
+}
+
 fn units(bytes: &[u8], length_width: Option<usize>) -> Result<Vec<&[u8]>> {
     let mut result = Vec::new();
     let mut start = 0;
@@ -251,7 +355,7 @@ fn units(bytes: &[u8], length_width: Option<usize>) -> Result<Vec<&[u8]>> {
                     if start >= end {
                         return Err(failure("empty NAL unit"));
                     }
-                    result.push(&bytes[start..end]);
+                    push_unit(&mut result, &bytes[start..end])?;
                 }
                 start = i + 3;
             }
@@ -259,7 +363,7 @@ fn units(bytes: &[u8], length_width: Option<usize>) -> Result<Vec<&[u8]>> {
         if start >= bytes.len() {
             return Err(failure("truncated NAL unit"));
         }
-        result.push(&bytes[start..]);
+        push_unit(&mut result, &bytes[start..])?;
     } else {
         // The length prefix can itself start with 00 00 01. Honor avcC before sniffing.
         let mut rest = bytes;
@@ -271,7 +375,7 @@ fn units(bytes: &[u8], length_width: Option<usize>) -> Result<Vec<&[u8]>> {
             if n == 0 || n > data.len() {
                 return Err(failure("invalid AVC NAL length"));
             }
-            result.push(&data[..n]);
+            push_unit(&mut result, &data[..n])?;
             rest = &data[n..];
         }
     }
@@ -279,19 +383,23 @@ fn units(bytes: &[u8], length_width: Option<usize>) -> Result<Vec<&[u8]>> {
 }
 
 #[derive(Default)]
-pub(super) struct Headers {
+pub(crate) struct Headers {
     sps: Vec<u8>,
     pps: Vec<u8>,
     length_width: Option<usize>,
 }
 
 impl Headers {
-    fn remember(&mut self, unit: &[u8]) {
-        match unit[0] & 31 {
-            7 => self.sps = unit.to_vec(),
-            8 => self.pps = unit.to_vec(),
-            _ => {}
+    fn remember(&mut self, unit: &[u8]) -> Result<()> {
+        let header = match unit[0] & 31 {
+            7 => &mut self.sps,
+            8 => &mut self.pps,
+            _ => return Ok(()),
+        };
+        if header.as_slice() != unit {
+            *header = copy_bytes(unit)?;
         }
+        Ok(())
     }
 
     pub fn sequence(&mut self, bytes: &[u8]) -> Result<()> {
@@ -315,7 +423,7 @@ impl Headers {
                     if n == 0 || n > rest.len() {
                         return Err(failure("invalid avcC length"));
                     }
-                    self.remember(&rest[..n]);
+                    self.remember(&rest[..n])?;
                     data = &rest[n..];
                 }
             }
@@ -323,18 +431,18 @@ impl Headers {
         } else {
             self.length_width = None;
             for unit in units(bytes, None)? {
-                self.remember(unit);
+                self.remember(unit)?;
             }
         }
         Ok(())
     }
 
     pub fn packet(&mut self, bytes: &[u8], require_idr: bool) -> Result<(Vec<u8>, bool)> {
-        let units = units(bytes, self.length_width)?;
+        let mut units = units(bytes, self.length_width)?;
         let mut idr = false;
         let mut vcl = false;
         for unit in &units {
-            self.remember(unit);
+            self.remember(unit)?;
             let kind = unit[0] & 31;
             vcl |= matches!(kind, 1..=5);
             idr |= kind == 5;
@@ -342,26 +450,19 @@ impl Headers {
         if !vcl || (require_idr && !idr) {
             return Err(failure("missing H.264 picture or requested IDR"));
         }
-        let mut out = Vec::with_capacity(bytes.len());
-        if idr {
-            if self.sps.is_empty() || self.pps.is_empty() {
-                return Err(failure("IDR without SPS/PPS"));
-            }
-            for unit in [&self.sps, &self.pps] {
-                out.extend_from_slice(&START);
-                out.extend_from_slice(unit);
-            }
+        if idr && (self.sps.is_empty() || self.pps.is_empty()) {
+            return Err(failure("IDR without SPS/PPS"));
         }
-        for unit in units {
-            if matches!(unit[0] & 31, 7..=9) && idr {
-                continue;
-            }
-            out.extend_from_slice(&START);
-            out.extend_from_slice(unit);
-        }
-        if out.len() > tailnet_desk_protocol::MAX_FRAME_PAYLOAD_BYTES - 34 {
-            return Err(failure("oversized H.264 access unit"));
-        }
+        let headers = [self.sps.as_slice(), self.pps.as_slice()];
+        units.retain(|unit| {
+            let kind = unit[0] & 31;
+            kind != H264_NAL_FILLER && !(idr && matches!(kind, 7..=9))
+        });
+        let out = assemble_annex_b(
+            if idr { &headers } else { &[] },
+            &units,
+            tailnet_desk_protocol::MAX_FRAME_PAYLOAD_BYTES - 34,
+        )?;
         Ok((out, idr))
     }
 }
@@ -380,6 +481,7 @@ mod tests {
             bgra: [pixel, [42; 4]].concat(),
             dirty_rects: Vec::new(),
             cursor: None,
+            cursor_rect: None,
         }
     }
     #[test]
@@ -406,6 +508,30 @@ mod tests {
         frame.stride = 7;
         assert!(nv12(&frame, &mut data).is_err());
     }
+    #[test]
+    fn trial_black_matches_padded_nv12_and_rejects_invalid_sizes_before_allocation() {
+        let mut black = Vec::new();
+        assert!(black_nv12(u32::MAX, 1, &mut black).is_err());
+        assert!(black_nv12(8192, 4321, &mut black).is_err());
+        let mut frame = patterned(7, 3, 0);
+        frame.bgra.fill(0);
+        let mut reference = Vec::new();
+        let size = nv12(&frame, &mut reference).unwrap();
+        assert_eq!(black_nv12(7, 3, &mut black).unwrap(), size);
+        assert_eq!(black, reference);
+    }
+
+    #[test]
+    fn annex_b_limit_includes_restored_headers_and_longer_start_codes() {
+        let headers: &[&[u8]] = &[&[0x67], &[0x68]];
+        let body = units(&[0, 0, 1, 0x65, 1], None).unwrap();
+        assert!(assemble_annex_b(headers, &body, 15).is_err());
+        assert_eq!(
+            assemble_annex_b(headers, &body, 16).unwrap(),
+            [0, 0, 0, 1, 0x67, 0, 0, 0, 1, 0x68, 0, 0, 0, 1, 0x65, 1]
+        );
+    }
+
     #[test]
     fn nv12_reuses_storage_and_replicates_only_odd_edges() {
         let mut frame = image([0; 4]);
@@ -574,5 +700,83 @@ mod tests {
         for invalid in [&[0, 0, 1][..], &[0, 0, 0, 3, 2], &[0, 0, 1, 0, 0, 1]] {
             assert!(headers.packet(invalid, false).is_err());
         }
+    }
+
+    #[test]
+    fn strip_h264_filler_nal_removes_type_12_and_preserves_video_nals() {
+        // AUD(9) + SPS(7) + PPS(8) + IDR(5) + huge Filler(12) + trailing Filler(12)
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&[0, 0, 0, 1, 0x09, 0x10]); // AUD
+        raw.extend_from_slice(&[0, 0, 1, 0x67, 0x4d, 0x40]); // SPS (3-byte start code)
+        raw.extend_from_slice(&[0, 0, 0, 1, 0x68, 0xee]); // PPS
+        raw.extend_from_slice(&[0, 0, 0, 1, 0x65, 0x88, 0x84]); // IDR
+        raw.extend_from_slice(&[0, 0, 0, 1, 0x0c]); // Filler type 12
+        raw.extend(std::iter::repeat_n(0xffu8, 16_000));
+        raw.push(0x80);
+        raw.extend_from_slice(&[0, 0, 1, 0x2c, 0xff, 0x80]); // Filler with nal_ref_idc=1 -> still type 12
+
+        let stripped = strip_h264_filler_annex_b(&raw).unwrap();
+        assert_eq!(
+            stripped,
+            [
+                0, 0, 0, 1, 0x09, 0x10, 0, 0, 0, 1, 0x67, 0x4d, 0x40, 0, 0, 0, 1, 0x68, 0xee, 0, 0,
+                0, 1, 0x65, 0x88, 0x84
+            ]
+        );
+        assert!(stripped.len() < 40);
+
+        // Headers::packet also strips Filler NALs automatically on IDR and P-frames.
+        let mut headers = Headers::default();
+        let (pkt, idr) = headers.packet(&raw, true).unwrap();
+        assert!(idr);
+        assert_eq!(
+            pkt,
+            [0, 0, 0, 1, 0x67, 0x4d, 0x40, 0, 0, 0, 1, 0x68, 0xee, 0, 0, 0, 1, 0x65, 0x88, 0x84]
+        );
+
+        let mut p_frame = vec![0, 0, 0, 1, 0x41, 0x9a, 0x00, 0, 0, 1, 0x0c, 0xff, 0x80];
+        p_frame.extend_from_slice(&[0, 0, 0, 1, 0x0c, 0xff, 0xff, 0x80]);
+        let (p_out, p_idr) = headers.packet(&p_frame, false).unwrap();
+        assert!(!p_idr);
+        assert_eq!(p_out, [0, 0, 0, 1, 0x41, 0x9a]);
+    }
+
+    #[test]
+    fn strip_hevc_filler_nal_removes_type_38_fd_nut_and_preserves_hevc_nals() {
+        // HEVC header byte0 = (nal_type << 1), byte1 = 0x01 (temporal_id_plus1 = 1)
+        let hevc_hdr = |nal_type: u8| [nal_type << 1, 0x01];
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&[0, 0, 0, 1]);
+        raw.extend_from_slice(&hevc_hdr(35)); // AUD
+        raw.push(0x50);
+        raw.extend_from_slice(&[0, 0, 0, 1]);
+        raw.extend_from_slice(&hevc_hdr(32)); // VPS
+        raw.push(0xaa);
+        raw.extend_from_slice(&[0, 0, 0, 1]);
+        raw.extend_from_slice(&hevc_hdr(33)); // SPS
+        raw.push(0xbb);
+        raw.extend_from_slice(&[0, 0, 0, 1]);
+        raw.extend_from_slice(&hevc_hdr(34)); // PPS
+        raw.push(0xcc);
+        raw.extend_from_slice(&[0, 0, 0, 1]);
+        raw.extend_from_slice(&hevc_hdr(20)); // IDR_N_LP
+        raw.extend_from_slice(&[0x11, 0x22]);
+        raw.extend_from_slice(&[0, 0, 0, 1]);
+        raw.extend_from_slice(&hevc_hdr(38)); // FD_NUT (Filler 38)
+        raw.extend(std::iter::repeat_n(0xffu8, 16_000));
+        raw.push(0x80);
+
+        assert!(is_hevc_filler_nal(&[38 << 1, 0x01, 0xff]));
+        assert!(!is_hevc_filler_nal(&[38 << 1])); // truncated 1-byte HEVC header
+        assert!(!is_hevc_filler_nal(&[20 << 1, 0x01, 0x00]));
+
+        let stripped = strip_hevc_filler_annex_b(&raw).unwrap();
+        let expected_nals: Vec<u8> = split_nal_units(&stripped, None)
+            .unwrap()
+            .into_iter()
+            .filter_map(hevc_nal_type)
+            .collect();
+        assert_eq!(expected_nals, [35, 32, 33, 34, 20]);
+        assert!(stripped.len() < 64);
     }
 }

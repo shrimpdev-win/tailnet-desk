@@ -45,15 +45,19 @@ fn validate(width: u32, height: u32, total: usize) -> Result<(), ProtocolError> 
     Ok(())
 }
 
+fn split_clipboard_image_body(wire_bytes: &[u8]) -> Option<&[u8]> {
+    let (h, body) = codec::split(wire_bytes).ok()?;
+    (h.kind == FrameKind::Clipboard
+        && h.flags == 0
+        && wire_bytes.len() == FRAME_HEADER_LEN + body.len()
+        && body.starts_with(&CLIPBOARD_IMAGE_MAGIC))
+    .then_some(body)
+}
+
 // Classify a single framed packet. Malformed TCI1 bodies still belong to the
 // binary decoder, never the JSON clipboard path.
 pub fn is_clipboard_image_frame(wire_bytes: &[u8]) -> bool {
-    codec::split(wire_bytes).is_ok_and(|(h, body)| {
-        h.kind == FrameKind::Clipboard
-            && h.flags == 0
-            && wire_bytes.len() == FRAME_HEADER_LEN + body.len()
-            && body.starts_with(&CLIPBOARD_IMAGE_MAGIC)
-    })
+    split_clipboard_image_body(wire_bytes).is_some()
 }
 
 pub fn encode_clipboard_image_chunks(
@@ -126,10 +130,13 @@ impl ClipboardImageAssembler {
             .pending
             .take()
             .filter(|p| now.duration_since(p.started) < ASSEMBLY_TIMEOUT);
-        if !is_clipboard_image_frame(wire) || wire.len() <= FRAME_HEADER_LEN + ENVELOPE {
+        let Some(mut body) = split_clipboard_image_body(wire) else {
+            return Err(invalid());
+        };
+        if body.len() <= ENVELOPE {
             return Err(invalid());
         }
-        let mut body = &wire[FRAME_HEADER_LEN + CLIPBOARD_IMAGE_MAGIC.len()..];
+        body.advance(CLIPBOARD_IMAGE_MAGIC.len());
         let sequence = body.get_u64();
         let width = body.get_u32();
         let height = body.get_u32();
@@ -145,17 +152,25 @@ impl ClipboardImageAssembler {
 
         let mut state = match pending {
             Some(p) if p.image.sequence == sequence => p,
-            _ if offset == 0 => Pending {
-                started: now,
-                image: ClipboardImage {
-                    sequence,
-                    width,
-                    height,
-                    png_bytes: Vec::new(),
-                },
-                total,
-                digest,
-            },
+            _ if offset == 0 => {
+                let prefix = body.len().min(SIGNATURE.len());
+                if body[..prefix] != SIGNATURE[..prefix] {
+                    return Err(invalid());
+                }
+                let mut png_bytes = Vec::new();
+                png_bytes.try_reserve_exact(total).map_err(|_| invalid())?;
+                Pending {
+                    started: now,
+                    image: ClipboardImage {
+                        sequence,
+                        width,
+                        height,
+                        png_bytes,
+                    },
+                    total,
+                    digest,
+                }
+            }
             _ => return Err(invalid()),
         };
         let image = &mut state.image;

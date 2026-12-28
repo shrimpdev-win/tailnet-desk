@@ -14,13 +14,18 @@ use std::{
     path::{Path, PathBuf},
     sync::Mutex,
 };
-use tailnet_desk_protocol::{DesktopKind, InputEvent, KeyChordStep, EXT_QUICK_ACTION_CHORD};
+use tailnet_desk_protocol::{DesktopKind, KeyChordStep, EXT_QUICK_ACTION_CHORD};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 
 const STORE_VERSION: u8 = 5;
 const DEFAULT_MOVE_KEY: &str = "F8";
+/// The viewer itself zooms a monitor with it in split view.
+const RESERVED_KEY: &str = "Ctrl+Alt+KeyZ";
 const MAX_ACTIONS: usize = 16;
 const MAX_ICON_BASE64: usize = 32 * 1024;
+// This file holds all peers, not one list. Allow over 100 full lists with
+// 16 custom icons plus the legacy move-window icon and chord metadata.
+const MAX_STORE_BYTES: usize = 64 * 1024 * 1024;
 const ICON_SIZE: u32 = 64;
 
 #[derive(Serialize, Deserialize)]
@@ -76,6 +81,9 @@ struct ViewerShortcutsDto {
     monitor4: Option<String>,
     dock: Option<String>,
     search: Option<String>,
+    /// Written only when set, so that older versions can still read the file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    disconnect: Option<String>,
     detach: crate::viewer::magnet::DetachKey,
 }
 
@@ -90,6 +98,7 @@ impl Default for ViewerShortcutsDto {
             monitor4: Some("Ctrl+Alt+Shift+Digit4".into()),
             dock: Some("Ctrl+Alt+KeyQ".into()),
             search: Some("Ctrl+Alt+Space".into()),
+            disconnect: None,
             detach: crate::viewer::magnet::DetachKey::Alt,
         }
     }
@@ -243,9 +252,16 @@ fn valid_physical_code(code: &str) -> bool {
         )
 }
 
+const MODIFIERS: [&str; 4] = ["Ctrl", "Alt", "Shift", "Win"];
+const INVALID: &str = "Invalid local shortcut";
+
+/// These keys are let go after many other things. That must never end the connection.
+fn modifiers_only(shortcut: &str) -> bool {
+    let last = shortcut.rsplit('+').next();
+    last.is_some_and(|key| MODIFIERS.contains(&key))
+}
+
 fn canonical_shortcut(raw: &str) -> R<String> {
-    const MODIFIERS: [&str; 4] = ["Ctrl", "Alt", "Shift", "Win"];
-    const INVALID: &str = "Invalid local shortcut";
     if raw.is_empty() || raw.len() > "Ctrl+Alt+Shift+Win+".len() + 64 {
         return Err(INVALID.into());
     }
@@ -294,6 +310,9 @@ impl QuickActionsConfigDto {
         let mut ids = HashSet::new();
         let mut shortcuts = HashSet::new();
         let keys = &mut self.viewer_shortcuts;
+        if keys.disconnect.as_deref().is_some_and(modifiers_only) {
+            return Err(INVALID.into());
+        }
         for shortcut in [
             &mut keys.toolbar,
             &mut keys.cycle,
@@ -303,6 +322,7 @@ impl QuickActionsConfigDto {
             &mut keys.monitor4,
             &mut keys.dock,
             &mut keys.search,
+            &mut keys.disconnect,
             &mut self.move_window.local_shortcut,
         ]
         .into_iter()
@@ -334,6 +354,39 @@ impl QuickActionsConfigDto {
             }
         }
         Ok(())
+    }
+
+    /// Whether `before`, the stored settings, already gave the reserved key to the same
+    /// commands. Such settings still load and save; only a new assignment is refused.
+    fn adds_reserved_key(&self, before: &Self) -> bool {
+        let has = |key: &Option<String>| key.as_deref() == Some(RESERVED_KEY);
+        let shared = |config: &Self| {
+            let keys = &config.viewer_shortcuts;
+            [
+                has(&keys.toolbar),
+                has(&keys.cycle),
+                has(&keys.monitor1),
+                has(&keys.monitor2),
+                has(&keys.monitor3),
+                has(&keys.monitor4),
+                has(&keys.dock),
+                has(&keys.search),
+                has(&keys.disconnect),
+                has(&config.move_window.local_shortcut),
+            ]
+        };
+        let had = |id: &str| {
+            let mut stored = before.actions.iter();
+            stored.any(|a| a.id == id && has(&a.local_shortcut))
+        };
+        shared(self)
+            .into_iter()
+            .zip(shared(before))
+            .any(|(now, before)| now && !before)
+            || self
+                .actions
+                .iter()
+                .any(|a| has(&a.local_shortcut) && !had(&a.id))
     }
 }
 
@@ -472,6 +525,7 @@ enum Access {
 const MAX_SNAPSHOTS: usize = 64;
 const RELOAD: &str =
     "빠른 액션 설정이 변경되었거나 만료되었습니다. 창을 새로고침한 후 다시 시도하세요.";
+const FILE_FAILED: &str = "[td:actions.fileFailed] Quick actions file cannot be read or written";
 static SNAPSHOTS: Mutex<VecDeque<Snapshot>> = Mutex::new(VecDeque::new());
 
 #[cfg(test)]
@@ -484,26 +538,32 @@ fn digest(config: &QuickActionsConfigDto) -> R<[u8; 32]> {
     Ok(Sha256::digest(bytes).into())
 }
 
+/// The text of Windows is for the log. The page has a sentence of its own.
+fn file_failed(error: impl std::fmt::Display) -> String {
+    tracing::warn!(%error, "cannot use the quick actions file");
+    FILE_FAILED.into()
+}
+
 fn path(app: &AppHandle) -> R<PathBuf> {
     let dir = app
         .path()
         .local_data_dir()
-        .map_err(|e| e.to_string())?
+        .map_err(file_failed)?
         .join("TailnetDesk");
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&dir).map_err(file_failed)?;
     Ok(dir.join("quick-actions.json"))
 }
 
 fn config_at(path: &Path, peer: &str, label: &str, access: Access) -> R<QuickActionsConfigDto> {
     let mut snapshots = SNAPSHOTS.lock().map_err(|_| "Quick actions unavailable")?;
-    let mut store: Store = match fs::read(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Store {
+    let read = storage::content(path, MAX_STORE_BYTES).map_err(file_failed)?;
+    let mut store: Store = match &read {
+        None => Store {
             version: STORE_VERSION,
             shortcuts: Some(ClientShortcuts::default()),
             peers: BTreeMap::new(),
         },
-        Err(e) => return Err(e.to_string()),
-        Ok(data) => serde_json::from_slice(&data).map_err(|_| "Unreadable quick actions file")?,
+        Some(data) => serde_json::from_slice(data).map_err(|_| "Unreadable quick actions file")?,
     };
     // Keep reads side-effect free. Migration is committed with the next save.
     store.upgrade()?;
@@ -513,6 +573,11 @@ fn config_at(path: &Path, peer: &str, label: &str, access: Access) -> R<QuickAct
         .as_ref()
         .ok_or("Missing client shortcuts")?
         .apply(&mut config);
+    // An earlier version has saved it. The page reads it as none too, and both have to agree.
+    config
+        .viewer_shortcuts
+        .disconnect
+        .take_if(|key| modifiers_only(key));
     config.validate()?;
     let previous = snapshots
         .iter()
@@ -527,15 +592,20 @@ fn config_at(path: &Path, peer: &str, label: &str, access: Access) -> R<QuickAct
         if expected != hash {
             return Err(RELOAD.into());
         }
-        config = *update;
+        let before = std::mem::replace(&mut config, *update);
         config.validate()?;
+        if config.adds_reserved_key(&before) {
+            return Err("[td:actions.reservedKey] Reserved local shortcut".into());
+        }
         hash = digest(&config)?;
         store.shortcuts = Some(ClientShortcuts::from_config(&config));
         store.peers.insert(peer.to_owned(), config);
-        storage::save(
-            path,
-            &serde_json::to_vec(&store).map_err(|e| e.to_string())?,
-        )?;
+        let bytes = serde_json::to_vec(&store).map_err(|e| e.to_string())?;
+        if !storage::save_over(path, read.as_deref(), &bytes, MAX_STORE_BYTES)
+            .map_err(file_failed)?
+        {
+            return Err(RELOAD.into());
+        }
         config = store.peers.remove(peer).ok_or("Missing quick actions")?;
     }
     if let Some(index) = previous {
@@ -666,11 +736,12 @@ pub async fn run_quick_action(
             .into_iter()
             .find(|item| item.id == action_id)
             .ok_or("Unknown quick action")?;
-        if !window.is_focused().map_err(|e| e.to_string())? {
+        let Some(hwnd) = crate::focus::window_hwnd_if_focused(&window) else {
             return Err("Focused viewer required".into());
-        }
-        state.lock()?.check_viewer(window.label(), &session_id)?;
-        state.input(&session_id, InputEvent::KeyChord { steps: action.keys })
+        };
+        state.quick_action(window.label(), &session_id, action.keys, || {
+            crate::focus::hwnd_is_foreground(hwnd)
+        })
     })
     .await
 }
@@ -889,6 +960,77 @@ mod tests {
         let mut saved = serde_json::to_value(config).unwrap();
         saved["viewerShortcuts"]["detach"] = "Win".into();
         assert!(serde_json::from_value::<QuickActionsConfigDto>(saved).is_err());
+    }
+
+    #[test]
+    fn the_disconnect_shortcut_is_optional_unique_and_unknown_to_older_files() {
+        let mut config = QuickActionsConfigDto::default();
+        assert_eq!(config.viewer_shortcuts.disconnect, None);
+        config.viewer_shortcuts.disconnect = Some("Ctrl+Alt+KeyQ".into());
+        assert_eq!(config.validate().unwrap_err(), "Duplicate local shortcut");
+        config.viewer_shortcuts.disconnect = Some("Ctrl+Alt+End".into());
+        config.validate().unwrap();
+
+        // What an older version has saved, and can read again.
+        let saved = serde_json::json!({
+            "version": STORE_VERSION,
+            "peers": {},
+            "shortcuts": {"moveKey": null, "viewer": {
+                "toolbar": "Ctrl+Alt+Home", "cycle": null, "monitor1": null,
+                "monitor2": null, "monitor3": null, "monitor4": null,
+                "dock": null, "search": null, "detach": "Ctrl"
+            }}
+        });
+        let mut store: Store = serde_json::from_value(saved.clone()).unwrap();
+        store.upgrade().unwrap();
+        assert_eq!(serde_json::to_value(&store).unwrap(), saved);
+        let shortcuts = store.shortcuts.as_mut().unwrap();
+        assert_eq!(shortcuts.viewer.disconnect, None);
+
+        shortcuts.viewer.disconnect = Some("Ctrl+Alt+End".into());
+        let saved = serde_json::to_vec(&store).unwrap();
+        let store: Store = serde_json::from_slice(&saved).unwrap();
+        let viewer = store.shortcuts.unwrap().viewer;
+        assert_eq!(viewer.disconnect.as_deref(), Some("Ctrl+Alt+End"));
+    }
+
+    #[test]
+    fn a_disconnect_shortcut_of_modifiers_only_is_read_as_none_and_never_saved() {
+        let path = std::env::temp_dir().join(format!(
+            "tnd-actions-disconnect-{:032x}.json",
+            rand::random::<u128>()
+        ));
+        let access = |op| config_at(&path, "peer", "disconnect-modifiers", op);
+        for stored in ["Alt", "Ctrl+Shift"] {
+            // As an earlier version saved it.
+            let mut shortcuts = ClientShortcuts::default();
+            shortcuts.viewer.disconnect = Some(stored.into());
+            let store = Store {
+                version: STORE_VERSION,
+                shortcuts: Some(shortcuts),
+                peers: BTreeMap::new(),
+            };
+            fs::write(&path, serde_json::to_vec(&store).unwrap()).unwrap();
+
+            // The page sends back what it has read. Any other change must be possible.
+            let mut config = access(Access::Read).unwrap();
+            assert_eq!(config.viewer_shortcuts.disconnect, None);
+            let before = digest(&config).unwrap();
+            config.viewer_shortcuts.toolbar = Some("F2".into());
+            let saved = access(Access::Save(Box::new(config), before)).unwrap();
+            assert!(!fs::read_to_string(&path).unwrap().contains("disconnect"));
+
+            let mut config = access(Access::Read).unwrap();
+            config.viewer_shortcuts.disconnect = Some(stored.into());
+            let before = digest(&saved).unwrap();
+            let refused = access(Access::Save(Box::new(config), before));
+            assert_eq!(refused.err().unwrap(), "Invalid local shortcut");
+        }
+        // Other commands may still have such a key.
+        let mut config = QuickActionsConfigDto::default();
+        config.viewer_shortcuts.cycle = Some("Alt".into());
+        config.validate().unwrap();
+        fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -1126,6 +1268,176 @@ mod tests {
         .is_err());
         assert_eq!(fs::read(&path).unwrap(), data);
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn oversized_quick_actions_refuse_reads_runs_and_stale_saves_until_restored() {
+        let path =
+            std::env::temp_dir().join(format!("tnd-large-actions-{:032x}", rand::random::<u128>()));
+        let access = |op| config_at(&path, "peer", "main-large-file", op);
+        let mut config = access(Access::Read).unwrap();
+        let original = digest(&config).unwrap();
+        config.columns = 2;
+        let saved = access(Access::Save(Box::new(config), original)).unwrap();
+        let before = digest(&saved).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        fs::File::create(&path)
+            .unwrap()
+            .set_len(MAX_STORE_BYTES as u64 + 1)
+            .unwrap();
+        for operation in [
+            Access::Read,
+            Access::Run,
+            Access::Save(Box::new(saved), before),
+        ] {
+            assert_eq!(access(operation).map(drop), Err(FILE_FAILED.into()));
+        }
+        assert_eq!(
+            fs::metadata(&path).unwrap().len(),
+            MAX_STORE_BYTES as u64 + 1
+        );
+        fs::write(&path, bytes).unwrap();
+        assert_eq!(access(Access::Read).unwrap().columns, 2);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_another_program_holds_is_named_without_the_text_of_windows() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const SHARE_READ_WRITE: u32 = 3;
+        let path = std::env::temp_dir().join(format!("tnd-held-{:032x}", rand::random::<u128>()));
+        let label = "main-held-file";
+        let access = |op| config_at(&path, "peer", label, op).map(|config| config.columns);
+        let save = |columns| {
+            let mut config = config_at(&path, "peer", label, Access::Read).unwrap();
+            let before = digest(&config).unwrap();
+            config.columns = columns;
+            access(Access::Save(Box::new(config), before))
+        };
+        let hold = |share| {
+            let mut open = fs::OpenOptions::new();
+            open.read(true).share_mode(share).open(&path).unwrap()
+        };
+        assert_eq!(save(2), Ok(2));
+        // It can be read, but not replaced.
+        let held = hold(SHARE_READ_WRITE);
+        assert_eq!(save(1), Err(FILE_FAILED.into()));
+        drop(held);
+        let held = hold(0);
+        assert_eq!(access(Access::Read), Err(FILE_FAILED.into()));
+        drop(held);
+        assert_eq!(access(Access::Read), Ok(2));
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_newer_version_saved_by_the_program_that_held_the_file_stays() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const SHARE_READ_WRITE: u32 = 3;
+        let dir = std::env::temp_dir().join(format!("td-newer-{:032x}", rand::random::<u128>()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("quick-actions.json");
+        let label = "main-newer-file";
+        let load = || config_at(&path, "peer", label, Access::Read);
+        let save = |columns| {
+            let mut config = load().unwrap();
+            let before = digest(&config).unwrap();
+            config.columns = columns;
+            let access = Access::Save(Box::new(config), before);
+            config_at(&path, "peer", label, access).map(|config| config.columns)
+        };
+        let hold = || {
+            let mut open = fs::OpenOptions::new();
+            let open = open.read(true).share_mode(SHARE_READ_WRITE);
+            open.open(&path).unwrap()
+        };
+        assert_eq!(save(2), Ok(2));
+        // Held for a moment, but not changed.
+        let held = hold();
+        storage::refused::then(move || drop(held));
+        assert_eq!(save(1), Ok(1));
+        let old = fs::read_to_string(&path).unwrap();
+        let newer = old.replace("\"columns\":1", "\"columns\":2");
+        assert_ne!(newer, old);
+
+        let (held, at, text) = (hold(), path.clone(), newer.clone());
+        storage::refused::then(move || {
+            drop(held);
+            fs::write(at, text).unwrap();
+        });
+        assert_eq!(save(1), Err(RELOAD.into()));
+        assert!(!storage::refused::is_waiting());
+        assert_eq!(fs::read_to_string(&path).unwrap(), newer);
+        assert_eq!(load().unwrap().columns, 2);
+        // After that it can be saved again.
+        assert_eq!(save(1), Ok(1));
+
+        // A file that is there now but was not, and the other way round.
+        let now = fs::read(&path).unwrap();
+        assert_eq!(
+            storage::save_over(&path, None, b"x", MAX_STORE_BYTES),
+            Ok(false)
+        );
+        assert_eq!(fs::read(&path).unwrap(), now);
+        fs::remove_file(&path).unwrap();
+        assert_eq!(
+            storage::save_over(&path, Some(&now), b"x", MAX_STORE_BYTES),
+            Ok(false)
+        );
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0, "a file was left");
+        assert_eq!(
+            storage::save_over(&path, None, b"x", MAX_STORE_BYTES),
+            Ok(true)
+        );
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_zoom_key_of_the_viewer_cannot_be_assigned_but_stored_ones_still_load() {
+        let dir = std::env::temp_dir().join(format!("td-zoom-key-{:032x}", rand::random::<u128>()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("quick-actions.json");
+        let label = "main-zoom-key";
+        let load = || config_at(&path, "peer", label, Access::Read);
+        let save = |config: QuickActionsConfigDto| {
+            let before = digest(&load().unwrap()).unwrap();
+            config_at(&path, "peer", label, Access::Save(Box::new(config), before))
+        };
+        type Assign = fn(&mut QuickActionsConfigDto, &str);
+        let places: [Assign; 3] = [
+            |c, key| c.actions[1].local_shortcut = Some(key.into()),
+            |c, key| c.move_window.local_shortcut = Some(key.into()),
+            |c, key| c.viewer_shortcuts.search = Some(key.into()),
+        ];
+        for assign in places {
+            // The old spelling of the same key as well.
+            for key in ["Ctrl+Alt+Z", RESERVED_KEY] {
+                let mut config = load().unwrap();
+                assign(&mut config, key);
+                let error = save(config).err().unwrap();
+                assert!(error.starts_with("[td:actions.reservedKey]"), "{error}");
+            }
+        }
+        // A file of an earlier version that has it.
+        save(load().unwrap()).unwrap();
+        let stored = fs::read_to_string(&path).unwrap();
+        let old = stored.replace("\"Ctrl+Alt+Digit2\"", "\"Ctrl+Alt+KeyZ\"");
+        assert_ne!(old, stored);
+        fs::write(&path, old).unwrap();
+        let mut config = load().unwrap();
+        assert_eq!(
+            config.actions[1].local_shortcut.as_deref(),
+            Some(RESERVED_KEY)
+        );
+        // Other changes can still be saved, also when the actions change places.
+        config.actions.swap(1, 2);
+        config.columns = 2;
+        let mut config = save(config).unwrap();
+        config.actions[2].local_shortcut = None;
+        config.actions[1].local_shortcut = Some(RESERVED_KEY.into());
+        assert!(save(config).is_err());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

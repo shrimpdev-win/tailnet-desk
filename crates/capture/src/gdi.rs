@@ -278,7 +278,7 @@ pub(super) fn guarded<T>(
     check()?;
     result
 }
-use crate::{display, CursorState, MonitorInfo, RawFrame, RectHint};
+use crate::{display, dxgi::cpu_error, CursorState, MonitorInfo, RawFrame, RectHint};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::Win32::{
     Foundation::{POINT, RECT},
@@ -317,11 +317,6 @@ fn gdi_min_interval(desktop: DesktopKind) -> Duration {
 }
 
 impl GdiCapture {
-    #[allow(dead_code)]
-    pub fn open(monitor: MonitorInfo) -> Result<Self, CaptureError> {
-        Self::open_with_policy(monitor, false)
-    }
-
     pub fn open_with_policy(
         monitor: MonitorInfo,
         allow_secure_desktop: bool,
@@ -342,6 +337,10 @@ impl GdiCapture {
 
     pub fn set_allow_secure_desktop(&mut self, allow: bool) {
         self.allow_secure_desktop = allow;
+    }
+
+    pub(crate) fn reset_throttle(&mut self) {
+        self.last = None;
     }
 
     fn verify_same_desktop(&self) -> Result<(), CaptureError> {
@@ -399,12 +398,16 @@ impl GdiCapture {
                 m.origin_x,
                 m.origin_y,
                 gdi_rop(self.desktop),
-            )?;
+            )
+            .map_err(cpu_error)?;
         }
-        let cursor = if capture_cursor {
-            draw_cursor(surface.dc, m)
+        let (cursor, cursor_rect) = if capture_cursor {
+            match draw_cursor(surface.dc, m) {
+                Some((state, rect)) => (Some(state), rect),
+                None => (None, None),
+            }
         } else {
-            None
+            (None, None)
         };
         // SAFETY: Flush before reading the initialized top-down, 32-bit, DWORD-aligned DIB.
         if !unsafe { GdiFlush() }.as_bool() {
@@ -415,7 +418,7 @@ impl GdiCapture {
         validate_monitor(m, self.desktop, &mut self.winlogon_output)?;
         // SAFETY: The selected DIB stays alive through this copy. Its pitch is exactly 4*w.
         let pixels = unsafe { std::slice::from_raw_parts(surface.bits.cast::<u8>(), len) };
-        let mut bgra = crate::take_bgra_copy(pixels);
+        let mut bgra = crate::take_bgra_copy(pixels)?;
         for pixel in bgra.as_chunks_mut::<4>().0 {
             pixel[3] = 255;
         }
@@ -428,6 +431,7 @@ impl GdiCapture {
             stride: 4 * width,
             bgra,
             cursor,
+            cursor_rect,
             timestamp_ms: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
@@ -535,7 +539,67 @@ fn validate_monitor(
     Ok(())
 }
 
-fn draw_cursor(dc: HDC, m: &MonitorInfo) -> Option<CursorState> {
+fn clipped_cursor_rect(
+    draw_x: i32,
+    draw_y: i32,
+    icon_w: u32,
+    icon_h: u32,
+    width: u32,
+    height: u32,
+) -> Option<RectHint> {
+    let left = i64::from(draw_x);
+    let top = i64::from(draw_y);
+    let right = (left + i64::from(icon_w)).min(i64::from(width));
+    let bottom = (top + i64::from(icon_h)).min(i64::from(height));
+    let x0 = left.max(0);
+    let y0 = top.max(0);
+    if right <= x0 || bottom <= y0 {
+        return None;
+    }
+    Some(RectHint {
+        x: x0 as u32,
+        y: y0 as u32,
+        width: (right - x0) as u32,
+        height: (bottom - y0) as u32,
+    })
+}
+
+/// # Safety
+/// Caller holds valid bitmap handles from `GetIconInfo` prior to `DeleteObject`.
+unsafe fn icon_bitmap_dimensions(icon: &ICONINFO) -> (u32, u32) {
+    let mut bm = BITMAP::default();
+    if !icon.hbmColor.is_invalid()
+        && unsafe {
+            GetObjectW(
+                icon.hbmColor,
+                size_of::<BITMAP>() as i32,
+                Some((&mut bm as *mut BITMAP).cast()),
+            )
+        } > 0
+        && bm.bmWidth != 0
+        && bm.bmHeight != 0
+    {
+        return (bm.bmWidth.unsigned_abs(), bm.bmHeight.unsigned_abs());
+    }
+    if !icon.hbmMask.is_invalid()
+        && unsafe {
+            GetObjectW(
+                icon.hbmMask,
+                size_of::<BITMAP>() as i32,
+                Some((&mut bm as *mut BITMAP).cast()),
+            )
+        } > 0
+        && bm.bmWidth != 0
+        && bm.bmHeight != 0
+    {
+        // Monochrome cursors pack AND + XOR bitmaps vertically in hbmMask.
+        let h = (bm.bmHeight.unsigned_abs() / 2).max(1);
+        return (bm.bmWidth.unsigned_abs(), h);
+    }
+    (32, 32)
+}
+
+fn draw_cursor(dc: HDC, m: &MonitorInfo) -> Option<(CursorState, Option<RectHint>)> {
     let mut ci = CURSORINFO {
         cbSize: size_of::<CURSORINFO>() as u32,
         ..Default::default()
@@ -553,28 +617,24 @@ fn draw_cursor(dc: HDC, m: &MonitorInfo) -> Option<CursorState> {
             return None;
         }
         GetIconInfo(ci.hCursor, &mut icon).ok()?;
+        let (icon_w, icon_h) = icon_bitmap_dimensions(&icon);
         for bitmap in [icon.hbmMask, icon.hbmColor] {
             if !bitmap.is_invalid() {
                 let _ = DeleteObject(bitmap);
             }
         }
-        DrawIconEx(
-            dc,
-            x.saturating_sub(icon.xHotspot as i32),
-            y.saturating_sub(icon.yHotspot as i32),
-            ci.hCursor,
-            0,
-            0,
-            0,
-            None,
-            DI_NORMAL,
-        )
-        .ok()?;
-        Some(CursorState {
-            x,
-            y,
-            visible: true,
-        })
+        let draw_x = x.saturating_sub(icon.xHotspot as i32);
+        let draw_y = y.saturating_sub(icon.yHotspot as i32);
+        DrawIconEx(dc, draw_x, draw_y, ci.hCursor, 0, 0, 0, None, DI_NORMAL).ok()?;
+        let cursor_rect = clipped_cursor_rect(draw_x, draw_y, icon_w, icon_h, m.width, m.height);
+        Some((
+            CursorState {
+                x,
+                y,
+                visible: true,
+            },
+            cursor_rect,
+        ))
     }
 }
 
@@ -646,7 +706,8 @@ impl Surface {
                 return Err(CaptureError::Backend("GDI memory DC unavailable".into()));
             }
             surface.bitmap =
-                CreateDIBSection(screen, &bitmap, DIB_RGB_COLORS, &mut surface.bits, None, 0)?;
+                CreateDIBSection(screen, &bitmap, DIB_RGB_COLORS, &mut surface.bits, None, 0)
+                    .map_err(cpu_error)?;
             surface.previous = SelectObject(surface.dc, surface.bitmap);
             if surface.previous.is_invalid() || surface.bits.is_null() {
                 return Err(CaptureError::Backend("cannot select GDI surface".into()));
@@ -850,5 +911,29 @@ mod tests {
         assert!(matches!(result, Err(CaptureError::DesktopSwitchAccessLost)));
         assert_eq!(std::rc::Rc::strong_count(&data), 1);
         assert_eq!(guarded(|| Ok(()), || Ok(2)).unwrap(), 2);
+    }
+
+    #[test]
+    fn clipped_cursor_rect_clips_edges_and_rejects_offscreen() {
+        assert_eq!(
+            clipped_cursor_rect(-4, -2, 16, 16, 100, 100),
+            Some(RectHint {
+                x: 0,
+                y: 0,
+                width: 12,
+                height: 14,
+            })
+        );
+        assert_eq!(
+            clipped_cursor_rect(90, 95, 32, 32, 100, 100),
+            Some(RectHint {
+                x: 90,
+                y: 95,
+                width: 10,
+                height: 5,
+            })
+        );
+        assert_eq!(clipped_cursor_rect(100, 0, 32, 32, 100, 100), None);
+        assert_eq!(clipped_cursor_rect(-32, 0, 32, 32, 100, 100), None);
     }
 }

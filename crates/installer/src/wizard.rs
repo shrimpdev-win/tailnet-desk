@@ -1,23 +1,25 @@
 use crate::{
-    payload::{self, Failure, Progress, REBOOT},
+    payload::{self, Failure, Progress},
     platform,
 };
 use rand::{rngs::OsRng, RngCore};
 use serde::Deserialize;
 use std::error::Error;
 use tao::{
-    dpi::{LogicalSize, PhysicalPosition},
+    dpi::{LogicalSize, PhysicalPosition, PhysicalSize},
     event::{Event, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder},
+    monitor::MonitorHandle,
     platform::{
         run_return::EventLoopExtRunReturn,
-        windows::{IconExtWindows, WindowExtWindows},
+        windows::{IconExtWindows, MonitorHandleExtWindows, WindowExtWindows},
     },
     window::{Icon, Theme, WindowBuilder},
 };
 use wry::{NewWindowResponse, WebContext, WebViewBuilder, WebViewBuilderExtWindows};
 
-const SIZE: LogicalSize<f64> = LogicalSize::new(480., 336.);
+const SIZE: LogicalSize<f64> = LogicalSize::new(480., 424.);
+const INITIAL_CANCEL_EXIT: i32 = payload::CANCELLED;
 
 #[derive(Deserialize, Debug)]
 #[serde(
@@ -42,6 +44,30 @@ enum Update {
     Finished(Result<i32, Failure>),
 }
 
+struct FinishGuard<F: FnOnce(Result<i32, Failure>)> {
+    send: Option<F>,
+}
+
+impl<F: FnOnce(Result<i32, Failure>)> FinishGuard<F> {
+    fn new(send: F) -> Self {
+        Self { send: Some(send) }
+    }
+
+    fn finish(mut self, result: Result<i32, Failure>) {
+        if let Some(send) = self.send.take() {
+            send(result);
+        }
+    }
+}
+
+impl<F: FnOnce(Result<i32, Failure>)> Drop for FinishGuard<F> {
+    fn drop(&mut self) {
+        if let Some(send) = self.send.take() {
+            send(Err(Failure::Wait));
+        }
+    }
+}
+
 fn literal(value: &str) -> String {
     serde_json::to_string(value)
         .expect("strings are serializable")
@@ -50,6 +76,56 @@ fn literal(value: &str) -> String {
         .replace('&', "\\u0026")
         .replace('\u{2028}', "\\u2028")
         .replace('\u{2029}', "\\u2029")
+}
+
+fn update_script(stage: &str, code: i32, diag: &str) -> String {
+    format!(
+        "window.setupUpdate({}, {code}, {})",
+        literal(stage),
+        literal(diag)
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Outcome {
+    stage: &'static str,
+    code: i32,
+    installed: bool,
+    read_diag: bool,
+}
+
+fn classify_result(result: Result<i32, Failure>) -> Outcome {
+    const MISSING: i32 = Failure::Missing.code();
+    const INTEGRITY: i32 = Failure::Integrity.code();
+    const EXTRACT: i32 = Failure::Extract.code();
+    const START: i32 = Failure::Start.code();
+
+    let code = result.unwrap_or_else(Failure::code);
+    let installed = matches!(result, Ok(0));
+    let (stage, read_diag) = match result {
+        Ok(0) => ("done", false),
+        Ok(payload::REBOOT) => ("reboot", true),
+        Ok(payload::CANCELLED) => ("cancelled", false),
+        Ok(payload::THIRD_PARTY_LOCK) => ("locked", true),
+        Ok(payload::OTHER_SESSION_LOCK) => ("otherSession", true),
+        Ok(payload::SERVICE_STOP_TIMEOUT) => ("serviceStopTimeout", true),
+        Ok(payload::SERVICE_BACKUP_STATE) => ("serviceBackupError", true),
+        Ok(payload::GUI_HASH_MISMATCH) => ("guiHashMismatch", true),
+        Ok(payload::ACCESS_OR_POLICY) => ("accessError", true),
+        Ok(payload::NEWER_INSTALLED) => ("newerInstalled", false),
+        Ok(payload::MSI_INSTALLED) => ("msiInstalled", false),
+        Err(Failure::Missing) | Ok(MISSING) => ("missing", false),
+        Err(Failure::Integrity) | Ok(INTEGRITY) => ("integrity", false),
+        Err(Failure::Extract) | Ok(EXTRACT) => ("extract", false),
+        Err(Failure::Start) | Ok(START) => ("startError", false),
+        _ => ("failed", false),
+    };
+    Outcome {
+        stage,
+        code,
+        installed,
+        read_diag,
+    }
 }
 
 fn html(language: &str, path: &str) -> Result<String, rand::Error> {
@@ -76,6 +152,32 @@ fn initial_document() -> impl Fn(String) -> bool {
     }
 }
 
+fn work_area(monitor: &MonitorHandle) -> (PhysicalPosition<i32>, PhysicalSize<u32>) {
+    match platform::work_area(monitor.hmonitor()) {
+        Some(area) => (
+            PhysicalPosition::new(area.left, area.top),
+            PhysicalSize::new(
+                (area.right - area.left) as u32,
+                (area.bottom - area.top) as u32,
+            ),
+        ),
+        None => (monitor.position(), monitor.size()),
+    }
+}
+
+/// The window in physical pixels. On a low screen with a high scale it is smaller as a whole, so that
+/// the buttons at its bottom stay on the screen; `syncDpi` of the page follows.
+fn fit(area: PhysicalSize<u32>, scale: f64) -> PhysicalSize<u32> {
+    let size: PhysicalSize<f64> = SIZE.to_physical(scale);
+    let part = (f64::from(area.width) / size.width)
+        .min(f64::from(area.height) / size.height)
+        .min(1.);
+    PhysicalSize::new(
+        (size.width * part).round() as u32,
+        (size.height * part).round() as u32,
+    )
+}
+
 pub fn run() -> Result<i32, Box<dyn Error>> {
     let path = platform::install_dir().ok_or("Program Files unavailable")?;
     let profile = platform::TempDir::webview()?;
@@ -93,15 +195,16 @@ pub fn run() -> Result<i32, Box<dyn Error>> {
         .current_monitor()
         .or_else(|| events.primary_monitor())
     {
-        let origin = monitor.position();
-        let screen = monitor.size();
-        let size = window.outer_size();
+        let (origin, area) = work_area(&monitor);
+        let size = fit(area, monitor.scale_factor());
         window.set_outer_position(PhysicalPosition::new(
-            origin.x + screen.width.saturating_sub(size.width) as i32 / 2,
-            origin.y + screen.height.saturating_sub(size.height) as i32 / 2,
+            origin.x + area.width.saturating_sub(size.width) as i32 / 2,
+            origin.y + area.height.saturating_sub(size.height) as i32 / 2,
         ));
+        window.set_inner_size(size);
+    } else {
+        window.set_inner_size(SIZE);
     }
-    window.set_inner_size(SIZE);
     platform::round_window(window.hwnd());
     let mut context = WebContext::new(Some(profile.path().to_owned()));
     let sender = events.create_proxy();
@@ -129,9 +232,10 @@ pub fn run() -> Result<i32, Box<dyn Error>> {
     window.set_visible(true);
     let mut busy = false;
     let mut installed = false;
-    let mut exit = 1602;
-    let notify = |stage: &str, code: i32| {
-        let _ = view.evaluate_script(&format!("window.setupUpdate({}, {code})", literal(stage)));
+    let mut exit = INITIAL_CANCEL_EXIT;
+    let mut attempt_started_unix = 0u64;
+    let notify = |stage: &str, code: i32, diag: &str| {
+        let _ = view.evaluate_script(&update_script(stage, code, diag));
     };
     let mut worker = None;
     let updates = events.create_proxy();
@@ -148,8 +252,13 @@ pub fn run() -> Result<i32, Box<dyn Error>> {
                 ..
             } => {
                 // Tao applies the suggested physical size after this callback.
-                *new_inner_size = SIZE.to_physical(scale_factor);
-                window.set_inner_size(SIZE);
+                let size = window
+                    .current_monitor()
+                    .map_or(SIZE.to_physical(scale_factor), |monitor| {
+                        fit(work_area(&monitor).1, scale_factor)
+                    });
+                *new_inner_size = size;
+                window.set_inner_size(size);
             }
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
@@ -167,7 +276,7 @@ pub fn run() -> Result<i32, Box<dyn Error>> {
                 if platform::launch() {
                     *flow = ControlFlow::Exit;
                 } else {
-                    notify("launchError", 0);
+                    notify("launchError", 0, "");
                 }
             }
             Event::UserEvent(Update::User(Action::Install {
@@ -175,7 +284,8 @@ pub fn run() -> Result<i32, Box<dyn Error>> {
                 desktop_shortcut,
             })) if !busy && !installed => {
                 busy = true;
-                notify("verify", 0);
+                attempt_started_unix = payload::current_unix_secs().saturating_sub(2);
+                notify("verify", 0, "");
                 let proxy = updates.clone();
                 let options = payload::Options {
                     opt_in,
@@ -184,16 +294,20 @@ pub fn run() -> Result<i32, Box<dyn Error>> {
                 match std::thread::Builder::new()
                     .name("setup".into())
                     .spawn(move || {
+                        let finish_proxy = proxy.clone();
+                        let guard = FinishGuard::new(move |result| {
+                            let _ = finish_proxy.send_event(Update::Finished(result));
+                        });
                         let result = payload::install(options, |p| {
                             let _ = proxy.send_event(Update::Stage(p));
                         });
-                        let _ = proxy.send_event(Update::Finished(result));
+                        guard.finish(result);
                     }) {
                     Ok(handle) => worker = Some(handle),
                     Err(_) => {
                         busy = false;
                         exit = 1603;
-                        notify("failed", exit);
+                        notify("failed", exit, "");
                     }
                 }
             }
@@ -203,24 +317,23 @@ pub fn run() -> Result<i32, Box<dyn Error>> {
                     Progress::Service => "service",
                 },
                 0,
+                "",
             ),
             Event::UserEvent(Update::Finished(result)) => {
+                if let Some(handle) = worker.take() {
+                    let _ = handle.join();
+                }
                 busy = false;
-                exit = result.unwrap_or_else(Failure::code);
-                installed = matches!(result, Ok(0 | REBOOT));
-                notify(
-                    match result {
-                        Ok(0) => "done",
-                        Ok(REBOOT) => "reboot",
-                        Ok(payload::CANCELLED) => "cancelled",
-                        Err(Failure::Missing) => "missing",
-                        Err(Failure::Integrity) => "integrity",
-                        Err(Failure::Extract) => "extract",
-                        Err(Failure::Start) => "startError",
-                        _ => "failed",
-                    },
-                    exit,
-                );
+                let outcome = classify_result(result);
+                exit = outcome.code;
+                installed = outcome.installed;
+                let diag = if outcome.read_diag {
+                    payload::read_install_diag(outcome.code, attempt_started_unix)
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                notify(outcome.stage, outcome.code, &diag);
             }
             _ => {}
         }
@@ -239,6 +352,23 @@ pub fn run() -> Result<i32, Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_window_fits_the_work_area_and_is_full_size_wherever_it_can_be() {
+        for (area, scale, expected) in [
+            ((1366, 728), 1., (480, 424)),
+            ((1366, 708), 1.5, (720, 636)),
+            ((1920, 1040), 2., (960, 848)),
+            ((1366, 848), 2., (960, 848)),
+            // 768 px high at 200 %: without and with the taskbar.
+            ((1366, 768), 2., (869, 768)),
+            ((1366, 672), 2., (761, 672)),
+            ((400, 2000), 1., (400, 353)),
+        ] {
+            let size = fit(PhysicalSize::new(area.0, area.1), scale);
+            assert_eq!((size.width, size.height), expected, "{area:?} at {scale}");
+        }
+    }
 
     #[test]
     fn only_the_embedded_initial_navigation_is_allowed() {
@@ -288,6 +418,7 @@ mod tests {
                 !document.getElementById('choices').hidden &&
                 !document.getElementById('consent').checked &&
                 !document.getElementById('shortcut').checked &&
+                document.getElementById('autoLaunch').checked &&
                 document.getElementById('primary').textContent === '설치'
                 ? 'ready' : 'invalid');
             </script>"#,
@@ -389,5 +520,162 @@ mod tests {
         ] {
             assert!(serde_json::from_str::<Action>(input).is_err());
         }
+    }
+
+    #[test]
+    fn exit_codes_map_to_expected_stages_and_reboot_is_never_installed() {
+        assert_eq!(INITIAL_CANCEL_EXIT, payload::CANCELLED);
+        assert_eq!(INITIAL_CANCEL_EXIT, 1223);
+
+        let cases = [
+            (Ok(0), "done", 0, true, false),
+            (Ok(1), "failed", 1, false, false),
+            (Ok(2), "failed", 2, false, false),
+            (Ok(payload::THIRD_PARTY_LOCK), "locked", 40, false, true),
+            (
+                Ok(payload::OTHER_SESSION_LOCK),
+                "otherSession",
+                41,
+                false,
+                true,
+            ),
+            (
+                Ok(payload::SERVICE_STOP_TIMEOUT),
+                "serviceStopTimeout",
+                42,
+                false,
+                true,
+            ),
+            (
+                Ok(payload::SERVICE_BACKUP_STATE),
+                "serviceBackupError",
+                43,
+                false,
+                true,
+            ),
+            (
+                Ok(payload::GUI_HASH_MISMATCH),
+                "guiHashMismatch",
+                44,
+                false,
+                true,
+            ),
+            (
+                Ok(payload::ACCESS_OR_POLICY),
+                "accessError",
+                45,
+                false,
+                true,
+            ),
+            (
+                Ok(payload::NEWER_INSTALLED),
+                "newerInstalled",
+                46,
+                false,
+                false,
+            ),
+            (
+                Ok(payload::MSI_INSTALLED),
+                "msiInstalled",
+                1638,
+                false,
+                false,
+            ),
+            (Ok(payload::CANCELLED), "cancelled", 1223, false, false),
+            (Err(Failure::Missing), "missing", 1619, false, false),
+            (Ok(1619), "missing", 1619, false, false),
+            (Ok(payload::REBOOT), "reboot", 3010, false, true),
+            (Err(Failure::Integrity), "integrity", 23, false, false),
+            (Ok(23), "integrity", 23, false, false),
+            (Err(Failure::Extract), "extract", 110, false, false),
+            (Ok(110), "extract", 110, false, false),
+            (Err(Failure::Start), "startError", 193, false, false),
+            (Ok(193), "startError", 193, false, false),
+            (Err(Failure::Wait), "failed", 1603, false, false),
+            (Ok(1603), "failed", 1603, false, false),
+        ];
+        for (input, stage, code, installed, read_diag) in cases {
+            let outcome = classify_result(input);
+            assert_eq!(outcome.stage, stage, "stage mismatch for {input:?}");
+            assert_eq!(outcome.code, code, "code mismatch for {input:?}");
+            assert_eq!(
+                outcome.installed, installed,
+                "installed mismatch for {input:?}"
+            );
+            assert_eq!(
+                outcome.read_diag, read_diag,
+                "read_diag mismatch for {input:?}"
+            );
+        }
+
+        // Explicitly assert 3010 is pending/retryable, not installed or done.
+        let reboot = classify_result(Ok(3010));
+        assert_eq!(reboot.stage, "reboot");
+        assert!(!reboot.installed);
+    }
+
+    #[test]
+    fn update_script_safely_escapes_diag_payload() {
+        let hostile = r#"evil.exe"); alert(1); </script>&<>"#;
+        let script = update_script("locked", 40, hostile);
+        assert!(script.starts_with(r#"window.setupUpdate("locked", 40, ""#));
+        assert!(script.ends_with(")"));
+        assert!(!script.contains("</script>"));
+        assert!(!script.contains(['<', '>', '&']));
+        let diag_json = script
+            .strip_prefix(r#"window.setupUpdate("locked", 40, "#)
+            .unwrap()
+            .strip_suffix(')')
+            .unwrap();
+        assert_eq!(serde_json::from_str::<String>(diag_json).unwrap(), hostile);
+    }
+
+    #[test]
+    fn wizard_script_keeps_reboot_out_of_success_and_defines_all_error_stages() {
+        let js = include_str!("wizard.js");
+        assert!(js.contains("const success = stage === 'done';"));
+        assert!(!js.contains("stage === 'done' || stage === 'reboot'"));
+        assert!(!js.contains("innerHTML"));
+        assert!(!js.contains("outerHTML"));
+        for key in [
+            "pending",
+            "reboot",
+            "holders",
+            "locked",
+            "otherSession",
+            "serviceStopTimeout",
+            "serviceBackupError",
+            "guiHashMismatch",
+            "accessError",
+            "newerInstalled",
+            "msiInstalled",
+        ] {
+            assert!(
+                js.contains(&format!("{key}:")),
+                "wizard.js missing localized key {key}"
+            );
+        }
+    }
+
+    #[test]
+    fn finish_guard_delivers_result_once_and_reports_panic_as_wait_failure() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let guard = FinishGuard::new(move |result| {
+            let _ = tx.send(result);
+        });
+        guard.finish(Ok(0));
+        assert_eq!(rx.try_recv(), Ok(Ok(0)));
+        assert!(rx.try_recv().is_err());
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _guard = FinishGuard::new(move |result| {
+                let _ = tx.send(result);
+            });
+            panic!("simulated setup panic");
+        });
+        assert!(handle.join().is_err());
+        assert_eq!(rx.try_recv(), Ok(Err(Failure::Wait)));
+        assert!(rx.try_recv().is_err());
     }
 }

@@ -30,6 +30,7 @@ use windows::{
             },
             Threading::{GetCurrentProcess, GetCurrentProcessId, OpenProcessToken},
         },
+        UI::WindowsAndMessaging::{GetSystemMetrics, SM_SHUTTINGDOWN},
     },
 };
 
@@ -40,6 +41,10 @@ impl From<windows::core::Error> for ServiceError {
 }
 
 pub fn query_active_input_desktop() -> Result<DesktopKind, ServiceError> {
+    #[cfg(test)]
+    if let Some(desktop) = SIMULATED_DESKTOP.get() {
+        return Ok(desktop);
+    }
     let mut name = [0u16; 256];
     // SAFETY: The handle is closed exactly once, before propagating any query
     // error. The output buffer is writable and its size is passed in bytes.
@@ -111,6 +116,11 @@ pub fn query_active_console_session_id() -> u32 {
     unsafe { WTSGetActiveConsoleSessionId() }
 }
 
+pub(crate) fn is_system_shutting_down() -> bool {
+    // SAFETY: This read-only metric takes no pointers.
+    unsafe { GetSystemMetrics(SM_SHUTTINGDOWN) != 0 }
+}
+
 pub fn check_software_sas_policy() -> Result<bool, ServiceError> {
     let mut value = 0u32;
     let mut bytes = size_of_val(&value) as u32;
@@ -172,8 +182,19 @@ pub(crate) fn live_console(id: u32) -> bool {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Lets a unit test act on a desktop that it cannot bring up.
+    pub(crate) static SIMULATED_DESKTOP: std::cell::Cell<Option<DesktopKind>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// Return the input desktop only for the active physical console session.
 pub fn console_desktop() -> DesktopKind {
+    #[cfg(test)]
+    if let Some(desktop) = SIMULATED_DESKTOP.get() {
+        return desktop;
+    }
     let active = query_active_console_session_id();
     if active == 0 || active == u32::MAX || current_session() != Some(active) {
         return DesktopKind::Unknown;
@@ -247,7 +268,7 @@ pub fn is_running_as_system() -> bool {
     .unwrap_or(false)
 }
 
-pub(crate) fn is_elevated_admin_or_system() -> bool {
+pub fn is_elevated_admin_or_system() -> bool {
     if is_running_as_system() {
         return true;
     }

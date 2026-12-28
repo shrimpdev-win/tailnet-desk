@@ -1,9 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["crates/protocol", "crates/tailnet", "crates/capture", "crates/input", "crates/service", "crates/installer", "src-tauri"]
+members = ["crates/protocol", "crates/tailnet", "crates/capture", "crates/input", "crates/service", "crates/installer", "src-tauri", "compat/v110-protocol", "compat/g2-e2e"]
 
 [workspace.package]
-version = "1.1.0"
+version = "1.4.0"
 edition = "2021"
 rust-version = "1.92"
 license = "GPL-3.0-only"
@@ -22,12 +22,19 @@ sha2 = "0.10"
 hmac = "0.12"
 rand = "0.8"
 rcgen = "0.13"
+static_vcruntime = "3"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 tracing = "0.1"
 windows = "0.58"
+zeroize = "1"
 tailnet-desk-protocol = { path = "crates/protocol" }
 tailnet-desk-tailnet = { path = "crates/tailnet" }
 tailnet-desk-capture = { path = "crates/capture" }
 tailnet-desk-input = { path = "crates/input" }
 tailnet-desk-service = { path = "crates/service" }
+
+# Faster incremental debug builds of the largest crate. Panics and backtraces keep
+# line numbers. Comment this out to inspect local variables in a debugger.
+[profile.dev.package.tailnet-desk]
+debug = "line-tables-only"

@@ -149,7 +149,7 @@ pub(super) fn active_default() -> bool {
 
 pub(super) fn active_desktop_allowed(allow_secure_desktop: bool) -> bool {
     if !allow_secure_desktop {
-        return active_default();
+        return active_default() && leave_winlogon();
     }
     #[cfg(test)]
     if let Some((session, console, desktop)) = crate::tests::desktop::probe() {
@@ -175,6 +175,31 @@ pub(super) fn active_desktop_allowed(allow_secure_desktop: bool) -> bool {
     }
 }
 
+/// Whether this thread is bound to the secure desktop. After an accepted input this is
+/// the desktop that the input went to. An unreadable name counts as `Default`.
+pub(super) fn thread_on_winlogon() -> bool {
+    #[cfg(test)]
+    if let Some(winlogon) = crate::tests::desktop::sent_on_winlogon() {
+        return winlogon;
+    }
+    let mut name = [0; 256];
+    // SAFETY: The desktop handle of the current thread is borrowed for the query.
+    unsafe {
+        read_object_name(GetThreadDesktop(GetCurrentThreadId()), &mut name)
+            && matches_ascii_name(&name, b"Winlogon")
+    }
+}
+
+// An input that is limited to Default must not be sent from a thread that an earlier
+// input moved to the secure desktop.
+fn leave_winlogon() -> bool {
+    #[cfg(test)]
+    if crate::tests::desktop::sent_on_winlogon().is_some() {
+        return true;
+    }
+    !thread_on_winlogon() || attach_default(DEFAULT_WORKER_ACCESS).is_ok()
+}
+
 fn check_desktop(session: u32, console: u32, read: impl FnOnce(&mut [u16; 256]) -> bool) -> bool {
     check_desktop_allowed(session, console, false, read)
 }
@@ -196,13 +221,16 @@ fn check_desktop_allowed(
 const DESKTOP_READOBJECTS: u32 = 0x0001;
 const DESKTOP_CREATEWINDOW: u32 = 0x0002;
 const DESKTOP_HOOKCONTROL: u32 = 0x0008;
+const DESKTOP_JOURNALPLAYBACK: u32 = 0x0020;
 const DESKTOP_ENUMERATE: u32 = 0x0040;
 const DESKTOP_WRITEOBJECTS: u32 = 0x0080;
+// Windows refuses every SendInput of a thread whose desktop was opened without playback.
 const DEFAULT_WORKER_ACCESS: u32 =
-    DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_CREATEWINDOW;
+    DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_CREATEWINDOW | DESKTOP_JOURNALPLAYBACK;
 const DESKTOP_SWITCHDESKTOP: u32 = 0x0100;
 const DESKTOP_ALL_SPECIFIC: u32 = 0x01FF;
-const DESKTOP_FALLBACK_ACCESS: u32 = DESKTOP_READOBJECTS
+const DESKTOP_FALLBACK_ACCESS: u32 = DESKTOP_JOURNALPLAYBACK
+    | DESKTOP_READOBJECTS
     | DESKTOP_CREATEWINDOW
     | DESKTOP_ENUMERATE
     | DESKTOP_WRITEOBJECTS
@@ -333,7 +361,7 @@ pub fn release_thread_desktop() -> std::result::Result<(), crate::InputError> {
     })
 }
 
-fn interactive_station() -> bool {
+pub(crate) fn interactive_station() -> bool {
     let mut station = [0; 256];
     // SAFETY: The process window station is borrowed, never closed.
     unsafe {
@@ -605,6 +633,19 @@ pub fn is_foreground_elevated() -> bool {
     elevation_hint(foreground_elevated())
 }
 
+/// Windows drops the keys that this process sends while a window of an administrator is in
+/// front, but answers that it took them.
+#[cfg(not(test))]
+pub(super) fn keys_unheard() -> bool {
+    static ELEVATED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        // SAFETY: The pseudo handle of this process is always valid and needs no closing.
+        process_token(unsafe { GetCurrentProcess() })
+            .and_then(|token| token_elevated(token.0))
+            .unwrap_or(true)
+    });
+    !*ELEVATED && is_foreground_elevated()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -744,6 +785,25 @@ mod tests {
         .unwrap();
     }
 
+    /// Whether Windows takes input from this thread. Moves the pointer by nothing.
+    fn sends_input() -> bool {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            SendInput, INPUT, INPUT_MOUSE, MOUSEEVENTF_MOVE,
+        };
+        let mut input = INPUT {
+            r#type: INPUT_MOUSE,
+            ..Default::default()
+        };
+        input.Anonymous.mi.dwFlags = MOUSEEVENTF_MOVE;
+        // SAFETY: One initialized relative move, without a distance, button or key.
+        unsafe { SendInput(&[input], size_of::<INPUT>() as i32) == 1 }
+    }
+
+    #[test]
+    fn a_worker_on_the_default_desktop_may_send_input() {
+        assert_ne!(DEFAULT_WORKER_ACCESS & DESKTOP_JOURNALPLAYBACK, 0);
+    }
+
     #[test]
     #[ignore = "requires an active console and permission to create an inactive desktop"]
     fn local_default_worker_binding_from_an_inactive_desktop() {
@@ -780,7 +840,10 @@ mod tests {
             let inactive = HANDLE(raw as *mut c_void);
             // SAFETY: The parent holds the desktop until join. This worker owns no windows.
             assert_ne!(unsafe { SetThreadDesktop(inactive) }, 0);
+            assert!(!sends_input());
             attach_thread_to_default_desktop().unwrap();
+            // The way back from the secure desktop once UAC control has been turned off.
+            assert!(sends_input(), "{}", std::io::Error::last_os_error());
             crate::clipboard::check_owner_window(|| {
                 // A live owner window prevents restoring the inactive desktop.
                 assert!(release_thread_desktop().is_err());

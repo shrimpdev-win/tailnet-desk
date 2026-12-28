@@ -3,17 +3,18 @@
   'use strict';
   const TD = window.TD;
   const { h, t } = TD;
-  const tell = (code) => t(({
-    noWindow: '원격 PC에 옮길 수 있는 활성 창이 없습니다',
+  const failures = {
+    noWindow: '옮길 창을 클릭한 뒤 다시 시도하세요. 메뉴와 도구 창은 옮길 수 없습니다',
     wrongMonitor: '다른 화면의 창을 가져오려면 원격 PC의 TailnetDesk를 업데이트하세요',
     protected: '현재 권한으로 이 창을 옮길 수 없습니다',
     changed: '창이나 화면이 변경됐습니다. 다시 선택하세요',
     expired: '시간이 지났습니다. 창을 다시 선택하세요',
     unavailable: '화면을 사용할 수 없습니다. 모니터 연결을 확인하세요',
     forbidden: '지금은 창을 옮길 권한이 없습니다',
-    busy: '이전 요청의 결과를 확인하고 있습니다',
-    unknown: '이동 결과를 확인하지 못했습니다. 창 위치를 확인하세요',
-  })[code] || '창을 옮기지 못했습니다. 창 상태를 확인하세요');
+    busy: '요청이 밀려 창 작업을 시작하지 못했습니다',
+  };
+  const tell = (code, kind) => t(failures[code] || (kind === 'inspect' ? '원격 PC의 활성 창을 확인할 수 없습니다' :
+    kind === 'undo' ? '창을 원래 위치로 되돌리지 못했습니다' : '창을 옮기지 못했습니다. 창 상태를 확인하세요'));
 
   // Prefer the real monitor geometry. Switch to a scannable, scrollable list
   // instead of shrinking targets when displays overlap or space is limited.
@@ -38,7 +39,7 @@
   }
 
   function create({ request, block, version, screens, label, rect, focus, show, swallow, beforeOpen }) {
-    let picker, busy = false, ticket = 0;
+    let picker, job, warning;
     const points = new Map();
     function point(id, e) { points.set(id, { x: e.clientX, y: e.clientY }); }
     function dismiss(restore = true) {
@@ -51,47 +52,74 @@
       TD.tooltip.hide();
       if (restore) focus();
     }
+    // A failed inspection must not replace the last move's undo action.
+    function clearWarning() {
+      warning?.toast.close();
+      warning = null;
+    }
+    function warn(message) {
+      if (warning?.message === message && warning.toast.el.isConnected) return;
+      clearWarning();
+      warning = { message, version: version(), toast: TD.toast(message, 'warn', { key: 'move-error' }) };
+    }
+    function retire() {
+      clearTimeout(job.timer);
+      job.toast?.close();
+      job = null;
+    }
     function check() {
-      if (picker && (block(picker.anchor) || version() !== picker.version)) {
-        dismiss(false);
-        TD.toast(tell('changed'), 'warn', { key: 'move-changed' });
-      }
+      if (!picker && !job && !warning) return;
+      const generation = version();
+      if (picker && (generation !== picker.version || block(picker.anchor))) dismiss(false);
+      if (job && (generation !== job.version || (!job.pending && !job.toast.el.isConnected))) retire();
+      if (warning && (generation !== warning.version || !warning.toast.el.isConnected)) clearWarning();
+    }
+    function waiting() {
+      if (!job?.pending || job.version !== version() || job.toast?.el.isConnected) return;
+      clearTimeout(job.timer);
+      job.toast = TD.toast(t('원격 PC의 응답을 기다리고 있습니다'), 'info', { key: 'move-wait', ms: 20000 });
     }
     async function execute(operation, generation, target) {
-      if (busy || version() !== generation) return;
-      busy = true;
-      const current = ++ticket;
-      let wait;
-      const timer = setTimeout(() => { wait = TD.toast(tell('busy'), 'info', { key: 'move-wait', ms: 20000 }); }, 950);
-      try {
-        const result = await request(operation);
-        if (version() !== generation || ticket !== current) {
-          TD.toast(tell('changed'), 'warn', { key: 'move-changed' });
-          return;
-        }
-        if (result?.code === 'undone') {
-          TD.toast(t('창을 원래 위치로 되돌렸습니다'), 'ok');
-        } else if (result?.code === 'moved') {
-          const n = screens().findIndex(m => m.id === target.id) + 1;
-          const valid = () => {
-            if (version() === generation) return true;
-            TD.toast(tell('changed'), 'warn', { key: 'move-changed' });
-            return false;
-          };
-          TD.toast(t('{n}번 모니터로 이동했습니다', { n }), 'ok', { key: 'move-result', ms: 11000, actions: [
-            { label: t('{n}번 보기', { n }), run: () => { if (valid()) show(target.id); } },
-            { label: t('실행 취소'), run: () => {
-              if (valid()) execute({ kind: 'undo', sourceId: operation.sourceId, token: result.token || operation.token }, generation);
-            } },
-          ] });
-        } else TD.toast(tell(result?.code), 'warn', { key: 'move-error' });
-      } catch { TD.toast(tell('unknown'), 'warn', { key: 'move-error' }); }
-      finally { clearTimeout(timer); wait?.close(); busy = false; }
+      if (job?.pending || version() !== generation) return;
+      if (job) retire();
+      clearWarning();
+      const current = job = { version: generation, pending: true, timer: setTimeout(waiting, 950) };
+      let result;
+      try { result = await request(operation); }
+      catch { /* A lost IPC reply is not evidence that the write failed. */ }
+      // The input queue returns false without sending. A reply from a retired
+      // connection must not replace a newer result or offer its undo token.
+      if (job !== current) return;
+      if (result === false || version() !== generation) { retire(); return; }
+      clearTimeout(current.timer);
+      current.toast?.close();
+      current.pending = false;
+      if (operation.kind === 'undo' && result?.code === 'undone') {
+        current.toast = TD.toast(t('창을 원래 위치로 되돌렸습니다'), 'ok');
+      } else if (operation.kind === 'move' && result?.code === 'moved') {
+        const n = screens().findIndex(m => m.id === target.id) + 1;
+        const valid = () => job === current && version() === generation;
+        const actions = [{ label: t('{n}번 보기', { n }), run: () => { if (valid()) show(target.id); } }];
+        if (result.token) actions.push({ label: t('실행 취소'), run: () => {
+          if (!valid()) return;
+          const reason = block();
+          if (reason) { warn(reason); return; }
+          execute({ kind: 'undo', sourceId: operation.sourceId, token: result.token }, generation);
+        } });
+        current.toast = TD.toast(t('{n}번 모니터로 이동했습니다', { n }), 'ok', { key: 'move-result', ms: 11000, actions });
+      } else if (!result || result.code === 'unknown') {
+        current.toast = TD.toast(t(operation.kind === 'undo' ? '창을 되돌렸는지 확인할 수 없습니다' :
+          '창 이동 여부를 확인할 수 없습니다'), 'info', { key: 'move-unconfirmed' });
+      } else {
+        job = null;
+        warn(tell(result.code, operation.kind));
+      }
     }
     async function open(anchor) {
       if (picker || TD.dialogOpen()) return;
+      if (job?.pending) { waiting(); return; }
       const reason = block(anchor);
-      if (busy || reason) { TD.toast(busy ? tell('busy') : reason, 'warn', { key: 'move-block' }); return; }
+      if (reason) { warn(reason); return; }
       const area = rect(anchor);
       if (!area || !area.width || !area.height) return;
       const list = screens().slice(), generation = version();
@@ -128,8 +156,8 @@
         execute({ kind: 'move', sourceId: list[current].id, destinationId: list[index].id, token: p.token }, generation, list[index]);
       }
       const buttons = list.map((m, i) => {
-        const kind = t(m.isVirtual ? '가상' : '물리');
-        const tooltip = [label(m), kind, m.width + '×' + m.height].join(' · ');
+        const kind = t(m.isVirtual ? '가상' : '모니터');
+        const tooltip = [label(m), m.width + '×' + m.height].join(' · ');
         const b = h('button', { type: 'button', class: 'move-screen', data: { id: m.id },
           attrs: { 'aria-label': tooltip, 'aria-disabled': 'true' } }, [
           h('b', { text: String(i + 1) }), h('span', { class: 'ell', text: kind }),
@@ -196,23 +224,25 @@
       document.addEventListener('visibilitychange', () => { if (document.hidden) cancel(); }, options);
       document.addEventListener('focusin', e => { if (!layer.contains(e.target)) cancel(); }, options);
       let result;
-      try { result = await request({ kind: 'inspect', sourceId: anchor }); }
+      try { result = await request({ kind: 'inspect', sourceId: anchor }, () => p === picker); }
       catch { /* A timed out request cannot authorize a later move. */ }
       if (p !== picker) return;
       check();
       if (p !== picker) return;
+      if (result === false) { dismiss(); return; }
       if (result?.code !== 'ready' || !result.token) {
         dismiss();
-        TD.toast(tell(result?.code || 'unavailable'), 'warn', { key: 'move-error' });
+        warn(tell(result?.code, 'inspect'));
         return;
       }
       const source = result.sourceId ?? anchor;
       current = list.findIndex(m => m.id === source);
       if (current < 0) {
         dismiss();
-        TD.toast(tell('changed'), 'warn', { key: 'move-changed' });
+        warn(tell('changed'));
         return;
       }
+      clearWarning();
       p.token = result.token;
       title.textContent = TD.safeDisplay(result.title || t('활성 창'));
       if (title.scrollWidth > title.clientWidth) title.dataset.tip = title.textContent;
@@ -228,9 +258,9 @@
         }
       }
       if (source !== anchor && selected < 0) highlight(list.findIndex(m => m.id === anchor));
-      p.expiry = setTimeout(() => { dismiss(); TD.toast(tell('expired'), 'warn'); }, 30000);
+      p.expiry = setTimeout(() => { dismiss(); warn(tell('expired')); }, result.expiresInMs ?? 30000);
     }
-    return { open, point, check, dismiss, active: () => !!picker, busy: () => busy };
+    return { open, point, check, dismiss, active: () => !!picker, busy: () => !!job?.pending };
   }
   TD.windowMove = { create };
 })();

@@ -13,6 +13,10 @@ use tauri::{State, WebviewWindow};
 use tokio::sync::oneshot;
 
 const RESPONSE_WAIT: Duration = Duration::from_millis(2200);
+/// How long the host accepts a token. It starts counting when it gets the request.
+const TOKEN_TTL: Duration = Duration::from_secs(30);
+/// The next request needs some time to reach the host.
+const TOKEN_MARGIN: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
 pub(crate) struct Requests {
@@ -36,10 +40,30 @@ struct Grant {
     source: u32,
     epoch: u64,
     undo: bool,
+    /// When it was asked for. The host has issued it later than this.
     at: Instant,
 }
 
+/// The reply of the host, and for how long its token can still be used.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Answer {
+    #[serde(flatten)]
+    reply: Reply,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expires_in_ms: Option<u64>,
+}
+
 impl Requests {
+    fn answer(&self, reply: Reply) -> Answer {
+        let grant = reply.token.as_ref().and_then(|t| self.grants.get(t));
+        let left = |g: &Grant| (TOKEN_TTL - TOKEN_MARGIN).saturating_sub(g.at.elapsed());
+        Answer {
+            expires_in_ms: grant.map(|g| left(g).as_millis() as u64),
+            reply,
+        }
+    }
+
     pub fn revoke(&mut self) {
         self.pending.clear();
         self.grants.clear();
@@ -53,7 +77,7 @@ impl Requests {
     ) -> Result<(Request, oneshot::Receiver<Reply>), Code> {
         self.pending.retain(|_, p| !p.tx.is_closed());
         self.grants
-            .retain(|_, g| g.epoch == epoch && g.at.elapsed() < Duration::from_secs(30));
+            .retain(|_, g| g.epoch == epoch && g.at.elapsed() < TOKEN_TTL);
         if self.pending.values().any(|p| p.owner == owner) || self.pending.len() >= 4 {
             return Err(Code::Busy);
         }
@@ -107,42 +131,40 @@ impl Requests {
         let Some(p) = self.pending.get_mut(&id) else {
             return false;
         };
-        let status = matches!(request.operation, Op::Status { .. });
-        let age = p.queued.elapsed();
-        if !allowed
-            || request.epoch != epoch
-            || p.request.epoch != epoch
-            || p.tx.is_closed()
-            || age
-                >= if status {
-                    RESPONSE_WAIT * 2
-                } else {
-                    RESPONSE_WAIT
-                }
-        {
-            if let Some(stale) = self.pending.remove(&id) {
-                let code = if stale.dispatched {
-                    Code::Unknown
-                } else {
-                    Code::Changed
-                };
-                let _ = stale.tx.send(Reply::new(id, code));
-            }
-            return false;
-        }
-        if status {
-            return p.dispatched && request.operation.source() == p.request.operation.source();
+        let current = allowed && request.epoch == epoch && p.request.epoch == epoch;
+        if matches!(request.operation, Op::Status { .. }) {
+            // The probe is optional. A pending layout change can cancel it
+            // without invalidating the original command's in-flight receipt.
+            return p.dispatched
+                && current
+                && !p.tx.is_closed()
+                && p.queued.elapsed() < RESPONSE_WAIT * 2
+                && request.operation.source() == p.request.operation.source();
         }
         if p.dispatched || request != &p.request {
+            return false;
+        }
+        if !current || p.tx.is_closed() || p.queued.elapsed() >= RESPONSE_WAIT {
+            if let Some(stale) = self.pending.remove(&id) {
+                let code = if current { Code::Busy } else { Code::Changed };
+                let _ = stale.tx.send(Reply::new(id, code));
+            }
             return false;
         }
         p.dispatched = true;
         true
     }
 
-    fn status(&self, id: u64, epoch: u64) -> Option<Request> {
+    // Called at the first deadline under the same lock as dispatch. A queued
+    // command has not touched the host and must not run after we report it busy.
+    fn status(&mut self, id: u64, epoch: u64) -> Option<Request> {
         let pending = self.pending.get(&id)?;
-        if !pending.dispatched || pending.request.epoch != epoch || pending.tx.is_closed() {
+        if pending.request.epoch != epoch || pending.tx.is_closed() {
+            return None;
+        }
+        if !pending.dispatched {
+            let unsent = self.pending.remove(&id)?;
+            let _ = unsent.tx.send(Reply::new(id, Code::Busy));
             return None;
         }
         Some(Request {
@@ -152,6 +174,23 @@ impl Requests {
                 source_id: pending.request.operation.source(),
             },
         })
+    }
+
+    fn finish_wait(&mut self, id: u64, mut rx: oneshot::Receiver<Reply>) -> Reply {
+        // A response can win the session lock after the timer fired. Consume
+        // that receipt (and its undo token) rather than discarding it on timeout.
+        match rx.try_recv() {
+            Ok(reply) => reply,
+            Err(oneshot::error::TryRecvError::Closed) => Reply::new(id, Code::Changed),
+            Err(oneshot::error::TryRecvError::Empty) => {
+                let code = match self.pending.remove(&id) {
+                    Some(p) if p.dispatched => Code::Unknown,
+                    Some(_) => Code::Busy,
+                    None => Code::Changed,
+                };
+                Reply::new(id, code)
+            }
+        }
     }
 
     fn complete(&mut self, reply: Reply, epoch: u64, allowed: bool) {
@@ -169,9 +208,6 @@ impl Requests {
             let _ = p.tx.send(Reply::new(reply.request_id, Code::Changed));
             return;
         }
-        if p.tx.is_closed() {
-            return;
-        }
         if let Some(token) = &reply.token {
             let undo = reply.code == Code::Moved;
             self.grants
@@ -186,7 +222,7 @@ impl Requests {
                         .unwrap_or_else(|| p.request.operation.source()),
                     epoch,
                     undo,
-                    at: Instant::now(),
+                    at: p.queued,
                 },
             );
         }
@@ -232,23 +268,68 @@ pub(crate) fn complete(s: &mut Session, reply: Reply) {
     s.window_moves.complete(reply, s.display_epoch, permitted);
 }
 
+fn gate_start(s: &Session) -> Result<(), Code> {
+    if !allowed(s) {
+        return Err(Code::Forbidden);
+    }
+    if s.change.is_some() {
+        return Err(Code::Changed);
+    }
+    Ok(())
+}
+
+fn enqueue(
+    s: &mut Session,
+    owner: &str,
+    operation: Op,
+) -> Result<(u64, oneshot::Receiver<Reply>), Code> {
+    let (request, rx) = s.window_moves.start(owner, s.display_epoch, operation)?;
+    let id = request.request_id;
+    if s.send(WireMessage::WindowMove { request }).is_err() {
+        s.window_moves.pending.remove(&id);
+        return Err(if s.sender.as_ref().is_some_and(|tx| !tx.is_closed()) {
+            Code::Busy
+        } else {
+            Code::Changed
+        });
+    }
+    Ok((id, rx))
+}
+
 #[tauri::command]
-pub async fn window_move(
+pub(crate) async fn window_move(
     state: State<'_, AppState>,
     window: WebviewWindow,
     session_id: String,
     operation: Op,
+) -> R<Answer> {
+    let reply = ask(&state, &window, &session_id, operation).await?;
+    let mut inner = state.lock()?;
+    Ok(match inner.session(&session_id) {
+        Ok(s) => s.window_moves.answer(reply),
+        Err(_) => Requests::default().answer(reply),
+    })
+}
+
+async fn ask(
+    state: &AppState,
+    window: &WebviewWindow,
+    session_id: &str,
+    operation: Op,
 ) -> R<Reply> {
-    if !window.is_focused().map_err(|e| e.to_string())? {
+    let Some(hwnd) = crate::focus::window_hwnd_if_focused(window) else {
         return Ok(Reply::new(0, Code::Forbidden));
-    }
+    };
     let owner = window.label();
     let (id, mut rx) = {
         let mut inner = state.lock()?;
-        let mine = inner.check_viewer(owner, &session_id)?;
-        let s = inner.session(&session_id)?;
-        if !allowed(s) || s.change.is_some() {
+        let mine = inner.check_viewer(owner, session_id)?;
+        if !crate::focus::hwnd_is_foreground(hwnd) {
             return Ok(Reply::new(0, Code::Forbidden));
+        }
+        let s = inner.session(session_id)?;
+        if let Err(code) = gate_start(s) {
+            return Ok(Reply::new(0, code));
         }
         if matches!(operation, Op::Inspect { .. }) && !mine.contains(&operation.source()) {
             return Ok(Reply::new(0, Code::WrongMonitor));
@@ -258,24 +339,20 @@ pub async fn window_move(
                 return Ok(Reply::new(0, Code::Unavailable));
             }
         }
-        let (request, rx) = match s.window_moves.start(owner, s.display_epoch, operation) {
+        match enqueue(s, owner, operation) {
             Ok(started) => started,
             Err(code) => return Ok(Reply::new(0, code)),
-        };
-        let id = request.request_id;
-        if let Err(e) = s.send(WireMessage::WindowMove { request }) {
-            s.window_moves.pending.remove(&id);
-            return Err(e);
         }
-        (id, rx)
     };
     if let Ok(reply) = tokio::time::timeout(RESPONSE_WAIT, &mut rx).await {
         return Ok(reply.unwrap_or_else(|_| Reply::new(id, Code::Changed)));
     }
     {
         let mut inner = state.lock()?;
-        inner.check_viewer(owner, &session_id)?;
-        let s = inner.session(&session_id)?;
+        if inner.check_viewer(owner, session_id).is_err() {
+            return Ok(Reply::new(id, Code::Changed));
+        }
+        let s = inner.session(session_id)?;
         if allowed(s) {
             if let Some(request) = s.window_moves.status(id, s.display_epoch) {
                 // Ask only for the receipt. Never retransmit a move or an undo.
@@ -283,16 +360,15 @@ pub async fn window_move(
             }
         }
     }
-    match tokio::time::timeout(RESPONSE_WAIT, rx).await {
+    match tokio::time::timeout(RESPONSE_WAIT, &mut rx).await {
         Ok(Ok(reply)) => Ok(reply),
         Ok(Err(_)) => Ok(Reply::new(id, Code::Changed)),
         Err(_) => {
-            if let Ok(mut inner) = state.lock() {
-                if let Ok(s) = inner.session(&session_id) {
-                    s.window_moves.pending.remove(&id);
-                }
-            }
-            Ok(Reply::new(id, Code::Unknown))
+            let mut inner = state.lock()?;
+            Ok(match inner.session(session_id) {
+                Ok(s) => s.window_moves.finish_wait(id, rx),
+                Err(_) => Reply::new(id, Code::Changed),
+            })
         }
     }
 }
@@ -397,6 +473,30 @@ mod tests {
     }
 
     #[test]
+    fn a_slow_answer_shortens_the_time_to_choose() {
+        let mut s = session();
+        let (request, mut rx) = s.window_moves.start("a", 0, inspect()).unwrap();
+        assert!(dispatch(&mut s, &request));
+        let pending = s.window_moves.pending.get_mut(&request.request_id).unwrap();
+        pending.queued = Instant::now().checked_sub(Duration::from_secs(4)).unwrap();
+        let mut ready = Reply::new(request.request_id, Code::Ready);
+        ready.token = Some("a".repeat(32));
+        ready.title = Some("App".into());
+        ready.source_id = Some(9);
+        complete(&mut s, ready);
+        let answer = s.window_moves.answer(rx.try_recv().unwrap());
+        let sent = serde_json::to_value(&answer).unwrap();
+        assert_eq!(sent["code"], "ready");
+        let left = sent["expiresInMs"].as_u64().unwrap();
+        assert!((20_000..=25_000).contains(&left), "{left}");
+
+        // Without a token there is nothing to wait for.
+        let failed = s.window_moves.answer(Reply::new(1, Code::Failed));
+        let sent = serde_json::to_value(&failed).unwrap();
+        assert!(sent.get("expiresInMs").is_none());
+    }
+
+    #[test]
     fn selection_is_bound_to_viewer_epoch_and_operation() {
         let mut q = Requests::default();
         let (a, mut rx) = q.start("a", 3, inspect()).unwrap();
@@ -442,12 +542,12 @@ mod tests {
                 1 => q.revoke(),
                 _ => {}
             }
-            assert!(q.status(id, 5).is_none());
             assert!(!q.dispatch(&request, if case == 2 { 6 } else { 5 }, case != 3));
             assert!(!q.dispatch(&request, 5, true));
+            let expected = if case == 0 { Code::Busy } else { Code::Changed };
             assert!(rx
                 .try_recv()
-                .map_or(case == 1, |reply| reply.code == Code::Changed));
+                .map_or(case == 1, |reply| reply.code == expected));
         }
         let (request, rx) = q.start("a", 5, inspect()).unwrap();
         drop(rx);
@@ -455,9 +555,80 @@ mod tests {
     }
 
     #[test]
+    fn a_full_queue_or_a_move_still_waiting_for_dispatch_cannot_move_the_window_later() {
+        let mut s = session();
+        let (tx, mut messages) = tokio::sync::mpsc::channel(1);
+        let occupied = tx.clone().try_reserve_owned().unwrap();
+        s.sender = Some(tx);
+        assert_eq!(select(&mut s, Some(0)).code, Code::Ready);
+        assert!(matches!(enqueue(&mut s, "a", send()), Err(Code::Busy)));
+        drop(occupied);
+        assert!(messages.try_recv().is_err());
+        assert_eq!(select(&mut s, Some(0)).code, Code::Ready);
+        let (id, mut rx) = enqueue(&mut s, "a", send()).unwrap();
+        assert!(s.window_moves.status(id, 0).is_none());
+        assert_eq!(rx.try_recv().unwrap().code, Code::Busy);
+        let WireMessage::WindowMove { request } = messages.try_recv().unwrap() else {
+            panic!("expected the queued move");
+        };
+        assert!(!dispatch(&mut s, &request));
+    }
+
+    #[test]
+    fn a_move_receipt_racing_the_deadline_retains_undo_but_a_missing_receipt_does_not() {
+        for confirmed in [true, false] {
+            let mut s = session();
+            assert_eq!(select(&mut s, Some(0)).code, Code::Ready);
+            let (request, rx) = s.window_moves.start("a", 0, send()).unwrap();
+            let id = request.request_id;
+            assert!(dispatch(&mut s, &request));
+            let status = s.window_moves.status(id, 0).unwrap();
+            assert!(dispatch(&mut s, &status));
+            let mut reply = Reply::new(id, Code::Moved);
+            reply.token = Some("b".repeat(32));
+            if confirmed {
+                complete(&mut s, reply.clone());
+            }
+            let result = s.window_moves.finish_wait(id, rx);
+            if confirmed {
+                assert_eq!(result, reply);
+            } else {
+                assert_eq!(result.code, Code::Unknown);
+                complete(&mut s, reply);
+            }
+            let undo = Op::Undo {
+                source_id: 0,
+                token: "b".repeat(32),
+            };
+            let permission = s.window_moves.start("a", 0, undo);
+            if confirmed {
+                assert!(permission.is_ok());
+            } else {
+                assert!(matches!(permission, Err(Code::Expired)));
+            }
+        }
+    }
+
+    #[test]
+    fn an_interrupted_status_probe_does_not_replace_a_move_receipt() {
+        let mut s = session();
+        assert_eq!(select(&mut s, Some(0)).code, Code::Ready);
+        let (request, mut rx) = s.window_moves.start("a", 0, send()).unwrap();
+        assert!(dispatch(&mut s, &request));
+        let probe = s.window_moves.status(request.request_id, 0).unwrap();
+        s.begin_change(&[0, 9], oneshot::channel().0);
+        assert!(!dispatch(&mut s, &probe));
+        s.take_change();
+        let mut receipt = Reply::new(request.request_id, Code::Moved);
+        receipt.token = Some("c".repeat(32));
+        complete(&mut s, receipt.clone());
+        assert_eq!(rx.try_recv().unwrap(), receipt);
+    }
+
+    #[test]
     fn only_receipt_queries_can_follow_a_dispatched_request() {
         let mut q = Requests::default();
-        let (request, mut rx) = q.start("a", 5, inspect()).unwrap();
+        let (request, rx) = q.start("a", 5, inspect()).unwrap();
         let id = request.request_id;
         assert!(q.dispatch(&request, 5, true));
         assert!(!q.dispatch(&request, 5, true));
@@ -465,7 +636,7 @@ mod tests {
         assert!(q.dispatch(&status, 5, true));
         q.pending.get_mut(&id).unwrap().queued -= RESPONSE_WAIT * 2;
         assert!(!q.dispatch(&status, 5, true));
-        assert_eq!(rx.try_recv().unwrap().code, Code::Unknown);
+        assert_eq!(q.finish_wait(id, rx).code, Code::Unknown);
     }
 
     #[test]
@@ -487,5 +658,16 @@ mod tests {
         q.complete(reply, 1, true);
         assert!(q.grants.is_empty());
         assert_eq!(q.start("a", 1, inspect()).unwrap().0.request_id, 3);
+    }
+
+    #[test]
+    fn pending_monitor_change_reports_changed_instead_of_forbidden() {
+        let mut s = session();
+        assert_eq!(gate_start(&s), Ok(()));
+        s.begin_change(&[0, 9], oneshot::channel().0);
+        assert_eq!(gate_start(&s), Err(Code::Changed));
+        s.take_change();
+        s.info.view_only = true;
+        assert_eq!(gate_start(&s), Err(Code::Forbidden));
     }
 }

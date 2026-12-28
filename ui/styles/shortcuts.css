@@ -43,6 +43,8 @@
 @media (hover: hover) {
   .sk-entry:not(:hover):not(:focus-within) .sk-clear { opacity: 0; }
 }
+/* These rows cannot be cleared: they leave out the place of that button (24px and the gap), so that all keys end in one line. */
+.sk-list > .sk-row, .sk-monitors > .sk-row { width: calc(100% - 27px); }
 .sk-entry + .sk-entry, .sk-list > details { margin-top: 1px; }
 .sk-row:hover, .sk-row:focus-within { background: var(--fill); }
 .sk-row[aria-pressed="true"] { background: var(--sel-bg); box-shadow: inset 0 0 0 .5px var(--sel-ring); }
@@ -82,7 +84,7 @@
 }
 .sk-monitors[open] summary span:first-child::after { transform: rotate(225deg); margin-bottom: 0; }
 .sk-monitors[open] .sk-summary { display: none; }
-.sk-monitors .sk-row { padding-left: 19px; }
+.sk-monitors .sk-entry .sk-row { padding-left: 19px; }
 .sk-note {
   margin: 0;
   padding: 0 6px;

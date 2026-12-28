@@ -4,7 +4,7 @@ use super::ManageError;
 use windows::{
     core::{IUnknown, Interface, BSTR, VARIANT},
     Win32::{
-        Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK},
+        Foundation::{ERROR_ACCESS_DENIED, E_ACCESSDENIED, RPC_E_CHANGED_MODE, S_FALSE, S_OK},
         NetworkManagement::WindowsFirewall::{
             INetFwPolicy2, INetFwRule, INetFwRules, NetFwPolicy2, NET_FW_ACTION_ALLOW,
             NET_FW_IP_PROTOCOL_TCP, NET_FW_RULE_DIR_IN,
@@ -56,7 +56,8 @@ pub fn is_valid_owner_description(description: &str) -> bool {
 }
 
 pub fn is_owned_rule(rule: &FirewallRuleInfo, allowed_programs: &[&str]) -> bool {
-    rule.name == FIREWALL_RULE_NAME
+    // Hosting accepts its rule under the old name and in any case, so this does too.
+    is_reserved_rule_name(&rule.name)
         && rule.direction == NET_FW_RULE_DIR_IN.0
         && rule.action == NET_FW_ACTION_ALLOW.0
         && is_valid_owner_description(&rule.description)
@@ -81,13 +82,13 @@ pub fn remove_desk_firewall_with<B: FirewallBackend>(
         return Ok(());
     }
     if rules.len() != 1 || !is_owned_rule(&rules[0], allowed_programs) {
-        return Err(ManageError::failed(
+        return Err(ManageError::access_or_policy(
             "Ambiguous or foreign firewall rule. Preserved.",
         ));
     }
     backend.remove_rule(&rules[0].name)?;
     if !backend.list_matching_rules()?.is_empty() {
-        return Err(ManageError::failed("Firewall rule still present"));
+        return Err(ManageError::access_or_policy("Firewall rule still present"));
     }
     Ok(())
 }
@@ -201,16 +202,24 @@ fn enumerate_matching(rules: &INetFwRules) -> Result<Vec<FirewallRuleInfo>, Mana
 
 pub struct ComFirewallBackend;
 
+fn map_fw_error(context: &str, err: windows::core::Error) -> ManageError {
+    if err.code() == E_ACCESSDENIED || err.code() == ERROR_ACCESS_DENIED.to_hresult() {
+        ManageError::access_or_policy(format!("{context}: {err}"))
+    } else {
+        ManageError::failed(format!("{context}: {err}"))
+    }
+}
+
 impl FirewallBackend for ComFirewallBackend {
     fn list_matching_rules(&mut self) -> Result<Vec<FirewallRuleInfo>, ManageError> {
         let _apartment = Apartment::enter()?;
         // SAFETY: All COM objects drop before `_apartment`.
         let rules = unsafe {
             let policy: INetFwPolicy2 = CoCreateInstance(&NetFwPolicy2, None, CLSCTX_INPROC_SERVER)
-                .map_err(|e| ManageError::failed(format!("firewall policy open failed: {e}")))?;
+                .map_err(|e| map_fw_error("firewall policy open failed", e))?;
             let rules = policy
                 .Rules()
-                .map_err(|e| ManageError::failed(format!("firewall rules open failed: {e}")))?;
+                .map_err(|e| map_fw_error("firewall rules open failed", e))?;
             enumerate_matching(&rules)?
         };
         Ok(rules)
@@ -221,13 +230,13 @@ impl FirewallBackend for ComFirewallBackend {
         // SAFETY: All COM objects drop before `_apartment`.
         unsafe {
             let policy: INetFwPolicy2 = CoCreateInstance(&NetFwPolicy2, None, CLSCTX_INPROC_SERVER)
-                .map_err(|e| ManageError::failed(format!("firewall policy open failed: {e}")))?;
+                .map_err(|e| map_fw_error("firewall policy open failed", e))?;
             let rules = policy
                 .Rules()
-                .map_err(|e| ManageError::failed(format!("firewall rules open failed: {e}")))?;
+                .map_err(|e| map_fw_error("firewall rules open failed", e))?;
             rules
                 .Remove(&BSTR::from(name))
-                .map_err(|e| ManageError::failed(format!("firewall remove failed: {e}")))?;
+                .map_err(|e| map_fw_error("firewall remove failed", e))?;
         }
         Ok(())
     }

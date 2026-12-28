@@ -14,8 +14,15 @@
  * - v1.1.0: 원격 해상도(목록 · 적용 · 15초 확정 · 되돌리기 · 원본 복원) · 호스트 화면 가리기 · 클라이언트 화면 가리기(호스트 일시 중지) ·
  *   수신 세션(isHost) 끊기/가리기. &confirmMs=ms (확정 대기 단축 · QA) &displayMode=0 (해상도 미지원 호스트) &modefail=1
  *   &hostCurtain=1|0 (원격 호스트의 가리기 허용 — 생략하면 이 PC 의 설정을 따라감) &curtain=legacy|unsupported &privacyfail=1
+ *   &selfip=100.x.y.z (내 Tailscale IP · 긴 주소 배치 확인용)
  * - v1.1.0 polish: 해상도 목록은 크기당 1개(현재 크기는 현재 모드, 그 외는 60Hz) · &rawmodes=1 (주사율별로 중복된 구버전 호스트 목록) ·
- *   TD.mock.confirmFail = '<code>' (유지/되돌리기를 일시 거절 · 미확정 변경은 그대로) · 런처 PC 숨기기(hiddenPeerIds · set_peer_hidden · set_hidden_peers). */
+ *   TD.mock.confirmFail = '<code>' (유지/되돌리기를 일시 거절 · 미확정 변경은 그대로) · 런처 PC 숨기기(hiddenPeerIds · set_peer_hidden · set_hidden_peers).
+ *   TD.mock.revertCode = '<code>' (공유를 일시 중지할 때 미확정 해상도를 되돌린 이유로 보낼 코드).
+ * - PC별 접근 제어: lockedPeerIds(set_peer_locked) · deviceAccess.host.peerRules(set_peer_inbound_policy).
+ *   &locked=<peerId,…> · &rules=<peerId:trusted|blocked|alwaysApprove,…> · &inbound=allowAll|alwaysApprove|allowlistOnly (저장값이 없을 때의 초기 상태)
+ *   &rulefail=1 (수신 정책 저장 실패) · 실제로 적용되는 정책은 effectiveInbound(기본 정책 × PC별 정책) 한 곳에서 계산합니다.
+ * - &intro=1 (처음 연결할 때의 툴바 안내 · 생략하면 이미 본 것으로 둠)
+ *   simulateHost(id, { auth: 'approval' | 'pin' | 'remembered' }) — 항상 승인으로 바꾸면 승인 창으로 들어온 세션만 유지됩니다. */
 (function () {
   'use strict';
   if (typeof window.__TAURI_INTERNALS__?.invoke === 'function') return;
@@ -24,8 +31,10 @@
   const scenario = P.get('scenario') || 'default';
   const QA_DELAY = Math.min(600000, Math.max(0, Number(P.get('qadelay')) || 0));
   const QA_CONNECT = Math.min(600000, Math.max(0, Number(P.get('qaconnect')) || 0));
+  if (P.get('intro') !== '1') localStorage.setItem('td.toolbarIntro', '3');
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const SKEY = 'td.mock.sessions';
+  const WINDOW_GRACE_MS = 3000; // for a viewer page that reloads
   const PKEY = 'td.mock.prefs';
   const UKEY = 'td.mock.uac';
   const CONFIRM_MS = P.has('confirmMs') ? Math.min(600000, Math.max(100, Number(P.get('confirmMs')) || 0)) : 15000;
@@ -34,7 +43,9 @@
   const ACTION_KEY = 'td.mock.actions.';
   const ACTION_STORE = 'td.mock.clientActions';
   const snapshots = new Map();
-  const clientKeys = config => ({ viewer: config.viewerShortcuts, moveKey: config.moveWindow.localShortcut });
+  // Like the backend: the disconnect key is only written when it is set.
+  const clientKeys = ({ viewerShortcuts: { disconnect, ...viewer }, moveWindow }) =>
+    ({ viewer: disconnect ? { ...viewer, disconnect } : viewer, moveKey: moveWindow.localShortcut });
   function peerActions({ mode, side, columns, actions, moveWindow }) {
     const result = { mode, side, columns, actions };
     if (moveWindow.position || moveWindow.iconPng || moveWindow.label !== '창 옮기기' || moveWindow.icon !== 'window')
@@ -74,17 +85,188 @@
   const offers = new Map();
   const nowSeconds = () => Math.floor(Date.now() / 1000);
   const supportsRemember = P.get('rememberLegacy') !== '1';
+  const legacyTags = P.get('tagLegacy') === '1';
   const allowRemoteRemember = supportsRemember && P.get('remember') === '1';
   function deviceData() {
-    let saved;
-    try { saved = TD.parseJSON(localStorage.getItem(DEVICE_KEY) || 'null'); } catch (_) { /* Empty state */ }
-    const data = saved || { host: { enabled: P.get('rememberPolicy') === '1', devices: [] }, remembered: [] };
+    const raw = localStorage.getItem(DEVICE_KEY);
+    let data;
+    if (raw !== null) {
+      try { data = TD.parseJSON(raw); }
+      catch (e) { if (!(e instanceof SyntaxError)) throw e; }
+    }
+    if (!Array.isArray(data?.host?.devices) || !Array.isArray(data.remembered)) {
+      data = { host: { enabled: P.get('rememberPolicy') === '1', devices: [] }, remembered: [] };
+      if (raw !== null) data.host.peerTagPolicy = null; // unreadable store, not a new installation
+    }
     data.host.devices = data.host.devices.filter(item => item.expiresAtUnix > nowSeconds());
+    if (!Array.isArray(data.host.peerRules)) data.host.peerRules = initialRules();
+    // Migrate old records only. A current provider omitting its policy, or a
+    // stored null in place of a list, is not evidence that filtering is off.
+    if (data.host.peerTagPolicy === undefined && data.host.peerTagPolicySupported !== true) {
+      data.host.peerTagPolicy = { network: '', dnsSuffix: '', tags: [] };
+    }
+    const policy = data.host.peerTagPolicy;
+    if (policy && typeof policy === 'object') {
+      if (policy.blockedTags === undefined) policy.blockedTags = [];
+      if (policy.disabled === undefined) policy.disabled = false;
+      if (Array.isArray(policy.inactiveTags) && !policy.inactiveTags.length) delete policy.inactiveTags;
+    }
+    if (data.host.peerTagPolicySupported === undefined) data.host.peerTagPolicySupported = true;
+    if (!DEFAULT_INBOUND.includes(data.host.defaultInboundPolicy)) data.host.defaultInboundPolicy = DEFAULT_INBOUND.includes(P.get('inbound')) ? P.get('inbound') : 'allowAll';
     data.remembered = data.remembered.filter(item => item.expiresAtUnix > nowSeconds());
     return data;
   }
+  const INBOUND = ['default', 'trusted', 'alwaysApprove', 'blocked'];
+  const DEFAULT_INBOUND = ['allowAll', 'alwaysApprove', 'allowlistOnly'];
+  function initialRules() {
+    const raw = P.get('rules');
+    if (raw === 'none') return [];
+    if (raw === 'sample') {
+      const now = nowSeconds();
+      return [
+        { peerId: 'nT7kQ2CNTRL', peerName: 'OFFICE-DESKTOP', peerIp: '100.101.24.17', policy: 'trusted', viewOnlyOnly: false, updatedAtUnix: now - 3600 },
+        { peerId: 'hT0v8CCNTRL', peerName: 'MEDIA-HTPC', peerIp: '100.72.9.201', policy: 'trusted', viewOnlyOnly: true, updatedAtUnix: now - 1800 },
+        { peerId: 'rP5m2DCNTRL', peerName: 'PARENTS-PC', peerIp: '100.115.60.33', policy: 'alwaysApprove', viewOnlyOnly: false, updatedAtUnix: now - 900 },
+        { peerId: 'oN1w4ECNTRL', peerName: 'OLD-WIN10-NAS', peerIp: '100.67.3.90', policy: 'blocked', viewOnlyOnly: false, updatedAtUnix: now - 600 },
+      ];
+    }
+    const viewOnlyIds = new Set((P.get('viewOnly') || '').split(',').filter(Boolean));
+    const list = (raw || '').split(',').map(rule => rule.split(':')).filter(rule => INBOUND.indexOf(rule[1]) > 0).map(([peerId, policy]) => {
+      const p = state.tailnet.peers.find(x => x.peerId === peerId);
+      return { peerId, peerName: p ? p.hostName : peerId, peerIp: p ? p.tailscaleIp : '', policy, viewOnlyOnly: viewOnlyIds.has(peerId), updatedAtUnix: nowSeconds() };
+    });
+    for (const peerId of viewOnlyIds) {
+      if (!list.some(r => r.peerId === peerId)) {
+        const p = state.tailnet.peers.find(x => x.peerId === peerId);
+        list.push({ peerId, peerName: p ? p.hostName : peerId, peerIp: p ? p.tailscaleIp : '', policy: 'default', viewOnlyOnly: true, updatedAtUnix: nowSeconds() });
+      }
+    }
+    return list;
+  }
+  // ipc.js loads after this adapter. Look up the shared wire contract only when invoked.
+  function tagPolicyLoosens(next, prior) {
+    if (!TD.peerTags.restricted(prior)) return false;
+    if (!TD.peerTags.restricted(next) || next.network !== prior.network || next.dnsSuffix !== prior.dnsSuffix) return true;
+    const before = TD.peerTags.effective(prior), after = TD.peerTags.effective(next);
+    return (before.tags.length && (!after.tags.length || after.tags.some(tag => !before.tags.includes(tag))))
+      || before.blockedTags.some(tag => !after.blockedTags.includes(tag));
+  }
+  function tagPolicy(host) {
+    const policy = host.peerTagPolicy;
+    if (state.tailnet.peerTagPolicyUnavailable || !TD.peerTags.valid(policy) || typeof host.peerTagPolicySupported !== 'boolean'
+      || (policy.network && (!supportsRemember || legacyTags || !host.peerTagPolicySupported))) return null;
+    return policy;
+  }
+  const freshTags = tn => !!(tn.running && !tn.stale && tn.tailnetName && tn.tagDnsSuffix);
+  const sameTailnet = (tn, policy) => freshTags(tn) && tn.tailnetName === policy.network && tn.tagDnsSuffix.toLowerCase() === policy.dnsSuffix;
+  const verifiedTags = (tn, p) => !!p && p.peerId !== tn.selfPeerId && !p.keyExpired
+    && Array.isArray(p.tags) && p.tags.every(TD.peerTags.validTag);
+  function allowsTags(policy, p) {
+    if (!policy) return false;
+    if (!TD.peerTags.restricted(policy)) return true;
+    return sameTailnet(state.tailnet, policy) && verifiedTags(state.tailnet, p)
+      && TD.peerTags.matches(TD.peerTags.effective(policy), p.tags);
+  }
+  // Filter only the outgoing snapshot. A later clear must see the full, current source list.
+  function shownTailnet(host) {
+    const tn = state.tailnet, policy = tagPolicy(host);
+    if (!policy) return { ...tn, peers: [], peerTagPolicyUnavailable: true };
+    const limited = TD.peerTags.restricted(policy);
+    if (legacyTags || !freshTags(tn)) return limited ? { ...tn, peers: [] } : tn;
+    const active = limited && sameTailnet(tn, policy) ? TD.peerTags.effective(policy) : null;
+    const peers = limited ? [] : tn.peers;
+    const groups = new Map();
+    let untaggedPeerCount = 0;
+    for (const p of tn.peers) {
+      if (!verifiedTags(tn, p)) continue;
+      if (active && TD.peerTags.matches(active, p.tags)) peers.push(p);
+      if (!p.tags.length) { untaggedPeerCount++; continue; }
+      const key = p.tags.join(',');
+      const group = groups.get(key);
+      if (group) group.count++;
+      else groups.set(key, { tags: p.tags, count: 1 });
+    }
+    return { ...tn, peers, tagGroups: [...groups.values()], untaggedPeerCount };
+  }
+  function requirePeerTags(peer) {
+    const policy = tagPolicy(deviceData().host);
+    if (!policy) throw 'Peer tag policy unavailable';
+    if (!allowsTags(policy, peer)) throw 'Peer tag not allowed';
+  }
+  const currentRule = (rule, peerId) => rule.peerId === peerId && (!rule.network || rule.network === state.tailnet.tailnetName);
+  // Same matrix as effective_inbound_policy in crates/protocol: 'normal' | 'alwaysApprove' | 'blocked'.
+  function inboundRule(host, peerId) {
+    const peer = host.peerRules.find(rule => currentRule(rule, peerId))?.policy || 'default';
+    if (peer === 'blocked') return 'blocked';
+    if (peer === 'trusted') return 'normal';
+    if (host.defaultInboundPolicy === 'allowlistOnly') return 'blocked';
+    return host.defaultInboundPolicy === 'alwaysApprove' || peer === 'alwaysApprove' ? 'alwaysApprove' : 'normal';
+  }
+  function effectiveInbound(host, peerId, scope = tagPolicy(host)) {
+    if (!scope || (TD.peerTags.restricted(scope) && !allowsTags(scope, state.tailnet.peers.find(p => p.peerId === peerId)))) return 'blocked';
+    return inboundRule(host, peerId);
+  }
+  /* What the app sends as DeviceAccess (crates/protocol): an empty peerRules and a viewOnlyOnly that is false are left out. */
+  function accessDto({ peerRules, ...rest }) {
+    if (legacyTags) { delete rest.peerTagPolicySupported; delete rest.peerTagPolicy; }
+    if (peerRules.length) rest.peerRules = peerRules.map(({ viewOnlyOnly, ...rule }) => (viewOnlyOnly ? { ...rule, viewOnlyOnly } : rule));
+    return rest;
+  }
+  function reviewIncoming(host, tags = tagPolicy(host)) {
+    const policy = peerId => effectiveInbound(host, peerId, tags);
+    state.approvals = state.approvals.filter(r => policy(r.peerId) !== 'blocked');
+    const now = hostSess && policy(hostSess.peerId);
+    if (hostSess && (now === 'blocked' || now === 'alwaysApprove' && hostAuth !== 'approval')) {
+      const gone = Object.assign({}, hostSess, { state: 'disconnected', privacyPaused: false, hostCurtainActive: false });
+      hostSess = null;
+      emit('tailnet://session-state', gone);
+    }
+  }
+  function enforceInbound(data) {
+    // A rule change can revoke a grant. A tag restriction only checks it at use time.
+    data.host.devices = data.host.devices.filter(item => {
+      const p = state.tailnet.peers.find(x => x.tailscaleIp === item.peerIp);
+      return inboundRule(data.host, p ? p.peerId : item.peerId) === 'normal';
+    });
+    saveDevices(data);
+    reviewIncoming(data.host);
+    toldHost();
+    return accessDto(data.host);
+  }
+  async function enforceTags(host) {
+    const policy = tagPolicy(host);
+    if (policy && !TD.peerTags.restricted(policy)) return;
+    reviewIncoming(host, policy);
+    const permitted = id => allowsTags(policy, state.tailnet.peers.find(p => p.peerId === id));
+    for (const [id, pending] of connecting) if (!permitted(id)) pending.cancelled = true;
+    for (const session of Object.values(readSessions())) {
+      if (isLive(session) && !permitted(session.peerId)) await handlers.disconnect_session(session);
+    }
+  }
   function saveDevices(data) {
     localStorage.setItem(DEVICE_KEY, JSON.stringify(data));
+  }
+  function saveRemembered(info, expiresAtUnix) {
+    const { sessionId, peerId, peerName, viewOnly } = info;
+    const data = deviceData();
+    data.remembered = data.remembered.filter(item => item.peerId !== peerId);
+    data.remembered.push({ id: 'saved-' + peerId, peerId, peerName, viewOnly, expiresAtUnix });
+    saveDevices(data);
+    if (viewOnly) updateSession(sessionId, { rememberViewOnly: true });
+    return expiresAtUnix;
+  }
+  function onRememberSession(info) {
+    const { sessionId, peerId } = info;
+    const offer = offers.get(sessionId);
+    if (!offer) return;
+    if (info.state !== 'connected') { offers.delete(sessionId); return; }
+    if (!offer.armed || info.activeDesktop !== 'default' || info.displayState === 'desktopHeld' || info.uipiBlocked || info.privacyPaused) return;
+    offers.delete(sessionId);
+    const now = nowSeconds();
+    const allowed = allowRemoteRemember && P.get('rememberError') !== '1' && now >= offer.authenticatedAt && now <= offer.authenticatedAt + 15 * 60
+      && offer.viewOnly === info.viewOnly && effectiveInbound(deviceData().host, peerId) === 'normal';
+    const expiresAtUnix = allowed ? saveRemembered(info, now + 86400) : null;
+    emit('tailnet://device-remembered', { sessionId, peerId, expiresAtUnix });
   }
   function resetIncomingDevices() {
     const data = deviceData();
@@ -103,17 +285,23 @@
     lap: { id: 1, name: '내장 디스플레이', width: 1920, height: 1200, originX: 0, originY: 0, dpiScalePercent: 125, isPrimary: true, isVirtual: false },
   };
   const PEER_MONS = { nT7kQ2CNTRL: ['m1', 'm2', 'vdd'], pL3x9ACNTRL: ['lap'], hT0v8CCNTRL: P.get('nomon') === '1' ? [] : ['vddOnly'], rP5m2DCNTRL: ['m1'], oN1w4ECNTRL: ['m1'] };
-  const peer = (peerId, hostName, ip, os, online, kind, ms, unattended, locked) => ({
+  const peer = (peerId, hostName, ip, os, online, kind, ms, unattended, locked, extra) => Object.assign({
     peerId, hostName, dnsName: hostName.toLowerCase() + '.shrimp-home.ts.net', tailscaleIp: ip, os, online,
     connectionKind: online ? kind : 'offline', latencyMs: online ? ms : null, unattendedReady: unattended, screenLocked: locked,
-  });
+    keyExpiryUnix: null, keyExpiresInSecs: null, keyExpired: false, tags: [],
+  }, extra || {});
   function basePeers() {
+    const now = nowSeconds();
     return [
-      peer('nT7kQ2CNTRL', 'OFFICE-DESKTOP', '100.101.24.17', 'Windows 11 Pro 24H2', true, 'direct', 12, true, false),
-      peer('pL3x9ACNTRL', 'STUDY-LAPTOP', '100.88.142.5', 'Windows 11 Home 23H2', true, 'derp', 68, false, true),
-      peer('hT0v8CCNTRL', 'MEDIA-HTPC', '100.72.9.201', 'Windows 10 Home 22H2', true, 'direct', 4, true, false),
-      peer('rP5m2DCNTRL', 'PARENTS-PC', '100.115.60.33', 'Windows 11 Home 24H2', true, 'derp', 96, false, false),
-      peer('oN1w4ECNTRL', 'OLD-WIN10-NAS', '100.67.3.90', 'Windows 10 Pro 22H2', false, 'offline', null, true, false),
+      peer('nT7kQ2CNTRL', 'OFFICE-DESKTOP', '100.101.24.17', 'Windows 11 Pro 24H2', true, 'direct', 12, true, false, { tags: ['tag:dev', 'tag:office'] }),
+      peer('pL3x9ACNTRL', 'STUDY-LAPTOP', '100.88.142.5', 'Windows 11 Home 23H2', true, 'derp', 68, false, true, { tags: ['tag:dev'] }),
+      peer('hT0v8CCNTRL', 'MEDIA-HTPC', '100.72.9.201', 'Windows 10 Home 22H2', true, 'direct', 4, true, false, {
+        keyExpiryUnix: now + 5 * 86400, keyExpiresInSecs: 5 * 86400, keyExpired: false,
+      }),
+      peer('rP5m2DCNTRL', 'PARENTS-PC', '100.115.60.33', 'Windows 11 Home 24H2', true, 'derp', 96, false, false, { tags: ['tag:office-west'] }),
+      peer('oN1w4ECNTRL', 'OLD-WIN10-NAS', '100.67.3.90', 'Windows 10 Pro 22H2', false, 'offline', null, true, false, {
+        keyExpiryUnix: now - 86400, keyExpiresInSecs: null, keyExpired: true,
+      }),
     ];
   }
   function stressPeers() {
@@ -133,14 +321,27 @@
 
   const TOOLBAR_IDS = TD.TOOLBAR_ITEMS;
   const PRESETS = ['primary', 'split', 'allWindows', 'last'];
+  const QUALITY_FPS = new Map([['auto', 60], ['sharpText', 30], ['balanced', 60], ['lowBandwidth', 24]]);
   const DEFAULT_PREFS = {
-    theme: 'system', closeToTray: true, defaultQuality: 'auto', showRemoteBanner: false, language: 'system', hiddenToolbarItems: TD.DEFAULT_HIDDEN, toolbarDefaultsV2: true, clipboardAutoSync: true, shareClipboardToViewer: true, peerConnectPresets: {},
+    theme: 'system', closeToTray: true, defaultQuality: 'auto', showRemoteBanner: false, language: 'system', hiddenToolbarItems: TD.DEFAULT_HIDDEN, toolbarDefaultsV2: true, clipboardAutoSync: true, shareClipboardToViewer: true, autoCopySentFilePath: false, peerConnectPresets: {},
+    monitorBarCollapsed: false,
+    minimizePowerSave: true,
     // v0.4 (§11.4)
     toolbarClickOnly: false, fileReceiveDir: null, peerAliases: {}, magneticSnap: true, autoCreateVddOnHeadless: false, allowRemoteVddControl: false, cleanupTempVddOnDisconnect: false, autoStartWithWindows: false, allowUacControl: true,
     // v1.1.0: 호스트 화면 가리기는 opt-in
     allowHostCurtain: false,
+    // v1.2 Plan A: 호스트 HEVC 광고 런타임 스위치 (기본 OFF)
+    allowHevc: false,
     // v1.1.0 polish: 런처 목록에서 숨긴 PC
     hiddenPeerIds: [],
+    // 발신 연결을 잠근 PC
+    lockedPeerIds: (P.get('locked') || '').split(',').filter(Boolean),
+    // v1.3: 4K 돋보기 · 런처 지속 중첩 필터 · 키 만료 D-14 알림 닫기 이력
+    loupeShape: 'square',
+    loupeSize: 'md',
+    loupeZoom: 2.0,
+    launcherFilter: { tier: 'all', onlineOnly: false, excludeLocked: false, viewOnlyOnly: false },
+    dismissedKeyExpiries: {},
   };
   /* state.rs 와 같은 정규화: 트림 · 빈 값/128바이트 초과/제어 문자 제외 · 순서를 지킨 중복 제거 · 최대 256개 */
   const MAX_HIDDEN_PEERS = 256;
@@ -165,15 +366,18 @@
     return {
       theme: ['system', 'light', 'dark'].includes(o.theme) ? o.theme : 'system',
       closeToTray: !!o.closeToTray,
-      defaultQuality: ['sharpText', 'balanced', 'lowBandwidth', 'auto'].includes(o.defaultQuality) ? o.defaultQuality : 'auto',
+      defaultQuality: QUALITY_FPS.has(o.defaultQuality) ? o.defaultQuality : 'auto',
       showRemoteBanner: !!o.showRemoteBanner,
       language: ['system', 'ko', 'en', 'zh', 'ja'].includes(o.language) ? o.language : 'system',
       toolbarDefaultsV2: true,
       hiddenToolbarItems: Array.from(new Set(TD.toolbarHidden(p).filter((x) => TOOLBAR_IDS.includes(x)))),
       clipboardAutoSync: o.clipboardAutoSync !== false,
       shareClipboardToViewer: o.shareClipboardToViewer !== false,
+      autoCopySentFilePath: o.autoCopySentFilePath === true,
       peerConnectPresets: presets,
       toolbarClickOnly: o.toolbarClickOnly === true,
+      monitorBarCollapsed: o.monitorBarCollapsed === true,
+      minimizePowerSave: o.minimizePowerSave !== false,
       fileReceiveDir: typeof o.fileReceiveDir === 'string' && o.fileReceiveDir ? o.fileReceiveDir : null,
       peerAliases: Object.fromEntries(Object.entries(o.peerAliases && typeof o.peerAliases === 'object' ? o.peerAliases : {}).filter(([, v]) => aliasOk(v)).slice(0, 64).map(([k, v]) => [k, v.trim()])),
       magneticSnap: o.magneticSnap !== false,
@@ -183,12 +387,31 @@
       cleanupTempVddOnDisconnect: !!o.cleanupTempVddOnDisconnect,
       allowUacControl: o.allowUacControl !== false,
       allowHostCurtain: o.allowHostCurtain === true,
+      allowHevc: o.allowHevc === true,
       hiddenPeerIds: normHidden(o.hiddenPeerIds),
+      lockedPeerIds: normHidden(o.lockedPeerIds),
+      loupeShape: ['square', 'rounded', 'circle'].includes(o.loupeShape) ? o.loupeShape : 'square',
+      loupeSize: ['sm', 'md', 'lg'].includes(o.loupeSize) ? o.loupeSize : 'md',
+      loupeZoom: [1.5, 2.0, 3.0, 4.0].includes(Number(o.loupeZoom)) ? Number(o.loupeZoom) : 2.0,
+      launcherFilter: {
+        tier: ['all', 'trusted', 'normal', 'unblocked'].includes(o.launcherFilter?.tier) ? o.launcherFilter.tier : 'all',
+        onlineOnly: !!o.launcherFilter?.onlineOnly,
+        excludeLocked: !!o.launcherFilter?.excludeLocked,
+        viewOnlyOnly: !!o.launcherFilter?.viewOnlyOnly,
+      },
+      dismissedKeyExpiries: Object.fromEntries(
+        Object.entries(o.dismissedKeyExpiries && typeof o.dismissedKeyExpiries === 'object' ? o.dismissedKeyExpiries : {})
+          .filter(([k, v]) => typeof k === 'string' && k.trim() && Number.isFinite(Number(v)) && Number(v) > 0)
+          .slice(0, 64)
+          .map(([k, v]) => [k.trim(), Math.floor(Number(v))])
+      ),
     };
   }
+  function storedPrefs() {
+    try { return TD.parseJSON(localStorage.getItem(PKEY) || 'null'); } catch { return null; }
+  }
   function loadPrefs() {
-    try { const p = TD.parseJSON(localStorage.getItem(PKEY) || 'null'); if (p) return normPrefs(p); } catch (e) { /* 무시 */ }
-    return normPrefs(null);
+    try { return normPrefs(storedPrefs()); } catch { return normPrefs(null); }
   }
   /* §11.3 VirtualDisplayStatus 확장 — ?vdd=none|ready|restart|enum */
   function vddStatus() {
@@ -200,8 +423,14 @@
       displayCount: 2 + managed.length, headlessDetected: false, installGuideUrl: 'https://github.com/VirtualDrivers/Virtual-Display-Driver/releases',
       installGuidanceUrl: 'https://github.com/VirtualDrivers/Virtual-Display-Driver/releases',
       physicalCount: 2, virtualCount: managed.length, driverState, managedMonitorIds: managed,
-      presets: ['1280x720@60', '1920x1080@60', '2560x1440@60', '3840x2160@60'], canManage: driverState === 'ready',
+      presets: ['1280x720@60', '1920x1080@60', '2560x1440@60', '3840x2160@60'], canAdd: driverState === 'ready', canRemove: managed.length > 0,
     };
+  }
+  function countVdd(v) {
+    v.virtualCount = v.managedMonitorIds.length;
+    v.displayCount = v.physicalCount + v.virtualCount;
+    v.canAdd = v.driverState === 'ready' && v.virtualCount < 4;
+    v.canRemove = v.virtualCount > 0 && v.displayCount > 1;
   }
   function readStoredUac() {
     try {
@@ -215,7 +444,18 @@
     try { localStorage.setItem(UKEY, enabled ? '1' : '0'); } catch (e) { /* 무시 */ }
   }
   const serviceSystem = P.get('noservice') !== '1' && P.get('service') !== 'user';
+  const tsUnattendedParam = P.get('tsunattended');
+  const validTsStates = ['enabled', 'enabledByPolicy', 'disabled', 'blockedByPolicy', 'unavailable'];
+  const initialTsUnattended = validTsStates.includes(tsUnattendedParam)
+    ? tsUnattendedParam
+    : (scenario === 'error' ? 'unavailable' : 'enabled');
+  const initialPreLogin = serviceSystem && P.get('prelogin') === '1';
+  const initialPin = scenario === 'stress' || P.get('pin') === '1' || initialPreLogin;
   const initPrefs = loadPrefs();
+  // The number of the preferences only grows while the app runs. It is not stored, and one that a window sends is ignored.
+  let prefsRevision = 1;
+  initPrefs.revision = prefsRevision;
+  const HOST_OPTIONS = ['shareClipboardToViewer', 'autoCreateVddOnHeadless', 'allowRemoteVddControl', 'cleanupTempVddOnDisconnect'];
   const uacParam = P.get('uac');
   const storedUac = readStoredUac();
   const initialAllowUac = serviceSystem && (
@@ -225,9 +465,89 @@
           : initPrefs.allowUacControl !== false
   );
   if (serviceSystem) initPrefs.allowUacControl = initialAllowUac;
+  const initialDisarm = P.has('disarm') && Number(P.get('disarm')) > 0 ? nowSeconds() + Number(P.get('disarm')) : null;
+  const initialTotp = P.get('totp') === '1';
+  const initialAuthMode = ['pinOnly', 'totpOnly', 'pinAndTotp'].includes(P.get('authMode'))
+    ? P.get('authMode')
+    : (initialTotp ? 'pinAndTotp' : 'pinOnly');
+  let nextLogId = 20;
+  // v1.3.1: PC별 묶음 확인용 — PARENTS-PC(tailnet 목록에 있는 PC 라 차단·해제까지 실제로 동작) 는 접속 기록 3건(IP 2종 → 'IP 변경' 배지) + 실패 기록 2건,
+  // peerId 가 빈 로컬 정책 기록('이 PC')은 묶이지 않는 평면 행으로 남습니다.
+  let securityLog = [
+    { id: 11, tsUnix: nowSeconds() - 180, bucket: 'access', event: 'sessionAccepted', peerId: 'rP5m2DCNTRL', peerName: 'PARENTS-PC', peerIp: '100.115.60.33', detail: 'pin', count: 1 },
+    { id: 12, tsUnix: nowSeconds() - 3900, bucket: 'access', event: 'sessionEnded', peerId: 'rP5m2DCNTRL', peerName: 'PARENTS-PC', peerIp: '100.115.60.33', detail: '', count: 1 },
+    { id: 13, tsUnix: nowSeconds() - 90000, bucket: 'access', event: 'sessionAccepted', peerId: 'rP5m2DCNTRL', peerName: 'PARENTS-PC', peerIp: '100.115.60.21', detail: 'approval', count: 1 },
+    { id: 14, tsUnix: nowSeconds() - 2400, lastSeenUnix: nowSeconds() - 2340, bucket: 'alert', event: 'authFailed', peerId: 'rP5m2DCNTRL', peerName: 'PARENTS-PC', peerIp: '100.115.60.33', detail: 'pin', count: 2 },
+    { id: 15, tsUnix: nowSeconds() - 90300, bucket: 'alert', event: 'rateLimited', peerId: 'rP5m2DCNTRL', peerName: 'PARENTS-PC', peerIp: '100.115.60.21', detail: '', count: 1 },
+    { id: 6, tsUnix: nowSeconds() - 9000, bucket: 'access', event: 'totpDisabled', peerId: '', peerName: '이 PC', peerIp: '127.0.0.1', detail: '', count: 1 },
+    { id: 1, tsUnix: nowSeconds() - 420, bucket: 'access', event: 'sessionAccepted', peerId: 'nT7kQ2CNTRL', peerName: 'OFFICE-DESKTOP', peerIp: '100.101.24.17', detail: 'control', count: 1 },
+    { id: 2, tsUnix: nowSeconds() - 1800, bucket: 'access', event: 'peerViewOnlyChanged', peerId: 'hT0v8CCNTRL', peerName: 'MEDIA-HTPC', peerIp: '100.72.9.201', detail: 'enabled', count: 1 },
+    { id: 3, tsUnix: nowSeconds() - 5400, bucket: 'access', event: 'hostOptionsChanged', peerId: '', peerName: '이 PC', peerIp: '127.0.0.1', detail: 'ghostPointerEnabled', count: 1 },
+    { id: 4, tsUnix: nowSeconds() - 2700, bucket: 'alert', event: 'authFailed', peerId: 'pL3x9ACNTRL', peerName: 'STUDY-LAPTOP', peerIp: '100.88.142.5', detail: 'pin', count: 3 },
+    { id: 5, tsUnix: nowSeconds() - 7200, bucket: 'alert', event: 'blockedPeer', peerId: 'oN1w4ECNTRL', peerName: 'OLD-WIN10-NAS', peerIp: '100.67.3.90', detail: '', count: 2 },
+  ];
+  const diagEntries = [
+    { tsUnix: nowSeconds() - 5400, source: 'capture', stage: 'mf_h264_probe', win32: null, count: 1, rawCode: 'role=service_worker stage=mf_h264_probe auto_recovered=true failures=0/2' },
+    { tsUnix: nowSeconds() - 900, source: 'service', stage: 'ipc_pipe_ready', win32: null, count: 1, rawCode: 'role=service_worker stage=ipc_pipe_ready transport=named_pipe status=ok' },
+  ];
+  let otcList = [
+    { id: 'otc-sample-1', code: 'K7M9-4X2P', hint: 'K7M9-••••', viewOnly: true, createdAtUnix: nowSeconds() - 120, expiresAtUnix: nowSeconds() + 7080 },
+  ];
+  let otcSeq = 2;
+  const OTC_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
+  const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+  const genOtc = () => {
+    const b = new Uint8Array(8);
+    window.crypto.getRandomValues(b);
+    let a = '', c = '';
+    for (let i = 0; i < 4; i++) { a += OTC_ALPHABET[b[i] & 31]; c += OTC_ALPHABET[b[i + 4] & 31]; }
+    return a + '-' + c;
+  };
+  // Same markup as the service, but the pattern only looks like a QR code: it cannot be scanned.
+  function mockQrSvg(text) {
+    const side = 37, size = side + 8;
+    let seed = 2166136261, path = '';
+    for (const c of text) seed = Math.imul(seed ^ c.charCodeAt(0), 16777619);
+    const noise = () => { seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5; return (seed & 1) === 1; };
+    const dark = (x, y) => {
+      for (const [cx, cy, r] of [[3, 3, 3], [side - 4, 3, 3], [3, side - 4, 3], [side - 7, side - 7, 2]]) {
+        const d = Math.max(Math.abs(x - cx), Math.abs(y - cy));
+        if (d <= (r === 3 ? 4 : 2)) return r === 3 ? d <= 1 || d === 3 : d !== 1;
+      }
+      return x === 6 || y === 6 ? (x + y) % 2 === 0 : noise();
+    };
+    for (let y = 0; y < side; y++) for (let x = 0; x < side; x++) if (dark(x, y)) path += 'M' + (x + 4) + ' ' + (y + 4) + 'h1v1h-1z';
+    return '<svg xmlns="http://www.w3.org/2000/svg" width="' + size * 8 + '" height="' + size * 8 + '" viewBox="0 0 ' + size + ' ' + size + '" shape-rendering="crispEdges"><rect width="100%" height="100%" fill="white"/><path fill="black" d="' + path + '"/></svg>';
+  }
+  const genBase32 = () => {
+    const b = new Uint8Array(32);
+    window.crypto.getRandomValues(b);
+    let out = '';
+    for (let i = 0; i < 32; i++) out += BASE32_ALPHABET[b[i] & 31];
+    return out;
+  };
+  const pruneOtc = () => {
+    const now = nowSeconds();
+    otcList = otcList.filter((item) => item.expiresAtUnix > now);
+    return otcList;
+  };
+  const otcSummaries = () => pruneOtc().map(({ id, hint, viewOnly, createdAtUnix, expiresAtUnix }) => ({ id, hint, viewOnly, createdAtUnix, expiresAtUnix }));
+  const camelAuthMode = (m) => {
+    const k = String(m || '').replace(/[\s_-]+/g, '').toLowerCase();
+    if (k === 'totponly' || k === 'otponly') return 'totpOnly';
+    if (k === 'pinandtotp' || k === 'pinandotp' || k === 'pin+otp') return 'pinAndTotp';
+    if (k === 'pinonly') return 'pinOnly';
+    throw 'unknown variant `' + m + '`, expected one of `pinOnly`, `totpOnly`, `pinAndTotp`';
+  };
+  const pushSecurityLog = (entry) => {
+    securityLog.unshift(Object.assign({ id: nextLogId++, tsUnix: nowSeconds(), bucket: 'access', event: 'event', peerId: '', peerName: '이 PC', peerIp: '127.0.0.1', detail: '', count: 1 }, entry));
+    if (securityLog.length > 50) securityLog.length = 50;
+  };
+
   const state = {
     tailnet: {
-      installed: true, running: scenario !== 'error', tailnetName: 'shrimp-home.ts.net', selfIp: '100.94.7.12', selfHostName: 'MY-DESKTOP',
+      installed: true, running: scenario !== 'error', tailnetName: 'shrimp-home.ts.net', selfIp: P.get('selfip') || '100.94.7.12', selfHostName: 'MY-DESKTOP',
+      tagDnsSuffix: 'shrimp-home.ts.net',
       peers: scenario === 'empty' ? [] : scenario === 'stress' ? stressPeers() : basePeers(),
       warning: scenario === 'error' ? 'tailscale.exe status 응답 없음 (exit 1). 12분 전 목록을 표시합니다.' : null,
     },
@@ -235,18 +555,98 @@
       allowUacControl: initialAllowUac,
       uacControlReady: initialAllowUac,
       allowHostCurtain: initPrefs.allowHostCurtain === true,
-      enabled: scenario !== 'empty', bindIp: '100.94.7.12', port: 41730, requireApprovalPopup: true,
-      unattendedPinConfigured: scenario === 'stress', hostFingerprintSha256: '4C:9E:21:B7:0D:5A:E3:11:6F:A0:28:D4:91:0C:7B:E2:44:5A:D8:16:2B:90:4E:11:C7:AF:63:D0:C4:5D:E8:20',
+      allowHevc: serviceSystem && initPrefs.allowHevc === true,
+      ...Object.fromEntries(HOST_OPTIONS.map((option) => [option, initPrefs[option]])),
+      preLoginAccessEnabled: initialPreLogin,
+      settingsScope: initialPreLogin ? 'admin' : 'user',
+      ...(P.get('adminhost') === '1' ? { settingsScope: 'admin', optionsNeedConfirmation: true } : null),
+      tailscaleUnattended: initialTsUnattended,
+      enabled: scenario !== 'empty' || initialPreLogin, bindIp: '100.94.7.12', port: 41730, requireApprovalPopup: !initialPin,
+      unattendedPinConfigured: initialPin, hostFingerprintSha256: '4C:9E:21:B7:0D:5A:E3:11:6F:A0:28:D4:91:0C:7B:E2:44:5A:D8:16:2B:90:4E:11:C7:AF:63:D0:C4:5D:E8:20',
       firewallRuleActive: scenario !== 'empty' && scenario !== 'error',
+      autoLockOnDisconnect: P.get('autolock') === '1',
+      hostDisarmAtUnix: initialDisarm,
+      allowGhostPointer: P.get('ghostPointer') !== '0',
+      totpStatus: { configured: initialTotp, mode: initialAuthMode, updatedAtUnix: initialTotp ? nowSeconds() - 3600 : null },
+      oneTimeCodeCount: 1,
+      settingsAccess: {
+        support: 'supported',
+        gate: { state: 'allowed' },
+        policy: { schemaVersion: 1, revision: 0, remote: 'allowAll', local: 'off' },
+        // SettingsAccessSnapshot in crates/protocol leaves these two out when they are false. JSON leaves out what is undefined.
+        localAuthSupported: serviceSystem || undefined,
+        leaseActive: undefined,
+        hostUnix: nowSeconds(),
+      },
     },
-    service: { runningAsSystem: serviceSystem, activeSessionId: 1, activeDesktop: 'default', sasPolicyEnabled: false, pipeName: '\\\\.\\pipe\\TailnetDeskSvcV1', version: '1.1.0' },
+    service: { runningAsSystem: serviceSystem, serviceRuns: serviceSystem, activeSessionId: 1, activeDesktop: 'default', sasPolicyEnabled: false, pipeName: '\\\\.\\pipe\\TailnetDeskSvcV1', version: '1.4.0' },
     virtualDisplay: vddStatus(),
-    hardwareEncoder: { mfH264Available: true, preferredVendor: 'NVIDIA', fallbackReason: null },
+    hardwareEncoder: {
+      mfH264Available: true, preferredVendor: 'NVIDIA', fallbackReason: null,
+      // The app does not measure the GPU state and leaves it out. gpu=ok | limited: a backend that knows it.
+      // gpu=unwatched: an older backend that sent "allowed" without watching the GPU.
+      ...(P.get('gpuRecovered') === '1' ? { autoRecovered: true } : {}),
+      ...(P.get('gpu') === 'unwatched' ? { consecutiveFailures: 0, maxFailures: 0, gpuAllowed: true }
+        : P.has('gpu') ? { consecutiveFailures: P.get('gpu') === 'limited' ? 2 : 0, maxFailures: 2, gpuAllowed: P.get('gpu') !== 'limited' } : {}),
+    },
     prefs: initPrefs,
     approvals: [],
   };
   /* B2: 승인 팝업은 항상 켜짐 · PIN 이 있으면 무인 PIN 추가 (HostConfigDto.authModes) */
-  function hostDto() { state.host.authModes = ['hostApprovalPopup'].concat(state.host.unattendedPinConfigured ? ['unattendedPin'] : []); return state.host; }
+  let notReceiving = P.get('notreceiving'); // why nobody can connect: tailscale, identity, port, worker, other
+  let unreadRule = P.get('fwrule') === 'unread'; // there is a firewall rule, but it cannot be recognized now
+  if (unreadRule) state.host.firewallRuleActive = false;
+  let hostSess = null; // The initial access snapshot also reads this session.
+  function hostDto() {
+    syncWeakenGate();
+    state.host.authModes = ['hostApprovalPopup'].concat(state.host.unattendedPinConfigured ? ['unattendedPin'] : []);
+    state.host.oneTimeCodeCount = pruneOtc().length;
+    state.host.state = hostState();
+    state.host.firewallRuleExists = state.host.firewallRuleActive || unreadRule;
+    delete state.host.notReceiving; // left out when there is nothing to say
+    if (state.host.enabled && notReceiving) state.host.notReceiving = notReceiving;
+    return state.host;
+  }
+  // Every window hears of a change before the one that asked gets its answer.
+  function toldHost() {
+    const dto = hostDto();
+    emit('tailnet://host-state-changed', JSON.parse(JSON.stringify(dto)));
+    return dto;
+  }
+  /* The name of what the host shows: a new one with every change of its options, also when the time of the timer has passed. */
+  let stateNumber = BigInt(Math.floor(Math.random() * 1e9)) << 30n, stateOf = '';
+  function hostState() {
+    const h = state.host;
+    // Hosting would not start with a time that has passed.
+    if (!h.enabled && h.hostDisarmAtUnix != null && h.hostDisarmAtUnix <= nowSeconds()) h.hostDisarmAtUnix = null;
+    const now = JSON.stringify([h.enabled, h.preLoginAccessEnabled, h.allowUacControl, h.allowHostCurtain, h.allowHevc, h.autoLockOnDisconnect, h.allowGhostPointer,
+      h.hostDisarmAtUnix, h.hostDisarmAtUnix != null && h.hostDisarmAtUnix <= nowSeconds(), ...HOST_OPTIONS.map((option) => h[option]), !!state.service?.runningAsSystem]);
+    if (now !== stateOf) { stateOf = now; stateNumber += 1n; }
+    return (state.service?.runningAsSystem ? 's' : 'a') + stateNumber;
+  }
+  /* ?adminhost=1: an administrator set this host up, so Windows asks for one at each change of these options.
+   * `TD.mock.uac` answers: 'yes' (after `uacMs`), 'no', 'unclear', 'lost' (changed, but nobody knows), or a promise of one. */
+  async function confirmOption(shown) {
+    if (!state.host.optionsNeedConfirmation) return '';
+    TD.mock.uacAsked = (TD.mock.uacAsked || 0) + 1;
+    await sleep(TD.mock.uacMs ?? 900);
+    const answer = await (TD.mock.uac ?? P.get('uac') ?? 'yes');
+    if (answer === 'no') throw '[td:prelogin.uacCancelled] UAC elevation cancelled';
+    if (answer === 'unclear') throw '[td:prelogin.unclear] The option may have changed; check again';
+    sameState(shown);
+    return answer;
+  }
+  // The page names whose settings it shows: those of the service or of the app. The other one does not answer.
+  function sameSide(fromService) {
+    if (typeof fromService !== 'boolean') throw 'invalid args `fromService`: missing';
+    if (fromService !== !!state.service?.runningAsSystem) throw '[td:settings.revisionConflict] The other host answers by now';
+  }
+  // Switching on is refused, and nothing is changed, unless the caller names what is there now.
+  function sameState(shown) {
+    if (shown === hostState()) return;
+    emit('tailnet://host-state-changed', JSON.parse(JSON.stringify(hostDto())));
+    throw '[td:host.stateChanged] The host settings are not the ones that were shown';
+  }
   hostDto();
 
   /* ---------- 이벤트 ---------- */
@@ -262,15 +662,23 @@
     const sync = readSessions()[sid]?.clipboardAutoSync;
     return { ...state.prefs, fileReceiveDir: null, clipboardAutoSync: sync ?? state.prefs.clipboardAutoSync };
   }
+  // Every window hears it, so it leaves the folder out.
+  function emitPrefs() { emit('tailnet://ui-preferences-changed', JSON.parse(JSON.stringify({ ...state.prefs, fileReceiveDir: null }))); }
   function emitClipboardSync(sessionId, enabled) {
     emit('tailnet://clipboard-sync-changed', { sessionId, enabled });
   }
-  function emit(event, payload) { (subs.get(event) || []).slice().forEach((cb) => { try { cb(payload); } catch (e) { console.error(e); } }); }
+  function emit(event, payload) {
+    // stateepoch=0: like the real app, which tells the display epoch only with get_session_info and desktop-state
+    if (event === 'tailnet://session-state' && P.get('stateepoch') === '0') payload = { ...payload, epoch: undefined };
+    (subs.get(event) || []).slice().forEach((cb) => { try { cb(payload); } catch (e) { console.error(e); } });
+  }
   function listen(event, cb) {
     if (!subs.has(event)) subs.set(event, []);
     subs.get(event).push(cb);
     return Promise.resolve(() => { const a = subs.get(event); const i = a.indexOf(cb); if (i >= 0) a.splice(i, 1); });
   }
+  // Also observes desktop changes sent by a separate mock viewer window.
+  listen('tailnet://session-state', onRememberSession);
 
   /* ---------- 세션 저장소 (창 간 공유) ---------- */
   function readSessions() { try { return TD.parseJSON(localStorage.getItem(SKEY) || '{}'); } catch (e) { return {}; } }
@@ -281,10 +689,12 @@
     const before = TD.parseJSON(e.oldValue || '{}'), after = TD.parseJSON(e.newValue || '{}');
     for (const [id, info] of Object.entries(after)) {
       const b = before[id];
+      if (b && b.monitors.length > info.monitors.length) dropLostScreens(info);
       if (b && b.clipboardAutoSync !== info.clipboardAutoSync && typeof info.clipboardAutoSync === 'boolean') {
         emitClipboardSync(id, info.clipboardAutoSync);
       }
       if (!b || b.state !== info.state || b.viewOnly !== info.viewOnly || b.activeMonitorId !== info.activeMonitorId || b.activeDesktop !== info.activeDesktop || b.reconnectAttempt !== info.reconnectAttempt
+        || b.hevcLocked !== info.hevcLocked || b.videoCodecPreference !== info.videoCodecPreference || b.quality !== info.quality || b.targetFps !== info.targetFps
         || b.displayState !== info.displayState || b.uipiBlocked !== info.uipiBlocked || JSON.stringify(b.monitors) !== JSON.stringify(info.monitors)
         || !!b.privacyPaused !== !!info.privacyPaused || !!b.hostCurtainActive !== !!info.hostCurtainActive || !!b.canHostCurtain !== !!info.canHostCurtain) emit('tailnet://session-state', project(info));
       // Another window of this session changed the shields. Mirror the dedicated events here.
@@ -292,13 +702,16 @@
       if (b && !!b.privacyPaused !== !!info.privacyPaused) emit('tailnet://host-privacy-changed', { sessionId: id, paused: !!info.privacyPaused, epoch: info.privacyEpoch || 0 });
     }
   });
+  // Like AppState::viewers: a session that is reconnecting still holds its PC and its place.
+  const isLive = (info) => ['connected', 'reconnecting'].includes(info?.state);
   function sessionFromParams(sessionId) {
     // 뷰어 창을 직접 연 경우(?peer=...) 세션을 복원
     const pid = P.get('peer') || 'nT7kQ2CNTRL';
     const p = state.tailnet.peers.find((x) => x.peerId === pid) || basePeers().find((x) => x.peerId === pid) || basePeers()[0];
     return makeSession(sessionId, p, P.get('viewOnly') === '1');
   }
-  function makeSession(sessionId, p, viewOnly) {
+  function makeSession(sessionId, p, viewOnly, hevc = P.get('hevc') === '1', requestedQuality) {
+    const quality = QUALITY_FPS.has(requestedQuality) ? requestedQuality : state.prefs.defaultQuality || 'auto';
     const mons = (PEER_MONS[p.peerId] || ['m1', 'm2']).map((k) => Object.assign({}, MON[k]));
     const count = P.get('monitors');
     if (/^[0-9]$/.test(count) && mons.length) {
@@ -310,7 +723,7 @@
     }
     const capabilities = ['dirtyRectBgra', 'dirtyRectZlib', 'clipboardText', 'multiMonitor', 'multiMonitorStream', 'fileTransfer'].concat(P.get('sas') === '1' ? ['sendSas'] : []);
     if (P.get('desktopState') !== '0') capabilities.push('desktopState');
-    if (P.get('oldFiles') !== '1' && capabilities.includes('desktopState')) capabilities.push('hostFilePicker', 'remoteFileReveal');
+    if (P.get('oldFiles') !== '1' && capabilities.includes('desktopState')) capabilities.push('hostFilePicker', 'remoteFileReveal', 'remoteFileHandoff');
     if (P.get('actions') !== '0') capabilities.push('quickActionChord');
     if (P.get('windowMove') !== '0' && capabilities.includes('desktopState')) {
       capabilities.push('moveWindow');
@@ -321,11 +734,14 @@
     if (capabilities.includes('desktopState')) {
       if (P.get('displayMode') !== '0') capabilities.push('displayMode');
       if (P.get('curtain') !== 'legacy') capabilities.push('hostCurtain', 'hostPrivacyPause');
+      if (hevc) capabilities.push('videoHevc');
+      capabilities.push('ghostPointer', 'totpOtc');
     }
+    if (P.get('hostCursorState') !== '0') capabilities.push('hostCursorState');
     const reason = P.get('remotevdd') || 'notInstalled';
     const remote = reason === '1' && !viewOnly;
     return {
-      capabilities, sessionId, peerId: p.peerId, peerName: p.hostName, peerIp: p.tailscaleIp, state: 'connected', viewOnly: !!viewOnly, quality: state.prefs.defaultQuality || 'auto', targetFps: 60,
+      capabilities, sessionId, peerId: p.peerId, peerName: p.hostName, peerIp: p.tailscaleIp, state: 'connected', viewOnly: !!viewOnly, quality, targetFps: QUALITY_FPS.get(quality),
       activeMonitorId: mons.length ? mons[0].id : null, monitors: mons, activeDesktop: p.screenLocked ? 'winlogon' : 'default',
       clipboardAutoSync: state.prefs.clipboardAutoSync,
       // §11.3 SessionInfoDto 확장
@@ -333,6 +749,10 @@
       vddUnavailableReason: remote ? null : reason,
       // v1.1.0 SessionInfoDto 확장
       isHost: false, privacyPaused: false, hostCurtainActive: false, canHostCurtain: curtainAllowed(), hostCurtainReason: curtainAllowed() ? null : curtainBlock(),
+      // v1.2 Plan A SessionInfoDto 확장
+      videoCodecPreference: 'auto', hevcLocked: false,
+      // v1.3 SessionInfoDto 확장
+      ghostPointerEnabled: P.get('ghostPointer') !== '0' && state.host.allowGhostPointer !== false,
     };
   }
   /* 원격 호스트의 '호스트 화면 가리기 허용' — ?hostCurtain=1|0 이 없으면 이 PC 의 설정을 그대로 비춤(같은 브라우저의 루프백 미리보기) */
@@ -375,6 +795,16 @@
     if (notifySelf) emit('tailnet://active-monitors', { sessionId, monitorIds: unionOf(r), cause: 'applied' });
   }
   function totalWindows() { return Object.values(readWins()).reduce((a, r) => a + Object.keys((r && r.wins) || {}).length, 0); }
+  /* Like reconcile_layout: a window that lost its last monitor closes while another one still shows something.
+   * If none does, the oldest one takes a monitor that is left. Returns the closed windows. */
+  function settleWindows(r, monitors) {
+    const labels = Object.keys(r.wins).sort((a, b) => Number(a.slice(1)) - Number(b.slice(1)));
+    const keep = labels.find((w) => r.wins[w].length) || labels[0];
+    const closed = labels.filter((w) => w !== keep && !r.wins[w].length);
+    for (const w of closed) delete r.wins[w];
+    if (keep && !r.wins[keep].length && monitors.length) r.wins[keep] = [monitors[0].id];
+    return closed;
+  }
   const winName = (sessionId, w) => 'viewer-' + sessionId + '-' + w;
   function closeNamed(name) { try { const x = window.open('', name); if (x && x !== window) x.close(); } catch (e) { /* 무시 */ } }
   /* 이 페이지(뷰어 창)의 레이블: URL win= → 직접 연 창은 get_session_info 에서 등록 */
@@ -404,6 +834,10 @@
       const before = TD.parseJSON(e.oldValue || '{}'), after = TD.parseJSON(e.newValue || '{}');
       for (const id of new Set(Object.keys(before).concat(Object.keys(after)))) {
         if (JSON.stringify(regOf(before, id).wins) !== JSON.stringify(regOf(after, id).wins)) emit('tailnet://active-monitors', { sessionId: id, monitorIds: unionOf(regOf(after, id)), cause: 'applied' });
+        // The last window of a session is gone. A reload registers it again, a closed one never does.
+        if (!viewerId && before[id] && !after[id]) setTimeout(() => {
+          if (!Object.keys(winsOf(id)).length && isLive(readSessions()[id])) handlers.disconnect_session({ sessionId: id });
+        }, WINDOW_GRACE_MS);
       }
     } else if (e.key === ACTION_STORE) {
       emit('tailnet://quick-actions-changed', { shared: true });
@@ -411,14 +845,19 @@
       emit('tailnet://quick-actions-changed', { peerId: e.key.slice(ACTION_KEY.length) });
     } else if (e.key === PKEY) {
       // 다른 창이 설정을 바꿈 → 실제 백엔드처럼 전 창에 ui-preferences-changed 브로드캐스트
+      const before = hostState();
       state.prefs = loadPrefs();
+      state.prefs.revision = ++prefsRevision;
+      for (const option of HOST_OPTIONS) state.host[option] = state.prefs[option];
       state.host.allowHostCurtain = state.prefs.allowHostCurtain === true;
-      emit('tailnet://ui-preferences-changed', JSON.parse(JSON.stringify(state.prefs)));
+      state.host.allowHevc = serviceSystem && state.prefs.allowHevc === true;
+      emitPrefs();
+      if (hostState() !== before) toldHost();
     }
   });
 
   /* ---------- 파일 전송 시뮬레이션 ---------- */
-  let hostSess = null; // 이 PC 를 원격 제어 중인 수신 세션(미리보기: simulateHost)
+  let hostAuth = 'approval'; // 그 세션이 들어온 방식: approval · pin · remembered (DTO 에는 없는 값)
   const transfers = new Map();
   const connecting = new Map(); // peerId → { cancelled } (§11.2 cancel_connect)
   const viewerId = P.get('sessionId');
@@ -429,13 +868,73 @@
     if (t.sessionId !== viewerId) return;
     emit('tailnet://file-transfer-updated', progress);
   }
+  const mockFileSize = name => /\.zip$/i.test(name) ? 186 * 1024 * 1024 : 12 * 1024 * 1024 + (name.length * 77777);
+  function startFileSend(sessionId, fileName) {
+    const t = { transferId: 'tx-' + (tSeq++), sessionId, isHost: false, direction: 'send', fileName, bytesSent: 0, totalBytes: mockFileSize(fileName), bytesPerSec: 0, state: 'transferring', savedName: null, error: null, pathCopied: false };
+    if (transfers.size >= 64) transfers.delete(transfers.keys().next().value);
+    transfers.set(t.transferId, Object.assign({ fail: /fail/i.test(fileName), copyPath: !!state.prefs.autoCopySentFilePath }, t));
+    setTimeout(() => fileTick(t.transferId), 150);
+    return t;
+  }
+
+  // Keep only validated basenames in this window. Never persist clipboard fixtures or grants.
+  let copiedNames = [], copiedError = null, copiedGrant = null, blockedDesktopEpoch = null;
+  const copiedChanged = '[td:clipboardFiles.changed] Preview the files again';
+  function validCopiedName(name) {
+    if (typeof name !== 'string' || !name.trim() || name.length > 255 || [...name].length > 200
+      || /[\\/:*?"<>|\p{Cc}\p{Cs}\u202a-\u202e\u2066-\u2069]|\.\.|[. ]$/u.test(name)) return false;
+    const stem = name.split('.')[0].replace(/ +$/, '');
+    return !/^(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³])$/i.test(stem);
+  }
+  function simulateCopiedFiles(files) {
+    copiedGrant = null;
+    copiedNames = [];
+    copiedError = null;
+    if (files == null) return;
+    if (Array.isArray(files) && files.length > 8) copiedError = '[td:clipboardFiles.limit] Copy up to eight files';
+    else {
+      const names = Array.isArray(files) ? Array.from(files) : null;
+      if (names && names.every(validCopiedName)) copiedNames = names;
+      else copiedError = '[td:clipboardFiles.unsupported] Copy local files only';
+    }
+  }
+  function canSendCopied(info) {
+    return info?.state === 'connected' && !info.isHost && !info.viewOnly && !info.privacyPaused
+      && info.activeDesktop === 'default' && info.displayState === 'ready' && !info.uipiBlocked
+      && info.capabilities?.includes('fileTransfer');
+  }
+  function copiedOwner(sessionId) {
+    const info = readSessions()[sessionId], label = myLabel(sessionId);
+    if (!label || info?.sessionId !== sessionId || !canSendCopied(info) || info.epoch === blockedDesktopEpoch) throw copiedChanged;
+    return { sessionId, label, peerId: info.peerId, epoch: info.epoch, privacyEpoch: info.privacyEpoch };
+  }
+  listen('tailnet://session-state', info => {
+    if (copiedGrant && info.sessionId === copiedGrant.sessionId && !canSendCopied(info)) copiedGrant = null;
+  });
+  listen('tailnet://desktop-state', info => {
+    if (info.sessionId !== viewerId) return;
+    blockedDesktopEpoch = info.controllable ? null : info.epoch;
+    if (!info.controllable) copiedGrant = null;
+  });
+  listen('tailnet://active-monitors', ({ sessionId }) => {
+    if (copiedGrant && sessionId === viewerId && myLabel(sessionId) !== copiedGrant.label) copiedGrant = null;
+  });
+  listen('tailnet://clipboard-transferred', () => simulateCopiedFiles([]));
+  window.addEventListener('pagehide', () => simulateCopiedFiles([]));
+
+  // The app stops the transfers of a connection that was lost, ended or paused.
+  function endTransfers(sessionId) {
+    for (const [transferId, t] of transfers) if (t.sessionId === sessionId) handlers.cancel_file_transfer({ transferId });
+  }
   function fileTick(id) {
     const t = transfers.get(id); if (!t || t.state !== 'transferring') return;
+    // The app cancels the transfers of a connection that was lost or ended.
+    if (!t.isHost && getSession(t.sessionId)?.state !== 'connected') { handlers.cancel_file_transfer({ transferId: id }); return; }
     const step = Math.max(1, Math.round(t.totalBytes / 14));
     t.bytesSent = Math.min(t.totalBytes, t.bytesSent + step);
     t.bytesPerSec = 42 * 1024 * 1024 + Math.round(Math.random() * 4e6);
     if (t.fail && t.bytesSent > t.totalBytes * 0.5) { t.state = 'failed'; t.error = '상대 PC 디스크 공간 부족'; t.bytesPerSec = 0; }
-    else if (t.bytesSent >= t.totalBytes) { t.state = 'done'; t.savedName = t.fileName; t.bytesPerSec = 0; }
+    else if (t.bytesSent >= t.totalBytes) { t.state = 'done'; t.savedName = t.fileName; t.bytesPerSec = 0; if (t.direction === 'send' && t.copyPath) t.pathCopied = true; }
     emitProgress(t);
     if (t.state === 'transferring') t.timer = setTimeout(() => fileTick(id), t.direction === 'receive' ? 160 : 110);
   }
@@ -453,8 +952,10 @@
   let reqSeq = 1;
   function simulateApproval(viewOnly = false) {
     const req = { requestId: 'req-' + (reqSeq++), peerId: 'pL3x9ACNTRL', peerName: 'STUDY-LAPTOP', peerIp: '100.88.142.5', requestedAtUnix: Math.floor(Date.now() / 1000) };
-    req.canRemember = supportsRemember && deviceData().host.enabled;
-    req.viewOnly = !!viewOnly;
+    const { host } = deviceData(), policy = effectiveInbound(host, req.peerId);
+    if (policy === 'blocked') return null; // 차단한 PC 의 요청은 승인 창까지 오지 않음
+    req.canRemember = supportsRemember && host.enabled && policy === 'normal';
+    req.viewOnly = !!viewOnly || host.peerRules.some(rule => currentRule(rule, req.peerId) && rule.viewOnlyOnly);
     state.approvals.push(req);
     emit('tailnet://approval-requested', req);
     return req;
@@ -639,10 +1140,50 @@
     return s;
   }
   const screensOf = (id) => Array.from(screens.entries()).filter(([k]) => k.startsWith(id + ':')).map(([, v]) => v);
+  /* A removed monitor takes its picture along. The next one may get the same number. */
+  function dropLostScreens(info) {
+    const has = (mid) => info.monitors.some((m) => m.id === mid);
+    for (const k of Array.from(screens.keys())) if (k.startsWith(info.sessionId + ':') && !has(Number(k.slice(info.sessionId.length + 1)))) screens.delete(k);
+    if (!has(lastInput.get(info.sessionId))) lastInput.delete(info.sessionId);
+  }
   function dropScreens(id) { for (const k of Array.from(screens.keys())) if (k.startsWith(id + ':')) screens.delete(k); lastInput.delete(id); }
 
   /* ---------- 커맨드 ---------- */
+  // Like the app, which refuses what reads or weakens the sign-in while the settings are locked.
+  function openGate(gate = state.host.settingsAccess?.gate) {
+    if (gate?.state === 'authenticationRequired') throw '[td:settings.authRequired] Authenticate to access settings';
+    if (gate?.state === 'blockedByRemote') throw '[td:settings.locked] Settings are locked during this session';
+  }
+  // Only factor flags are retained. A paused viewer uses a local proof, not the remote session's proof.
+  let settingsProof = null;
+  function syncWeakenGate(rules) {
+    const sa = state.host.settingsAccess;
+    let gate = sa.gate;
+    if (hostSess?.state === 'connected' && hostSess.privacyPaused && sa.policy.remote !== 'allowAll') {
+      const trusted = !hostSess.viewOnly && ['approval', 'pin', 'remembered'].includes(hostAuth)
+        && (rules || deviceData().host.peerRules).some(rule => currentRule(rule, hostSess.peerId) && rule.policy === 'trusted');
+      if (!trusted) {
+        const local = settingsProof?.remote ? null : settingsProof;
+        const pin = state.host.unattendedPinConfigured && !local?.pin;
+        const totp = state.host.totpStatus.configured && !local?.totp;
+        if (pin || totp) gate = { state: 'authenticationRequired', pin, totp, remoteSession: false };
+      }
+    }
+    sa.weakenGate = gate.state === 'authenticationRequired' ? gate : undefined;
+    return gate;
+  }
   const selections = new Map();
+  function dropUnlock(sa) {
+    const { local } = sa.policy;
+    settingsProof = null;
+    sa.leaseActive = undefined;
+    sa.gate = local === 'off' ? { state: 'allowed' } : {
+      state: 'authenticationRequired',
+      pin: local === 'pinOnly' || local === 'pinAndTotp',
+      totp: local === 'totpOnly' || local === 'pinAndTotp',
+      remoteSession: false,
+    };
+  }
   const handlers = {
     async window_move({ sessionId, operation }) {
       const { sourceId, destinationId, token, kind } = operation;
@@ -685,6 +1226,7 @@
     async save_quick_actions({ peerId, config, expected }) {
       const current = TD.quick.normalize(checkedActions(peerId));
       if (JSON.stringify(current) !== JSON.stringify(expected)) throw 'Quick actions changed';
+      if (/(^|\+)(Ctrl|Alt|Shift|Win)$/.test(config.viewerShortcuts?.disconnect || '')) throw 'Invalid local shortcut';
       const saved = TD.quick.normalize(config);
       const book = actionStore();
       book.shortcuts = clientKeys(saved);
@@ -706,36 +1248,44 @@
     async get_app_state() {
       // ?qadelay=ms : 첫 상태 응답만 늦춰 정적 스켈레톤 · 0ms 첫 페인트를 확인 (QA 전용)
       if (QA_DELAY && !state.qaDelayed) { state.qaDelayed = true; await sleep(QA_DELAY); }
-      const s = readSessions(); const live = Object.values(s).filter((x) => x.state === 'connected').map((x) => project(x));
+      const s = readSessions(); const live = Object.values(s).filter(isLive).map((x) => project(x));
       // 실제 백엔드(state.rs)와 동일: activeSession 은 발신이 없으면 수신(호스트) 세션으로 폴백
       const deviceAccess = deviceData();
-      if (!supportsRemember) deviceAccess.host = null;
-      return { appVersion: '1.1.0', deviceAccess, tailnet: state.tailnet, host: hostDto(), service: state.service, virtualDisplay: state.virtualDisplay, hardwareEncoder: state.hardwareEncoder, activeSession: live[0] || hostSess, hostSession: hostSess, viewerSessions: live, pendingApprovals: state.approvals.slice(), uiPreferences: state.prefs };
+      const tailnet = shownTailnet(deviceAccess.host);
+      if (deviceAccess.remembered.length && tailnet.peers !== state.tailnet.peers) {
+        const visible = new Set(tailnet.peers.map(p => p.peerId));
+        deviceAccess.remembered = deviceAccess.remembered.filter(item => visible.has(item.peerId));
+      }
+      deviceAccess.host = supportsRemember && !tailnet.peerTagPolicyUnavailable ? accessDto(deviceAccess.host) : null;
+      return { appVersion: '1.4.0', deviceAccess, tailnet, host: hostDto(), service: state.service, virtualDisplay: JSON.parse(JSON.stringify(state.virtualDisplay)), hardwareEncoder: state.hardwareEncoder, activeSession: live[0] || hostSess, hostSession: hostSess, viewerSessions: live, pendingApprovals: state.approvals.slice(), uiPreferences: state.prefs };
     },
     async refresh_peers() {
       await sleep(250);
       if (scenario === 'error' && !state.recovered) throw 'tailscale cli not installed or unreachable: status exit 1';
       state.tailnet.peers.forEach((p) => { if (p.online && p.latencyMs != null && p.latencyMs < 900) p.latencyMs = Math.max(1, Math.round(p.latencyMs * (0.85 + Math.random() * 0.3))); });
-      emit('tailnet://peers-updated', state.tailnet);
-      return state.tailnet;
+      return shownTailnet(deviceData().host);
     },
     async ping_peer({ peerIp }) {
       const p = state.tailnet.peers.find((x) => x.tailscaleIp === peerIp) || basePeers().find((x) => x.tailscaleIp === peerIp);
       if (!p || !p.online) return { peerIp, connectionKind: 'offline', latencyMs: null };
       return { peerIp, connectionKind: p.connectionKind, latencyMs: Math.max(1, Math.round(p.latencyMs * (0.85 + Math.random() * 0.3))) };
     },
-    async set_host_enabled({ enabled }) { await sleep(Number(P.get('qabusy')) || 0); state.host.enabled = !!enabled; state.host.firewallRuleActive = !!enabled; if (!enabled) resetIncomingDevices(); return hostDto(); },
+    async set_host_enabled({ enabled, state: shown }) { await sleep(Number(P.get('qabusy')) || 0); if (enabled) sameState(shown); state.host.enabled = !!enabled; state.host.firewallRuleActive = !!enabled; unreadRule = false; if (!enabled) { state.host.preLoginAccessEnabled = false; resetIncomingDevices(); } return toldHost(); },
     async set_host_firewall({ enabled }) {
       await sleep(Number(P.get('qabusy')) || 300);
       if (enabled && P.get('fwfail') === 'unauth') throw '[td:firewall.unauthorized] Firewall update not authorized or failed';
       if (enabled && P.get('fwfail') === 'legacy') throw 'Firewall update not authorized or failed';
       if (enabled && P.get('fwfail') === 'offline') throw '[td:firewall.tailscaleOffline] Tailscale is offline';
+      if (!enabled && P.get('fwfail') === 'changed') throw '[td:firewall.ownRuleChanged] The rule is not the one that was added';
       if (!state.host.enabled && enabled) throw '[td:firewall.failed] remote access is off';
-      state.host.firewallRuleActive = !!enabled; return hostDto();
+      unreadRule = !enabled && P.get('fwfail') === 'stays';
+      state.host.firewallRuleActive = !!enabled; return toldHost();
     },
     async set_unattended_pin({ enabled, pin }) {
       if (enabled) { const e = pinError(pin); if (e) throw e; }
-      state.host.unattendedPinConfigured = !!enabled; resetIncomingDevices(); return hostDto();
+      state.host.unattendedPinConfigured = !!enabled;
+      if (!enabled) state.host.preLoginAccessEnabled = false;
+      resetIncomingDevices(); return hostDto();
     },
     async set_remember_policy({ enabled }) {
       await sleep(Number(P.get('qabusy')) || 0);
@@ -744,31 +1294,40 @@
       data.host.enabled = !!enabled;
       if (!enabled) data.host.devices = [];
       saveDevices(data);
-      return data.host;
+      return accessDto(data.host);
     },
     async revoke_remembered_device({ id }) {
       const data = deviceData();
       data.host.devices = data.host.devices.filter(item => item.id !== id);
       saveDevices(data);
-      return data.host;
+      return accessDto(data.host);
     },
     async get_device_access({ sessionId }) {
       return offers.get(sessionId)?.expiresAtUnix || null;
     },
     async remember_device({ sessionId, remember }) {
-      const grant = offers.get(sessionId);
+      const offer = offers.get(sessionId);
+      const info = getSession(sessionId);
+      if (remember && offer?.authenticatedAt && info?.state === 'connected') {
+        if (offer.armed) return null;
+        offer.armed = true;
+        onRememberSession(info);
+        return 'pendingUnlock';
+      }
       offers.delete(sessionId);
-      if (!remember) return null;
-      if (!grant || getSession(sessionId)?.state !== 'connected' || P.get('rememberError') === '1') throw '[td:auth.rememberUnavailable]';
-      const data = deviceData();
-      data.remembered = data.remembered.filter(item => item.peerId !== grant.peerId);
-      data.remembered.push(grant);
-      saveDevices(data);
-      if (grant.viewOnly) updateSession(sessionId, { rememberViewOnly: true });
-      return grant.expiresAtUnix;
+      if (!remember || !offer) return null;
+      if (info?.state !== 'connected' || info.activeDesktop !== 'default' || info.displayState === 'desktopHeld'
+        || info.uipiBlocked || info.viewOnly !== offer.viewOnly || P.get('rememberError') === '1') throw '[td:auth.rememberUnavailable]';
+      return saveRemembered(info, offer.expiresAtUnix);
     },
     async forget_device({ id }) {
       const data = deviceData();
+      const saved = data.remembered.find(item => item.id === id);
+      if (saved) {
+        for (const sid of offers.keys()) {
+          if (getSession(sid)?.peerId === saved.peerId) offers.delete(sid);
+        }
+      }
       data.remembered = data.remembered.filter(item => item.id !== id);
       saveDevices(data);
       return true;
@@ -806,30 +1365,83 @@
       return state.approvals.slice();
     },
     async connect_peer({ request }) {
-      TD.mock.lastRequest = Object.assign({}, request, { pin: request.pin ? '***' : null });
+      TD.mock.lastRequest = Object.assign({}, request, {
+        pin: request.pin ? '***' : null,
+        otpCode: request.otpCode ? '***' : null,
+        oneTimeCode: request.oneTimeCode ? '***' : null,
+      });
       const p = state.tailnet.peers.find((x) => x.peerId === request.peerId);
       if (!p) throw 'peer not verified in current tailnet: ' + request.peerId;
+      requirePeerTags(p);
+      if (state.prefs.lockedPeerIds.includes(p.peerId)) throw '[td:peer.outboundLocked] Outbound connection locked';
+      // Like the app: a PC that is connected, reconnecting or being connected is refused before anything is asked.
+      if (connecting.has(p.peerId) || Object.values(readSessions()).some((x) => isLive(x) && x.peerId === p.peerId)) throw 'Viewer unavailable or already connected';
+      const locked = p.screenLocked || P.get('pinRequired') === '1';
       // ?qaconnect=ms : 연결 대기(승인 대기 · PIN 확인) 단계를 길게 유지해 행 대기 UI 를 확인 (QA 전용)
       // §11.2 tailnet://connect-stage — 실제 단계만 표시(가짜 450ms 타이머 없음) · cancel_connect 로 즉시 중단
       const c = { cancelled: false };
       connecting.set(p.peerId, c);
       const stage = (st, extra) => { if (!c.cancelled && P.get('nostage') !== '1') emit('tailnet://connect-stage', Object.assign({ peerId: p.peerId, stage: st }, extra || {})); };
       const wait = async (ms) => { const end = Date.now() + ms; while (Date.now() < end) { if (c.cancelled) throw '[td:connect.cancelled] Connection cancelled'; await sleep(Math.min(40, end - Date.now())); } if (c.cancelled) throw '[td:connect.cancelled] Connection cancelled'; };
+      let effectiveViewOnly = !!request.viewOnly;
       try {
         stage('dialing'); await wait(120);
         if (P.get('fpfail') === '1') throw 'Fingerprint discovery failed: tls identity error: deadline has elapsed';
         stage('fingerprint'); await wait(120);
         stage('handshaking'); await wait(120);
-        if (P.get('pinRequired') === '1' && request.mode !== 'unattendedPin') throw '[td:auth.pinRequired] PIN required';
+        if (P.get('totpUnsupported') === '1' && (request.mode === 'totpOnly' || request.mode === 'oneTimeCode' || request.otpCode)) {
+          throw '[td:totp_unsupported] Host does not support OTP or one-time codes';
+        }
+        const peerPolicy = (TD.mock.peerAuthPolicy && TD.mock.peerAuthPolicy[p.peerId]) || P.get('authPolicy') || null;
+        if (request.mode === 'oneTimeCode') {
+          if (P.get('otcUnavailable') === '1') throw '[td:otc_unavailable] One-time code unavailable';
+          const clean = String(request.oneTimeCode || '').replace(/[\s-]+/g, '').toUpperCase();
+          if (!/^[A-Z0-9]{8}$/.test(clean) || clean === '00000000') throw '[td:otc_unavailable] One-time code invalid or expired';
+          const active = pruneOtc();
+          const idx = active.findIndex((item) => item.code.replace(/[\s-]+/g, '').toUpperCase() === clean);
+          if (idx < 0) {
+            pushSecurityLog({ bucket: 'alert', event: 'authFailed', peerId: p.peerId, peerName: p.hostName, peerIp: p.tailscaleIp, detail: 'oneTimeCode' });
+            throw '[td:otc_unavailable] One-time code invalid or expired';
+          }
+          const matched = active[idx];
+          if (matched.viewOnly) effectiveViewOnly = true;
+          otcList.splice(idx, 1);
+          emit('tailnet://host-state-changed', JSON.parse(JSON.stringify(hostDto())));
+        } else {
+          if (locked && effectiveViewOnly) throw 'Interactive desktop unavailable';
+          if (peerPolicy === 'pinOnly' && request.mode === 'totpOnly') throw '[td:totp_unsupported] Host does not support OTP alone';
+          if (peerPolicy === 'totpOnly' && request.mode === 'unattendedPin') {
+            throw '[td:totp_only_required] TOTP authentication required';
+          }
+          if (peerPolicy === 'pinAndTotp' && request.mode === 'unattendedPin' && !request.otpCode) {
+            throw '[td:otp_required] Second-factor OTP code required';
+          }
+          // Like the app: a locked PC that takes an OTP alone has no PIN to ask for.
+          if (locked && peerPolicy === 'totpOnly' && request.mode === 'hostApprovalPopup') throw '[td:auth.modeUnavailable] Host does not allow this sign-in method';
+          if (locked && peerPolicy === 'totpOnly' && request.mode === 'rememberedDevice') throw '[td:auth.rememberExpired] Device access unavailable';
+          if (locked && request.mode !== 'unattendedPin' && request.mode !== 'totpOnly') throw '[td:auth.pinRequired] PIN required';
+          // The mock keeps one policy store for both ends: an always-approve PC refuses the PIN and asks its user instead.
+          if (request.mode === 'unattendedPin' && effectiveInbound(deviceData().host, p.peerId) === 'alwaysApprove') {
+            if (locked) throw '[td:auth.pinUnavailable] PIN unavailable';
+            request = Object.assign({}, request, { mode: 'hostApprovalPopup', pin: null });
+            stage('approvalRequired', { timeoutSecs: 30 });
+          }
+        }
         if (request.mode === 'hostApprovalPopup') stage('approvalSent', { timeoutSecs: 30 });
         else stage(request.mode === 'rememberedDevice' ? 'rememberVerifying' : 'pinVerifying');
         await wait(QA_CONNECT || (request.mode === 'hostApprovalPopup' ? 1240 : 440));
       } finally { if (connecting.get(p.peerId) === c) connecting.delete(p.peerId); }
+      requirePeerTags(p);
       if (!p.online) throw 'peer not verified in current tailnet: offline';
-      if (request.mode === 'unattendedPin' && (!request.pin || request.pin === '000000')) throw 'unauthorized: PIN이 올바르지 않습니다';
-      const live = Object.values(readSessions()).filter((x) => x.state === 'connected');
-      const same = live.find((x) => x.peerId === p.peerId);
-      if (same) return project(same);
+      if (request.mode === 'unattendedPin' && (!request.pin || request.pin === '000000')) {
+        pushSecurityLog({ bucket: 'alert', event: 'authFailed', peerId: p.peerId, peerName: p.hostName, peerIp: p.tailscaleIp, detail: 'pin' });
+        throw 'unauthorized: PIN이 올바르지 않습니다';
+      }
+      if ((request.mode === 'totpOnly' || request.otpCode) && (!/^\d{6}$/.test(String(request.otpCode || '').replace(/\s+/g, '')) || String(request.otpCode || '').replace(/\s+/g, '') === '000000')) {
+        pushSecurityLog({ bucket: 'alert', event: 'authFailed', peerId: p.peerId, peerName: p.hostName, peerIp: p.tailscaleIp, detail: 'totp' });
+        throw '[td:totp.invalidCode] OTP code does not match';
+      }
+      const live = Object.values(readSessions()).filter(isLive);
       if (live.length >= MAX_VIEWER_SESSIONS) throw 'busy: 동시에 연결할 수 있는 PC는 최대 4대입니다';
       if (P.get('tofu') === '1' && p.peerId === 'nT7kQ2CNTRL' && !(TD.parseJSON(localStorage.getItem(TKEY) || '{}'))[p.peerId]) {
         emit('tailnet://tofu-mismatch', { peerId: p.peerId, peerName: p.hostName, peerIp: p.tailscaleIp, expectedFingerprint: '4C:9E:21:B7:0D:5A:E3:11:6F:A0:28:D4:91:0C:7B:E2:44:5A:D8:16:2B:90:4E:11:C7:AF:63:D0:C4:5D:E8:20', actualFingerprint: 'A1:07:5F:C2:9B:33:E8:40:12:DD:7A:6C:F0:58:21:9E:B4:0A:73:C9:5E:16:8F:E2:3D:A7:41:BC:09:6E:F2:D5' });
@@ -837,19 +1449,24 @@
       }
       const saved = deviceData().remembered.find(item => item.peerId === p.peerId);
       const reuse = request.mode === 'rememberedDevice';
-      if (reuse && (!allowRemoteRemember || !saved || p.screenLocked || (saved.viewOnly && !request.viewOnly) || P.get('rememberRevoked') === '1')) {
+      if (reuse && (!allowRemoteRemember || !saved || (saved.viewOnly && !effectiveViewOnly) || P.get('rememberRevoked') === '1')) {
         throw '[td:auth.rememberExpired]';
       }
       stage('opening');
-      const info = makeSession('sess-' + Math.random().toString(36).slice(2, 10), p, request.viewOnly);
+      const hevc = P.get('hevc') === '1' || (!!request.hevcSupported && !!request.h264Supported && P.get('hevc') !== '0');
+      const quality = Object.hasOwn(request, 'quality') ? request.quality : undefined;
+      const info = makeSession('sess-' + Math.random().toString(36).slice(2, 10), p, effectiveViewOnly, hevc, quality);
+      if (locked) info.activeDesktop = 'winlogon';
       if (reuse) info.rememberViewOnly = saved.viewOnly;
-      else if (request.mode === 'hostApprovalPopup' && request.viewOnly) info.rememberViewOnly = true;
-      if (!reuse && allowRemoteRemember && !p.screenLocked && P.get('pinRequired') !== '1') {
-        offers.set(info.sessionId, {
-          id: 'saved-' + p.peerId, peerId: p.peerId, peerName: p.hostName,
-          viewOnly: !!request.viewOnly, expiresAtUnix: nowSeconds() + 86400,
-        });
+      else if (request.mode === 'hostApprovalPopup' && effectiveViewOnly) info.rememberViewOnly = true;
+      if (request.mode !== 'oneTimeCode') {
+        if (locked && supportsRemember && (request.mode === 'unattendedPin' || request.mode === 'totpOnly') && info.capabilities.includes('desktopState')) {
+          offers.set(info.sessionId, { viewOnly: info.viewOnly, authenticatedAt: nowSeconds() });
+        } else if (!reuse && allowRemoteRemember && !locked) {
+          offers.set(info.sessionId, { viewOnly: info.viewOnly, expiresAtUnix: nowSeconds() + 86400 });
+        }
       }
+      pushSecurityLog({ bucket: 'access', event: 'sessionAccepted', peerId: p.peerId, peerName: p.hostName, peerIp: p.tailscaleIp, detail: info.viewOnly ? 'viewOnly' : 'control' });
       saveSession(info);
       emit('tailnet://session-state', info);
       return project(info);
@@ -858,6 +1475,7 @@
       offers.delete(sessionId);
       dropPending(sessionId); // 종료 시 호스트가 원본 해상도 · 가리기를 모두 되돌림
       const info = updateSession(sessionId, { state: 'disconnected', reconnectAttempt: 0, reconnectMax: 0 });
+      endTransfers(sessionId);
       dropScreens(sessionId);
       saveReg(sessionId, { seq: regOf(readWins(), sessionId).seq, wins: {} });
       return !!info;
@@ -878,10 +1496,29 @@
           if (command.viewOnly && info.hostCurtainActive) emitCurtain(updateSession(sessionId, { hostCurtainActive: false }), 'viewOnly');
           updateSession(sessionId, { viewOnly: command.viewOnly }); screensOf(sessionId).forEach((x) => { x.info.viewOnly = command.viewOnly; x.forceKey = true; }); break;
         case 'requestKeyframe': TD.mock.keyRequests++; screensOf(sessionId).forEach((x) => { x.forceKey = true; notifyFrame(x); }); break;
+        case 'setVideoCodec': return handlers.set_video_codec({ sessionId, preference: command.preference });
         case 'sendSas': { TD.mock.sasRequests++; const x = screenFor(sessionId); if (x) x.sas(); screensOf(sessionId).forEach((y) => { if (x && y !== x) { y.desktop = x.desktop; y.forceKey = true; notifyFrame(y); } }); break; }
         case 'disconnect': await handlers.disconnect_session({ sessionId }); break;
         default: throw 'unknown control';
       }
+      return true;
+    },
+    async set_video_codec({ sessionId, preference }) {
+      const info = getSession(sessionId); if (!info || info.state !== 'connected') throw 'Session unavailable';
+      if (!info.capabilities.includes('videoHevc')) throw 'Host does not advertise videoHevc';
+      if (!['auto', 'hevc', 'h264'].includes(preference)) throw 'Invalid codec preference';
+      TD.mock.codecCalls.push({ kind: 'setVideoCodec', sessionId, preference });
+      updateSession(sessionId, { videoCodecPreference: preference, hevcLocked: info.hevcLocked && preference === 'h264' });
+      return true;
+    },
+    async report_video_codec_fallback({ sessionId, monitorId, failedCodec, reason, lastGoodSeq }) {
+      const info = getSession(sessionId); if (!info || info.state !== 'connected') throw 'Session unavailable';
+      if (!info.capabilities.includes('videoHevc')) throw 'Host does not advertise videoHevc';
+      if (!['hevcAnnexB', 'h264AnnexB'].includes(failedCodec)) throw 'Invalid codec feedback';
+      if (!['unsupported', 'decodeError', 'hardwareUnavailable', 'resourceExhausted', 'timeout'].includes(reason)) throw 'Invalid codec feedback';
+      if (!info.monitors.some((m) => m.id === monitorId)) throw 'Unknown monitor';
+      TD.mock.codecCalls.push({ kind: 'reportVideoCodecFallback', sessionId, monitorId, failedCodec, reason, lastGoodSeq: lastGoodSeq || 0 });
+      if (failedCodec === 'hevcAnnexB') updateSession(sessionId, { hevcLocked: true });
       return true;
     },
     async send_session_input({ sessionId, event }) {
@@ -900,16 +1537,15 @@
       notifyFrame(scr);
       return true;
     },
-    async sync_clipboard({ sessionId, text }) { if (!getSession(sessionId)) throw 'session not found'; if ((text || '').length > 1024 * 1024) throw 'clipboard too large'; return true; },
     async get_service_status() { return state.service; },
-    async get_virtual_display_status() { return state.virtualDisplay; },
+    async get_virtual_display_status() { return JSON.parse(JSON.stringify(state.virtualDisplay)); },
     /* ---------- v0.4 (§11.3) VDD ---------- */
     async install_virtual_display() {
       await sleep(Number(P.get('qabusy')) || 700);
       if (P.get('vddinstall') === 'fail') throw '[td:vdd.installFailed] Installer signature verification failed';
       if (P.get('vddinstall') === 'timeout') throw '[td:vdd.installTimeout] Installer is still running';
       const v = state.virtualDisplay;
-      Object.assign(v, P.get('vddinstall') === 'restart' ? { driverState: 'restartRequired', detected: true, canManage: false } : { driverState: 'ready', detected: true, canManage: true }, { driverName: 'MttVDD (Virtual Display Driver)' });
+      Object.assign(v, P.get('vddinstall') === 'restart' ? { driverState: 'restartRequired', detected: true, canAdd: false } : { driverState: 'ready', detected: true, canAdd: true }, { driverName: 'MttVDD (Virtual Display Driver)' });
       return v;
     },
     async add_virtual_monitor({ sessionId, width, height, refreshHz }) {
@@ -919,10 +1555,10 @@
       await sleep(Number(P.get('qabusy')) || 400);
       if (!sessionId) {
         const v = state.virtualDisplay;
-        if (v.driverState !== 'ready' || !v.canManage) throw '[td:vdd.notInstalled] Virtual display driver is not ready';
         if (v.managedMonitorIds.length >= 4) throw '[td:vdd.limit] Too many virtual displays';
-        const id = 10 + v.managedMonitorIds.length + Math.floor(Math.random() * 80);
-        v.managedMonitorIds = v.managedMonitorIds.concat([id]); v.virtualCount = v.managedMonitorIds.length; v.displayCount = v.physicalCount + v.virtualCount;
+        if (v.driverState !== 'ready' || !v.canAdd) throw '[td:vdd.notInstalled] Virtual display driver is not ready';
+        const id = Math.max(9, ...v.managedMonitorIds) + 1;
+        v.managedMonitorIds = v.managedMonitorIds.concat([id]); countVdd(v);
         TD.mock.vddAdds.push({ local: true, width, height, refreshHz });
         return true;
       }
@@ -950,19 +1586,28 @@
       if (!sessionId) {
         const v = state.virtualDisplay;
         if (!v.managedMonitorIds.includes(monitorId)) throw '[td:vdd.notManaged] Not a managed virtual display';
-        v.managedMonitorIds = v.managedMonitorIds.filter((x) => x !== monitorId); v.virtualCount = v.managedMonitorIds.length; v.displayCount = v.physicalCount + v.virtualCount;
+        v.managedMonitorIds = v.managedMonitorIds.filter((x) => x !== monitorId); countVdd(v);
         return true;
       }
       const info = getSession(sessionId); if (!info || info.state !== 'connected') throw 'Session ended';
       if (!info.canRemoveVirtualDisplay || !(info.managedVirtualIds || []).includes(monitorId)) throw '[td:vdd.denied] Not a managed virtual display';
       const monitors = info.monitors.filter((m) => m.id !== monitorId);
+      if (!monitors.length || info.monitors.find((m) => m.id === monitorId)?.isPrimary) throw '[td:vdd.primaryMonitor] Cannot remove the primary monitor';
+      const pending = pendingModes.get(sessionId);
+      if (pending?.monitorId === monitorId) { clearTimeout(pending.timer); pendingModes.delete(sessionId); }
+      const modeState = Object.assign({}, info.modeState);
+      delete modeState[monitorId];
       const r = regOf(readWins(), sessionId);
       for (const w of Object.keys(r.wins)) r.wins[w] = r.wins[w].filter((m) => m !== monitorId);
+      const closed = settleWindows(r, monitors);
       writeWins(Object.assign(readWins(), { [sessionId]: r }));
-      const ds = monitors.length ? 'ready' : 'waitingDisplay';
-      const next = updateSession(sessionId, { monitors, activeMonitorId: monitors.length ? monitors[0].id : null, displayState: ds, managedVirtualIds: info.managedVirtualIds.filter((x) => x !== monitorId), epoch: (info.epoch || 1) + 1 });
-      emit('tailnet://desktop-state', { sessionId, desktop: next.activeDesktop || 'default', displayState: ds, controllable: !!monitors.length && !next.viewOnly, uipiBlocked: false, epoch: next.epoch });
+      const me = P.get('sessionId') === sessionId ? TD.mock._label || P.get('win') : null;
+      const next = updateSession(sessionId, { monitors, modeState, activeMonitorId: monitors[0].id, displayState: 'ready', managedVirtualIds: info.managedVirtualIds.filter((x) => x !== monitorId), epoch: (info.epoch || 1) + 1 });
+      dropLostScreens(next);
+      emit('tailnet://desktop-state', { sessionId, desktop: next.activeDesktop || 'default', displayState: 'ready', controllable: !next.viewOnly, uipiBlocked: false, epoch: next.epoch });
       saveReg(sessionId, r);
+      if (pending?.monitorId === monitorId) modeResult(next, { requestId: pending.requestId, monitorId, ok: false, code: 'unknownMonitor' }, null);
+      for (const w of closed) if (w === me) setTimeout(() => window.close()); else closeNamed(winName(sessionId, w));
       return true;
     },
     async open_viewer_window({ sessionId, monitorId, monitorIds, replacement }) {
@@ -1057,9 +1702,23 @@
       delete r.wins[w];
       saveReg(sessionId, r);
       // 마지막 창이 닫힐 때만 세션 종료
-      if (!Object.keys(r.wins).length && getSession(sessionId) && getSession(sessionId).state === 'connected') await handlers.disconnect_session({ sessionId });
+      if (!Object.keys(r.wins).length && isLive(getSession(sessionId))) await handlers.disconnect_session({ sessionId });
       if (w === me) window.close(); else closeNamed(winName(sessionId, w));
       return true;
+    },
+    async get_viewer_metrics({ sessionId, monitorId }) {
+      const info = getSession(sessionId);
+      const ids = regOf(readWins(), sessionId).wins[myLabel(sessionId)];
+      if (!info || !ids) throw 'Wrong viewer';
+      if (monitorId != null && !ids.includes(monitorId)) throw 'Wrong monitor';
+      const peer = state.tailnet.peers.find(p => p.peerId === info.peerId);
+      return {
+        rttMs: info.state === 'connected' ? peer?.latencyMs ?? null : null,
+        queueP50Us: null, queueP95Us: null, powerSaving: false,
+        videoFpsTenths: null, videoBitsPerSecond: null,
+        effectiveQuality: info.quality,
+        effectiveFps: info.targetFps,
+      };
     },
     async get_session_info({ sessionId, monitorId }) {
       const info = getSession(sessionId); if (!info) return null;
@@ -1105,12 +1764,35 @@
       if (info.viewOnly) throw 'unauthorized: view only';
       const fileName = String(localPath || '').split(/[\\/]/).pop() || 'file.bin';
       if (/[:*?"<>|]/.test(fileName)) throw 'invalid file name';
-      const size = /\.zip$/i.test(fileName) ? 186 * 1024 * 1024 : 12 * 1024 * 1024 + (fileName.length * 77777);
-      const t = { transferId: 'tx-' + (tSeq++), sessionId, isHost: false, direction: 'send', fileName, bytesSent: 0, totalBytes: size, bytesPerSec: 0, state: 'transferring', savedName: null, error: null };
-      if (transfers.size >= 64) transfers.delete(transfers.keys().next().value); // TransferHistory 최대 64건
-      transfers.set(t.transferId, Object.assign({ fail: /fail/i.test(fileName) }, t));
-      setTimeout(() => fileTick(t.transferId), 150);
-      return t;
+      return startFileSend(sessionId, fileName);
+    },
+    async prepare_copied_files({ sessionId }) {
+      const owner = copiedOwner(sessionId);
+      copiedGrant = null;
+      if (P.get('clipfiles') === 'busy') throw '[td:clipboardFiles.busy] Try again shortly';
+      if (P.get('clipfiles') === 'blocked') throw '[td:clipboardFiles.blocked] Copy files allowed for sharing';
+      if (copiedError) throw copiedError;
+      if (!copiedNames.length) throw '[td:clipboardFiles.empty] Copy local files first';
+      if (P.get('clipfiles') === 'unsupported') throw '[td:clipboardFiles.unsupported] Copy local files only';
+      const ticket = newRequestId();
+      copiedGrant = { ...owner, ticket, expires: Date.now() + 10000 };
+      return { ticket, files: copiedNames.map(name => ({ name, sizeBytes: mockFileSize(name) })) };
+    },
+    async send_copied_files({ sessionId, ticket }) {
+      const grant = copiedGrant;
+      if (!grant || grant.ticket !== ticket || grant.sessionId !== sessionId) throw copiedChanged;
+      copiedGrant = null;
+      const owner = copiedOwner(sessionId);
+      if (Date.now() >= grant.expires || Object.keys(owner).some(key => owner[key] !== grant[key])) throw copiedChanged;
+      let slots = 8;
+      for (const t of transfers.values()) if (['queued', 'selecting', 'hashing', 'transferring'].includes(t.state)) slots--;
+      if (copiedNames.length > slots) throw 'File transfer busy';
+      return copiedNames.map(name => startFileSend(sessionId, name));
+    },
+    async discard_copied_files({ sessionId, ticket }) {
+      if (copiedGrant && copiedGrant.sessionId === sessionId && copiedGrant.ticket === ticket
+        && copiedGrant.label === myLabel(sessionId)) copiedGrant = null;
+      return null;
     },
     async cancel_file_transfer({ transferId }) {
       const t = transfers.get(transferId); if (!t || !['selecting', 'hashing', 'transferring'].includes(t.state)) return false;
@@ -1179,7 +1861,10 @@
       return { ...t, timer: undefined };
     },
     async list_session_transfers({ sessionId }) {
-      return Array.from(transfers.values()).filter((x) => x.sessionId === sessionId).slice(-20).reverse().map((x) => { const o = Object.assign({}, x); delete o.timer; delete o.fail; return o; });
+      let completed = 0;
+      return Array.from(transfers.values()).reverse().filter(x => x.sessionId === sessionId &&
+        (!['done', 'failed', 'cancelled'].includes(x.state) || ++completed <= 20))
+        .map(({ timer, fail, ...dto }) => dto);
     },
     async set_peer_alias({ peerId, alias }) {
       if (!state.tailnet.peers.some((p) => p.peerId === peerId)) throw 'peer not verified in current tailnet: ' + peerId;
@@ -1192,6 +1877,7 @@
     /* v1.1.0 polish: 런처 목록에서 PC 숨기기 — 갱신된 UiPreferences 반환 (정규화는 normPrefs) */
     async set_peer_hidden({ peerId, hidden }) {
       if (P.has('sessionId')) throw 'Launcher required';
+      openGate();
       if (P.get('preffail') === '1') throw '[td:prefs.failed] Settings could not be saved';
       const id = typeof peerId === 'string' ? peerId.trim() : '';
       const cur = state.prefs.hiddenPeerIds;
@@ -1200,34 +1886,118 @@
     },
     async set_hidden_peers({ peerIds }) {
       if (P.has('sessionId')) throw 'Launcher required';
+      openGate();
       if (P.get('preffail') === '1') throw '[td:prefs.failed] Settings could not be saved';
       if (!Array.isArray(peerIds)) throw 'Invalid peer';
       TD.mock.hiddenCalls.push({ cmd: 'set_hidden_peers', peerIds: peerIds.slice() });
       return savePrefs(Object.assign({}, state.prefs, { hiddenPeerIds: peerIds }));
     },
-    async set_magnetic_snap({ enabled }) { return savePrefs(Object.assign({}, state.prefs, { magneticSnap: !!enabled })); },
+    /* PC별 접근 제어 — 발신 연결 잠금: 갱신된 UiPreferences 반환 · 진행 중인 세션은 그대로 */
+    async set_peer_locked({ peerId, locked }) {
+      if (P.has('sessionId')) throw 'Launcher required';
+      if (P.get('preffail') === '1') throw '[td:prefs.failed] Settings could not be saved';
+      TD.mock.accessCalls.push({ cmd: 'set_peer_locked', peerId, locked });
+      const rest = state.prefs.lockedPeerIds.filter((x) => x !== peerId);
+      return savePrefs(Object.assign({}, state.prefs, { lockedPeerIds: locked ? rest.concat(peerId) : rest }));
+    },
+    /* 수신 정책: 갱신된 DeviceAccess 반환. 저장한 뒤 실제 적용되는 정책으로 세션 · 승인 요청 · 기억을 정리(enforceInbound) */
+    async set_peer_inbound_policy({ peerId, policy }) {
+      if (P.has('sessionId')) throw 'Launcher required';
+      if (!INBOUND.includes(policy)) throw 'Invalid policy';
+      if (!supportsRemember || P.get('rulefail') === '1') throw '[td:peer.policyUnavailable] Access rule could not be saved';
+      const data = deviceData();
+      const prev = data.host.peerRules.find((rule) => currentRule(rule, peerId));
+      const p = state.tailnet.peers.find((x) => x.peerId === peerId);
+      if (policy !== 'default' && !p) throw 'peer not verified in current tailnet: ' + peerId;
+      TD.mock.accessCalls.push({ cmd: 'set_peer_inbound_policy', peerId, policy });
+      const keepViewOnly = !!(prev && prev.viewOnlyOnly);
+      data.host.peerRules = data.host.peerRules.filter((rule) => !currentRule(rule, peerId));
+      if (policy !== 'default' || keepViewOnly) {
+        data.host.peerRules.push({
+          network: state.tailnet.tailnetName, peerId,
+          peerName: p ? p.hostName : (prev?.peerName || peerId),
+          peerIp: p ? p.tailscaleIp : (prev?.peerIp || ''),
+          policy,
+          viewOnlyOnly: keepViewOnly,
+          updatedAtUnix: nowSeconds(),
+        });
+      }
+      return enforceInbound(data);
+    },
+    async set_peer_tag_policy({ policy }) {
+      const data = deviceData(), host = data.host;
+      openGate(syncWeakenGate(host.peerRules));
+      if (!supportsRemember || legacyTags || !host.peerTagPolicySupported || !tagPolicy(host) || P.get('rulefail') === '1') throw 'Peer tag policy unavailable';
+      if (!TD.peerTags.valid(policy)) throw 'Invalid peer tag policy';
+      const normalized = {
+        network: policy.network,
+        dnsSuffix: policy.dnsSuffix,
+        tags: policy.tags.slice(),
+        blockedTags: policy.blockedTags?.slice() || [],
+        disabled: !!policy.disabled,
+      };
+      if (policy.inactiveTags?.length) normalized.inactiveTags = policy.inactiveTags.slice();
+      const prior = host.peerTagPolicy;
+      const needsNetwork = TD.peerTags.restricted(normalized)
+        || (normalized.network && (normalized.network !== prior.network || normalized.dnsSuffix !== prior.dnsSuffix));
+      if (needsNetwork && !sameTailnet(state.tailnet, normalized)) throw 'Tailnet changed';
+      if (TD.peerTags.sameRules(prior, normalized)) return accessDto(host);
+      if (hostSess && !hostSess.privacyPaused && tagPolicyLoosens(normalized, prior)) {
+        throw '[td:settings.locked] Settings are locked during this session';
+      }
+      host.peerTagPolicy = normalized;
+      saveDevices(data);
+      TD.mock.accessCalls.push({ cmd: 'set_peer_tag_policy', policy: host.peerTagPolicy });
+      pushSecurityLog({ event: 'peerTagPolicyChanged', detail: TD.peerTags.restricted(normalized) ? 'restricted' : 'disabled' });
+      // The service invalidates remote leases only, including when the new rule ends a session.
+      if (settingsProof?.remote) dropUnlock(state.host.settingsAccess);
+      await enforceTags(host);
+      toldHost();
+      return accessDto(host);
+    },
+    /* 기본 수신 정책: 갱신된 DeviceAccess 반환 */
+    async set_default_inbound_policy({ policy }) {
+      if (P.has('sessionId')) throw 'Launcher required';
+      if (!DEFAULT_INBOUND.includes(policy)) throw 'Invalid policy';
+      if (!supportsRemember || P.get('rulefail') === '1') throw '[td:peer.policyUnavailable] Access rule could not be saved';
+      TD.mock.accessCalls.push({ cmd: 'set_default_inbound_policy', policy });
+      const data = deviceData();
+      data.host.defaultInboundPolicy = policy;
+      return enforceInbound(data);
+    },
+    async set_magnetic_snap({ enabled }) { savePrefs(Object.assign({}, state.prefs, { magneticSnap: !!enabled })); return windowPrefs(); },
     async set_toolbar_click_only({ enabled }) {
       if (P.get('preffail') === '1') throw '[td:prefs.failed] Settings could not be saved';
       savePrefs({ ...state.prefs, toolbarClickOnly: !!enabled });
       return windowPrefs();
     },
+    async set_monitor_bar_collapsed({ enabled }) {
+      if (P.get('preffail') === '1') throw '[td:prefs.failed] Settings could not be saved';
+      savePrefs(state.prefs, { monitorBarCollapsed: !!enabled });
+      return windowPrefs();
+    },
+    async set_auto_copy_sent_file_path({ enabled }) {
+      if (P.get('preffail') === '1') throw '[td:prefs.failed] Settings could not be saved';
+      savePrefs({ ...state.prefs, autoCopySentFilePath: !!enabled });
+      return windowPrefs();
+    },
     async set_auto_start({ enabled }) {
-      if (P.has('sessionId')) throw 'Main window only';
       await sleep(Number(P.get('qabusy')) || 0);
       if (P.get('autostart') === 'notInstalled') throw '[td:autostart.notInstalled]';
       if (enabled && P.get('autostart') === 'disabled') throw '[td:autostart.disabled] Enable TailnetDesk in Windows Startup apps';
       return savePrefs(Object.assign({}, state.prefs, { autoStartWithWindows: !!enabled }));
     },
-    async set_allow_uac_control({ enabled }) {
-      if (P.has('sessionId')) throw 'Main window only';
+    async set_allow_uac_control({ enabled, state: shown }) {
       await sleep(Number(P.get('qabusy')) || 0);
       if (!state.service || !state.service.runningAsSystem) throw '[td:service.unavailable] Service unavailable';
       if (P.get('uacfail') === 'admin') throw '[td:host.adminRequired] An administrator configured this host';
+      const how = await confirmOption(shown);
       const next = !!enabled;
       state.host.allowUacControl = next;
       state.host.uacControlReady = next;
       writeStoredUac(next);
       savePrefs(Object.assign({}, state.prefs, { allowUacControl: next }));
+      if (how === 'lost') throw '[td:prelogin.timeout] Elevated configuration timed out; verify current status';
       const dto = hostDto();
       emit('tailnet://host-state-changed', JSON.parse(JSON.stringify(dto)));
       return dto;
@@ -1246,17 +2016,28 @@
       await sleep(Number(P.get('qabusy')) || 0);
       if (prefs && prefs.language && !['system', 'ko', 'en', 'zh', 'ja'].includes(prefs.language)) throw 'Invalid language';
       if (P.get('preffail') === '1') throw '[td:prefs.failed] Settings could not be saved';
+      // A viewer only saves its magnifier, like the app. The rest of its form is ignored.
+      if (viewerId) {
+        const { loupeShape, loupeSize, loupeZoom } = Object.assign({}, state.prefs, prefs || {});
+        savePrefs(Object.assign({}, state.prefs, { loupeShape, loupeSize, loupeZoom }));
+        return windowPrefs();
+      }
       // 절대 경로(fileReceiveDir)는 set_file_receive_dir(60초 1회성 후보 검증)로만 바뀜 — 일반 저장은 무시
       return savePrefs(Object.assign({}, state.prefs, prefs || {}, {
-        toolbarClickOnly: state.prefs.toolbarClickOnly, magneticSnap: state.prefs.magneticSnap, fileReceiveDir: state.prefs.fileReceiveDir, autoStartWithWindows: state.prefs.autoStartWithWindows, allowUacControl: state.prefs.allowUacControl, allowHostCurtain: state.prefs.allowHostCurtain,
+        toolbarClickOnly: state.prefs.toolbarClickOnly, magneticSnap: state.prefs.magneticSnap, fileReceiveDir: state.prefs.fileReceiveDir, autoStartWithWindows: state.prefs.autoStartWithWindows, allowUacControl: state.prefs.allowUacControl, allowHostCurtain: state.prefs.allowHostCurtain, allowHevc: state.prefs.allowHevc,
         hiddenPeerIds: state.prefs.hiddenPeerIds, // 숨긴 PC 는 set_peer_hidden · set_hidden_peers 로만 바뀜
+        lockedPeerIds: state.prefs.lockedPeerIds, // 연결 잠금은 set_peer_locked 로만 바뀜
+        ...Object.fromEntries(HOST_OPTIONS.map((option) => [option, state.prefs[option]])), // set_host_option
       }));
     },
     /* ---------- v0.3 (§10) ---------- */
     async update_viewer_toolbar({ hiddenToolbarItems }) {
       if (!Array.isArray(hiddenToolbarItems) || hiddenToolbarItems.some((x) => !TOOLBAR_IDS.includes(x))) throw 'Invalid toolbar item';
-      return savePrefs(Object.assign({}, state.prefs, { hiddenToolbarItems, toolbarDefaultsV2: true }));
+      savePrefs(Object.assign({}, state.prefs, { hiddenToolbarItems, toolbarDefaultsV2: true }));
+      return windowPrefs();
     },
+    // The preview leaves the real clipboard alone.
+    async copy_text({ text }) { if (!text) throw '[td:clipboard.empty] Nothing available to share'; },
     async clipboard_push({ sessionId }) {
       const info = getSession(sessionId); if (!info || info.state !== 'connected') throw 'Session ended';
       if (info.privacyPaused) throw '[td:privacy.paused] Host paused screen sharing';
@@ -1273,6 +2054,8 @@
       emitTransfer({ sessionId, direction: 'receive', kind: 'image', bytes: 182344, width: 1280, height: 720 });
       return true;
     },
+    // The preview has no clipboard of its own to send before a paste.
+    async clipboard_sync_for_paste() { return false; },
     async set_clipboard_sync({ sessionId, enabled }) {
       const info = getSession(sessionId); if (!info || info.state !== 'connected') throw 'Session ended';
       info.clipboardAutoSync = !!enabled;
@@ -1280,20 +2063,37 @@
       emitClipboardSync(sessionId, info.clipboardAutoSync);
       return true;
     },
+    async acknowledge_service_receipt({ transferId }) {
+      if (!transferId.startsWith('service-receipt:')) throw 'Not a service receipt';
+      TD.mock.shownReceipts.add(transferId);
+    },
     async open_transfer_folder({ transferId }) {
       if (!transfers.get(transferId)) throw '[td:transfer.notFound] Download no longer exists';
       TD.mock.folderOpened.push(transferId);
       return true;
     },
+    async copy_remote_transfer_path({ sessionId, transferId }) {
+      checkSentFile(sessionId, transferId, 'remoteFileHandoff', 'Remote file request requires host update');
+      if (TD.mock.handOffDelay) await sleep(TD.mock.handOffDelay);
+      if (TD.mock.handOffError) throw TD.mock.handOffError;
+      TD.mock.remoteCopied.push(transferId);
+      return true;
+    },
+    async drop_remote_transfer({ sessionId, transferId, monitorId, normX, normY }) {
+      checkSentFile(sessionId, transferId, 'remoteFileHandoff', 'Remote file request requires host update');
+      if (TD.mock.handOffDelay) await sleep(TD.mock.handOffDelay);
+      if (TD.mock.handOffError) throw TD.mock.handOffError;
+      TD.mock.remoteDrops.push({ transferId, monitorId, normX, normY });
+      return true;
+    },
+    async drag_transfer_out({ transferId }) {
+      const x = transfers.get(transferId);
+      if (!x || x.direction !== 'receive' || x.state !== 'done') throw 'Unknown transfer';
+      TD.mock.draggedOut.push(transferId);
+      return true;
+    },
     async reveal_remote_transfer({ sessionId, transferId }) {
-      const check = () => {
-        const info = getSession(sessionId);
-        if (!myLabel(sessionId) || info?.state !== 'connected') throw 'Session unavailable';
-        if (!info.capabilities.includes('remoteFileReveal')) throw 'Remote folder reveal requires host update';
-        if (info.viewOnly || info.displayState !== 'ready' || info.activeDesktop !== 'default') throw 'File receive requires control';
-        const x = transfers.get(transferId);
-        if (!x || x.isHost || x.sessionId !== sessionId || x.direction !== 'send' || x.state !== 'done') throw 'Unknown transfer';
-      };
+      const check = () => checkSentFile(sessionId, transferId, 'remoteFileReveal', 'Remote folder reveal requires host update');
       check();
       if (TD.mock.revealDelay) { await sleep(TD.mock.revealDelay); check(); }
       if (TD.mock.revealError) throw TD.mock.revealError;
@@ -1306,26 +2106,29 @@
       return true;
     },
     /* ---------- v1.1.0 (계약 §4.1): 수신 세션 끊기 · 클라이언트 화면 가리기 · 호스트 화면 가리기 허용 ---------- */
-    async disconnect_host_session() {
-      if (P.has('sessionId')) throw 'Main window only';
+    async disconnect_host_session({ sessionId }) {
       await sleep(Number(P.get('qabusy')) || 0);
-      if (!hostSess) return false;
+      if (!hostSess || sessionId !== hostSess.sessionId) throw '[td:host.sessionOver] That session is already over';
       const gone = Object.assign({}, hostSess, { state: 'disconnected', privacyPaused: false, hostCurtainActive: false });
       hostSess = null;
+      endTransfers(sessionId);
       TD.mock.hostDisconnects += 1;
       emit('tailnet://session-state', gone);
+      // The time of the timer passed during the connection, so remote access ends with it.
+      if (state.host.enabled && state.host.hostDisarmAtUnix != null && state.host.hostDisarmAtUnix <= nowSeconds()) {
+        Object.assign(state.host, { enabled: false, firewallRuleActive: false, hostDisarmAtUnix: null });
+        emit('tailnet://host-state-changed', JSON.parse(JSON.stringify(hostDto())));
+      }
       return true;
     },
-    async set_host_privacy_paused({ paused }) {
-      if (P.has('sessionId')) throw 'Main window only';
+    async set_host_privacy_paused({ paused, sessionId, pause }) {
       await sleep(Number(P.get('qabusy')) || 0);
       if (P.get('privacyfail') === '1') throw '[td:service.unavailable] Service unavailable';
-      if (!hostSess) return null;
-      setHostPrivacy(!!paused);
-      return Object.assign({}, hostSess);
+      if (!paused && sessionId !== hostSess?.sessionId) throw '[td:host.sessionOver] That session is already over';
+      if (!paused) samePause(pause);
+      return !!setHostPrivacy(!!paused);
     },
     async set_allow_host_curtain({ enabled }) {
-      if (P.has('sessionId')) throw 'Main window only';
       await sleep(Number(P.get('qabusy')) || 0);
       if (P.get('curtainfail') === 'admin') throw '[td:host.adminRequired] An administrator configured this host';
       const next = !!enabled;
@@ -1346,6 +2149,138 @@
       const dto = hostDto();
       emit('tailnet://host-state-changed', JSON.parse(JSON.stringify(dto)));
       return dto;
+    },
+    async set_allow_hevc({ enabled }) {
+      await sleep(Number(P.get('qabusy')) || 0);
+      if (!state.service || !state.service.runningAsSystem) throw '[td:service.unavailable] Service unavailable';
+      if (P.get('hevcfail') === 'admin') throw '[td:host.adminRequired] An administrator configured this host';
+      const next = !!enabled;
+      state.host.allowHevc = next;
+      savePrefs(Object.assign({}, state.prefs, { allowHevc: next }));
+      const dto = hostDto();
+      emit('tailnet://host-state-changed', JSON.parse(JSON.stringify(dto)));
+      return dto;
+    },
+    async get_pre_login_status() {
+      const running = !!(state.service && state.service.runningAsSystem);
+      return {
+        preLoginAccessEnabled: running && !!state.host.preLoginAccessEnabled,
+        settingsScope: running ? (state.host.settingsScope || 'user') : 'user',
+        tailscaleUnattended: state.host.tailscaleUnattended || 'unavailable',
+        unattendedPinConfigured: !!state.host.unattendedPinConfigured,
+        allowUacControl: running && !!state.host.allowUacControl,
+        serviceRunning: running,
+      };
+    },
+    async set_host_option({ option, enabled, state: shown }) {
+      await sleep(Number(P.get('qabusy')) || 0);
+      if (!HOST_OPTIONS.includes(option) || typeof enabled !== 'boolean') throw 'invalid args `option` for command `set_host_option`';
+      if (P.get('preffail') === '1') throw '[td:prefs.failed] Settings could not be saved';
+      const how = await confirmOption(shown);
+      state.host[option] = enabled;
+      savePrefs(Object.assign({}, state.prefs, { [option]: enabled }));
+      if (how === 'lost') throw '[td:prelogin.timeout] Elevated configuration timed out; verify current status';
+      const dto = hostDto();
+      emit('tailnet://host-state-changed', JSON.parse(JSON.stringify(dto)));
+      return dto;
+    },
+    async set_pre_login_access({ enabled, state: shown }) {
+      await sleep(Number(P.get('qabusy')) || 0);
+      if (!state.service || !state.service.runningAsSystem) throw '[td:service.unavailable] Service unavailable';
+      const fail = P.get('preloginfail');
+      if (fail === 'cancel') throw '[td:prelogin.uacCancelled] UAC elevation cancelled';
+      if (fail === 'notElevated') throw '[td:prelogin.notElevated] Administrator elevation required';
+      if (fail === 'blocked') throw '[td:prelogin.policyBlocked] Tailscale UnattendedMode is blocked by policy';
+      if (fail === 'tailscale') throw '[td:prelogin.tailscaleUnavailable] Tailscale Unattended configuration failed';
+      if (fail === 'failed') throw '[td:prelogin.failed] Failed to update pre-login remote access';
+      const want = !!enabled;
+      if (want) sameState(shown);
+      if (fail === 'unclear' && want) {
+        TD.mock.simulateUnchecked(true);
+        throw '[td:prelogin.unclear] Pre-login remote access may be on or off; check again';
+      }
+      // answered: only the elevated helper took too long. The service still answers, with the old value.
+      if (fail === 'timeout' || fail === 'answered') {
+        if (fail === 'timeout') TD.mock.simulateUnchecked(true);
+        throw '[td:prelogin.timeout] Elevated configuration timed out; verify current status';
+      }
+      if (want) {
+        if (!state.host.unattendedPinConfigured) throw '[td:prelogin.pinRequired] Set an unattended PIN first';
+        if (state.host.tailscaleUnattended === 'blockedByPolicy') throw '[td:prelogin.policyBlocked] Tailscale UnattendedMode is blocked by policy';
+        if (state.host.tailscaleUnattended === 'disabled') state.host.tailscaleUnattended = 'enabled';
+        state.host.enabled = true;
+        state.host.allowUacControl = true;
+        state.host.uacControlReady = true;
+        state.host.preLoginAccessEnabled = true;
+        state.host.settingsScope = 'admin';
+      } else {
+        state.host.preLoginAccessEnabled = false;
+        state.host.settingsScope = 'user';
+        // Never force-disable Tailscale unattended or allowUacControl.
+      }
+      const dto = hostDto();
+      emit('tailnet://host-state-changed', JSON.parse(JSON.stringify(dto)));
+      return dto;
+    },
+    async enable_tailscale_unattended() {
+      await sleep(Number(P.get('qabusy')) || 0);
+      const fail = P.get('tsfail');
+      if (fail === 'cancel') throw '[td:prelogin.uacCancelled] UAC elevation cancelled';
+      if (fail === 'timeout') throw '[td:prelogin.timeout] Elevated configuration timed out; verify current status';
+      if (fail === 'blocked' || state.host.tailscaleUnattended === 'blockedByPolicy') {
+        throw '[td:prelogin.policyBlocked] Tailscale UnattendedMode is blocked by policy';
+      }
+      if (fail === 'unavailable') throw '[td:prelogin.tailscaleUnavailable] Tailscale Unattended configuration failed';
+      state.host.tailscaleUnattended = 'enabled';
+      const dto = hostDto();
+      emit('tailnet://host-state-changed', JSON.parse(JSON.stringify(dto)));
+      return dto;
+    },
+    /* ---------- v1.2 수동 업데이트 확인 (설정 → 정보 직접 클릭 시 1회 · 자동 호출 없음) ---------- */
+    async check_for_update({ lang }) {
+      if (P.has('sessionId')) throw 'Launcher required';
+      const normLang = ['ko', 'en', 'zh', 'ja'].includes(lang) ? lang : 'en';
+      const downloadUrl = 'https://shrimpdev.win/' + normLang + '/programs/tailnet-desk/';
+      TD.mock.updateChecks.push({ lang: lang || null, resolvedLang: normLang });
+      await sleep(TD.mock.updateDelay || Number(P.get('qabusy')) || 0);
+      const mode = TD.mock.updateMode || 'upToDate';
+      if (mode === 'error') throw '[td:update.failed] Update check failed';
+      if (mode === 'busy') throw '[td:update.busy] Update check already in progress';
+      if (mode === 'cooldown') throw '[td:update.cooldown] Please wait before checking again';
+      if (mode === 'available') {
+        const sampleNotes = {
+          ko: ['HEVC(H.265) 하드웨어 인코딩 지원 추가', '재부팅 후 로그인 전 원격 접속 1클릭 설정 지원', '보안 화면 및 다중 모니터 안정성 개선'],
+          en: ['Added HEVC (H.265) hardware encoding support', 'Added 1-click pre-login remote access setup after reboot', 'Improved secure desktop and multi-monitor stability'],
+          zh: ['新增 HEVC (H.265) 硬件编码支持', '新增重启后登录前远程访问一键配置', '改进安全桌面和多显示器稳定性'],
+          ja: ['HEVC (H.265) ハードウェアエンコードに対応', '再起動後のサインイン前リモート接続のワンクリック設定を追加', 'セキュアデスクトップとマルチモニターの安定性を向上'],
+        };
+        const base = {
+          status: 'updateAvailable',
+          currentVersion: '1.4.0',
+          latestVersion: '1.4.1',
+          date: '2026-12-21',
+          notes: sampleNotes[normLang],
+          downloadUrl,
+        };
+        return Object.assign(base, TD.mock.updatePayload || {}, { downloadUrl });
+      }
+      const base = {
+        status: 'upToDate',
+        currentVersion: '1.4.0',
+        latestVersion: '1.4.0',
+        date: '2026-12-21',
+        notes: [],
+        downloadUrl,
+      };
+      return Object.assign(base, TD.mock.updatePayload || {}, { downloadUrl });
+    },
+    async open_update_download_page({ lang }) {
+      if (P.has('sessionId')) throw 'Launcher required';
+      if (TD.mock.updateOpenFail) throw '[td:update.openFailed] Failed to open download page';
+      const normLang = ['ko', 'en', 'zh', 'ja'].includes(lang) ? lang : 'en';
+      const url = 'https://shrimpdev.win/' + normLang + '/programs/tailnet-desk/';
+      TD.mock.updateDownloads.push({ lang: normLang, url });
+      return null;
     },
     /* ---------- v1.1.0: 원격 해상도 (목록 → 적용 → 15초 안에 유지/되돌리기 → 원본 복원) ---------- */
     async list_remote_display_modes({ sessionId, monitorId }) {
@@ -1383,6 +2318,7 @@
         pendingModes.delete(sessionId);
         if (!cur) return;
         const now = modeState(cur, monitorId);
+        if (!now) { modeResult(cur, { requestId, monitorId, ok: false, code: 'unknownMonitor' }, null); return; } // removed by another window
         now.current = pending.previous;
         applyMode(cur, monitorId);
         modeResult(cur, { requestId, monitorId, ok: false, reverted: true, code: 'confirmTimeout' }, now);
@@ -1437,6 +2373,272 @@
       TD.mock.curtainSets.push({ sessionId, enabled: want, active: next.hostCurtainActive });
       emitCurtain(next, reason);
       return { requestId, active: next.hostCurtainActive, allowed: !!next.canHostCurtain, reason };
+    },
+    /* ---------- v1.3 Wave 2 동결 계약 (17개 커맨드) ---------- */
+    async set_auto_lock_on_disconnect({ enabled }) {
+      await sleep(Number(P.get('qabusy')) || 0);
+      state.host.autoLockOnDisconnect = !!enabled;
+      pushSecurityLog({ event: 'autoLockChanged', detail: enabled ? 'enabled' : 'disabled' });
+      const dto = hostDto();
+      emit('tailnet://host-state-changed', JSON.parse(JSON.stringify(dto)));
+      return dto;
+    },
+    async set_host_disarm_at({ disarmAtUnix }) {
+      await sleep(Number(P.get('qabusy')) || 0);
+      const val = disarmAtUnix == null ? null : Math.floor(Number(disarmAtUnix));
+      if (val != null && (!Number.isFinite(val) || val <= 0)) throw '[td:host.invalidDisarmTime] Choose a time in the future';
+      state.host.hostDisarmAtUnix = val;
+      pushSecurityLog({ event: 'disarmTimerChanged', detail: val ? 'enabled' : 'disabled' });
+      const dto = hostDto();
+      emit('tailnet://host-state-changed', JSON.parse(JSON.stringify(dto)));
+      return dto;
+    },
+    async set_allow_ghost_pointer({ enabled }) {
+      await sleep(Number(P.get('qabusy')) || 0);
+      const next = !!enabled;
+      state.host.allowGhostPointer = next;
+      const all = readSessions();
+      for (const info of Object.values(all)) info.ghostPointerEnabled = next;
+      writeSessions(all);
+      const dto = hostDto();
+      emit('tailnet://host-state-changed', JSON.parse(JSON.stringify(dto)));
+      return dto;
+    },
+    async set_peer_view_only({ peerId, viewOnlyOnly }) {
+      if (P.has('sessionId')) throw 'Launcher required';
+      if (!supportsRemember || P.get('rulefail') === '1') throw '[td:peer.policyUnavailable] Access rule could not be saved';
+      const data = deviceData();
+      const prev = data.host.peerRules.find((rule) => currentRule(rule, peerId));
+      const p = state.tailnet.peers.find((x) => x.peerId === peerId);
+      if (viewOnlyOnly && !p && !prev) throw 'peer not verified in current tailnet: ' + peerId;
+      const nextCap = !!viewOnlyOnly;
+      const policy = prev ? prev.policy : 'default';
+      TD.mock.accessCalls.push({ cmd: 'set_peer_view_only', peerId, viewOnlyOnly: nextCap });
+      data.host.peerRules = data.host.peerRules.filter((rule) => !currentRule(rule, peerId));
+      if (policy !== 'default' || nextCap) {
+        data.host.peerRules.push({
+          network: state.tailnet.tailnetName, peerId,
+          peerName: p ? p.hostName : (prev?.peerName || peerId),
+          peerIp: p ? p.tailscaleIp : (prev?.peerIp || ''),
+          policy,
+          viewOnlyOnly: nextCap,
+          updatedAtUnix: nowSeconds(),
+        });
+      }
+      let endedSession = false;
+      if (nextCap && hostSess && hostSess.peerId === peerId && !hostSess.viewOnly) {
+        const gone = Object.assign({}, hostSess, { state: 'disconnected', privacyPaused: false, hostCurtainActive: false });
+        hostSess = null;
+        endedSession = true;
+        emit('tailnet://session-state', gone);
+      }
+      pushSecurityLog({
+        event: 'peerViewOnlyChanged',
+        peerId,
+        peerName: p ? p.hostName : (prev?.peerName || peerId),
+        peerIp: p ? p.tailscaleIp : (prev?.peerIp || ''),
+        detail: nextCap ? 'enabled' : 'disabled',
+      });
+      return { deviceAccess: enforceInbound(data), endedSession }; // PeerViewOnlyResult in device_access.rs
+    },
+    async get_security_log() {
+      return { entries: securityLog.slice() };
+    },
+    async clear_security_log() {
+      securityLog = [{
+        id: nextLogId++,
+        tsUnix: nowSeconds(),
+        bucket: 'access',
+        event: 'cleared',
+        peerId: '',
+        peerName: '이 PC',
+        peerIp: '',
+        detail: '',
+        count: 1,
+      }];
+      return { entries: securityLog.slice() };
+    },
+    async get_diag_summary() {
+      const exportLines = [
+        '# TailnetDesk 진단 요약 (v1.4.0)',
+        '# 제외됨: 개인정보, 경로, IP, PIN, 클립보드',
+        '',
+        ...diagEntries.map((d) => `[${new Date(d.tsUnix * 1000).toISOString().slice(11, 16)}] ${d.rawCode}`),
+      ];
+      return {
+        bytesUsed: 4096,
+        bytesCap: 262144,
+        entries: diagEntries.slice(),
+        exportText: exportLines.join('\n'),
+        ...(state.hardwareEncoder.maxFailures ? { gpuBreaker: {
+          consecutiveFailures: state.hardwareEncoder.consecutiveFailures,
+          maxFailures: state.hardwareEncoder.maxFailures,
+          gpuAllowed: state.hardwareEncoder.gpuAllowed,
+          autoRecovered: state.hardwareEncoder.autoRecovered,
+        } } : {}),
+      };
+    },
+    async export_diag_summary_txt() {
+      TD.mock.diagExports += 1;
+      if (P.get('diagcancel') === '1') return { savedPathLabel: '', cancelled: true };
+      return { savedPathLabel: '문서\\tailnetdesk-diag-summary.txt', cancelled: false };
+    },
+    async get_totp_status() {
+      return Object.assign({}, state.host.totpStatus);
+    },
+    async start_totp_setup() {
+      const secretBase32 = genBase32();
+      const hostName = state.tailnet.selfHostName || 'TailnetDesk';
+      const otpauthUri = 'otpauth://totp/TailnetDesk:' + encodeURIComponent(hostName) + '?secret=' + secretBase32 + '&issuer=TailnetDesk';
+      return { secretBase32, otpauthUri, qrSvg: mockQrSvg(otpauthUri) };
+    },
+    async confirm_totp_setup({ secretBase32, code, mode }) {
+      const cleanSecret = String(secretBase32 || '').replace(/[\s-]+/g, '').toUpperCase();
+      if (!/^[A-Z2-7]{26,}$/.test(cleanSecret)) throw 'Invalid Base32 secret';
+      const cleanCode = String(code || '').replace(/\s+/g, '');
+      if (!/^\d{6}$/.test(cleanCode) || cleanCode === '000000') throw '[td:totp.invalidCode] OTP code does not match';
+      const nextMode = camelAuthMode(mode);
+      state.host.totpStatus = { configured: true, mode: nextMode, updatedAtUnix: nowSeconds() };
+      pushSecurityLog({ event: 'totpConfigured', detail: nextMode });
+      emit('tailnet://host-state-changed', JSON.parse(JSON.stringify(hostDto())));
+      return Object.assign({}, state.host.totpStatus);
+    },
+    async set_unattended_auth_mode({ mode }) {
+      const nextMode = camelAuthMode(mode);
+      if (nextMode !== 'pinOnly' && !state.host.totpStatus.configured) {
+        throw '[td:totp.notConfigured] Set up OTP before requiring it';
+      }
+      state.host.totpStatus = Object.assign({}, state.host.totpStatus, { mode: nextMode, updatedAtUnix: nowSeconds() });
+      pushSecurityLog({ event: 'unattendedAuthChanged', detail: nextMode });
+      emit('tailnet://host-state-changed', JSON.parse(JSON.stringify(hostDto())));
+      return Object.assign({}, state.host.totpStatus);
+    },
+    async disable_totp() {
+      state.host.totpStatus = { configured: false, mode: 'pinOnly', updatedAtUnix: nowSeconds() };
+      pushSecurityLog({ event: 'totpDisabled', detail: '' });
+      emit('tailnet://host-state-changed', JSON.parse(JSON.stringify(hostDto())));
+      return Object.assign({}, state.host.totpStatus);
+    },
+    async issue_one_time_code({ ttlSecs, viewOnly }) {
+      openGate();
+      const ttl = Math.max(60, Math.min(86400, Math.floor(Number(ttlSecs) || 7200)));
+      const now = nowSeconds();
+      const code = genOtc();
+      const item = {
+        id: 'otc-' + (otcSeq++),
+        code,
+        hint: code.slice(0, 4) + '-••••',
+        viewOnly: !!viewOnly,
+        createdAtUnix: now,
+        expiresAtUnix: now + ttl,
+      };
+      pruneOtc();
+      otcList.unshift(item);
+      pushSecurityLog({ event: 'oneTimeCodeIssued', detail: item.viewOnly ? 'viewOnly' : 'control' });
+      emit('tailnet://host-state-changed', JSON.parse(JSON.stringify(hostDto())));
+      return {
+        summary: { id: item.id, hint: item.hint, viewOnly: item.viewOnly, createdAtUnix: item.createdAtUnix, expiresAtUnix: item.expiresAtUnix },
+        code,
+      };
+    },
+    async list_one_time_codes() {
+      openGate();
+      return { codes: otcSummaries() };
+    },
+    async revoke_one_time_code({ id }) {
+      openGate();
+      otcList = pruneOtc().filter((item) => item.id !== id);
+      pushSecurityLog({ event: 'oneTimeCodeRevoked', detail: '' });
+      emit('tailnet://host-state-changed', JSON.parse(JSON.stringify(hostDto())));
+      return { codes: otcSummaries() };
+    },
+    async send_pointer_ping({ sessionId, monitorId, normX, normY }) {
+      const info = getSession(sessionId);
+      if (!info || info.state !== 'connected') throw 'Session ended';
+      if (info.privacyPaused || info.displayState !== 'ready') throw 'Pointer ping unavailable';
+      if (info.ghostPointerEnabled === false) throw '[td:pointer.unsupported] Host does not show a ghost pointer';
+      const nx = Math.max(0, Math.min(10000, Math.round(Number(normX) || 0)));
+      const ny = Math.max(0, Math.min(10000, Math.round(Number(normY) || 0)));
+      TD.mock.pointerPings.push({ sessionId, monitorId, normX: nx, normY: ny, at: Date.now() });
+      return true;
+    },
+    async get_settings_access() {
+      const sa = state.host.settingsAccess;
+      sa.hostUnix = nowSeconds();
+      syncWeakenGate();
+      return JSON.parse(JSON.stringify(sa));
+    },
+    async get_settings_protection() {
+      const sa = state.host.settingsAccess;
+      sa.hostUnix = nowSeconds();
+      syncWeakenGate();
+      return { policy: Object.assign({}, sa.policy), access: JSON.parse(JSON.stringify(sa)) };
+    },
+    async set_settings_protection({ expectedRevision, remote, local, fromService }) {
+      const sa = state.host.settingsAccess;
+      sameSide(fromService);
+      if (expectedRevision !== sa.policy.revision) {
+        throw '[td:settings.revisionConflict] Settings changed concurrently. Refresh and retry';
+      }
+      if (local && local !== 'off' && !sa.localAuthSupported) {
+        throw '[td:settings.serviceRequired] Local settings authentication requires the Windows service';
+      }
+      const next = { schemaVersion: 1, revision: sa.policy.revision + 1, remote: remote || 'allowAll', local: local || 'off' };
+      sa.hostUnix = nowSeconds();
+      // Only a real change ends the unlocks. Then the new policy asks at once.
+      if (next.remote !== sa.policy.remote || next.local !== sa.policy.local) {
+        sa.policy = next;
+        dropUnlock(sa);
+        pushSecurityLog({ event: 'settingsProtectionChanged', detail: '' });
+      }
+      emit('tailnet://host-state-changed', JSON.parse(JSON.stringify(hostDto())));
+      return { policy: Object.assign({}, sa.policy), access: JSON.parse(JSON.stringify(sa)) };
+    },
+    async unlock_settings({ pin, otp, fromService, pause }) {
+      sameSide(fromService);
+      samePause(pause != null && !hostSess?.privacyPaused ? -1 : pause); // over as well once it is resumed
+      const sa = state.host.settingsAccess;
+      if (otp && String(otp).replace(/[\s-]/g, '') === '000000') {
+        throw '[td:settings.invalidOtp] OTP code does not match';
+      }
+      if (pin && String(pin).trim() === '000000') {
+        throw '[td:settings.invalidCredentials] PIN or OTP does not match';
+      }
+      const remote = hostSess?.state === 'connected' && !hostSess.privacyPaused ? hostSess.sessionId : null;
+      const prior = settingsProof?.remote === remote ? settingsProof : null;
+      settingsProof = { remote, pin: !!pin || !!prior?.pin, totp: !!otp || !!prior?.totp };
+      sa.gate = { state: 'allowed' };
+      sa.leaseActive = true;
+      sa.hostUnix = nowSeconds();
+      pushSecurityLog({ event: 'settingsUnlockOk', detail: 'local' });
+      emit('tailnet://host-state-changed', JSON.parse(JSON.stringify(hostDto())));
+      return JSON.parse(JSON.stringify(sa));
+    },
+    async lock_settings() {
+      const sa = state.host.settingsAccess;
+      dropUnlock(sa);
+      sa.hostUnix = nowSeconds();
+      emit('tailnet://host-state-changed', JSON.parse(JSON.stringify(hostDto())));
+      return JSON.parse(JSON.stringify(sa));
+    },
+    async recover_settings_protection({ clearCredentials, fromService }) {
+      sameSide(fromService);
+      const sa = state.host.settingsAccess;
+      state.host.enabled = false;
+      sa.policy = { schemaVersion: 1, revision: sa.policy.revision + 1, remote: 'allowAll', local: 'off' };
+      dropUnlock(sa);
+      // ?recoverpin=works : the service can read the PIN again and keeps it, once.
+      const pinKept = P.get('recoverpin') === 'works' && clearCredentials && !TD.mock.pinKeptOnce;
+      if (pinKept) TD.mock.pinKeptOnce = true;
+      if (clearCredentials && !pinKept) {
+        state.host.unattendedPinConfigured = false;
+        state.host.totpStatus = { configured: false, mode: 'pinOnly', updatedAtUnix: nowSeconds() };
+      }
+      sa.hostUnix = nowSeconds();
+      pushSecurityLog({ event: 'settingsProtectionRecovered', detail: clearCredentials ? 'clearCredentials' : 'policyOnly' });
+      emit('tailnet://host-state-changed', JSON.parse(JSON.stringify(hostDto())));
+      if (pinKept) throw '[td:settings.recoveryPinWorks] Settings protection recovered; the unattended PIN was kept';
+      return { policy: Object.assign({}, sa.policy), access: JSON.parse(JSON.stringify(sa)) };
     },
   };
 
@@ -1518,68 +2720,152 @@
     applyMode(info, pending.monitorId);
     if (code !== 'silent') modeResult(info, { requestId: pending.requestId, monitorId: pending.monitorId, ok: false, reverted: true, code }, st);
   }
+  // `pause` is the number of the latest pause. It stays after a resume. ?hostpause=legacy: a service without numbers.
+  let pauses = 0;
+  function numberPause(hs) { if (P.get('hostpause') !== 'legacy') hs.pause = ++pauses; } // every pause, also of what is paused already
+  function samePause(pause) {
+    if (pause != null && hostSess?.pause !== pause) throw '[td:host.stateChanged] That pause is over';
+  }
   /* 이 PC 로 들어온 수신 세션의 '클라이언트 화면 가리기' — 켜면 Feature 2 커튼을 먼저 해제 */
   function setHostPrivacy(paused) {
     if (!hostSess) return null;
+    if (paused) numberPause(hostSess);
     const lifted = paused && hostSess.hostCurtainActive;
     Object.assign(hostSess, { privacyPaused: paused, hostCurtainActive: lifted ? false : !!hostSess.hostCurtainActive });
     if (lifted) hostSess.hostCurtainReason = 'privacyPaused';
+    if (paused) endTransfers(hostSess.sessionId);
     emit('tailnet://session-state', Object.assign({}, hostSess));
     return hostSess;
   }
 
-  function savePrefs(next) {
+  function savePrefs(next, { monitorBarCollapsed } = {}) {
     const wasEnabled = state.prefs.clipboardAutoSync;
-    state.prefs = normPrefs(next);
+    // Only the dedicated setter may change this, even before another window's storage event arrives.
+    monitorBarCollapsed ??= storedPrefs()?.monitorBarCollapsed ?? state.prefs.monitorBarCollapsed;
+    state.prefs = normPrefs({ ...next, monitorBarCollapsed });
+    state.prefs.revision = ++prefsRevision;
     if (wasEnabled && !state.prefs.clipboardAutoSync) {
       const sessions = readSessions();
       for (const info of Object.values(sessions)) info.clipboardAutoSync = false;
       writeSessions(sessions);
     }
     try { localStorage.setItem(PKEY, JSON.stringify(state.prefs)); } catch (e) { /* 무시 */ }
-    emit('tailnet://ui-preferences-changed', JSON.parse(JSON.stringify(state.prefs)));
+    emitPrefs();
     return state.prefs;
   }
 
-  /* §10.4 재연결 유예: reconnecting(1..5) → connected 복구 또는 disconnected */
+  // Use the native attempt ceiling, with an accelerated clock for browser tests.
   function simulateReconnect(sessionId, opts) {
     const o = opts || {};
     const sid = sessionId || P.get('sessionId');
-    const max = 5, okAt = o.okAt || 3, ms = o.ms || 900;
+    const max = 26, okAt = o.okAt || 3, ms = o.ms || 900;
     let n = 0;
     const step = () => {
+      if (getSession(sid)?.state === 'disconnected') return;
       n += 1;
-      if (!o.fail && n >= okAt) { updateSession(sid, { state: 'connected', reconnectAttempt: 0, reconnectMax: 0 }); screensOf(sid).forEach((x) => { x.forceKey = true; notifyFrame(x); }); return; }
-      if (n > max) { updateSession(sid, { state: 'disconnected', reconnectAttempt: max, reconnectMax: max }); return; }
+      if (n > max || (o.reason && n >= okAt)) { updateSession(sid, { state: 'disconnected', reconnectAttempt: 0, reconnectMax: max, reconnectReason: o.reason || null }); return; }
+      if (!o.fail && n >= okAt) { updateSession(sid, { state: 'connected', reconnectAttempt: 0, reconnectMax: max, reconnectReason: null }); screensOf(sid).forEach((x) => { x.forceKey = true; notifyFrame(x); }); return; }
       // 유예 진입: 미확정 해상도는 즉시 되돌리고 호스트 화면 가리기는 해제 (계약 §3 Feature 1 · 2)
-      if (n === 1) dropPending(sid, 'silent');
+      if (n === 1) { dropPending(sid, 'silent'); endTransfers(sid); }
       updateSession(sid, { state: 'reconnecting', reconnectAttempt: n, reconnectMax: max, hostCurtainActive: false });
       setTimeout(step, ms);
     };
     step();
   }
 
-  async function invoke(cmd, args) {
+  function checkSentFile(sessionId, transferId, capability, outdated) {
+    const info = getSession(sessionId);
+    if (!myLabel(sessionId) || info?.state !== 'connected') throw 'Session unavailable';
+    if (!info.capabilities.includes(capability)) throw outdated;
+    if (info.viewOnly || info.displayState !== 'ready' || info.activeDesktop !== 'default') throw 'File receive requires control';
+    const x = transfers.get(transferId);
+    if (!x || x.isHost || x.sessionId !== sessionId || x.direction !== 'send' || x.state !== 'done') throw 'Unknown transfer';
+  }
+
+  // The app refuses a value of a wrong type before the command runs.
+  const FLAGS = new Set(['enabled', 'allow', 'remember', 'hidden', 'locked', 'paused', 'viewOnly', 'viewOnlyOnly', 'restoreOriginal', 'clearCredentials']);
+  const isId = (v) => Number.isInteger(v) && v >= 0;
+  const fits = (key, v) => (FLAGS.has(key) ? typeof v === 'boolean'
+    : key === 'monitorId' ? v == null || isId(v)
+      : key === 'monitorIds' ? v == null || (Array.isArray(v) && v.every(isId))
+        : key === 'peerIds' ? Array.isArray(v)
+          : key === 'state' ? v == null || typeof v === 'string' : true);
+  // The app refuses these from a viewer window. The wiring test compares the list with the commands of the app.
+  const MAIN_ONLY = new Set([
+    'acknowledge_service_receipt',
+    'check_for_update', 'clear_security_log', 'confirm_totp_setup', 'connect_peer', 'copy_text', 'disable_totp', 'disconnect_host_session',
+    'enable_tailscale_unattended', 'export_diag_summary_txt', 'forget_device', 'get_app_state', 'get_device_access', 'get_diag_summary',
+    'get_pending_approvals', 'get_pre_login_status', 'get_security_log', 'get_service_status', 'get_settings_access', 'get_settings_protection',
+    'get_totp_status', 'get_virtual_display_status', 'install_virtual_display', 'issue_one_time_code', 'list_one_time_codes', 'lock_settings',
+    'open_update_download_page', 'recover_settings_protection', 'refresh_peers', 'remember_device', 'respond_approval', 'revoke_one_time_code',
+    'revoke_remembered_device', 'set_allow_ghost_pointer', 'set_allow_hevc', 'set_allow_host_curtain', 'set_allow_uac_control',
+    'set_auto_lock_on_disconnect', 'set_auto_start', 'set_default_inbound_policy', 'set_hidden_peers', 'set_host_disarm_at', 'set_host_enabled',
+    'set_host_firewall', 'set_host_option', 'set_host_privacy_paused', 'set_peer_alias', 'set_peer_hidden', 'set_peer_inbound_policy', 'set_peer_locked',
+    'set_peer_tag_policy', 'set_peer_view_only', 'set_pre_login_access', 'set_remember_policy', 'set_settings_protection', 'set_unattended_auth_mode',
+    'set_unattended_pin', 'start_totp_setup', 'trust_peer_fingerprint', 'revoke_peer_fingerprint', 'unlock_settings',
+  ]);
+  async function invoke(cmd, args = {}) {
     const fn = handlers[cmd];
     if (!fn) throw 'unknown command: ' + cmd;
-    const r = await fn(args || {});
+    if (viewerId && MAIN_ONLY.has(cmd)) throw 'Launcher required';
+    // These have an answer of their own for a viewer window.
+    if (viewerId && ['pick_file_receive_dir', 'set_file_receive_dir', 'open_downloads_folder'].includes(cmd)) throw '[td:file.pickerUnavailable] Cannot open file picker';
+    if (viewerId && ['add_virtual_monitor', 'remove_virtual_monitor'].includes(cmd) && !args.sessionId) throw '[td:vdd.policyDisabled] Display change unavailable';
+    if (viewerId && cmd === 'cancel_connect') return false;
+    const wrong = Object.keys(args).find((key) => !fits(key, args[key]));
+    if (wrong) throw 'invalid args `' + wrong + '` for command `' + cmd + '`';
+    const r = await fn(args);
     return r && typeof r === 'object' && !(r instanceof ArrayBuffer) ? JSON.parse(JSON.stringify(r)) : r;
   }
 
   TD.mock = {
-    invoke, listen, runs: [], windowMoves: [], scenario, simulateApproval, simulateReconnect, pendingWindow: null, downloadsOpened: 0, lastOpen: null,
-    folderOpened: [], pathCopied: [], remoteRevealed: [], revealDelay: 0, revealError: null, _label: null,
+    shownReceipts: new Set(),
+    MAIN_ONLY, invoke, listen, emit, runs: [], windowMoves: [], scenario, simulateApproval, simulateReconnect, pendingWindow: null, downloadsOpened: 0, lastOpen: null,
+    folderOpened: [], pathCopied: [], remoteRevealed: [], revealDelay: 0, revealError: null, remoteCopied: [], remoteDrops: [], draggedOut: [], handOffDelay: 0, handOffError: null, _label: null,
     get clipboardSync() { return Object.fromEntries(Object.entries(readSessions()).map(([id, info]) => [id, info.clipboardAutoSync])); },
     vddResult: null, waitFrame: P.get('waitFrame') === '1', keyRequests: 0, sasRequests: 0,
     cancels: [], pendingQueries: 0, picks: 0, vddAdds: [],
     // v1.1.0
     hostDisconnects: 0, modeLists: 0, modeSets: [], modeFail: false, curtainSets: [], curtainFail: null, confirmMs: CONFIRM_MS,
-    confirmFail: null, hiddenCalls: [],
+    confirmFail: null, hiddenCalls: [], accessCalls: [], codecCalls: [],
+    // v1.2 수동 업데이트 확인 테스트 훅
+    updateChecks: [], updateDownloads: [], updateMode: P.get('update') || 'upToDate', updateDelay: Number(P.get('updatedelay')) || 0, updatePayload: null, updateOpenFail: false,
+    // v1.3 테스트 훅
+    pointerPings: [], diagExports: 0, peerAuthPolicy: {},
     simulateFrameReady(monitorId) { emit('tailnet://frame-ready', { sessionId: P.get('sessionId'), monitorId }); },
+    simulateHostCursorState(sessionId, monitorId, bakedInVideo, shape) {
+      const sid = sessionId || P.get('sessionId');
+      const payload = {
+        sessionId: sid,
+        monitorId: Number.isInteger(monitorId) ? monitorId : null,
+        bakedInVideo: !!bakedInVideo,
+      };
+      if (shape !== undefined) payload.shape = shape;
+      emit('tailnet://host-cursor-state', payload);
+    },
+    setSessionSilent(sessionId, patch) {
+      const sid = sessionId || P.get('sessionId');
+      const sessions = readSessions();
+      if (!sessions[sid]) return null;
+      Object.assign(sessions[sid], patch || {});
+      writeSessions(sessions);
+      return project(sessions[sid]);
+    },
     /* §11.2: 승인 요청을 이벤트 없이 만료/취소 (respond_approval → false 확인용) */
     expireApproval(requestId) { state.approvals = requestId ? state.approvals.filter((r) => r.requestId !== requestId) : []; },
     /* §11.2: 호스트 감독자가 리스너를 내림(일시 CLI 실패 등) → host-state-changed */
     simulateHostStop(recovery) { state.host.enabled = false; emit('tailnet://host-state-changed', JSON.parse(JSON.stringify({ ...hostDto(), recovery }))); },
+    simulateNotReceiving(why) { notReceiving = why; toldHost(); },
+    // Change the local Tailscale source, not a previously filtered answer. Refresh or emit explicitly.
+    async simulateTailnet({ tagsByPeer, ...patch }) {
+      Object.assign(state.tailnet, patch);
+      if (tagsByPeer) for (const p of state.tailnet.peers) {
+        if (!Object.hasOwn(tagsByPeer, p.peerId)) continue;
+        const tags = tagsByPeer[p.peerId]; // [] = verified untagged; null = lookup failed
+        p.tags = Array.isArray(tags) ? [...new Set(tags)].sort() : null;
+      }
+      await enforceTags(deviceData().host);
+    },
     simulateVdd(reason) {
       return updateSession(P.get('sessionId'), {
         vddUnavailableReason: reason, canAddVirtualDisplay: !reason,
@@ -1599,16 +2885,17 @@
       if (displayState === 'ready') screensOf(sid).forEach((s) => { s.forceKey = true; notifyFrame(s); });
       return next;
     },
+    simulateCopiedFiles,
     simulateClipboard(direction, kind, sessionId, seq) {
       const sid = sessionId || P.get('sessionId');
       emitTransfer(kind === 'image' ? { sessionId: sid, direction: direction || 'receive', kind: 'image', bytes: 182344, width: 1280, height: 720 } : { sessionId: sid, direction: direction || 'receive', kind: 'text', bytes: 38, preview: '2026-12 보고서 최종본.xlsx' }, seq);
     },
     // 호스트(수신) 파일: 상대 PC 가 이 PC 로 파일을 보냄 → 런처 수신 칩
-    simulateReceive(fileName, error = null) {
+    simulateReceive(fileName, error = null, state = 'failed') {
       const name = fileName || '회의자료.pdf';
       const t = { transferId: 'rx-' + (tSeq++), sessionId: hostSess ? hostSess.sessionId : 'host-sim', isHost: true, direction: 'receive', fileName: name, bytesSent: 0, totalBytes: 24 * 1024 * 1024, bytesPerSec: 0, state: 'transferring', savedName: null, error: null };
       if (error) {
-        emitProgress({ ...t, state: 'failed', error });
+        emitProgress({ ...t, state, error });
         return t.transferId;
       }
       transfers.set(t.transferId, Object.assign({ fail: /fail/i.test(name) }, t));
@@ -1620,21 +2907,37 @@
     // 같은 PC 의 수신 세션이 이미 있으면 그 세션을 제자리에서 갱신(재연결 유예 · 보기 전용 전환 등)
     simulateHost(peerId, opts) {
       const o = opts || {};
-      const p = state.tailnet.peers.find((x) => x.peerId === (peerId || 'pL3x9ACNTRL')) || state.tailnet.peers[0];
+      const p = state.tailnet.peers.find((x) => x.peerId === (peerId || 'pL3x9ACNTRL'));
+      if (!p) return null;
       const same = hostSess && hostSess.peerId === p.peerId ? hostSess : null;
+      const { host } = deviceData();
+      if (!same) {
+        const policy = effectiveInbound(host, p.peerId);
+        if (!p.online || policy === 'blocked' || (policy === 'alwaysApprove' && o.auth && o.auth !== 'approval')) return null;
+      }
+      const viewOnly = host.peerRules.some(rule => currentRule(rule, p.peerId) && rule.viewOnlyOnly);
+      if (!same || o.auth) hostAuth = o.auth || 'approval';
       const next = Object.assign(same || {
         sessionId: 'host-' + (tSeq++), peerId: p.peerId, peerName: p.hostName, peerIp: p.tailscaleIp, monitors: [], activeMonitorId: 0, openMonitorIds: [], capabilities: [],
         isHost: true, privacyPaused: false, hostCurtainActive: false, canHostCurtain: state.host.allowHostCurtain === true, hostCurtainReason: null,
       }, {
-        state: o.state || 'connected', viewOnly: o.viewOnly != null ? !!o.viewOnly : !!(same && same.viewOnly),
-        reconnectAttempt: o.state === 'reconnecting' ? 1 : 0, reconnectMax: o.state === 'reconnecting' ? 5 : 0,
+        state: o.state || 'connected', viewOnly: viewOnly || (o.viewOnly != null ? !!o.viewOnly : !!same?.viewOnly),
+        reconnectAttempt: o.state === 'reconnecting' ? 1 : 0, reconnectMax: o.state === 'reconnecting' ? 26 : 0,
       });
+      if (o.privacyPaused && !next.privacyPaused) numberPause(next);
       if (o.privacyPaused != null) next.privacyPaused = !!o.privacyPaused;
       if (o.hostCurtainActive != null) next.hostCurtainActive = !!o.hostCurtainActive && !next.privacyPaused && !next.viewOnly;
       if (o.legacy) delete next.isHost;
       hostSess = next.state === 'disconnected' ? null : next;
       emit('tailnet://session-state', Object.assign({}, next));
       return next.sessionId;
+    },
+    /* 서비스가 답하지 않아 연결 상태를 모름. 세션이 없으면 원격 허용이 켜져 있었을 때만 '누가 연결되어 있을 수 있음' */
+    // The service stops, and the page did not hear of it yet.
+    stopService() { Object.assign(state.service, { runningAsSystem: false, serviceRuns: false }); },
+    simulateUnchecked(on, host = {}) {
+      Object.assign(state.host, host, { connectionUnchecked: !!on, maybeConnected: !!on && !hostSess && !!state.host.enabled });
+      emit('tailnet://host-state-changed', JSON.parse(JSON.stringify(hostDto())));
     },
     /* 계약 §3 Feature 3 — 호스트가 '화면 가리기'(런처 · 트레이 · Ctrl+Alt+Shift+P)를 누름.
      * sessionId 가 이 PC 의 수신 세션이면 호스트 쪽 상태를, 뷰어 세션이면 그 뷰어가 받는 통보를 흉내 냅니다. */
@@ -1644,7 +2947,7 @@
       const sid = sessionId || P.get('sessionId');
       const info = getSession(sid); if (!info) return null;
       if (!!info.privacyPaused === on) return info;
-      if (on) dropPending(sid, 'privacyPaused');
+      if (on) dropPending(sid, TD.mock.revertCode || 'privacyPaused');
       const now = getSession(sid);
       const epoch = (now.privacyEpoch || 0) + 1;
       if (on && now.hostCurtainActive) emitCurtain(updateSession(sid, { hostCurtainActive: false }), 'privacyPaused');

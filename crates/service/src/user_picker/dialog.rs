@@ -1,4 +1,4 @@
-use super::{cancel, console, local_path, user_sid, Checked, UNAVAILABLE};
+use super::{cancel, console, selected_path, user_sid, Checked, UNAVAILABLE};
 use std::{
     os::windows::io::{FromRawHandle, OwnedHandle},
     path::PathBuf,
@@ -160,6 +160,6 @@ pub(super) fn pick(session: u32, request: Option<cancel::Request>) -> Checked<Op
             .map_err(|_| UNAVAILABLE)?;
         let text = raw.to_string();
         CoTaskMemFree(Some(raw.0.cast()));
-        local_path(text.map_err(|_| UNAVAILABLE)?).map(Some)
+        selected_path(text.map_err(|_| UNAVAILABLE)?).map(Some)
     }
 }

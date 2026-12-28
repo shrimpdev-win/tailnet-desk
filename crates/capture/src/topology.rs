@@ -1,6 +1,6 @@
 //! Checked CCD snapshots. Always use the non-virtual-mode-aware index layout.
 use crate::{display, CaptureError};
-use std::collections::HashMap;
+use std::{collections::HashMap, fmt::Debug};
 use windows::Win32::{
     Devices::Display::*,
     Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, LUID},
@@ -53,6 +53,33 @@ pub(super) fn connector(p: &Path) -> Result<Connector> {
         technology: name.outputTechnology.0,
         edid: (name.edidManufactureId, name.edidProductCodeId),
     })
+}
+
+pub(super) fn preferred_mode(path: &Path) -> Option<DISPLAYCONFIG_TARGET_PREFERRED_MODE> {
+    let target = path.targetInfo;
+    let mut mode = DISPLAYCONFIG_TARGET_PREFERRED_MODE {
+        header: header::<DISPLAYCONFIG_TARGET_PREFERRED_MODE>(
+            DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE,
+            target.adapterId,
+            target.id,
+        ),
+        ..Default::default()
+    };
+    // SAFETY: The header is the first field and gives the size of the whole writable packet.
+    (unsafe { DisplayConfigGetDeviceInfo(&mut mode.header) } == 0).then_some(mode)
+}
+
+/// The monitors that show this output, or `None` if Windows does not tell right now.
+pub(super) fn monitors_on(device_name: &str) -> Option<String> {
+    let config = Config::query(QDC_ONLY_ACTIVE_PATHS).ok()?;
+    let mut found = Vec::new();
+    for path in config.active() {
+        if source_name(path).ok()?.eq_ignore_ascii_case(device_name) {
+            found.push(connector(path).ok()?.device);
+        }
+    }
+    found.sort_unstable();
+    (!found.is_empty()).then(|| found.join("|"))
 }
 
 pub(super) fn device_instance(node: u32) -> Result<String> {
@@ -136,7 +163,7 @@ pub(super) struct Config {
     pub modes: Vec<DISPLAYCONFIG_MODE_INFO>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Placement {
     pub source: Endpoint,
     pub target: Endpoint,
@@ -150,8 +177,165 @@ pub(super) struct Placement {
     signal: Option<Signal>,
 }
 
+// The ordered layout can outlive both ends of a CCD path. Keep the mode and
+// timings, never a LUID, a source/target number, or a mode-table index.
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct StableMode {
+    size: (u32, u32),
+    position: (i32, i32),
+    format: i32,
+    rotation: i32,
+    scaling: i32,
+    refresh: (u32, u32),
+    scanline: i32,
+    technology: i32,
+    pixel_rate: u64,
+    horizontal: (u32, u32),
+    vertical: (u32, u32),
+    active: (u32, u32),
+    total: (u32, u32),
+    standard: u32,
+    signal_scanline: i32,
+}
+
+impl Placement {
+    pub(super) fn stable_mode(&self) -> Option<StableMode> {
+        // Equivalent fractions can be reported differently after a restart.
+        // Keep unspecified signal frequencies as-is; never round to whole Hz.
+        fn rate(n: u32, d: u32) -> (u32, u32) {
+            if d == 0 {
+                return (n, d);
+            }
+            let (mut a, mut b) = (n, d);
+            while b != 0 {
+                (a, b) = (b, a % b);
+            }
+            (n / a, d / a)
+        }
+
+        let signal = self.signal?;
+        let pos = self.mode.position;
+        let freq = |r: DISPLAYCONFIG_RATIONAL| rate(r.Numerator, r.Denominator);
+        (self.available && self.refresh.0 != 0 && self.refresh.1 != 0).then(|| StableMode {
+            size: (self.mode.width, self.mode.height),
+            position: (pos.x, pos.y),
+            format: self.mode.pixelFormat.0,
+            rotation: self.rotation,
+            scaling: self.scaling,
+            refresh: rate(self.refresh.0, self.refresh.1),
+            scanline: self.scanline.0,
+            technology: self.technology.0,
+            pixel_rate: signal.pixel_rate,
+            horizontal: freq(signal.horizontal),
+            vertical: freq(signal.vertical),
+            active: (signal.active.cx, signal.active.cy),
+            total: (signal.total.cx, signal.total.cy),
+            standard: signal.standard,
+            signal_scanline: signal.scanline.0,
+        })
+    }
+
+    pub(super) fn matches_signal(&self, signal: DISPLAYCONFIG_VIDEO_SIGNAL_INFO) -> bool {
+        let preferred = Self {
+            signal: Some(Signal::from(signal)),
+            ..*self
+        };
+        self.stable_mode()
+            .is_some_and(|live| preferred.stable_mode() == Some(live))
+    }
+
+    /// Whether the user would see the same resolution, position, rotation and rate.
+    pub fn same_setting(&self, other: &Self) -> bool {
+        (self.mode, self.rotation, self.refresh) == (other.mode, other.rotation, other.refresh)
+    }
+
+    /// Whether the database has this active screen exactly as it is.
+    pub fn is_stored_as(&self, stored: &Self) -> bool {
+        self.as_in_database(stored) == *stored
+    }
+
+    /// Only for a newly identified secondary that will be removed, not saved.
+    /// On hotplug MttVDD can report identity for a smaller source while Windows
+    /// records aspect-fit for the same signal. Every surviving path stays strict.
+    pub(super) fn matches_for_detach(&self, stored: &Self) -> bool {
+        let mut live = self.as_in_database(stored);
+        if live.scaling == DISPLAYCONFIG_SCALING_IDENTITY.0
+            && stored.scaling == DISPLAYCONFIG_SCALING_ASPECTRATIOCENTEREDMAX.0
+            && live.rotation == DISPLAYCONFIG_ROTATION_IDENTITY.0
+            && live.signal.is_some_and(|signal| {
+                live.mode.width <= signal.active.cx && live.mode.height <= signal.active.cy
+            })
+        {
+            live.scaling = stored.scaling;
+        }
+        live == *stored
+    }
+
+    // Writes what is the same in both in the way of the database. It keeps no total size of
+    // the signal, and it keeps the scaling for a screen that needs none right now.
+    fn as_in_database(&self, stored: &Self) -> Self {
+        let same_rate = |a: (u32, u32), b: (u32, u32)| {
+            a.1 != 0
+                && b.1 != 0
+                && u64::from(a.0) * u64::from(b.1) == u64::from(b.0) * u64::from(a.1)
+        };
+        let ratio = |r: DISPLAYCONFIG_RATIONAL| (r.Numerator, r.Denominator);
+        let mut now = *self;
+        if same_rate(now.refresh, stored.refresh) {
+            now.refresh = stored.refresh;
+        }
+        if let (Some(a), Some(b)) = (&mut now.signal, &stored.signal) {
+            if same_rate(ratio(a.vertical), ratio(b.vertical)) {
+                a.vertical = b.vertical;
+            }
+            if b.total == DISPLAYCONFIG_2DREGION::default() {
+                a.total = b.total;
+            }
+            let turned = [
+                DISPLAYCONFIG_ROTATION_ROTATE90,
+                DISPLAYCONFIG_ROTATION_ROTATE270,
+            ]
+            .contains(&DISPLAYCONFIG_ROTATION(now.rotation));
+            let size = if turned {
+                (now.mode.height, now.mode.width)
+            } else {
+                (now.mode.width, now.mode.height)
+            };
+            if now.scaling == DISPLAYCONFIG_SCALING_IDENTITY.0
+                && a.active == b.active
+                && (a.active.cx, a.active.cy) == size
+            {
+                now.scaling = stored.scaling;
+            }
+        }
+        now
+    }
+
+    /// The first field that is not as in the database, for the log.
+    pub fn difference(&self, stored: &Self) -> Option<String> {
+        let now = self.as_in_database(stored);
+        let fields: [(&str, &dyn Debug, &dyn Debug); 10] = [
+            ("source", &now.source, &stored.source),
+            ("target", &now.target, &stored.target),
+            ("mode", &now.mode, &stored.mode),
+            ("rotation", &now.rotation, &stored.rotation),
+            ("scaling", &now.scaling, &stored.scaling),
+            ("refresh", &now.refresh, &stored.refresh),
+            ("scanline", &now.scanline, &stored.scanline),
+            ("technology", &now.technology, &stored.technology),
+            ("available", &now.available, &stored.available),
+            ("signal", &now.signal, &stored.signal),
+        ];
+        fields.iter().find_map(|(name, now, stored)| {
+            let (now, stored) = (format!("{now:?}"), format!("{stored:?}"));
+            (now != stored).then(|| format!("{name} {now}, stored {stored}"))
+        })
+    }
+}
+
 // Compare fields, never padding or indices local to a single CCD query.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Signal {
     pixel_rate: u64,
     horizontal: DISPLAYCONFIG_RATIONAL,
@@ -160,6 +344,21 @@ struct Signal {
     total: DISPLAYCONFIG_2DREGION,
     standard: u32,
     scanline: DISPLAYCONFIG_SCANLINE_ORDERING,
+}
+
+impl From<DISPLAYCONFIG_VIDEO_SIGNAL_INFO> for Signal {
+    fn from(s: DISPLAYCONFIG_VIDEO_SIGNAL_INFO) -> Self {
+        Self {
+            pixel_rate: s.pixelRate,
+            horizontal: s.hSyncFreq,
+            vertical: s.vSyncFreq,
+            active: s.activeSize,
+            total: s.totalSize,
+            // SAFETY: videoStandard covers all 32 bits, including additional signal information.
+            standard: unsafe { s.Anonymous.videoStandard },
+            scanline: s.scanLineOrdering,
+        }
+    }
 }
 
 impl Config {
@@ -180,7 +379,10 @@ impl Config {
             nm = nm.max(1);
             let mut paths = vec![Path::default(); np as usize];
             let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); nm as usize];
-            // SAFETY: Both vectors have the advertised length. These queries take no topology ID.
+            // Only a query for the stored layout has a topology ID, and it fails without one.
+            let mut topology = DISPLAYCONFIG_TOPOLOGY_ID::default();
+            let topology = (flags == QDC_DATABASE_CURRENT).then_some(&raw mut topology);
+            // SAFETY: Both vectors have the advertised length, and `topology` outlives the call.
             let rc = unsafe {
                 QueryDisplayConfig(
                     flags,
@@ -188,7 +390,7 @@ impl Config {
                     paths.as_mut_ptr(),
                     &mut nm,
                     modes.as_mut_ptr(),
-                    None,
+                    topology,
                 )
             };
             if rc == ERROR_INSUFFICIENT_BUFFER {
@@ -248,18 +450,9 @@ impl Config {
                                 && m.adapterId == t.adapterId
                         })
                         .ok_or(CaptureError::DisplayModeChanged)?;
-                    // SAFETY: The tag selects targetMode. videoStandard covers all 32
-                    // bits of the union, including the additional signal information.
+                    // SAFETY: The checked tag selects targetMode.
                     let s = unsafe { mode.Anonymous.targetMode.targetVideoSignalInfo };
-                    Some(Signal {
-                        pixel_rate: s.pixelRate,
-                        horizontal: s.hSyncFreq,
-                        vertical: s.vSyncFreq,
-                        active: s.activeSize,
-                        total: s.totalSize,
-                        standard: unsafe { s.Anonymous.videoStandard },
-                        scanline: s.scanLineOrdering,
-                    })
+                    Some(Signal::from(s))
                 };
             placements.push(Placement {
                 source: source(path),
@@ -412,6 +605,49 @@ impl Config {
         Ok(next)
     }
 
+    /// Takes over what `live` has for one screen. The source must be the same, so the
+    /// indices stay, also those of a clone group.
+    pub fn adopt(&mut self, live: &Self, id: Endpoint) -> Result<()> {
+        let find = |config: &Self| {
+            config
+                .paths
+                .iter()
+                .position(|p| p.flags & DISPLAYCONFIG_PATH_ACTIVE != 0 && target(p) == id)
+                .ok_or(CaptureError::DisplayModeChanged)
+        };
+        let from = live.paths[find(live)?];
+        let index = find(self)?;
+        let to = &mut self.paths[index];
+        if source(&from) != source(to) {
+            return Err(CaptureError::DisplayModeChanged);
+        }
+        // SAFETY: This is the same non-virtual-mode-aware representation as in placements().
+        let pairs = unsafe {
+            [
+                (
+                    from.sourceInfo.Anonymous.modeInfoIdx,
+                    to.sourceInfo.Anonymous.modeInfoIdx,
+                ),
+                (
+                    from.targetInfo.Anonymous.modeInfoIdx,
+                    to.targetInfo.Anonymous.modeInfoIdx,
+                ),
+            ]
+        };
+        for (old, new) in pairs {
+            if old as usize >= live.modes.len() || new as usize >= self.modes.len() {
+                return Err(CaptureError::DisplayModeChanged);
+            }
+        }
+        let indices = to.targetInfo.Anonymous;
+        to.targetInfo = from.targetInfo;
+        to.targetInfo.Anonymous = indices;
+        for (old, new) in pairs {
+            self.modes[new as usize] = live.modes[old as usize];
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<()> {
         self.submit(SDC_VALIDATE)
     }
@@ -481,4 +717,259 @@ fn apply_and_save_cannot_relax_supplied_modes() {
         );
         assert!(submission_flags(operation | SDC_ALLOW_CHANGES).is_err());
     }
+}
+
+#[test]
+fn adopt_is_atomic_when_mode_index_is_invalid() {
+    let make_path = |src_idx, dst_idx, hz| {
+        let mut path = DISPLAYCONFIG_PATH_INFO {
+            flags: DISPLAYCONFIG_PATH_ACTIVE,
+            ..Default::default()
+        };
+        path.sourceInfo.id = 1;
+        path.targetInfo.id = 2;
+        path.sourceInfo.Anonymous.modeInfoIdx = src_idx;
+        path.targetInfo.Anonymous.modeInfoIdx = dst_idx;
+        path.targetInfo.refreshRate = DISPLAYCONFIG_RATIONAL {
+            Numerator: hz,
+            Denominator: 1,
+        };
+        path
+    };
+    let make_mode = |id| DISPLAYCONFIG_MODE_INFO {
+        infoType: DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE,
+        id,
+        ..Default::default()
+    };
+
+    let mut base = Config {
+        paths: vec![make_path(0, 1, 60)],
+        modes: vec![make_mode(10), make_mode(20)],
+    };
+    let endpoint = target(&base.paths[0]);
+
+    let broken = Config {
+        paths: vec![make_path(0, DISPLAYCONFIG_PATH_MODE_IDX_INVALID, 144)],
+        modes: vec![make_mode(99)],
+    };
+    assert!(matches!(
+        base.adopt(&broken, endpoint),
+        Err(CaptureError::DisplayModeChanged)
+    ));
+    assert_eq!(base.paths[0].targetInfo.refreshRate.Numerator, 60);
+    assert_eq!(base.modes[0].id, 10);
+    assert_eq!(base.modes[1].id, 20);
+
+    let valid = Config {
+        paths: vec![make_path(0, 1, 144)],
+        modes: vec![make_mode(99), make_mode(88)],
+    };
+    base.adopt(&valid, endpoint).unwrap();
+    assert_eq!(base.paths[0].targetInfo.refreshRate.Numerator, 144);
+    assert_eq!(base.modes[0].id, 99);
+    assert_eq!(base.modes[1].id, 88);
+}
+
+#[test]
+fn placement_database_normalization_and_detach_rules() {
+    let signal = Signal {
+        pixel_rate: 148_500_000,
+        horizontal: DISPLAYCONFIG_RATIONAL {
+            Numerator: 67_500,
+            Denominator: 1,
+        },
+        vertical: DISPLAYCONFIG_RATIONAL {
+            Numerator: 60_000,
+            Denominator: 1_000,
+        },
+        active: DISPLAYCONFIG_2DREGION { cx: 1920, cy: 1080 },
+        total: DISPLAYCONFIG_2DREGION { cx: 2200, cy: 1125 },
+        standard: 1,
+        scanline: DISPLAYCONFIG_SCANLINE_ORDERING_PROGRESSIVE,
+    };
+    let stored = Placement {
+        source: (0, 1, 0),
+        target: (0, 1, 10),
+        mode: DISPLAYCONFIG_SOURCE_MODE {
+            width: 1920,
+            height: 1080,
+            pixelFormat: DISPLAYCONFIG_PIXELFORMAT_32BPP,
+            position: windows::Win32::Foundation::POINTL { x: 0, y: 0 },
+        },
+        rotation: DISPLAYCONFIG_ROTATION_IDENTITY.0,
+        scaling: DISPLAYCONFIG_SCALING_ASPECTRATIOCENTEREDMAX.0,
+        refresh: (60, 1),
+        scanline: DISPLAYCONFIG_SCANLINE_ORDERING_PROGRESSIVE,
+        technology: DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED,
+        available: true,
+        signal: Some(Signal {
+            vertical: DISPLAYCONFIG_RATIONAL {
+                Numerator: 60,
+                Denominator: 1,
+            },
+            total: DISPLAYCONFIG_2DREGION::default(),
+            ..signal
+        }),
+    };
+
+    // Equivalent rational rates, zero stored total, and native identity scaling all normalize.
+    let live = Placement {
+        scaling: DISPLAYCONFIG_SCALING_IDENTITY.0,
+        refresh: (60_000, 1_000),
+        signal: Some(signal),
+        ..stored
+    };
+    assert!(live.is_stored_as(&stored));
+    assert_eq!(live.difference(&stored), None);
+
+    // Zero denominator is never treated as equal to a valid refresh rate.
+    let zero_denom = Placement {
+        refresh: (60, 0),
+        ..live
+    };
+    assert!(!zero_denom.is_stored_as(&stored));
+    assert!(zero_denom
+        .difference(&stored)
+        .is_some_and(|d| d.starts_with("refresh ")));
+
+    // 90-degree rotation swaps mode width/height when checking native active dimensions.
+    let mut rotated_stored = stored;
+    rotated_stored.rotation = DISPLAYCONFIG_ROTATION_ROTATE90.0;
+    rotated_stored.mode.width = 1080;
+    rotated_stored.mode.height = 1920;
+    let rotated_live = Placement {
+        scaling: DISPLAYCONFIG_SCALING_IDENTITY.0,
+        signal: Some(signal),
+        ..rotated_stored
+    };
+    assert!(rotated_live.is_stored_as(&rotated_stored));
+
+    // Smaller source with identity scaling fails strict storage match but allows detach match.
+    let mut small_stored = stored;
+    small_stored.mode.width = 1280;
+    small_stored.mode.height = 720;
+    let small_live = Placement {
+        scaling: DISPLAYCONFIG_SCALING_IDENTITY.0,
+        signal: Some(signal),
+        ..small_stored
+    };
+    assert!(!small_live.is_stored_as(&small_stored));
+    assert!(small_live
+        .difference(&small_stored)
+        .is_some_and(|d| d.starts_with("scaling ")));
+    assert!(small_live.matches_for_detach(&small_stored));
+
+    // Detach relaxation rejects rotated or larger-than-active sources.
+    let mut rotated_small_stored = small_stored;
+    rotated_small_stored.rotation = DISPLAYCONFIG_ROTATION_ROTATE90.0;
+    let rotated_small_live = Placement {
+        scaling: DISPLAYCONFIG_SCALING_IDENTITY.0,
+        signal: Some(signal),
+        ..rotated_small_stored
+    };
+    assert!(!rotated_small_live.matches_for_detach(&rotated_small_stored));
+}
+
+#[test]
+fn config_vacant_extend_without_and_compact_preserve_clone_groups() {
+    let make_path = |active, avail: bool, src_id, dst_id, src_idx, dst_idx| {
+        let mut path = DISPLAYCONFIG_PATH_INFO {
+            flags: if active { DISPLAYCONFIG_PATH_ACTIVE } else { 0 },
+            ..Default::default()
+        };
+        path.sourceInfo.id = src_id;
+        path.targetInfo.id = dst_id;
+        path.targetInfo.targetAvailable = avail.into();
+        path.sourceInfo.Anonymous.modeInfoIdx = src_idx;
+        path.targetInfo.Anonymous.modeInfoIdx = dst_idx;
+        path
+    };
+    let make_src = |id, x, width, height| DISPLAYCONFIG_MODE_INFO {
+        infoType: DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE,
+        id,
+        Anonymous: DISPLAYCONFIG_MODE_INFO_0 {
+            sourceMode: DISPLAYCONFIG_SOURCE_MODE {
+                width,
+                height,
+                pixelFormat: DISPLAYCONFIG_PIXELFORMAT_32BPP,
+                position: windows::Win32::Foundation::POINTL { x, y: 0 },
+            },
+        },
+        ..Default::default()
+    };
+    let make_dst = |id| DISPLAYCONFIG_MODE_INFO {
+        infoType: DISPLAYCONFIG_MODE_INFO_TYPE_TARGET,
+        id,
+        Anonymous: DISPLAYCONFIG_MODE_INFO_0 {
+            targetMode: DISPLAYCONFIG_TARGET_MODE::default(),
+        },
+        ..Default::default()
+    };
+
+    // Paths 0 and 1 share source mode 0 (clone group); path 2 is independent; path 3 is vacant.
+    let vacant = make_path(false, true, 9, 90, 99, 99);
+    let config = Config {
+        paths: vec![
+            make_path(true, true, 1, 10, 0, 1),
+            make_path(true, true, 1, 11, 0, 2),
+            make_path(true, true, 2, 20, 3, 4),
+            vacant,
+        ],
+        modes: vec![
+            make_src(1, 0, 1920, 1080),
+            make_dst(10),
+            make_dst(11),
+            make_src(2, 1920, 1280, 720),
+            make_dst(20),
+        ],
+    };
+
+    assert!(config.vacant(&vacant));
+    assert!(!config.vacant(&config.paths[0]));
+    assert!(!config.vacant(&make_path(false, false, 9, 90, 99, 99)));
+    assert!(!config.vacant(&make_path(false, true, 1, 90, 99, 99)));
+    assert!(!config.vacant(&make_path(false, true, 9, 10, 99, 99)));
+
+    // extend places the new virtual monitor to the right of all active monitors.
+    let added = target(&vacant);
+    let extended = config.extend(vacant, 1600, 900, 75).unwrap();
+    let planned = extended.planned_placements(Some(added)).unwrap();
+    let new_screen = planned.iter().find(|p| p.target == added).unwrap();
+    assert_eq!(new_screen.mode.position.x, 3200);
+    assert_eq!((new_screen.mode.width, new_screen.mode.height), (1600, 900));
+    assert_eq!(new_screen.refresh, (75, 1));
+    assert_eq!(new_screen.signal, None);
+
+    // Non-vacant path and x + width > i32::MAX both fail with DisplayModeChanged.
+    assert!(matches!(
+        config.extend(config.paths[0], 1920, 1080, 60),
+        Err(CaptureError::DisplayModeChanged)
+    ));
+    let near_edge = Config {
+        paths: vec![make_path(true, true, 1, 10, 0, 1)],
+        modes: vec![make_src(1, i32::MAX - 10, 5, 100), make_dst(10)],
+    };
+    assert!(matches!(
+        near_edge.extend(vacant, 20, 100, 60),
+        Err(CaptureError::DisplayModeChanged)
+    ));
+
+    // Removing the last active output fails with NoActiveOutputs; unknown id fails cleanly.
+    assert!(matches!(
+        near_edge.without(target(&near_edge.paths[0])),
+        Err(CaptureError::NoActiveOutputs)
+    ));
+    assert!(matches!(
+        config.without((0, 0, 999)),
+        Err(CaptureError::DisplayModeChanged)
+    ));
+
+    // Removing path 2 compacts modes from 5 to 3 while preserving the shared clone source mode.
+    let shrunk = config.without(target(&config.paths[2])).unwrap();
+    assert_eq!(shrunk.paths.len(), 2);
+    assert_eq!(shrunk.modes.len(), 3);
+    let remaining = shrunk.placements().unwrap();
+    assert_eq!(remaining.len(), 2);
+    assert_eq!(remaining[0].source, remaining[1].source);
+    assert_eq!(remaining[0].mode.width, 1920);
 }

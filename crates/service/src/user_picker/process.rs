@@ -1,10 +1,12 @@
 use super::{
-    active_session, console, executable, pipe_name, raw, user_sid, Checked, Reply, START_TIMEOUT,
-    UNAVAILABLE,
+    active_session, clipboard, console, executable, pipe_name, raw, user_sid, Checked, DropReply,
+    DropRequest, Reply, DROP_TIMEOUT, START_TIMEOUT, UNAVAILABLE,
 };
 use crate::{
     build_pipe_sddl, caller, is_running_as_system,
-    worker_ipc::{accept_worker_pipe, create_worker_pipe, recv_worker_message},
+    worker_ipc::{
+        accept_worker_pipe_unless, create_worker_pipe, recv_worker_message, send_worker_message,
+    },
     PipeSecurityConfig,
 };
 use std::{
@@ -17,6 +19,7 @@ use std::{
     },
     time::Duration,
 };
+use tailnet_desk_input::{clipboard_sequence, ClipboardPayload, InputError};
 use tokio::task::spawn_blocking;
 use windows::{
     core::{HSTRING, PWSTR},
@@ -64,6 +67,19 @@ impl Lifetime {
         }
     }
 
+    // Pipe completion can win a cancellation race. Once revoked, this operation
+    // must stay cancelled even if the same user unlocks the desktop again.
+    fn permits(&self, allowed: impl FnOnce() -> bool) -> bool {
+        if self.stop.load(Ordering::Acquire) {
+            return false;
+        }
+        let permitted = allowed();
+        if !permitted {
+            self.stop.store(true, Ordering::Release);
+        }
+        permitted
+    }
+
     fn assign(&self, process: &impl std::os::windows::io::AsRawHandle) -> Checked<()> {
         // SAFETY: The job and suspended process are both owned by the caller.
         unsafe { AssignProcessToJobObject(raw(&self.job), raw(process)) }.map_err(|_| UNAVAILABLE)
@@ -90,7 +106,7 @@ fn permission(session: u32, sid: &str) -> bool {
     console(session) && caller::active_user_sid().as_deref() == Some(sid)
 }
 
-fn prepare(token: &OwnedHandle) -> Checked<(Lifetime, Pending)> {
+fn prepare(token: &OwnedHandle, mode: &str) -> Checked<(Lifetime, Pending)> {
     if !is_running_as_system() {
         return Err(UNAVAILABLE);
     }
@@ -115,7 +131,7 @@ fn prepare(token: &OwnedHandle) -> Checked<(Lifetime, Pending)> {
     let pipe =
         create_worker_pipe(&pipe_name(&nonce)?, &format!("O:SY{acl}")).map_err(|_| UNAVAILABLE)?;
     let lifetime = Lifetime::new()?;
-    let mut command: Vec<u16> = format!("\"{path}\" --pick-file {nonce}")
+    let mut command: Vec<u16> = format!("\"{path}\" {mode} {nonce}")
         .encode_utf16()
         .chain([0])
         .collect();
@@ -171,22 +187,27 @@ fn prepare(token: &OwnedHandle) -> Checked<(Lifetime, Pending)> {
 }
 
 impl Pending {
-    fn receive(self, stop: &AtomicBool) -> Checked<Option<PathBuf>> {
-        if stop.load(Ordering::Acquire) || !permission(self.session, &self.sid) {
+    /// Let the child run and wait until it is the one connected to our pipe.
+    fn start(&self, stopped: impl Fn() -> bool) -> Checked<()> {
+        if stopped() || !permission(self.session, &self.sid) {
             return Err(UNAVAILABLE);
         }
         // SAFETY: This is the primary thread of our suspended, job-bound child.
         if unsafe { ResumeThread(raw(&self.thread)) } == u32::MAX {
             return Err(UNAVAILABLE);
         }
-        accept_worker_pipe(
+        accept_worker_pipe_unless(
             &self.pipe,
             Some(raw(&self.process)),
             Some(self.pid),
-            stop,
+            &stopped,
             START_TIMEOUT,
         )
-        .map_err(|_| UNAVAILABLE)?;
+        .map_err(|_| UNAVAILABLE)
+    }
+
+    fn receive(self, stop: &AtomicBool) -> Checked<Option<PathBuf>> {
+        self.start(|| stop.load(Ordering::Acquire))?;
         let reply: Reply = recv_worker_message(&self.pipe, stop, None).map_err(|_| UNAVAILABLE)?;
         if stop.load(Ordering::Acquire) || !permission(self.session, &self.sid) {
             return Err(UNAVAILABLE);
@@ -195,10 +216,48 @@ impl Pending {
     }
 }
 
+/// Blocking and bounded. Ending the child early is safe: it never holds a mouse button.
+pub(super) fn drop_file(token: &OwnedHandle, request: &DropRequest) -> Checked<bool> {
+    let (lifetime, pending) = prepare(token, "--drop-file")?;
+    pending.start(|| lifetime.stop.load(Ordering::Acquire))?;
+    send_worker_message(&pending.pipe, &lifetime.stop, request, START_TIMEOUT)
+        .map_err(|_| UNAVAILABLE)?;
+    match recv_worker_message(&pending.pipe, &lifetime.stop, Some(DROP_TIMEOUT)) {
+        Ok(DropReply::Dropped) => Ok(true),
+        Ok(DropReply::Refused) => Ok(false),
+        Ok(DropReply::Failed) | Err(_) => Err(UNAVAILABLE),
+    }
+}
+
+pub(super) fn read_clipboard(
+    token: &OwnedHandle,
+    request: clipboard::Request,
+    allowed: &dyn Fn() -> bool,
+) -> Result<(Option<ClipboardPayload>, u32), InputError> {
+    let unavailable = || InputError::Clipboard("shared clipboard unavailable".into());
+    if request.sequence == 0 || !allowed() {
+        return Err(unavailable());
+    }
+    let (lifetime, pending) =
+        prepare(token, "--read-shared-clipboard").map_err(|_| unavailable())?;
+    pending
+        .start(|| !lifetime.permits(allowed))
+        .map_err(|_| unavailable())?;
+    let permitted = || lifetime.permits(|| allowed() && permission(pending.session, &pending.sid));
+    if !permitted() || clipboard_sequence() != request.sequence {
+        return Err(unavailable());
+    }
+    send_worker_message(&pending.pipe, &lifetime.stop, &request, START_TIMEOUT)
+        .map_err(|_| unavailable())?;
+    // Receive rechecks permission through the final decode. Delayed rendering
+    // can change the sequence; the host checks the returned number instead.
+    clipboard::receive(&pending.pipe, request, &permitted)
+}
+
 pub(super) async fn pick(token: Arc<OwnedHandle>) -> Checked<Option<PathBuf>> {
     // If preparation outlives cancellation the job is dropped without resuming
     // the suspended child. All WTS and pipe waits stay off the session reader.
-    let (lifetime, pending) = spawn_blocking(move || prepare(&token))
+    let (lifetime, pending) = spawn_blocking(move || prepare(&token, "--pick-file"))
         .await
         .map_err(|_| UNAVAILABLE)??;
     let session = pending.session;
@@ -221,6 +280,14 @@ mod tests {
     use super::*;
     use std::{os::windows::process::CommandExt, process::Command};
     use windows::Win32::{Foundation::WAIT_OBJECT_0, System::Threading::WaitForSingleObject};
+
+    #[test]
+    fn unlocking_cannot_reauthorize_an_in_flight_clipboard_read() {
+        let lifetime = Lifetime::new().unwrap();
+        assert!(lifetime.permits(|| true));
+        assert!(!lifetime.permits(|| false));
+        assert!(!lifetime.permits(|| true));
+    }
 
     #[tokio::test]
     async fn cancelling_the_future_terminates_the_child_without_displaying_ui() {

@@ -42,27 +42,27 @@ impl SessionSnapshot {
     }
 }
 
+/// False while the viewer still has to confirm the current layout. Nothing changed then.
 pub(super) fn apply_subscription(
-    app: &AppHandle,
+    state: &AppState,
     id: &str,
     epoch: u64,
     ids: Vec<u32>,
     snapshot: &watch::Sender<Arc<SessionSnapshot>>,
-) -> R<()> {
+) -> R<bool> {
     let current = snapshot.borrow().clone();
     if current.epoch != epoch || current.desktop != DesktopKind::Default {
-        return Ok(());
+        return Ok(false);
     }
-    let state = app.state::<AppState>();
     let mut inner = state.lock()?;
     let session = inner.session(id)?;
     if session.desktop_held.get() {
-        return Ok(());
+        return Ok(false);
     }
     session.apply_subscription(ids.clone())?;
     session.info.open_monitor_ids = ids.clone();
     snapshot.send_modify(|v| Arc::make_mut(v).active_ids = ids);
-    Ok(())
+    Ok(true)
 }
 
 // Initial inventory plus three bounded retries for transient enumeration errors.
@@ -160,17 +160,20 @@ struct Permissions {
     reason: Option<&'static str>,
 }
 
+/// `busy`: the driver does not answer for a moment. No viewer knows a word for that here, and
+/// one that it does not know would cost it the whole layout, so it gets none.
 fn unavailable(
     driver: &str,
     allowed: bool,
-    can_manage: bool,
+    can_add: bool,
+    busy: bool,
     slots: usize,
 ) -> Option<&'static str> {
     match driver {
         "notInstalled" => Some("notInstalled"),
         "restartRequired" => Some("restartRequired"),
         "ready" if !allowed => Some("policyDisabled"),
-        "ready" if !can_manage || slots >= 4 => Some("noFreeSlot"),
+        "ready" if slots >= 4 || !can_add && !busy => Some("noFreeSlot"),
         "ready" => None,
         _ => Some("enumerationError"),
     }
@@ -190,7 +193,8 @@ fn permissions(
     let reason = unavailable(
         &status.driver_state,
         allowed,
-        status.can_manage,
+        status.can_add,
+        status.add_unavailable_reason.as_deref() == Some("busy"),
         status.managed_monitor_ids.len(),
     );
     if status.driver_state != "ready" {
@@ -205,11 +209,11 @@ fn permissions(
         .copied()
         .filter(|id| monitors.iter().any(|m| m.id == *id))
         .collect();
-    let permit = allowed && status.can_manage;
     Permissions {
         reason,
-        add: reason.is_none(),
-        remove: permit
+        add: status.can_add && reason.is_none(),
+        remove: allowed
+            && status.can_remove
             && monitors
                 .iter()
                 .any(|m| managed.contains(&m.id) && !m.is_primary),
@@ -234,6 +238,21 @@ impl Stability {
     }
 }
 
+/// The desktop that Windows shows now. A release that Windows refused on the normal desktop is
+/// no change of the desktop: that would let go of every other key the viewer holds. It is
+/// tried again instead.
+fn observe(
+    current: DesktopKind,
+    queue: &PendingReleaseQueue,
+    retry: impl FnOnce(&PendingReleaseQueue),
+    query: impl FnOnce() -> DesktopKind,
+) -> DesktopKind {
+    if current == DesktopKind::Default && !queue.is_empty() {
+        retry(queue);
+    }
+    query()
+}
+
 pub(super) struct Supervisor<'a> {
     pub app: &'a AppHandle,
     pub info: &'a SessionInfoDto,
@@ -242,14 +261,17 @@ pub(super) struct Supervisor<'a> {
     pub snapshot: watch::Sender<Arc<SessionSnapshot>>,
     pub layouts: watch::Receiver<Vec<MonitorInfo>>,
     pub inventory: watch::Receiver<Option<VirtualDisplayStatus>>,
+    /// The viewer came back to a session with screens to restore.
+    pub resumed: bool,
 }
 
-fn begin_hold(state: &AppState, id: &str, next: &SessionSnapshot) -> R<()> {
+pub(super) fn begin_hold(state: &AppState, id: &str, next: &SessionSnapshot) -> R<()> {
     {
         let mut inner = state.lock()?;
         let s = inner.session(id)?;
         s.host_display.disable("secureDesktop");
         s.info.host_curtain_active = false;
+        s.leave_desktop();
         s.desktop_held.set(true);
         s.display_epoch = next.epoch;
         s.info.active_desktop = next.desktop;
@@ -262,6 +284,101 @@ fn begin_hold(state: &AppState, id: &str, next: &SessionSnapshot) -> R<()> {
     Ok(())
 }
 
+/// The queue belongs to the whole process, and a new epoch drops what is in it. So only the
+/// session that is still there may start one: the keys may already be those of the next.
+fn advance_input(state: &AppState, id: &str, queue: &PendingReleaseQueue, epoch: u64) -> R<()> {
+    // A session can neither end nor begin under this lock.
+    let mut inner = state.lock()?;
+    inner.session(id)?;
+    queue.set_desktop_epoch(epoch);
+    Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct SupervisorUpdate {
+    topology_changed: bool,
+    layout: bool,
+    boundary: bool,
+    send_desktop: bool,
+    send_barrier: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn classify_update(
+    dynamic: bool,
+    held: bool,
+    transition: bool,
+    forced: bool,
+    monitors_changed: bool,
+    uipi_changed: bool,
+    has_inventory: bool,
+    policy_changed: bool,
+) -> Option<SupervisorUpdate> {
+    let topology_changed = dynamic && !held && (forced || monitors_changed || transition);
+    let policy_update = dynamic && !held && has_inventory && policy_changed;
+    let layout = topology_changed || policy_update;
+    if !transition && !layout && !uipi_changed {
+        return None;
+    }
+    let boundary = transition || topology_changed;
+    let send_desktop = boundary || uipi_changed;
+    let send_barrier = boundary && !held;
+    Some(SupervisorUpdate {
+        topology_changed,
+        layout,
+        boundary,
+        send_desktop,
+        send_barrier,
+    })
+}
+
+/// Refresh-rate-only switches leave the monitor rectangles unchanged. The capture
+/// thread then only marks the layout, and that mark has to reach the viewer.
+#[derive(Default)]
+struct LayoutMark(bool);
+impl LayoutMark {
+    // An update can be abandoned after this read, so the mark stays until `sent`.
+    fn read(
+        &mut self,
+        layouts: &mut watch::Receiver<Vec<MonitorInfo>>,
+    ) -> (Vec<MonitorInfo>, bool) {
+        let layout = layouts.borrow_and_update();
+        self.0 |= layout.has_changed();
+        (layout.clone(), self.0)
+    }
+
+    fn sent(&mut self) {
+        self.0 = false;
+    }
+}
+
+fn layout_message(next: &SessionSnapshot, policy: &Permissions) -> WireMessage {
+    WireMessage::MonitorLayoutChanged {
+        epoch: next.epoch,
+        monitors: next.monitors.clone(),
+        active_ids: next.active_ids.clone(),
+        availability: if next.active_ids.is_empty() {
+            DisplayAvailability::WaitingDisplay
+        } else {
+            DisplayAvailability::Ready
+        },
+        managed_ids: policy.managed.clone(),
+        can_add_virtual: policy.add,
+        vdd_unavailable_reason: policy.reason.map(str::to_owned),
+        can_remove_virtual: policy.remove,
+    }
+}
+
+fn publish_barrier(
+    snapshot: &watch::Sender<Arc<SessionSnapshot>>,
+    next: Arc<SessionSnapshot>,
+    send: impl FnOnce(WireMessage) -> R<()>,
+) -> R<()> {
+    let epoch = next.epoch;
+    snapshot.send_replace(next);
+    send(WireMessage::StateBarrier { epoch })
+}
+
 impl Supervisor<'_> {
     pub async fn run(mut self) -> R<()> {
         let state = self.app.state::<AppState>();
@@ -269,12 +386,22 @@ impl Supervisor<'_> {
         let mut tick = tokio::time::interval(Duration::from_millis(100));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let dynamic = negotiated(self.info, EXT_VIRTUAL_DISPLAY);
-        let mut previous = Permissions::default();
+        let mut previous: Option<Permissions> = None;
         let mut blocked = false;
         let queue = PendingReleaseQueue::for_process();
         let mut input_epoch = 0;
+        let mut mark = LayoutMark::default();
         let mut last_barrier = Instant::now();
         let mut last_keepalive = Instant::now();
+        if self.resumed {
+            // A returning viewer selects its screens only after a barrier. Without
+            // a change on this desktop nothing else would send one.
+            let epoch = self.snapshot.borrow().epoch;
+            self.responses
+                .send(WireMessage::StateBarrier { epoch })
+                .await
+                .map_err(|_| "Session ended")?;
+        }
         loop {
             tick.tick().await;
             if last_keepalive.elapsed() >= Duration::from_secs(25) {
@@ -282,12 +409,14 @@ impl Supervisor<'_> {
                 last_keepalive = Instant::now();
             }
             let old = self.snapshot.borrow().clone();
-            let observed = if old.desktop == DesktopKind::Default && !queue.is_empty() {
-                // A deferred release may outlive a switch shorter than one tick.
-                DesktopKind::Unknown
-            } else {
-                query_active_input_desktop().unwrap_or(DesktopKind::Unknown)
-            };
+            let observed = observe(
+                old.desktop,
+                &queue,
+                |queue| {
+                    let _ = queue.retry_pending_for_epoch(input_epoch);
+                },
+                || query_active_input_desktop().unwrap_or(DesktopKind::Unknown),
+            );
             let desktop = stable.observe(old.desktop, observed);
             let held = desktop != DesktopKind::Default;
             let transition = desktop != old.desktop;
@@ -298,10 +427,11 @@ impl Supervisor<'_> {
                 continue;
             }
             let elevated = !held && tailnet_desk_input::is_foreground_elevated();
-            // Refresh-rate-only switches leave the monitor rectangles unchanged.
+            if !held && !elevated {
+                tailnet_desk_input::let_go_of_unheard_keys();
+            }
             let (monitors, forced) = if !held && dynamic {
-                let layout = self.layouts.borrow_and_update();
-                (layout.clone(), layout.has_changed())
+                mark.read(&mut self.layouts)
             } else {
                 (old.monitors.clone(), false)
             };
@@ -310,15 +440,22 @@ impl Supervisor<'_> {
                 inner.prefs.allow_remote_vdd_control
                     && inner.host_session().is_some_and(|s| !s.view_only)
             };
+            let has_inventory = self.inventory.borrow().is_some();
             let policy = if held {
                 Permissions::default()
             } else {
                 permissions(self.inventory.borrow().as_ref(), &monitors, allowed)
             };
-            let layout = dynamic
-                && !held
-                && (forced || monitors != old.monitors || previous != policy || transition);
-            if !transition && !layout && elevated == blocked {
+            let Some(update) = classify_update(
+                dynamic,
+                held,
+                transition,
+                forced,
+                monitors != old.monitors,
+                elevated != blocked,
+                has_inventory,
+                has_inventory && previous.as_ref() != Some(&policy),
+            ) else {
                 // A short desktop switch can overlap the only ACK without spanning two ticks.
                 if !held
                     && last_barrier.elapsed() >= Duration::from_secs(1)
@@ -335,8 +472,9 @@ impl Supervisor<'_> {
                     last_barrier = Instant::now();
                 }
                 continue;
-            }
-            let boundary = transition || layout;
+            };
+            let boundary = update.boundary;
+            let layout = update.layout;
             let next = if boundary {
                 Arc::new(old.updated(desktop, monitors)?)
             } else {
@@ -349,7 +487,9 @@ impl Supervisor<'_> {
                 let _ = self.input.with_input(|i| i.release_all_stuck_keys());
             }
             // Reserve the entire transition outside the session lock. No partial publication.
-            let capacity = 1 + usize::from(layout) + usize::from(boundary && !held);
+            let capacity = usize::from(update.send_desktop)
+                + usize::from(layout)
+                + usize::from(update.send_barrier);
             let mut permits = self
                 .responses
                 .reserve_many(capacity)
@@ -368,20 +508,22 @@ impl Supervisor<'_> {
                     continue;
                 }
                 input_epoch = next.epoch;
-                queue.set_desktop_epoch(input_epoch);
+                advance_input(&state, &self.info.session_id, &queue, input_epoch)?;
             }
             let info = {
                 let mut inner = state.lock()?;
                 let s = inner.session(&self.info.session_id)?;
                 if boundary && !held {
-                    s.desktop_held.set(true);
+                    if s.info.active_desktop != desktop {
+                        s.leave_desktop();
+                    }
+                    s.pause_for_layout();
                     s.display_epoch = next.epoch;
                     s.revoke_clipboard();
                     s.subscribed = next.active_ids.clone();
                 }
                 s.info.active_desktop = desktop;
-                if layout {
-                    s.host_display.update_layout(&next.monitors);
+                if update.topology_changed {
                     s.info.host_curtain_active = s.host_display.active();
                 }
                 s.info.monitors = next.monitors.clone();
@@ -406,37 +548,28 @@ impl Supervisor<'_> {
                 // The scoped injector queues unreleaseable keys, and checks desktop and logon on every UP.
                 let _ = self.input.with_input(|i| i.release_all_stuck_keys());
             }
-            send(WireMessage::DesktopStateChanged {
-                epoch: next.epoch,
-                desktop,
-                controllable: !held && !elevated && !next.active_ids.is_empty(),
-                uipi_blocked: elevated,
-            })?;
-            if layout {
-                send(WireMessage::MonitorLayoutChanged {
+            if update.send_desktop {
+                send(WireMessage::DesktopStateChanged {
                     epoch: next.epoch,
-                    monitors: next.monitors.clone(),
-                    active_ids: next.active_ids.clone(),
-                    availability: if next.active_ids.is_empty() {
-                        DisplayAvailability::WaitingDisplay
-                    } else {
-                        DisplayAvailability::Ready
-                    },
-                    managed_ids: policy.managed.clone(),
-                    can_add_virtual: policy.add,
-                    vdd_unavailable_reason: info.vdd_unavailable_reason.clone(),
-                    can_remove_virtual: policy.remove,
+                    desktop,
+                    controllable: !held && !elevated && !next.active_ids.is_empty(),
+                    uipi_blocked: elevated,
                 })?;
             }
-            if boundary && !held {
-                send(WireMessage::StateBarrier { epoch: next.epoch })?;
+            if layout {
+                send(layout_message(&next, &policy))?;
+                mark.sent();
+            }
+            if update.send_barrier {
+                publish_barrier(&self.snapshot, next, send)?;
                 last_barrier = Instant::now();
             }
-            if boundary && !held {
-                self.snapshot.send_replace(next);
-            }
             blocked = elevated;
-            previous = policy;
+            if held {
+                previous = None;
+            } else if has_inventory {
+                previous = Some(policy);
+            }
             session_changed(self.app, &info);
         }
     }
@@ -447,18 +580,97 @@ mod tests {
     use super::*;
 
     #[test]
+    fn inapp_snapshot_precedes_barrier() {
+        let initial = SessionSnapshot::initial(&super::super::tests::sample_info());
+        let next = initial
+            .updated(DesktopKind::Default, initial.monitors.clone())
+            .unwrap();
+        let (tx, rx) = watch::channel(Arc::new(initial));
+        publish_barrier(&tx, Arc::new(next), |msg| {
+            let WireMessage::StateBarrier { epoch } = msg else {
+                panic!("expected barrier")
+            };
+            assert_eq!(epoch, 1);
+            assert_eq!(rx.borrow().epoch, epoch);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
     fn vdd_reasons_distinguish_driver_policy_and_capacity() {
         for driver in ["notInstalled", "restartRequired", "enumerationError"] {
-            assert_eq!(unavailable(driver, true, false, 0), Some(driver));
+            assert_eq!(unavailable(driver, true, false, false, 0), Some(driver));
         }
         assert_eq!(
             permissions(None, &[], true).reason,
             Some("enumerationError")
         );
-        assert_eq!(unavailable("ready", false, true, 0), Some("policyDisabled"));
-        assert_eq!(unavailable("ready", true, false, 0), Some("noFreeSlot"));
-        assert_eq!(unavailable("ready", true, true, 4), Some("noFreeSlot"));
-        assert_eq!(unavailable("ready", true, true, 3), None);
+        let ready =
+            |allowed, can_add, busy, slots| unavailable("ready", allowed, can_add, busy, slots);
+        assert_eq!(ready(false, true, false, 0), Some("policyDisabled"));
+        assert_eq!(ready(true, false, false, 0), Some("noFreeSlot"));
+        assert_eq!(ready(true, true, false, 4), Some("noFreeSlot"));
+        assert_eq!(ready(true, true, false, 3), None);
+        // A driver that does not answer for a moment is not full.
+        assert_eq!(ready(true, false, true, 3), None);
+        assert_eq!(ready(false, false, true, 3), Some("policyDisabled"));
+        assert_eq!(ready(true, false, true, 4), Some("noFreeSlot"));
+    }
+
+    #[test]
+    fn a_vdd_that_can_only_be_removed_offers_no_second_one() {
+        let mut monitor = super::super::tests::sample_info().monitors[0].clone();
+        (monitor.id, monitor.is_primary) = (7, false);
+        let monitors = [monitor];
+        for (add, remove) in [(false, true), (true, false), (true, true), (false, false)] {
+            let status = serde_json::from_value(serde_json::json!({
+                "detected": true, "driverName": null, "displayCount": 2,
+                "headlessDetected": false, "driverState": "ready",
+                "managedMonitorIds": [7], "canAdd": add, "canRemove": remove,
+            }))
+            .unwrap();
+            let got = permissions(Some(&status), &monitors, true);
+            assert_eq!((got.add, got.remove), (add, remove));
+            assert_eq!(got.reason, (!add).then_some("noFreeSlot"));
+            let got = permissions(Some(&status), &monitors, false);
+            assert!(!got.add && !got.remove);
+        }
+    }
+
+    #[test]
+    fn a_busy_driver_is_told_in_a_form_that_every_viewer_reads() {
+        let next = SessionSnapshot::initial(&super::super::tests::sample_info());
+        let look = |ready: bool| {
+            let status = serde_json::from_value(serde_json::json!({
+                "detected": true, "driverName": null, "displayCount": 1,
+                "headlessDetected": false, "driverState": "ready", "canAdd": ready,
+                "addUnavailableReason": (!ready).then_some("busy"),
+            }))
+            .unwrap();
+            permissions(Some(&status), &next.monitors, true)
+        };
+        for ready in [false, true] {
+            let wire =
+                tailnet_desk_protocol::encode_wire_message(&layout_message(&next, &look(ready)))
+                    .unwrap();
+            let (read, _) = tailnet_desk_protocol::decode_wire_message(&wire).unwrap();
+            let WireMessage::MonitorLayoutChanged {
+                monitors,
+                can_add_virtual,
+                vdd_unavailable_reason,
+                ..
+            } = read
+            else {
+                panic!("expected a layout, got {read:?}")
+            };
+            assert_eq!((monitors, can_add_virtual), (next.monitors.clone(), ready));
+            assert_eq!(vdd_unavailable_reason, None);
+        }
+        // The look after the driver answers again sends the next layout.
+        let changed = look(false) != look(true);
+        let update = classify_update(true, false, false, false, false, false, true, changed);
+        assert!(update.is_some_and(|update| update.layout));
     }
 
     #[test]
@@ -500,6 +712,75 @@ mod tests {
         assert_eq!(s.clipboard_epoch, 1);
     }
     #[test]
+    fn a_refused_release_is_tried_again_and_no_change_of_the_desktop() {
+        // The viewer holds Ctrl and A, and Windows refuses the release of A.
+        let queue = PendingReleaseQueue::new();
+        let mut a = tailnet_desk_input::ModifierTracker::new();
+        a.record_key(0x1e, false, true);
+        a.drain_into_queue(&queue);
+        assert_eq!(queue.len(), 1);
+        let mut gate = Stability::default();
+        let mut tries = 0;
+        let mut tick = |current, taken, shown| {
+            let retry = |queue: &PendingReleaseQueue| {
+                tries += 1;
+                if taken {
+                    queue.set_desktop_epoch(1);
+                }
+            };
+            let desktop = gate.observe(current, observe(current, &queue, retry, || shown));
+            let held = desktop != DesktopKind::Default;
+            let transition = desktop != current;
+            // Without an update the supervisor lets go of nothing, so Ctrl stays down.
+            let update =
+                classify_update(false, held, transition, false, false, false, false, false);
+            (desktop, update.is_some(), queue.len(), tries)
+        };
+        let (normal, prompt) = (DesktopKind::Default, DesktopKind::Winlogon);
+        assert_eq!(tick(normal, false, normal), (normal, false, 1, 1));
+        // A desktop that did change is seen at once, and nothing is tried there.
+        assert_eq!(tick(normal, false, prompt), (prompt, true, 1, 2));
+        assert_eq!(tick(prompt, false, prompt), (prompt, false, 1, 2));
+        assert_eq!(tick(normal, true, normal), (normal, false, 0, 3));
+        assert_eq!(tick(normal, true, normal), (normal, false, 0, 3));
+    }
+    #[test]
+    fn a_session_that_is_over_does_not_drop_the_releases_of_the_next_one() {
+        let state = AppState::default();
+        let begin = |id: &str| {
+            let mut info = super::super::tests::sample_info();
+            info.session_id = id.into();
+            let (stop, _) = oneshot::channel();
+            state.lock().unwrap().incoming = Some(Session::new(info, None, stop));
+        };
+        let queue = PendingReleaseQueue::new();
+        let press = || {
+            let mut held = tailnet_desk_input::ModifierTracker::new();
+            held.record_key(0x1d, false, true);
+            held
+        };
+        begin("first");
+        let mut before = press();
+        advance_input(&state, "first", &queue, 1).unwrap();
+        // That was another desktop.
+        assert_eq!(before.drain_into_queue(&queue), 0);
+
+        // The first session has seen the empty queue, and ends before it goes on.
+        begin("second");
+        queue.set_desktop_epoch(0);
+        let (mut held, mut refused) = (press(), press());
+        assert_eq!(refused.drain_into_queue(&queue), 1);
+        assert!(advance_input(&state, "first", &queue, 2).is_err());
+        assert_eq!(queue.len(), 1);
+        held.record_key(0x1e, false, true);
+        assert_eq!(held.drain_into_queue(&queue), 1);
+        assert_eq!(queue.len(), 2);
+
+        state.lock().unwrap().incoming = None;
+        assert!(advance_input(&state, "second", &queue, 3).is_err());
+        assert_eq!(queue.len(), 2);
+    }
+    #[test]
     fn two_defaults_are_required_after_every_hold() {
         let mut gate = Stability::default();
         let mut d = DesktopKind::Default;
@@ -531,5 +812,104 @@ mod tests {
         let empty = ready.updated(DesktopKind::Default, vec![]).unwrap();
         assert!(empty.active_ids.is_empty());
         assert_eq!(empty.epoch, 5);
+    }
+
+    #[test]
+    fn vdd_policy_only_updates_do_not_emit_spurious_desktop_held_barriers() {
+        // Initial startup before first inventory probe completes: no fake enumerationError barrier.
+        assert_eq!(
+            classify_update(true, false, false, false, false, false, false, true),
+            None
+        );
+
+        // First inventory arrives or VDD policy toggles without desktop/monitor/UIPI changes:
+        // emit MonitorLayoutChanged only (no epoch boundary, no desktop_held, no StateBarrier).
+        assert_eq!(
+            classify_update(true, false, false, false, false, false, true, true),
+            Some(SupervisorUpdate {
+                topology_changed: false,
+                layout: true,
+                boundary: false,
+                send_desktop: false,
+                send_barrier: false,
+            })
+        );
+
+        // Monitor topology change emits a full boundary + StateBarrier.
+        assert_eq!(
+            classify_update(true, false, false, false, true, false, true, false),
+            Some(SupervisorUpdate {
+                topology_changed: true,
+                layout: true,
+                boundary: true,
+                send_desktop: true,
+                send_barrier: true,
+            })
+        );
+
+        // Desktop switch to Winlogon (held) emits DesktopStateChanged boundary without barrier.
+        assert_eq!(
+            classify_update(true, true, true, false, false, false, true, false),
+            Some(SupervisorUpdate {
+                topology_changed: false,
+                layout: false,
+                boundary: true,
+                send_desktop: true,
+                send_barrier: false,
+            })
+        );
+
+        // UIPI foreground elevation change only emits DesktopStateChanged without barrier.
+        assert_eq!(
+            classify_update(true, false, false, false, false, true, true, false),
+            Some(SupervisorUpdate {
+                topology_changed: false,
+                layout: false,
+                boundary: false,
+                send_desktop: true,
+                send_barrier: false,
+            })
+        );
+    }
+
+    #[test]
+    fn a_layout_mark_survives_an_abandoned_update() {
+        let monitors = SessionSnapshot::initial(&super::super::tests::sample_info()).monitors;
+        let (tx, mut rx) = watch::channel(monitors.clone());
+        let mut mark = LayoutMark::default();
+        assert_eq!(mark.read(&mut rx), (monitors.clone(), false));
+        // Only the refresh rate changed, so the same list is published again.
+        tx.send_replace(monitors.clone());
+        assert_eq!(mark.read(&mut rx), (monitors.clone(), true));
+        // A selection or a key release got in the way before anything was sent.
+        assert_eq!(mark.read(&mut rx), (monitors.clone(), true));
+        mark.sent();
+        assert_eq!(mark.read(&mut rx), (monitors, false));
+    }
+
+    #[test]
+    fn a_selection_waits_for_the_layout_to_be_confirmed() {
+        let state = AppState::default();
+        let mut info = super::super::tests::sample_info();
+        let second = MonitorInfo {
+            id: 1,
+            ..info.monitors[0].clone()
+        };
+        info.monitors.push(second);
+        let (stop, _) = oneshot::channel();
+        let (snapshot, _) = watch::channel(Arc::new(SessionSnapshot::initial(&info)));
+        state.lock().unwrap().incoming = Some(Session::new(info, None, stop));
+        let held = |held| {
+            let mut inner = state.lock().unwrap();
+            inner.incoming.as_mut().unwrap().desktop_held.set(held);
+        };
+        let apply = || apply_subscription(&state, "host", 0, vec![1], &snapshot).unwrap();
+        held(true);
+        assert!(!apply());
+        assert_ne!(snapshot.borrow().active_ids, [1]);
+        held(false);
+        assert!(apply());
+        assert_eq!(snapshot.borrow().active_ids, [1]);
+        assert!(!apply_subscription(&state, "host", 1, vec![0], &snapshot).unwrap());
     }
 }

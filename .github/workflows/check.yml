@@ -30,4 +30,4 @@ jobs:
       - run: cargo test --workspace --locked
       # cargo-deny 0.22.3 requires a newer compiler than the project's minimum.
       - run: cargo +stable install cargo-deny --version 0.22.3 --locked
-      - run: cargo deny --locked check licenses
+      - run: cargo deny --locked check advisories bans licenses

@@ -11,31 +11,79 @@ fn raw(w: u32, h: u32) -> RawFrame {
 fn raw_frame_drop_recycles_storage_and_copy_replaces_all_bytes() {
     let mut frame = raw(1, 1);
     let mut src = vec![17; MIN_BGRA];
-    frame.bgra = take_bgra_copy(&src);
+    frame.bgra = take_bgra_copy(&src).unwrap();
     let ptr = frame.bgra.as_ptr();
     drop(frame);
     src.fill(42);
-    let reused = take_bgra_copy(&src);
+    let reused = take_bgra_copy(&src).unwrap();
     assert_eq!(reused.as_ptr(), ptr);
     assert!(reused == src);
 }
 
 #[test]
+fn take_bgra_buf_reuses_pooled_storage_and_adjusts_length() {
+    let mut pool = CpuBgraPool::default();
+    let cap = 768 * 1024;
+    let short = 700 * 1024;
+    let buf = vec![0x5a; cap];
+    let ptr = buf.as_ptr();
+    pool.recycle(buf, memory::Pressure::Normal);
+
+    let reused = resize_bgra_buf(pool.take(short), short).unwrap();
+    assert_eq!(reused.as_ptr(), ptr);
+    assert_eq!(reused.len(), short);
+
+    pool.recycle(reused, memory::Pressure::Normal);
+    let grown = resize_bgra_buf(pool.take(cap), cap).unwrap();
+    assert_eq!(grown.as_ptr(), ptr);
+    assert_eq!(grown.len(), cap);
+    assert!(grown[short..].iter().all(|&b| b == 0));
+
+    let fresh = resize_bgra_buf(pool.take(cap), cap).unwrap();
+    assert_eq!(fresh.len(), cap);
+    assert!(fresh.iter().all(|&b| b == 0));
+}
+
+#[test]
+fn bgra_pool_trims_surplus_images_and_stops_caching_during_exhaustion() {
+    use memory::Pressure::{Critical, Low, Normal};
+
+    let mut pool = CpuBgraPool::default();
+    let frame = 1920 * 1080 * 4;
+    for _ in 0..3 {
+        pool.recycle(Vec::with_capacity(frame), Normal);
+    }
+    let latest = pool.take(frame).unwrap();
+    let ptr = latest.as_ptr();
+    pool.recycle(latest, Low);
+    assert_eq!(pool.0.len(), 2);
+    let latest = pool.take(frame).unwrap();
+    assert_eq!(latest.as_ptr(), ptr);
+    pool.recycle(latest, Critical);
+    assert_eq!(pool.0.len(), 1);
+    let last = pool.take(frame).unwrap();
+    pool.recycle(last, Critical);
+    assert!(pool.0.is_empty());
+    pool.recycle(Vec::with_capacity(frame), Normal);
+    assert!(pool.take(frame).is_some());
+}
+
+#[test]
 fn bgra_pool_reuses_alternating_resolutions() {
-    let mut pool = BgraPool::default();
+    let mut pool = CpuBgraPool::default();
     let sizes = [600 * 1024, 900 * 1024];
     let pointers = sizes.map(|len| {
         assert!(pool.take(len).is_none());
         let buf = Vec::with_capacity(len);
         let ptr = buf.as_ptr();
-        pool.recycle(buf);
+        pool.recycle(buf, memory::Pressure::Normal);
         ptr
     });
     for _ in 0..10 {
         for (len, ptr) in sizes.into_iter().zip(pointers) {
             let buf = pool.take(len).unwrap();
             assert_eq!(buf.as_ptr(), ptr);
-            pool.recycle(buf);
+            pool.recycle(buf, memory::Pressure::Normal);
         }
         assert_eq!(pool.0.len(), 2);
         assert!(pool.0.iter().map(Vec::capacity).sum::<usize>() <= POOL_BYTES);
@@ -44,24 +92,25 @@ fn bgra_pool_reuses_alternating_resolutions() {
 
 #[test]
 fn bgra_pool_bounds_count_bytes_and_evicts_oldest() {
-    let mut pool = BgraPool::default();
-    pool.recycle(Vec::with_capacity(MIN_BGRA - 1));
-    pool.recycle(Vec::with_capacity(MAX_BGRA + 1));
+    let mut pool = CpuBgraPool::default();
+    let normal = memory::Pressure::Normal;
+    pool.recycle(Vec::with_capacity(MIN_BGRA - 1), normal);
+    pool.recycle(Vec::with_capacity(MAX_BGRA + 1), normal);
     assert!(pool.0.is_empty());
-    pool.recycle(Vec::with_capacity(MIN_BGRA * 5 / 4));
+    pool.recycle(Vec::with_capacity(MIN_BGRA * 5 / 4), normal);
     assert!(pool.take(MIN_BGRA).is_some());
-    pool.recycle(Vec::with_capacity(MIN_BGRA * 5 / 4 + 1));
+    pool.recycle(Vec::with_capacity(MIN_BGRA * 5 / 4 + 1), normal);
     assert!(pool.take(MIN_BGRA).is_none());
     assert_eq!(pool.0.len(), 1);
     for _ in 0..POOL_COUNT {
-        pool.recycle(Vec::with_capacity(MIN_BGRA));
+        pool.recycle(Vec::with_capacity(MIN_BGRA), normal);
     }
     assert_eq!(pool.0.len(), POOL_COUNT);
     assert!(pool.0.iter().all(|b| b.capacity() == MIN_BGRA));
-    pool.recycle(Vec::with_capacity(MAX_BGRA));
-    pool.recycle(Vec::with_capacity(MAX_BGRA));
+    pool.recycle(Vec::with_capacity(MAX_BGRA), normal);
+    pool.recycle(Vec::with_capacity(MAX_BGRA), normal);
     assert_eq!(pool.0.iter().map(Vec::capacity).sum::<usize>(), POOL_BYTES);
-    pool.recycle(Vec::with_capacity(MIN_BGRA));
+    pool.recycle(Vec::with_capacity(MIN_BGRA), normal);
     assert_eq!(pool.0.len(), 2);
     assert_eq!(pool.0[0].capacity(), MAX_BGRA);
     assert_eq!(pool.0[1].capacity(), MIN_BGRA);
@@ -96,7 +145,11 @@ fn tiles_only_tagged_streams_interleave_with_the_same_sequence() {
         let streams = [
             first.encode_chunks_tagged(&a, false, 64, true).unwrap(),
             second.encode_chunks_tagged(&b, false, 64, true).unwrap(),
-        ];
+        ]
+        .map(|batch| {
+            assert!(!batch.h264_delta);
+            batch.packets
+        });
         let mut complete = [false; 2];
         for part in 0..streams[0].len().max(streams[1].len()) {
             for (i, expected) in [&a, &b].into_iter().enumerate() {
@@ -141,7 +194,8 @@ fn untagged_adaptive_output_matches_legacy_chunks() {
     assert_eq!(
         encoder
             .encode_chunks_tagged(&image, true, 80, false)
-            .unwrap(),
+            .unwrap()
+            .packets,
         legacy
     );
     assert_eq!(encoder.encode_chunks(&image, true, 80).unwrap(), legacy);
@@ -308,35 +362,6 @@ fn mock_access_lost_blocks_until_recovery() {
     let next = source.capture_frame(1).unwrap().unwrap();
     assert_eq!(next.sequence, first.sequence + 1);
     assert_ne!(next.bgra, first.bgra);
-}
-
-#[test]
-fn adaptation_boundaries() {
-    use QualityProfile::*;
-    let controller = AdaptiveBitrateController::new();
-    for (derp, rtt, profile, fps) in [
-        (false, Some(0), SharpText, 60),
-        (false, Some(20), SharpText, 60),
-        (false, Some(21), Balanced, 45),
-        (false, Some(60), Balanced, 45),
-        (false, Some(61), LowBandwidth, 30),
-        (false, Some(120), LowBandwidth, 30),
-        (false, Some(121), LowBandwidth, 20),
-        (false, None, LowBandwidth, 20),
-        (true, Some(5), LowBandwidth, 30),
-        (true, Some(60), LowBandwidth, 30),
-        (true, Some(61), LowBandwidth, 20),
-        (true, None, LowBandwidth, 20),
-    ] {
-        assert_eq!(controller.recommend(derp, rtt), (profile, fps));
-    }
-}
-
-#[test]
-fn stub_does_not_emit_fake_h264() {
-    let mut encoder = MfH264EncoderStub::new();
-    assert_eq!(encoder.codec(), VideoCodec::H264AnnexB);
-    assert!(encoder.encode(&raw(1, 1), false).is_err());
 }
 
 #[test]

@@ -1,5 +1,6 @@
 //! Load mfplat only on demand. N/KN installations may not have it at process start.
-use super::{failure, Result, WorkerExit};
+use super::{bitstream::copy_bytes, failure, Result, WorkerExit};
+use crate::{dxgi::cpu_error, CaptureError};
 use std::{
     ffi::c_void,
     ptr,
@@ -89,7 +90,7 @@ impl Media {
         let create_sample = symbol!("MFCreateSample", Create);
         let create_buffer = symbol!("MFCreateAlignedMemoryBuffer", Buffer);
         // SAFETY: Startup and shutdown are paired on this non-MF worker thread.
-        unsafe { startup(MF_VERSION, MFSTARTUP_FULL).ok()? };
+        unsafe { startup(MF_VERSION, MFSTARTUP_FULL).ok() }.map_err(cpu_error)?;
         Ok(Self {
             shutdown,
             enumerate,
@@ -151,12 +152,17 @@ impl Media {
     }
 
     pub fn sample(&self, bytes: u32, alignment: u32) -> Result<IMFSample> {
+        crate::memory::check_allocation(bytes as usize)?;
         let mut sample: Option<IMFSample> = None;
         let mut buffer: Option<IMFMediaBuffer> = None;
         // SAFETY: The two output slots accept the corresponding owned COM pointers.
         unsafe {
-            (self.create_sample)(ptr::from_mut(&mut sample).cast()).ok()?;
-            (self.create_buffer)(bytes, alignment, ptr::from_mut(&mut buffer).cast()).ok()?;
+            (self.create_sample)(ptr::from_mut(&mut sample).cast())
+                .ok()
+                .map_err(cpu_error)?;
+            (self.create_buffer)(bytes, alignment, ptr::from_mut(&mut buffer).cast())
+                .ok()
+                .map_err(cpu_error)?;
         }
         let sample = sample.ok_or_else(|| failure("missing MF sample"))?;
         let buffer = buffer.ok_or_else(|| failure("missing MF buffer"))?;
@@ -168,8 +174,12 @@ impl Media {
 
 impl Drop for Media {
     fn drop(&mut self) {
+        #[cfg(test)]
+        super::live_stage("calling MFShutdown");
         // SAFETY: A Media exists only after successful startup, before library and apartment drop.
         let _ = unsafe { (self.shutdown)() };
+        #[cfg(test)]
+        super::live_stage("MFShutdown returned");
     }
 }
 
@@ -184,7 +194,7 @@ impl Drop for Locked<'_> {
 pub fn write_buffer(buffer: &IMFMediaBuffer, bytes: &[u8]) -> Result<()> {
     let (mut data, mut capacity) = (ptr::null_mut(), 0);
     // SAFETY: Valid out parameters receive an exclusive pointer and writable capacity.
-    unsafe { buffer.Lock(&mut data, Some(&mut capacity), None)? };
+    unsafe { buffer.Lock(&mut data, Some(&mut capacity), None) }.map_err(cpu_error)?;
     let lock = Locked(buffer);
     if data.is_null() || bytes.len() > capacity as usize {
         return Err(failure("invalid input buffer"));
@@ -197,22 +207,52 @@ pub fn write_buffer(buffer: &IMFMediaBuffer, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-pub fn read_buffer(sample: &IMFSample) -> Result<Vec<u8>> {
+// Some MFTs provide only in-band parameter sets. A missing or unrecognized
+// optional blob is harmless, but an allocation failure must stop this picture.
+pub(crate) fn read_sequence_header(
+    mft: &IMFTransform,
+    output: u32,
+    parse: impl FnOnce(&[u8]) -> Result<()>,
+) -> Result<()> {
+    // SAFETY: The negotiated stream is live; GetBlob receives exactly the bounded size.
+    unsafe {
+        let Ok(ty) = mft.GetOutputCurrentType(output) else {
+            return Ok(());
+        };
+        let Ok(len @ 1..=65_536) = ty.GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER) else {
+            return Ok(());
+        };
+        let mut blob = Vec::new();
+        crate::memory::try_reserve(&mut blob, len as usize)?;
+        blob.resize(len as usize, 0);
+        if ty
+            .GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut blob, None)
+            .is_ok()
+        {
+            if let Err(err @ CaptureError::MemoryPressure) = parse(&blob) {
+                return Err(err);
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn read_output_sample(sample: &IMFSample) -> Result<Vec<u8>> {
     let (mut data, mut length, mut capacity) = (ptr::null_mut(), 0, 0);
     // SAFETY: The completed sample is held until copying finishes.
-    let buffer = unsafe { sample.ConvertToContiguousBuffer()? };
+    let buffer = unsafe { sample.ConvertToContiguousBuffer() }.map_err(cpu_error)?;
     // SAFETY: Lock writes only to the local pointer and length slots.
-    unsafe { buffer.Lock(&mut data, Some(&mut capacity), Some(&mut length))? };
+    unsafe { buffer.Lock(&mut data, Some(&mut capacity), Some(&mut length)) }.map_err(cpu_error)?;
     let _lock = Locked(&buffer);
     if data.is_null()
         || length == 0
         || length > capacity
         || length as usize > tailnet_desk_protocol::MAX_FRAME_PAYLOAD_BYTES - 34
     {
-        return Err(failure("invalid H.264 output length"));
+        return Err(failure("invalid encoded video output length"));
     }
     // SAFETY: Copy exactly the initialized prefix before releasing the lock.
-    Ok(unsafe { std::slice::from_raw_parts(data, length as usize) }.to_vec())
+    copy_bytes(unsafe { std::slice::from_raw_parts(data, length as usize) })
 }
 
 // SAFETY: This private wrapper only moves the event interface from the encoder's MTA

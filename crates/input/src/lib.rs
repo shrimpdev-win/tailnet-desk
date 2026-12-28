@@ -6,10 +6,10 @@ mod win32;
 mod window_move;
 
 pub use clipboard::{
-    clipboard_digest, clipboard_sequence, ClipboardImageData, ClipboardPayload, FileDropRead,
-    Win32ClipboardBridge, MAX_CLIPBOARD_DIB_BYTES, MAX_CLIPBOARD_FILE_DROP,
-    MAX_CLIPBOARD_IMAGE_BYTES, MAX_CLIPBOARD_IMAGE_DIM, MAX_CLIPBOARD_IMAGE_PIXELS,
-    MAX_CLIPBOARD_UTF8_BYTES, MAX_HDROP_BYTES,
+    clipboard_digest, clipboard_sequence, ClipboardImageData, ClipboardPayload, ClipboardWrite,
+    FileDropRead, StrictFileDropError, Win32ClipboardBridge, MAX_CLIPBOARD_DIB_BYTES,
+    MAX_CLIPBOARD_FILE_DROP, MAX_CLIPBOARD_IMAGE_BYTES, MAX_CLIPBOARD_IMAGE_DIM,
+    MAX_CLIPBOARD_IMAGE_PIXELS, MAX_CLIPBOARD_UTF8_BYTES, MAX_HDROP_BYTES,
 };
 pub use scope::{
     attach_thread_to_default_desktop, is_foreground_elevated, release_thread_desktop, ReleaseScope,
@@ -17,7 +17,9 @@ pub use scope::{
 use serde::{Deserialize, Serialize};
 use tailnet_desk_protocol::{InputEvent, MonitorInfo, MouseButtonKind};
 pub use tracking::{ModifierTracker, PendingReleaseQueue};
-pub use win32::{keep_display_awake, wake_console_display};
+pub use win32::{
+    has_unheard_keys, keep_display_awake, let_go_of_unheard_keys, wake_console_display,
+};
 pub use window_move::{WindowMoveError, WindowTarget};
 
 #[derive(Debug, thiserror::Error)]
@@ -32,6 +34,8 @@ pub enum InputError {
     Clipboard(String),
     #[error("clipboard busy")]
     ClipboardBusy,
+    #[error("insufficient memory for clipboard data")]
+    ClipboardMemory,
 }
 
 impl InputError {
@@ -94,7 +98,12 @@ fn map_axis(origin: i32, size: u32, start: i32, length: u32, norm: f32) -> Resul
         return Ok(0);
     }
     let pixel = offset as f64 + (f64::from(norm.clamp(0.0, 1.0)) * f64::from(size - 1)).round();
-    Ok((pixel * 65535.0 / f64::from(length - 1)).round() as i32)
+    let absolute = (pixel * 65535.0 / f64::from(length - 1)).round();
+    // SendInput truncates absolute * length / 65536. On a 16-bit desktop the
+    // endpoint ratio is inside the target pixel, but rounding can land one
+    // unit below its start, even on the first pixel across a monitor seam.
+    let undershot = length <= 65536 && absolute * f64::from(length) < pixel * 65536.0;
+    Ok(absolute as i32 + i32::from(undershot))
 }
 
 pub fn map_monitor_norm_to_absolute(
@@ -129,12 +138,19 @@ pub trait InputInjector: Send {
         bounds: &VirtualDesktopBounds,
     ) -> Result<(), InputError>;
     fn release_all_stuck_keys(&mut self) -> Result<usize, InputError>;
+    /// For the release of one key or button that could not be injected. Lets go of nothing
+    /// else, unless the injector cannot tell them apart.
+    fn let_go(&mut self, _release: &InputEvent) -> Result<usize, InputError> {
+        self.release_all_stuck_keys()
+    }
 }
 
+/// `bounds` must be those of the list, `desktop` those that the absolute position refers to.
 fn position(
     event: &InputEvent,
     monitors: &[MonitorInfo],
     bounds: &VirtualDesktopBounds,
+    desktop: &VirtualDesktopBounds,
 ) -> Result<Option<(i32, i32)>, InputError> {
     if let InputEvent::MouseMove {
         monitor_id,
@@ -151,7 +167,7 @@ fn position(
         {
             return Err(InputError::InvalidBounds);
         }
-        return map_monitor_norm_to_absolute(monitor, bounds, norm_x, norm_y).map(Some);
+        return map_monitor_norm_to_absolute(monitor, desktop, norm_x, norm_y).map(Some);
     }
     Ok(None)
 }
@@ -187,20 +203,21 @@ impl Win32InputInjector {
     ///   console's `Default` or `Winlogon` desktop before `SendInput`, while still rejecting
     ///   `ScreenSaver`, unknown desktops, and inactive sessions.
     pub fn with_secure_desktop(queue: PendingReleaseQueue, allow_secure_desktop: bool) -> Self {
-        if allow_secure_desktop {
-            queue.enable_secure_desktop();
-        }
+        queue.set_secure_desktop(allow_secure_desktop);
         Self {
             tracker: queue.tracker(),
             queue,
-            send: if allow_secure_desktop {
-                win32::send_input_secure
-            } else {
-                win32::send_input
-            },
+            send: win32::send_input,
             chord_clear: win32::chord_clear,
             allow_secure_desktop,
         }
+    }
+
+    /// Change the policy without sending anything. Inputs that are still held can from then
+    /// on only be released where the new policy allows it.
+    pub fn set_secure_desktop(&mut self, allow_secure_desktop: bool) {
+        self.queue.set_secure_desktop(allow_secure_desktop);
+        self.allow_secure_desktop = allow_secure_desktop;
     }
 
     pub fn pending_release_queue(&self) -> PendingReleaseQueue {
@@ -236,14 +253,20 @@ impl InputInjector for Win32InputInjector {
             if self.tracker.has_pressed_inputs() || !(self.chord_clear)(&changes) {
                 return Err(InputError::Win32("Input already held".into()));
             }
-            let result = win32::submit_chord(&changes, &mut self.tracker, &self.queue, self.send);
+            let result = win32::submit_chord(
+                &changes,
+                &mut self.tracker,
+                &self.queue,
+                self.send,
+                self.allow_secure_desktop,
+            );
             if result.is_err() {
                 // Recovery retries only outstanding UPs. Always return the original failure.
                 let _ = self.retry_pending();
             }
             return result;
         }
-        let point = position(event, monitors, bounds)?;
+        let mut point = position(event, monitors, bounds, bounds)?;
         self.tracker.validate(event)?;
         let release = matches!(
             event,
@@ -281,7 +304,9 @@ impl InputInjector for Win32InputInjector {
                 if VirtualDesktopBounds::from_monitors(monitors)? != *bounds {
                     return Err(InputError::InvalidBounds);
                 }
-                Some(win32::validate_desktop(bounds)?)
+                let (dpi, desktop) = win32::validate_desktop(monitors)?;
+                point = position(event, monitors, bounds, &desktop)?;
+                Some(dpi)
             } else {
                 None
             };
@@ -310,6 +335,14 @@ impl InputInjector for Win32InputInjector {
 
     fn release_all_stuck_keys(&mut self) -> Result<usize, InputError> {
         self.drain_into_queue();
+        self.retry_pending()
+    }
+
+    /// Only if the key or button is down because of this injector. If Windows refuses, it
+    /// stays in the queue.
+    fn let_go(&mut self, release: &InputEvent) -> Result<usize, InputError> {
+        let error = InputError::Win32("not injected".into());
+        self.tracker.defer_failed(release, &self.queue, &error);
         self.retry_pending()
     }
 }
@@ -374,7 +407,7 @@ impl InputInjector for MockInputInjector {
                 .extend(releases.into_iter().map(|key| key.event(false)));
             return Err(InputError::Win32("Incomplete key chord".into()));
         }
-        if let Some(point) = position(event, monitors, bounds)? {
+        if let Some(point) = position(event, monitors, bounds, bounds)? {
             self.last_absolute_position = Some(point);
         }
         self.tracker.validate(event)?;
@@ -383,7 +416,7 @@ impl InputInjector for MockInputInjector {
             self.tracker.record(key, pressed);
         }
         if let InputEvent::Key {
-            virtual_key: Some(0x15 | 0x19),
+            virtual_key: Some(0x13 | 0x15 | 0x19),
             ..
         } = event
         {

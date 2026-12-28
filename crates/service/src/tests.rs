@@ -134,6 +134,130 @@ fn remote_or_invalid_pipe_rejected() {
 }
 
 #[test]
+fn a_change_is_only_stored_while_its_caller_waits() {
+    use super::{caller, settings_access::void_without_caller};
+    let name = format!(r"\\.\pipe\TailnetDeskTest-asker-{}", std::process::id());
+    let server = super::worker_ipc::create_worker_pipe(&name, "D:P(A;;GA;;;OW)").unwrap();
+    let client = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&name)
+        .unwrap();
+    assert!(caller::client_waits(&server));
+    let dir = std::env::temp_dir().join(format!("tnd-svc-asker-{:016x}", rand::random::<u64>()));
+    let store = super::store::HostStore::for_dir(dir.clone(), false);
+    let save = |enabled| {
+        store.save_config(&super::store::HostConfig {
+            enabled,
+            ..Default::default()
+        })
+    };
+    let stored = || store.load_config().unwrap().enabled;
+
+    let pipe = server.try_clone().unwrap();
+    caller::while_asked(
+        move || caller::client_waits(&pipe),
+        || {
+            save(true).unwrap();
+            // It gives up. What has begun can still be taken back.
+            drop(client);
+            assert!(!caller::client_waits(&server));
+            save(false).unwrap();
+            save(true).unwrap();
+            // It has waited for its turn since, so nothing of it is made.
+            caller::turn_came();
+            assert!(save(false).is_err());
+            assert!(stored());
+        },
+    );
+    save(false).unwrap();
+    assert!(!stored(), "the service itself asks nobody");
+
+    // It gives up while the new file is prepared. Then the old one stays.
+    let folder = dir.clone();
+    let prepared = move || {
+        std::fs::read_dir(&folder)
+            .unwrap()
+            .any(|file| file.unwrap().path().extension().is_some_and(|e| e == "tmp"))
+    };
+    caller::while_asked(move || !prepared(), || assert!(save(true).is_err()));
+    assert!(!stored());
+    // The new file cannot be removed at the first try.
+    let new_file = |dir: &std::path::Path| {
+        let mut files = std::fs::read_dir(dir).unwrap().map(|f| f.unwrap().path());
+        files.find(|f| f.extension().is_some_and(|e| e == "tmp"))
+    };
+    let folder = dir.clone();
+    let gives_up = move || {
+        let Some(file) = new_file(&folder) else {
+            return true;
+        };
+        let read_only = move |on| {
+            let mut access = std::fs::metadata(&file).unwrap().permissions();
+            access.set_readonly(on);
+            std::fs::set_permissions(&file, access).unwrap();
+        };
+        read_only(true);
+        super::store::refused::then(move || read_only(false));
+        false
+    };
+    caller::while_asked(gives_up, || assert!(save(true).is_err()));
+    assert!(!stored());
+    assert!(!super::store::refused::is_waiting(), "it was never refused");
+    // Windows shows a deleted file for as long as a virus scan has it open.
+    let begun = std::time::Instant::now();
+    while std::fs::read_dir(&dir)
+        .unwrap()
+        .any(|file| file.unwrap().path().extension().is_some_and(|e| e == "tmp"))
+    {
+        assert!(begun.elapsed() < std::time::Duration::from_secs(10));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    let on = |enabled| Request::SetHostEnabled {
+        enabled,
+        initial_options: None,
+        state: None,
+    };
+    assert!(void_without_caller(&on(true)));
+    assert!(!void_without_caller(&on(false)));
+    assert!(void_without_caller(&Request::SetRememberPolicy {
+        enabled: true
+    }));
+    assert!(!void_without_caller(&Request::SetRememberPolicy {
+        enabled: false
+    }));
+    let pin = |enabled| Request::SetUnattendedPin {
+        enabled,
+        pin: enabled.then(|| "849271".into()),
+    };
+    assert!(void_without_caller(&pin(true)));
+    // That can lower the protection of the settings too, which only the store knows.
+    assert!(void_without_caller(&pin(false)));
+    use tailnet_desk_protocol::UnattendedAuthMode::{PinAndTotp, PinOnly, TotpOnly};
+    for (mode, void) in [(PinOnly, true), (TotpOnly, true), (PinAndTotp, false)] {
+        let req = Request::SetUnattendedAuthMode { mode };
+        assert_eq!(void_without_caller(&req), void);
+    }
+    let privacy = |paused| Request::SetHostPrivacyPaused {
+        paused,
+        session_id: None,
+        pause: None,
+    };
+    assert!(void_without_caller(&privacy(false)));
+    assert!(!void_without_caller(&privacy(true)));
+    assert!(void_without_caller(&Request::RecoverSettingsProtection {
+        clear_credentials: true
+    }));
+    assert!(!void_without_caller(&Request::UnlockSettings {
+        pin: None,
+        otp: None,
+        pause: None,
+    }));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn local_pipe_exchange_and_first_instance() {
     let sid = super::desktop::with_token_user(|user| {
         let mut ptr = PWSTR::null();
@@ -189,6 +313,11 @@ fn local_pipe_exchange_and_first_instance() {
                     host_fingerprint_sha256: None,
                     allow_uac_control,
                     active_session: None,
+                    auto_lock_on_disconnect: false,
+                    host_disarm_at_unix: None,
+                    allow_ghost_pointer: true,
+                    totp_status: None,
+                    one_time_code_count: 0,
                     ..
                 },
             ) => *allow_uac_control == expected_uac,
@@ -200,11 +329,57 @@ fn local_pipe_exchange_and_first_instance() {
 
 #[test]
 fn identity_and_privilege_matrix() {
+    use tailnet_desk_protocol::UnattendedAuthMode::TotpOnly;
     let user = "S-1-5-21-11-22-33-44";
     let cfg = PipeSecurityConfig {
         allowed_user_sid: Some(user.into()),
         ..Default::default()
     };
+    let host_requests = [
+        Request::SetAutoLockOnDisconnect { enabled: true },
+        Request::SetHostDisarmAt {
+            disarm_at_unix: None,
+        },
+        Request::SetAllowGhostPointer { enabled: false },
+        Request::SetPeerViewOnly {
+            network: "home.ts.net".into(),
+            peer_id: "node-1".into(),
+            peer_name: "Office".into(),
+            peer_ip: "100.64.0.1".into(),
+            view_only_only: true,
+        },
+        Request::GetSecurityLog,
+        Request::ClearSecurityLog {
+            actor_label: "SYSTEM".into(),
+        },
+        Request::GetDiagSummary,
+        Request::GetTotpStatus,
+        Request::StartTotpSetup {
+            host_label: "Office".into(),
+        },
+        Request::ConfirmTotpSetup {
+            secret_base32: String::new(),
+            code: String::new(),
+            mode: TotpOnly,
+        },
+        Request::SetUnattendedAuthMode { mode: TotpOnly },
+        Request::DisableTotp,
+        Request::IssueOneTimeCode {
+            ttl_secs: 1800,
+            view_only: true,
+        },
+        Request::ListOneTimeCodes,
+        Request::RevokeOneTimeCode { id: "test".into() },
+    ];
+    for request in &host_requests {
+        assert!(matches!(
+            ServiceIpcServer::handle_request(request.clone()),
+            Response::Error {
+                code: tailnet_desk_protocol::ErrorCode::Unauthorized,
+                ..
+            }
+        ));
+    }
     for (sid, session, admin, read, sas, firewall) in [
         (user, 1, false, true, false, false),
         (user, 2, false, false, false, false),
@@ -220,10 +395,14 @@ fn identity_and_privilege_matrix() {
         };
         assert_eq!(who.authorize(&cfg, 1, &Request::GetStatus).is_ok(), read);
         assert_eq!(who.authorize(&cfg, 1, &Request::QueryDesktop).is_ok(), read);
-        assert_eq!(
-            who.authorize(&cfg, 1, &Request::GetHostSnapshot).is_ok(),
-            read
-        );
+        let expected = who.authorize(&cfg, 1, &Request::GetHostSnapshot).ok();
+        assert_eq!(expected.is_some(), read);
+        for request in &host_requests {
+            assert!(
+                who.authorize(&cfg, 1, request).ok() == expected,
+                "{request:?}"
+            );
+        }
         assert_eq!(
             who.authorize(&cfg, 1, &Request::SendSas { session_id: None })
                 .is_ok(),
@@ -263,6 +442,9 @@ fn system_permission_is_independent_of_admin_membership() {
             enable: true,
         },
         Request::SendSas { session_id: None },
+        Request::ClearSecurityLog {
+            actor_label: "SYSTEM".into(),
+        },
         Request::SetUnattendedPin {
             enabled: false,
             pin: None,
@@ -422,6 +604,7 @@ fn active_console_user_may_control_host_rpcs_but_never_sas_or_unauthenticated() 
         Request::SetHostEnabled {
             enabled: true,
             initial_options: None,
+            state: None,
         },
         Request::SetUnattendedPin {
             enabled: true,
@@ -435,15 +618,41 @@ fn active_console_user_may_control_host_rpcs_but_never_sas_or_unauthenticated() 
         Request::RevokeRememberedDevice {
             id: "test-only".into(),
         },
+        Request::SetPeerInboundPolicy {
+            network: "home.ts.net".into(),
+            peer_id: "peer-1".into(),
+            peer_name: "OFFICE-PC".into(),
+            peer_ip: "100.64.0.10".into(),
+            policy: tailnet_desk_protocol::PeerInboundPolicy::AlwaysApprove,
+        },
+        Request::SetPeerInboundPolicy {
+            network: "home.ts.net".into(),
+            peer_id: "peer-1".into(),
+            peer_name: String::new(),
+            peer_ip: String::new(),
+            policy: tailnet_desk_protocol::PeerInboundPolicy::Default,
+        },
+        Request::SetDefaultInboundPolicy {
+            policy: tailnet_desk_protocol::DefaultInboundPolicy::AllowlistOnly,
+        },
+        Request::SetPeerTagPolicy {
+            policy: Default::default(),
+        },
         Request::RespondApproval {
             request_id: "test-only".into(),
             allow: true,
             remember: true,
         },
-        Request::DisconnectHostSession,
-        Request::SetHostPrivacyPaused { paused: true },
+        Request::DisconnectHostSession { session_id: None },
+        Request::SetHostPrivacyPaused {
+            paused: true,
+            session_id: None,
+            pause: None,
+        },
         Request::SetHostOptions {
             options: Default::default(),
+            was: None,
+            state: None,
         },
     ] {
         // Active console user is authorized for host control RPCs.
@@ -485,10 +694,193 @@ fn ipc_debug_hides_pin_and_nested_session_identifier() {
         active_desktop: DesktopKind::Winlogon,
         uac_control_active: false,
         privacy_paused: false,
+        pause: None,
         host_curtain_active: false,
+        origin_auth_mode: None,
+        otp_verified: false,
     });
     for output in [format!("{request:?}"), format!("{response:#?}")] {
         assert!(output.contains("[REDACTED]"));
         assert!(!output.contains(sentinel));
     }
+}
+
+#[test]
+fn service_security_settings_persist_independently_and_clear_requires_authorization() {
+    let dir = std::env::temp_dir().join(format!("tnd-security-ipc-{:016x}", rand::random::<u64>()));
+    let store = HostStore::for_dir(dir.clone(), false);
+    let manager = HostManager::new(store.clone());
+    let dispatch = |req| requests::dispatch_with_manager(&req, Some(&manager)).unwrap();
+    let deadline = now_unix() + 3600;
+    let peer = |view_only_only| Request::SetPeerViewOnly {
+        network: "home.ts.net".into(),
+        peer_id: "node-42".into(),
+        peer_name: "Office PC".into(),
+        peer_ip: "100.64.0.42".into(),
+        view_only_only,
+    };
+    for req in [
+        Request::SetAutoLockOnDisconnect { enabled: true },
+        Request::SetHostDisarmAt {
+            disarm_at_unix: Some(deadline),
+        },
+        Request::SetAllowGhostPointer { enabled: false },
+        peer(true),
+    ] {
+        assert!(matches!(
+            dispatch(req),
+            Response::HostSnapshot { enabled: false, .. }
+        ));
+    }
+    let reloaded = HostManager::new(store.clone());
+    assert!(matches!(
+        reloaded.get_host_snapshot(),
+        Response::HostSnapshot {
+            enabled: false,
+            auto_lock_on_disconnect: true,
+            allow_ghost_pointer: false,
+            host_disarm_at_unix: Some(at),
+            totp_status: Some(status),
+            one_time_code_count: 0,
+            device_access: Some(access),
+            ..
+        } if at == deadline && !status.configured && access.peer_rules.len() == 1
+            && access.peer_rules[0].view_only_only
+    ));
+    assert!(matches!(dispatch(peer(false)), Response::HostSnapshot {
+        device_access: Some(access), ..
+    } if access.peer_rules.is_empty()));
+    assert!(matches!(
+        dispatch(Request::GetDiagSummary),
+        Response::DiagSummaryResponse { .. }
+    ));
+    assert!(
+        matches!(dispatch(Request::GetSecurityLog), Response::SecurityLog { entries }
+        if entries.iter().filter(|e| e.event == "peerViewOnlyChanged").count() == 2)
+    );
+    let clear = Request::ClearSecurityLog {
+        actor_label: "operator".into(),
+    };
+    assert!(matches!(
+        ServiceIpcServer::handle_request(clear.clone()),
+        Response::Error {
+            code: tailnet_desk_protocol::ErrorCode::Unauthorized,
+            ..
+        }
+    ));
+    assert!(matches!(dispatch(clear), Response::SecurityLog { entries }
+        if entries.len() == 1 && entries[0].event == "cleared" && entries[0].peer_name == "operator"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn peer_tag_policy_ipc_reports_inactive_entries_but_never_a_stale_or_unreadable_list() {
+    let dir = std::env::temp_dir().join(format!("tnd-tag-ipc-{:016x}", rand::random::<u64>()));
+    let store = HostStore::for_dir(dir.clone(), false);
+    let mut policy = tailnet_desk_protocol::PeerTagPolicy {
+        network: "office".into(),
+        dns_suffix: "office.ts.net".into(),
+        tags: vec!["tag:staff".into()],
+        blocked_tags: vec!["tag:guest".into()],
+        inactive_tags: vec!["tag:staff".into()],
+        ..Default::default()
+    };
+    store.change_peer_tag_policy(&policy).unwrap();
+    let manager = HostManager::new(store);
+    let snapshot = || {
+        let reply = manager.answer(&Request::GetHostSnapshot);
+        let bytes = tailnet_desk_protocol::encode_ipc_message(&reply).unwrap();
+        let (reply, _) = tailnet_desk_protocol::decode_ipc_message::<Response>(&bytes).unwrap();
+        let Response::HostSnapshot { device_access, .. } = reply else {
+            panic!("missing host snapshot");
+        };
+        device_access
+    };
+    assert_eq!(snapshot().unwrap().peer_tag_policy, policy);
+    policy.inactive_tags.push("tag:guest".into());
+    let update = |policy| manager.answer(&Request::SetPeerTagPolicy { policy });
+    for paused in [false, true, false] {
+        policy.disabled = paused;
+        assert!(matches!(
+            update(policy.clone()),
+            Response::Ack { ok: true, .. }
+        ));
+        let access = snapshot().unwrap();
+        assert!(access.peer_tag_policy_supported);
+        assert_eq!(access.peer_tag_policy, policy);
+    }
+    std::fs::write(dir.join("peer-policy.bin"), b"corrupted").unwrap();
+    assert!(snapshot().is_none());
+    assert!(matches!(update(Default::default()), Response::Error { .. }));
+    assert!(snapshot().is_none());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn full_security_log_fits_one_ipc_response_with_escaped_peer_labels() {
+    let dir = std::env::temp_dir().join(format!("tnd-log-ipc-{:016x}", rand::random::<u64>()));
+    let store = HostStore::for_dir(dir.clone(), false);
+    store
+        .clear_with_tombstone(&"\"".repeat(2040), now_unix())
+        .unwrap();
+    let label = "\\".repeat(512);
+    for i in 0..49 {
+        let id = format!("{i:02}{}", "\"".repeat(254));
+        let (bucket, event) = if i < 29 {
+            (SecurityLogBucket::Access, "peerViewOnlyChanged")
+        } else {
+            (SecurityLogBucket::Alert, "rateLimited")
+        };
+        store.audit(
+            bucket,
+            event,
+            Some((&id, &label, "100.100.100.100")),
+            "disabled",
+        );
+    }
+    let response = HostManager::new(store).security_log().unwrap();
+    let encoded = tailnet_desk_protocol::encode_ipc_message(&response).unwrap();
+    assert!(
+        matches!(tailnet_desk_protocol::decode_ipc_message::<Response>(&encoded),
+        Ok((Response::SecurityLog { entries }, used)) if entries.len() == 50 && used == encoded.len())
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn one_time_codes_expose_plaintext_only_in_the_issue_response() {
+    let dir = std::env::temp_dir().join(format!("tnd-code-ipc-{:016x}", rand::random::<u64>()));
+    let manager = HostManager::new(HostStore::for_dir(dir.clone(), false));
+    let dispatch = |req| requests::dispatch_with_manager(&req, Some(&manager)).unwrap();
+    let Response::OneTimeCodeIssuedResponse { issued } = dispatch(Request::IssueOneTimeCode {
+        ttl_secs: 1800,
+        view_only: true,
+    }) else {
+        panic!("missing issued code");
+    };
+    assert!(issued.summary.view_only);
+    assert!(matches!(
+        dispatch(Request::GetHostSnapshot),
+        Response::HostSnapshot {
+            one_time_code_count: 1,
+            ..
+        }
+    ));
+    let list = dispatch(Request::ListOneTimeCodes);
+    assert!(!serde_json::to_string(&list).unwrap().contains(&issued.code));
+    assert!(matches!(list, Response::OneTimeCodes { codes } if codes == [issued.summary.clone()]));
+    assert!(matches!(
+        dispatch(Request::RevokeOneTimeCode { id: issued.summary.id }),
+        Response::OneTimeCodes { codes } if codes.is_empty()
+    ));
+    assert!(manager
+        .store()
+        .consume_one_time_code(&issued.code, now_unix())
+        .is_none());
+    let log = dispatch(Request::GetSecurityLog);
+    assert!(!serde_json::to_string(&log).unwrap().contains(&issued.code));
+    assert!(matches!(log, Response::SecurityLog { entries }
+        if entries.iter().any(|e| e.event == "oneTimeCodeIssued")
+        && entries.iter().any(|e| e.event == "oneTimeCodeRevoked")));
+    std::fs::remove_dir_all(dir).unwrap();
 }

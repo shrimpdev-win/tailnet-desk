@@ -1,13 +1,16 @@
 //! Pure Win32 Service Control Manager (SCM) lifecycle and transactional upgrade rollback.
 
 use super::{
-    delete_file_if_exists_with_retry, move_file_with_retry, policy, stage, ManageError,
-    ServicePaths,
+    delete_file_if_exists_with_retry, move_file_with_retry, policy,
+    prepare::{InstallTxStore, NoopInstallTxStore},
+    stage, ManageError, ServicePaths,
 };
 use crate::{SERVICE_DISPLAY_NAME, SERVICE_NAME};
 use std::{
-    fs,
-    path::Path,
+    fs::{self, OpenOptions},
+    os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
+    path::{Path, PathBuf},
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
@@ -15,11 +18,21 @@ use windows::{
     core::{HSTRING, PWSTR},
     Win32::{
         Foundation::{
-            CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_SERVICE_ALREADY_RUNNING,
-            ERROR_SERVICE_CANNOT_ACCEPT_CTRL, ERROR_SERVICE_DOES_NOT_EXIST,
-            ERROR_SERVICE_MARKED_FOR_DELETE, ERROR_SERVICE_NOT_ACTIVE,
+            CloseHandle, LocalFree, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER,
+            ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_CANNOT_ACCEPT_CTRL,
+            ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_MARKED_FOR_DELETE,
+            ERROR_SERVICE_NOT_ACTIVE, ERROR_SERVICE_REQUEST_TIMEOUT, HANDLE, HLOCAL, WAIT_TIMEOUT,
         },
-        Storage::FileSystem::DELETE,
+        Security::{
+            Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
+            OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+        },
+        Storage::FileSystem::{
+            GetFileInformationByHandle, MoveFileExW, BY_HANDLE_FILE_INFORMATION, DELETE,
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, MOVEFILE_DELAY_UNTIL_REBOOT,
+            READ_CONTROL,
+        },
         System::{
             Services::{
                 ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, ControlService,
@@ -28,12 +41,14 @@ use windows::{
                 SC_ACTION, SC_ACTION_RESTART, SC_ACTION_TYPE, SC_HANDLE, SC_MANAGER_CONNECT,
                 SC_MANAGER_CREATE_SERVICE, SC_STATUS_PROCESS_INFO, SERVICE_ALL_ACCESS,
                 SERVICE_AUTO_START, SERVICE_CHANGE_CONFIG, SERVICE_CONFIG,
-                SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO,
-                SERVICE_CONTROL_STOP, SERVICE_DEMAND_START, SERVICE_DISABLED, SERVICE_ERROR_NORMAL,
-                SERVICE_FAILURE_ACTIONSW, SERVICE_NO_CHANGE, SERVICE_QUERY_CONFIG,
-                SERVICE_QUERY_STATUS, SERVICE_REQUIRED_PRIVILEGES_INFOW, SERVICE_RUNNING,
-                SERVICE_START, SERVICE_START_TYPE, SERVICE_STATUS, SERVICE_STATUS_PROCESS,
-                SERVICE_STOP, SERVICE_STOPPED, SERVICE_WIN32_OWN_PROCESS,
+                SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG,
+                SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO, SERVICE_CONTROL_STOP,
+                SERVICE_DEMAND_START, SERVICE_DISABLED, SERVICE_ERROR_NORMAL,
+                SERVICE_FAILURE_ACTIONSW, SERVICE_FAILURE_ACTIONS_FLAG, SERVICE_NO_CHANGE,
+                SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS, SERVICE_REQUIRED_PRIVILEGES_INFOW,
+                SERVICE_RUNNING, SERVICE_START, SERVICE_START_TYPE, SERVICE_STATUS,
+                SERVICE_STATUS_PROCESS, SERVICE_STOP, SERVICE_STOPPED, SERVICE_STOP_PENDING,
+                SERVICE_WIN32_OWN_PROCESS,
             },
             Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE},
         },
@@ -62,9 +77,28 @@ pub const SERVICE_FAILURE_ACTIONS: &[FailureActionEntry] = &[
         action_type: SC_ACTION_RESTART.0 as u32,
         delay_ms: 30_000,
     },
+    // Windows repeats the last one for ever. An error that stays must not keep the PC busy,
+    // and one that goes away must not need somebody at this PC.
+    FailureActionEntry {
+        action_type: SC_ACTION_RESTART.0 as u32,
+        delay_ms: 300_000,
+    },
 ];
 
+#[cfg(test)]
+#[test]
+fn repeated_failures_keep_restarting_the_service_but_slowly() {
+    let restart = SC_ACTION_RESTART.0 as u32;
+    assert!(SERVICE_FAILURE_ACTIONS
+        .iter()
+        .all(|a| a.action_type == restart));
+    assert_eq!(SERVICE_FAILURE_ACTIONS.last().unwrap().delay_ms, 300_000);
+}
+
 const SCM_POLL_TIMEOUT: Duration = Duration::from_secs(10);
+// One deadline for service and child exit. A pending display change can need
+// both its driver deadline and a separate interval to remove the new screen.
+pub const SCM_STOP_TIMEOUT: Duration = Duration::from_secs(30);
 const SCM_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,6 +132,14 @@ impl StartType {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceRunState {
+    Running,
+    Stopped,
+    StopPending,
+    Other,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceRecord {
     pub binary_path: String,
@@ -118,6 +160,8 @@ pub struct FailureActionsSnapshot {
     pub reboot_msg: Option<Vec<u16>>,
     pub command: Option<Vec<u16>>,
     pub actions: Vec<FailureActionEntry>,
+    /// Whether they also run when the service stops by itself with an error code.
+    pub on_error_stop: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,6 +176,21 @@ pub trait ServiceBackend {
         &mut self,
         expected_image: &str,
     ) -> Result<Option<ServiceRecord>, ManageError>;
+    /// Non-polling variant used by `prepare` / `resume-service` so the very first
+    /// `ERROR_SERVICE_MARKED_FOR_DELETE` (1072) returns `3010` immediately without
+    /// waiting 10 seconds.
+    fn query_service_record_immediate(
+        &mut self,
+        expected_image: &str,
+    ) -> Result<Option<ServiceRecord>, ManageError> {
+        self.query_service_record(expected_image)
+    }
+    fn probe_pending_deletion(&mut self) -> Result<(), ManageError> {
+        Ok(())
+    }
+    fn query_service_run_state(&mut self) -> Result<Option<ServiceRunState>, ManageError> {
+        Ok(Some(ServiceRunState::Stopped))
+    }
     fn save_service_settings(&mut self) -> Result<ServiceSettingsSnapshot, ManageError>;
     fn restore_service_settings(
         &mut self,
@@ -146,10 +205,25 @@ pub trait ServiceBackend {
         &mut self,
         reset_period: u32,
         actions: &[FailureActionEntry],
+        on_error_stop: bool,
     ) -> Result<(), ManageError>;
     fn stop_service(&mut self) -> Result<(), ManageError>;
     fn start_service(&mut self) -> Result<(), ManageError>;
     fn delete_service(&mut self) -> Result<(), ManageError>;
+}
+
+fn set_failure_flag(service: SC_HANDLE, on_error_stop: bool) -> windows::core::Result<()> {
+    let info = SERVICE_FAILURE_ACTIONS_FLAG {
+        fFailureActionsOnNonCrashFailures: on_error_stop.into(),
+    };
+    // SAFETY: `info` lives through ChangeServiceConfig2W.
+    unsafe {
+        ChangeServiceConfig2W(
+            service,
+            SERVICE_CONFIG_FAILURE_ACTIONS_FLAG,
+            Some((&raw const info).cast()),
+        )
+    }
 }
 
 struct OwnedScHandle(SC_HANDLE);
@@ -174,8 +248,78 @@ impl Drop for OwnedScHandle {
 fn map_scm_error(context: &str, err: windows::core::Error) -> ManageError {
     if err.code() == ERROR_SERVICE_MARKED_FOR_DELETE.to_hresult() {
         ManageError::pending_deletion(context)
+    } else if err.code() == ERROR_SERVICE_REQUEST_TIMEOUT.to_hresult() {
+        ManageError::service_stop_timeout(format!("{context}: {err}"))
+    } else if err.code() == ERROR_ACCESS_DENIED.to_hresult() {
+        ManageError::access_or_policy(format!("{context}: {err}"))
     } else {
         ManageError::failed(format!("{context}: {err}"))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StopControlOutcome {
+    Sent,
+    AlreadyStopped,
+    CannotAcceptNow,
+}
+
+/// Sends `SERVICE_CONTROL_STOP` on an isolated helper thread bounded by `deadline`
+/// so a wedged SCM RPC (which otherwise blocks up to 30s) returns `42` on time.
+fn send_stop_control_bounded(deadline: Instant) -> Result<StopControlOutcome, ManageError> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(ManageError::service_stop_timeout(
+            "Timed out before sending stop control to service",
+        ));
+    }
+
+    let (tx, rx) = mpsc::channel();
+    let _ = thread::Builder::new()
+        .name("scm-stop-ctrl".into())
+        .spawn(move || {
+            let outcome = (|| -> Result<StopControlOutcome, ManageError> {
+                // SAFETY: Dedicated SCM + service handles opened and closed on this thread.
+                let scm = unsafe { OpenSCManagerW(None, None, SC_MANAGER_CONNECT) }
+                    .map(OwnedScHandle)
+                    .map_err(|e| map_scm_error("OpenSCManagerW stop control failed", e))?;
+                let svc = match unsafe {
+                    OpenServiceW(scm.raw(), &HSTRING::from(SERVICE_NAME), SERVICE_STOP)
+                } {
+                    Ok(h) => OwnedScHandle(h),
+                    Err(err) if err.code() == ERROR_SERVICE_DOES_NOT_EXIST.to_hresult() => {
+                        return Ok(StopControlOutcome::AlreadyStopped);
+                    }
+                    Err(err) => return Err(map_scm_error("OpenServiceW stop control failed", err)),
+                };
+                let mut ctrl_status = SERVICE_STATUS::default();
+                match unsafe { ControlService(svc.raw(), SERVICE_CONTROL_STOP, &mut ctrl_status) } {
+                    Ok(()) => Ok(StopControlOutcome::Sent),
+                    Err(err) if err.code() == ERROR_SERVICE_MARKED_FOR_DELETE.to_hresult() => {
+                        Err(ManageError::pending_deletion("stop service"))
+                    }
+                    Err(err) if err.code() == ERROR_SERVICE_REQUEST_TIMEOUT.to_hresult() => {
+                        Err(ManageError::service_stop_timeout(
+                            "Service did not respond to stop control in time",
+                        ))
+                    }
+                    Err(err) if err.code() == ERROR_SERVICE_NOT_ACTIVE.to_hresult() => {
+                        Ok(StopControlOutcome::AlreadyStopped)
+                    }
+                    Err(err) if err.code() == ERROR_SERVICE_CANNOT_ACCEPT_CTRL.to_hresult() => {
+                        Ok(StopControlOutcome::CannotAcceptNow)
+                    }
+                    Err(err) => Err(map_scm_error("ControlService stop failed", err)),
+                }
+            })();
+            let _ = tx.send(outcome);
+        });
+
+    match rx.recv_timeout(remaining) {
+        Ok(result) => result,
+        Err(_) => Err(ManageError::service_stop_timeout(
+            "Timed out waiting for stop control acknowledgment",
+        )),
     }
 }
 
@@ -308,10 +452,18 @@ fn query_status_process(service: SC_HANDLE) -> Result<SERVICE_STATUS_PROCESS, Ma
 pub struct Win32ServiceBackend {
     scm: OwnedScHandle,
     service_name: HSTRING,
+    service_exe: Option<PathBuf>,
 }
 
 impl Win32ServiceBackend {
     pub fn open(allow_create: bool) -> Result<Self, ManageError> {
+        Self::open_with_exe(allow_create, None)
+    }
+
+    pub fn open_with_exe(
+        allow_create: bool,
+        service_exe: Option<PathBuf>,
+    ) -> Result<Self, ManageError> {
         let access = if allow_create {
             SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE
         } else {
@@ -323,6 +475,7 @@ impl Win32ServiceBackend {
         Ok(Self {
             scm: OwnedScHandle(handle),
             service_name: HSTRING::from(SERVICE_NAME),
+            service_exe,
         })
     }
 
@@ -330,12 +483,11 @@ impl Win32ServiceBackend {
         // SAFETY: scm handle is live; returned handle is wrapped immediately in OwnedScHandle.
         unsafe { OpenServiceW(self.scm.raw(), &self.service_name, access) }.map(OwnedScHandle)
     }
-}
 
-impl ServiceBackend for Win32ServiceBackend {
-    fn query_service_record(
-        &mut self,
+    fn query_service_record_inner(
+        &self,
         expected_image: &str,
+        poll_on_pending_delete: bool,
     ) -> Result<Option<ServiceRecord>, ManageError> {
         let start = Instant::now();
         loop {
@@ -345,7 +497,7 @@ impl ServiceBackend for Win32ServiceBackend {
                     return Ok(None);
                 }
                 Err(err) if err.code() == ERROR_SERVICE_MARKED_FOR_DELETE.to_hresult() => {
-                    if start.elapsed() >= SCM_POLL_TIMEOUT {
+                    if !poll_on_pending_delete || start.elapsed() >= SCM_POLL_TIMEOUT {
                         return Err(ManageError::pending_deletion("query service"));
                     }
                     thread::sleep(SCM_POLL_INTERVAL);
@@ -361,7 +513,7 @@ impl ServiceBackend for Win32ServiceBackend {
                 if err.code() != ERROR_INSUFFICIENT_BUFFER.to_hresult() {
                     if err.code() == ERROR_SERVICE_MARKED_FOR_DELETE.to_hresult() {
                         drop(service);
-                        if start.elapsed() >= SCM_POLL_TIMEOUT {
+                        if !poll_on_pending_delete || start.elapsed() >= SCM_POLL_TIMEOUT {
                             return Err(ManageError::pending_deletion("QueryServiceConfigW"));
                         }
                         thread::sleep(SCM_POLL_INTERVAL);
@@ -396,7 +548,9 @@ impl ServiceBackend for Win32ServiceBackend {
             if !binary_path.eq_ignore_ascii_case(expected_image)
                 || !start_name.eq_ignore_ascii_case("LocalSystem")
             {
-                return Err(ManageError::failed("Unexpected service owner or path"));
+                return Err(ManageError::access_or_policy(
+                    "Unexpected service owner or path",
+                ));
             }
 
             return Ok(Some(ServiceRecord {
@@ -406,6 +560,79 @@ impl ServiceBackend for Win32ServiceBackend {
                 was_running: status.dwCurrentState == SERVICE_RUNNING,
             }));
         }
+    }
+}
+
+impl ServiceBackend for Win32ServiceBackend {
+    fn query_service_record(
+        &mut self,
+        expected_image: &str,
+    ) -> Result<Option<ServiceRecord>, ManageError> {
+        self.query_service_record_inner(expected_image, true)
+    }
+
+    fn query_service_record_immediate(
+        &mut self,
+        expected_image: &str,
+    ) -> Result<Option<ServiceRecord>, ManageError> {
+        self.query_service_record_inner(expected_image, false)
+    }
+
+    fn probe_pending_deletion(&mut self) -> Result<(), ManageError> {
+        let service = match self.open_service(SERVICE_CHANGE_CONFIG) {
+            Ok(handle) => handle,
+            Err(err) if err.code() == ERROR_SERVICE_DOES_NOT_EXIST.to_hresult() => {
+                return Ok(());
+            }
+            Err(err) if err.code() == ERROR_SERVICE_MARKED_FOR_DELETE.to_hresult() => {
+                return Err(ManageError::pending_deletion("probe service state"));
+            }
+            Err(err) => return Err(map_scm_error("OpenServiceW probe failed", err)),
+        };
+
+        // SAFETY: Passing SERVICE_NO_CHANGE / None for all fields performs a non-mutating
+        // SCM check that immediately returns ERROR_SERVICE_MARKED_FOR_DELETE (1072) if
+        // the service is pending deletion.
+        unsafe {
+            ChangeServiceConfigW(
+                service.raw(),
+                windows::Win32::System::Services::ENUM_SERVICE_TYPE(SERVICE_NO_CHANGE),
+                SERVICE_START_TYPE(SERVICE_NO_CHANGE),
+                windows::Win32::System::Services::SERVICE_ERROR(SERVICE_NO_CHANGE),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .map_err(|e| map_scm_error("probe service state failed", e))
+    }
+
+    fn query_service_run_state(&mut self) -> Result<Option<ServiceRunState>, ManageError> {
+        let service = match self.open_service(SERVICE_QUERY_STATUS) {
+            Ok(handle) => handle,
+            Err(err) if err.code() == ERROR_SERVICE_DOES_NOT_EXIST.to_hresult() => {
+                return Ok(None);
+            }
+            Err(err) if err.code() == ERROR_SERVICE_MARKED_FOR_DELETE.to_hresult() => {
+                return Err(ManageError::pending_deletion("query service run state"));
+            }
+            Err(err) => return Err(map_scm_error("OpenServiceW status failed", err)),
+        };
+        let status = query_status_process(service.raw())?;
+        let state = if status.dwCurrentState == SERVICE_RUNNING {
+            ServiceRunState::Running
+        } else if status.dwCurrentState == SERVICE_STOPPED {
+            ServiceRunState::Stopped
+        } else if status.dwCurrentState == SERVICE_STOP_PENDING {
+            ServiceRunState::StopPending
+        } else {
+            ServiceRunState::Other
+        };
+        Ok(Some(state))
     }
 
     fn save_service_settings(&mut self) -> Result<ServiceSettingsSnapshot, ManageError> {
@@ -450,6 +677,10 @@ impl ServiceBackend for Win32ServiceBackend {
             }
         }
 
+        let flag_buf = query_config2_buffer(service.raw(), SERVICE_CONFIG_FAILURE_ACTIONS_FLAG)?;
+        // SAFETY: Buffer starts with SERVICE_FAILURE_ACTIONS_FLAG.
+        let flag = unsafe { &*flag_buf.as_ptr().cast::<SERVICE_FAILURE_ACTIONS_FLAG>() };
+
         Ok(ServiceSettingsSnapshot {
             required_privileges,
             failure_actions: FailureActionsSnapshot {
@@ -457,6 +688,7 @@ impl ServiceBackend for Win32ServiceBackend {
                 reboot_msg,
                 command,
                 actions,
+                on_error_stop: flag.fFailureActionsOnNonCrashFailures.as_bool(),
             },
         })
     }
@@ -526,13 +758,15 @@ impl ServiceBackend for Win32ServiceBackend {
                 lpsaActions: actions_ptr,
             };
             // SAFETY: All referenced buffers remain live throughout ChangeServiceConfig2W.
-            if let Err(err) = unsafe {
+            let restored = unsafe {
                 ChangeServiceConfig2W(
                     service.raw(),
                     SERVICE_CONFIG_FAILURE_ACTIONS,
                     Some((&raw const info).cast()),
                 )
-            } {
+            };
+            let flag = set_failure_flag(service.raw(), snapshot.failure_actions.on_error_stop);
+            if let Err(err) = restored.and(flag) {
                 let mapped = map_scm_error("restore failure actions failed", err);
                 if first_err.is_none() || mapped.is_pending_deletion() {
                     first_err = Some(mapped);
@@ -619,6 +853,7 @@ impl ServiceBackend for Win32ServiceBackend {
         &mut self,
         reset_period: u32,
         actions: &[FailureActionEntry],
+        on_error_stop: bool,
     ) -> Result<(), ManageError> {
         let service = self
             .open_service(SERVICE_CHANGE_CONFIG | SERVICE_START)
@@ -651,34 +886,23 @@ impl ServiceBackend for Win32ServiceBackend {
                 Some((&raw const info).cast()),
             )
         }
+        .and_then(|()| set_failure_flag(service.raw(), on_error_stop))
         .map_err(|e| map_scm_error("set failure actions failed", e))
     }
 
     fn stop_service(&mut self) -> Result<(), ManageError> {
+        let deadline = Instant::now() + SCM_STOP_TIMEOUT;
         let service = self
             .open_service(SERVICE_STOP | SERVICE_QUERY_STATUS)
             .map_err(|e| map_scm_error("OpenServiceW stop failed", e))?;
 
-        let start = Instant::now();
         let mut observed_pid = query_status_process(service.raw())
             .ok()
             .map(|s| s.dwProcessId)
             .unwrap_or(0);
 
-        let mut ctrl_status = SERVICE_STATUS::default();
-        // SAFETY: Sends SERVICE_CONTROL_STOP and inspects returned Win32 error code.
-        if let Err(err) =
-            unsafe { ControlService(service.raw(), SERVICE_CONTROL_STOP, &mut ctrl_status) }
-        {
-            if err.code() == ERROR_SERVICE_MARKED_FOR_DELETE.to_hresult() {
-                return Err(ManageError::pending_deletion("stop service"));
-            }
-            if err.code() != ERROR_SERVICE_CANNOT_ACCEPT_CTRL.to_hresult()
-                && err.code() != ERROR_SERVICE_NOT_ACTIVE.to_hresult()
-            {
-                return Err(map_scm_error("ControlService stop failed", err));
-            }
-        }
+        let initial_outcome = send_stop_control_bounded(deadline)?;
+        let mut retried_after_start = initial_outcome != StopControlOutcome::CannotAcceptNow;
 
         loop {
             let status = query_status_process(service.raw())?;
@@ -688,24 +912,44 @@ impl ServiceBackend for Win32ServiceBackend {
             if status.dwCurrentState == SERVICE_STOPPED {
                 break;
             }
-            if start.elapsed() >= SCM_POLL_TIMEOUT {
-                return Err(ManageError::failed("Timed out waiting for Stopped"));
+            // If STOP was initially rejected during SERVICE_START_PENDING, re-issue once
+            // when the service reaches SERVICE_RUNNING within the same deadline.
+            if status.dwCurrentState == SERVICE_RUNNING && !retried_after_start {
+                retried_after_start = true;
+                let _ = send_stop_control_bounded(deadline)?;
+            }
+            if Instant::now() >= deadline {
+                return Err(ManageError::service_stop_timeout(
+                    "Timed out waiting for Stopped",
+                ));
             }
             thread::sleep(SCM_POLL_INTERVAL);
         }
 
         // Wait for the stopped service process to terminate so image file locks release.
         if observed_pid != 0 {
-            let remaining = SCM_POLL_TIMEOUT.saturating_sub(start.elapsed());
-            if !remaining.is_zero() {
-                // SAFETY: Best-effort SYNCHRONIZE wait on the exited service PID; handle always closed.
-                unsafe {
-                    if let Ok(proc_handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, observed_pid) {
-                        let _ = WaitForSingleObject(proc_handle, remaining.as_millis() as u32);
-                        let _ = CloseHandle(proc_handle);
-                    }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            // SAFETY: SYNCHRONIZE wait on the exited service PID; handle always closed.
+            let timed_out = unsafe {
+                if let Ok(proc_handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, observed_pid) {
+                    let wait = WaitForSingleObject(proc_handle, remaining.as_millis() as u32);
+                    let _ = CloseHandle(proc_handle);
+                    wait == WAIT_TIMEOUT
+                } else {
+                    false
                 }
+            };
+            if timed_out {
+                return Err(ManageError::service_stop_timeout(
+                    "Timed out waiting for service process exit",
+                ));
             }
+        }
+
+        // Also wait for any remaining child processes (`--helper`, `--host-worker`)
+        // executing from the installed service image path within the same deadline.
+        if let Some(service_exe) = &self.service_exe {
+            super::prepare::wait_for_image_processes_exit(service_exe, deadline)?;
         }
 
         Ok(())
@@ -779,6 +1023,91 @@ impl ServiceBackend for Win32ServiceBackend {
     }
 }
 
+pub(crate) fn schedule_delete_on_reboot(path: &Path) -> bool {
+    if stage::reject_reparse_point_path(path).is_err() {
+        return false;
+    }
+    let wide = HSTRING::from(path.as_os_str());
+    // SAFETY: Marks a verified non-reparse file for deletion on next reboot.
+    unsafe { MoveFileExW(&wide, None, MOVEFILE_DELAY_UNTIL_REBOOT).is_ok() }
+}
+
+/// Checks that a restored `.previous` image is a regular, non-reparse, single-link,
+/// non-empty file owned by a trusted principal (`LocalSystem`, `Administrators`, or
+/// `TrustedInstaller`) before automatically starting it after a self-recovery rollback.
+fn is_trusted_service_image(path: &Path) -> bool {
+    let Ok(file) = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES.0 | READ_CONTROL.0)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_DELETE.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)
+    else {
+        return false;
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `file` handle stays live for the metadata and owner queries.
+    if unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }.is_err() {
+        return false;
+    }
+    let size = ((info.nFileSizeHigh as u64) << 32) | (info.nFileSizeLow as u64);
+    if size == 0
+        || info.nNumberOfLinks != 1
+        || info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT.0 | FILE_ATTRIBUTE_DIRECTORY.0)
+            != 0
+    {
+        return false;
+    }
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    let mut owner = PSID::default();
+    unsafe {
+        if GetSecurityInfo(
+            HANDLE(file.as_raw_handle()),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            Some(&mut owner),
+            None,
+            None,
+            None,
+            Some(&mut sd),
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let trusted = stage::is_trusted_stage_sid(owner);
+        let _ = LocalFree(HLOCAL(sd.0));
+        trusted
+    }
+}
+
+fn clear_stale_backup(backup: &Path) -> Result<(), ManageError> {
+    stage::reject_reparse_point_path(backup)?;
+    if !backup.is_file() {
+        return Err(ManageError::service_backup_state(
+            "Previous service recovery backup path is not a regular file",
+        ));
+    }
+    if delete_file_if_exists_with_retry(backup).is_ok() {
+        return Ok(());
+    }
+    // Try parking a locked stale backup beside it and scheduling reboot cleanup so the
+    // canonical `.previous` slot is free for the current upgrade's rollback image.
+    let stale = backup.with_extension("previous.stale");
+    stage::reject_reparse_point_path(&stale)?;
+    let _ = delete_file_if_exists_with_retry(&stale);
+    if move_file_with_retry(backup, &stale).is_ok() {
+        let delayed = schedule_delete_on_reboot(&stale);
+        tracing::warn!(
+            delayed_cleanup = delayed,
+            "moved locked recovery backup aside for deferred cleanup"
+        );
+        return Ok(());
+    }
+    Err(ManageError::service_backup_state(
+        "Previous service recovery backup is locked and cannot be replaced",
+    ))
+}
+
 /// Transactional install / in-place upgrade mirroring `service.ps1:Install-DeskService`.
 pub fn install_service<S, P, C>(
     backend: &mut S,
@@ -786,43 +1115,171 @@ pub fn install_service<S, P, C>(
     paths: &ServicePaths,
     previous: Option<&ServiceRecord>,
     opt_in: bool,
-    mut copy_payload: C,
+    copy_payload: C,
 ) -> Result<(), ManageError>
 where
     S: ServiceBackend,
     P: policy::PolicyStore,
     C: FnMut(&Path) -> Result<(), ManageError>,
 {
-    let had_file = paths.exe.is_file();
-    if previous.is_some() && !had_file {
-        return Err(ManageError::failed("Missing previous service binary"));
-    }
-    if paths.backup.exists() {
-        return Err(ManageError::failed(
-            "Resolve the previous recovery backup first",
+    let mut noop_tx = NoopInstallTxStore;
+    install_service_with_prepare_state(
+        backend,
+        policy_store,
+        &mut noop_tx,
+        paths,
+        previous,
+        opt_in,
+        false,
+        None,
+        None,
+        copy_payload,
+    )
+}
+
+/// Same as [`install_service`], coordinating volatile `InstallTx` `AutoResumeAllowed`
+/// transitions so `.onInstFailed` (`resume-service`) and subsequent retries can NEVER
+/// restart an unrecovered, untrusted, or settings-withheld service after image mutation begins.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn install_service_with_prepare_state<S, P, T, C>(
+    backend: &mut S,
+    policy_store: &mut P,
+    tx_store: &mut T,
+    paths: &ServicePaths,
+    previous: Option<&ServiceRecord>,
+    opt_in: bool,
+    stopped_by_prepare: bool,
+    tx_id: Option<&str>,
+    mut application: Option<super::application::Update>,
+    mut copy_payload: C,
+) -> Result<(), ManageError>
+where
+    S: ServiceBackend,
+    P: policy::PolicyStore,
+    T: InstallTxStore,
+    C: FnMut(&Path) -> Result<(), ManageError>,
+{
+    let expected_image = paths.service_image_path();
+    let prior_tx = tx_store.read_record()?;
+    let prior_auto_resume_forbidden = prior_tx.as_ref().is_some_and(|r| {
+        !r.auto_resume_allowed && r.image_path.eq_ignore_ascii_case(&expected_image)
+    });
+    let prior_stop_timed_out = prior_tx
+        .as_ref()
+        .is_some_and(|r| r.stop_timed_out && r.image_path.eq_ignore_ascii_case(&expected_image));
+
+    stage::check_service_paths_not_reparse(paths)?;
+    if paths.exe.exists() && !paths.exe.is_file() {
+        let _ = tx_store.set_auto_resume_allowed(false, &expected_image, tx_id);
+        return Err(ManageError::service_backup_state(
+            "Service binary path is occupied by a non-file",
         ));
     }
+    let had_file = paths.exe.is_file();
 
-    fs::create_dir_all(&paths.service_dir)
-        .map_err(|e| ManageError::failed(format!("cannot create Service directory: {e}")))?;
-    stage::ensure_existing_dir_not_reparse(&paths.base)?;
-    stage::ensure_existing_dir_not_reparse(&paths.service_dir)?;
+    // Nothing has been moved or copied yet, so the original service is still intact:
+    // bring it back if prepare stopped it. Auto-resume is only forbidden further down,
+    // right before the image is touched.
+    let restart_untouched_if_prepared = |backend: &mut S, tx_store: &mut T, err: &ManageError| {
+        if err.is_pending_deletion() {
+            tx_store.clear();
+            return;
+        }
+        if stopped_by_prepare
+            && !prior_auto_resume_forbidden
+            && tx_store.is_auto_resume_allowed(&expected_image)
+            && previous.is_some_and(|p| p.was_running)
+            && had_file
+            && super::prepare::can_resume_image(paths)
+        {
+            match backend.start_service() {
+                Ok(()) => tx_store.clear(),
+                Err(restart_err) => {
+                    tracing::warn!(
+                        error = %restart_err,
+                        "service restart after pre-transaction install error failed"
+                    );
+                }
+            }
+        }
+    };
+
+    let had_existing_backup = if paths.backup.exists() {
+        stage::reject_reparse_point_path(&paths.backup)?;
+        if !paths.backup.is_file() {
+            let err = ManageError::service_backup_state(
+                "Previous service recovery backup path is not a regular file",
+            );
+            restart_untouched_if_prepared(backend, tx_store, &err);
+            return Err(err);
+        }
+        true
+    } else {
+        false
+    };
+
+    if previous.is_some() && !had_file {
+        tracing::warn!(
+            preserved_backup = had_existing_backup,
+            "existing service binary missing; recovering with verified payload"
+        );
+    }
+
+    // Only clear a stale `.previous` before copying when `had_file == true` (so the
+    // canonical `.previous` slot is free for the live `exe`). When `!had_file`, keep
+    // any surviving `.previous` intact until the new service commits so a copy/start
+    // failure can still restore it.
+    if had_file && had_existing_backup {
+        if let Err(err) = clear_stale_backup(&paths.backup) {
+            restart_untouched_if_prepared(backend, tx_store, &err);
+            return Err(err);
+        }
+    }
+
+    if let Err(err) = fs::create_dir_all(&paths.service_dir)
+        .map_err(|e| ManageError::failed(format!("cannot create Service directory: {e}")))
+        .and_then(|()| stage::ensure_existing_dir_not_reparse(&paths.base))
+        .and_then(|()| stage::ensure_existing_dir_not_reparse(&paths.service_dir))
+    {
+        restart_untouched_if_prepared(backend, tx_store, &err);
+        return Err(err);
+    }
 
     // A failed snapshot must leave the running service and its image untouched.
     let settings = if previous.is_some() {
-        Some(backend.save_service_settings()?)
+        match backend.save_service_settings() {
+            Ok(snap) => Some(snap),
+            Err(err) => {
+                restart_untouched_if_prepared(backend, tx_store, &err);
+                return Err(err);
+            }
+        }
     } else {
         None
     };
 
     let mut created = false;
     let mut replaced = false;
+    let mut stop_called = false;
     let mut privileges_changed = false;
     let mut actions_changed = false;
 
     let tx_res = (|| -> Result<(), ManageError> {
-        if previous.is_some() {
+        if let Some(prev) = previous {
+            if prev.was_running {
+                // Pre-write indeterminate stop state BEFORE sending ControlService(STOP);
+                // if persisting fails, abort immediately without sending STOP or mutating files.
+                tx_store.set_stop_timed_out(true)?;
+            }
+            stop_called = true;
             backend.stop_service()?;
+            if prev.was_running {
+                // Confirmed STOPPED; clear indeterminate marker (error remains fail-closed).
+                let _ = tx_store.set_stop_timed_out(false);
+            }
+            // Fail-closed: persist `AutoResumeAllowed = 0` BEFORE moving or copying any
+            // binary or modifying SCM settings. If persisting fails, abort without mutations.
+            tx_store.set_auto_resume_allowed(false, &expected_image, tx_id)?;
         }
         if had_file {
             move_file_with_retry(&paths.exe, &paths.backup)?;
@@ -830,7 +1287,7 @@ where
         replaced = true;
         copy_payload(&paths.exe)?;
         if previous.is_none() {
-            backend.create_service(&paths.service_image_path())?;
+            backend.create_service(&expected_image)?;
             created = true;
         } else {
             backend.set_start_type(StartType::Auto)?;
@@ -838,16 +1295,27 @@ where
         privileges_changed = true;
         backend.set_required_privileges(SERVICE_REQUIRED_PRIVILEGES)?;
         actions_changed = true;
-        backend.set_failure_actions(SERVICE_FAILURE_RESET_SECS, SERVICE_FAILURE_ACTIONS)?;
+        backend.set_failure_actions(SERVICE_FAILURE_RESET_SECS, SERVICE_FAILURE_ACTIONS, true)?;
         backend.start_service()?;
-        if opt_in {
-            policy::enable_service_policy(policy_store)?;
+        if let Some(app) = &mut application {
+            app.publish(paths)?;
+            if opt_in {
+                return policy::enable_service_policy_then(
+                    policy_store,
+                    paths.has_settings(),
+                    || app.commit(paths),
+                );
+            }
+            app.commit(paths)?;
+        } else if opt_in {
+            policy::enable_service_policy(policy_store, paths.has_settings())?;
         }
         Ok(())
     })();
 
     if let Err(failure) = tx_res {
         let mut pending_deletion = failure.is_pending_deletion();
+        let mut restored_surviving_backup = false;
 
         if replaced {
             // Never restore configuration or restart against an unverified image.
@@ -861,24 +1329,39 @@ where
                 delete_file_if_exists_with_retry(&paths.exe)?;
                 if had_file {
                     move_file_with_retry(&paths.backup, &paths.exe)?;
+                } else if had_existing_backup && paths.backup.is_file() {
+                    move_file_with_retry(&paths.backup, &paths.exe)?;
+                    restored_surviving_backup = true;
                 }
                 Ok(())
             })();
             if let Err(img_err) = img_recovery {
                 pending_deletion |= img_err.is_pending_deletion();
+                // Image recovery failed: keep `AutoResumeAllowed = 0` persisted in InstallTx
+                // so neither `.onInstFailed` nor any subsequent retry auto-restarts unrecovered state.
+                if pending_deletion {
+                    tx_store.clear();
+                } else {
+                    let _ = tx_store.set_auto_resume_allowed(false, &expected_image, tx_id);
+                }
                 let detail = format!("{failure}. Rollback failed during image recovery: {img_err}");
                 return Err(if pending_deletion {
                     ManageError::pending_deletion(detail)
                 } else {
-                    ManageError::failed(detail)
+                    ManageError::service_backup_state(detail)
                 });
             }
         }
 
+        let app_failure = application
+            .as_ref()
+            .and_then(|app| app.rollback(paths).err());
         if let Some(prev) = previous {
             let mut rollback_errors = Vec::new();
+            let mut config_restored = true;
             if let Err(err) = backend.set_start_type(prev.start_type) {
                 pending_deletion |= err.is_pending_deletion();
+                config_restored = false;
                 rollback_errors.push(format!("startup type: {err}"));
             }
             let mut can_restart = true;
@@ -889,17 +1372,73 @@ where
                     {
                         pending_deletion |= err.is_pending_deletion();
                         can_restart = false;
+                        config_restored = false;
                         rollback_errors.push(format!(
                             "service settings: {err}. Automatic restart withheld"
                         ));
                     }
                 }
             }
-            if can_restart && prev.was_running {
-                if let Err(err) = backend.start_service() {
-                    pending_deletion |= err.is_pending_deletion();
-                    rollback_errors.push(format!("restart: {err}"));
+            if let Some(error) = app_failure {
+                let _ = tx_store.set_auto_resume_allowed(false, &expected_image, tx_id);
+                let detail = format!("{failure}. Application rollback incomplete: {error}");
+                return Err(if pending_deletion {
+                    ManageError::pending_deletion(detail)
+                } else {
+                    ManageError::service_backup_state(detail)
+                });
+            }
+            let image_trustworthy =
+                had_file || (restored_surviving_backup && is_trusted_service_image(&paths.exe));
+            let stop_timed_out_before_replace =
+                !replaced && failure.exit_code() == super::EXIT_SERVICE_STOP_TIMEOUT;
+            let never_stopped_service = !replaced && !stop_called && !stopped_by_prepare;
+            if stop_timed_out_before_replace {
+                // Stop control timed out before any image/SCM mutation; `StopTimedOut = 1`
+                // was already pre-written before sending STOP so `.onInstFailed`
+                // (`resume-service`) can wait out the delayed STOP.
+            } else if never_stopped_service {
+                if pending_deletion
+                    || (!prior_auto_resume_forbidden && !prior_stop_timed_out && config_restored)
+                {
+                    tx_store.clear();
+                } else if prior_auto_resume_forbidden {
+                    let _ = tx_store.set_auto_resume_allowed(false, &expected_image, tx_id);
                 }
+            } else if can_restart
+                && !prior_auto_resume_forbidden
+                && image_trustworthy
+                && prev.was_running
+                && !pending_deletion
+                && super::prepare::can_resume_image(paths)
+            {
+                if config_restored {
+                    let _ = tx_store.set_auto_resume_allowed(true, &expected_image, tx_id);
+                }
+                match backend.start_service() {
+                    Ok(()) => tx_store.clear(),
+                    Err(err) => {
+                        pending_deletion |= err.is_pending_deletion();
+                        if pending_deletion {
+                            tx_store.clear();
+                        } else if !config_restored {
+                            let _ = tx_store.set_auto_resume_allowed(false, &expected_image, tx_id);
+                        }
+                        rollback_errors.push(format!("restart: {err}"));
+                    }
+                }
+            } else if pending_deletion
+                || (!prev.was_running
+                    && !prior_auto_resume_forbidden
+                    && !prior_stop_timed_out
+                    && config_restored)
+            {
+                tx_store.clear();
+            } else {
+                // Restart intentionally withheld (prior crash prohibition, settings restore
+                // failure, or untrusted/missing image): keep `AutoResumeAllowed = 0` persisted
+                // across `.onInstFailed` and subsequent retries until a clean install commits.
+                let _ = tx_store.set_auto_resume_allowed(false, &expected_image, tx_id);
             }
             if !rollback_errors.is_empty() {
                 let detail = format!(
@@ -912,13 +1451,30 @@ where
                     ManageError::failed(detail)
                 });
             }
+        } else {
+            tx_store.clear();
+            if let Some(error) = app_failure {
+                return Err(ManageError::service_backup_state(format!(
+                    "{failure}. Application rollback incomplete: {error}"
+                )));
+            }
         }
 
         return Err(failure);
     }
 
-    if had_file {
-        delete_file_if_exists_with_retry(&paths.backup)?;
+    // Commit boundary: the new service binary is already running and configured.
+    // Never fail or roll back if deleting the `.previous` backup hits a transient lock;
+    // schedule reboot cleanup and return Ok(()).
+    if had_file || had_existing_backup {
+        if let Err(err) = delete_file_if_exists_with_retry(&paths.backup) {
+            let delayed = schedule_delete_on_reboot(&paths.backup);
+            tracing::warn!(
+                delayed_cleanup = delayed,
+                error = %err,
+                "post-commit backup cleanup deferred"
+            );
+        }
     }
     Ok(())
 }

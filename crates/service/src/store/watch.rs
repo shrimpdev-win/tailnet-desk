@@ -1,6 +1,6 @@
 //! Short-lived scope cache for the watchdog only. Every handshake still opens
 //! and authenticates the settings independently of this cache.
-use super::{HostStore, SettingsScope};
+use super::{HostStore, ServiceError, SettingsScope};
 use std::time::{Duration, Instant};
 use windows::{
     core::HSTRING,
@@ -60,32 +60,41 @@ impl Drop for Change {
 }
 
 #[derive(Default)]
-pub(crate) struct ConfigWatch(Option<(Change, Instant, SettingsScope)>);
+pub(crate) struct ConfigWatch(Option<(Change, Instant, SettingsScope, bool)>);
 
 impl ConfigWatch {
     pub(crate) fn invalidate(&mut self) {
         self.0 = None;
     }
 
-    pub(crate) fn enabled_scope(&mut self, store: &HostStore) -> Option<SettingsScope> {
+    /// `Ok(None)` means that hosting is off. A read error says nothing about it.
+    pub(crate) fn enabled_config(
+        &mut self,
+        store: &HostStore,
+    ) -> Result<Option<(SettingsScope, bool)>, ServiceError> {
         // Also bound the cache lifetime in case a filesystem delays notifications.
-        if let Some((change, since, scope)) = &self.0 {
+        if let Some((change, since, scope, pre_login)) = &self.0 {
             if since.elapsed() < Duration::from_secs(5) && change.unchanged() {
-                return Some(*scope);
+                return Ok(Some((*scope, *pre_login)));
             }
         }
         self.invalidate();
         // Arm before reading so a concurrent replacement cannot become a cache
         // hit. Unsupported notifications fall back to fresh verification.
         let change = Change::arm(store);
-        let (scope, config) = store.scoped_config().ok()??;
-        if !config.enabled {
-            return None;
-        }
+        let Some((scope, config)) = store.scoped_config()?.filter(|(_, c)| c.enabled) else {
+            return Ok(None);
+        };
+        let pre_login = config.pre_login_access_enabled;
         if let Some(change) = change {
-            self.0 = Some((change, Instant::now(), scope));
+            self.0 = Some((change, Instant::now(), scope, pre_login));
         }
-        Some(scope)
+        Ok(Some((scope, pre_login)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn enabled_scope(&mut self, store: &HostStore) -> Option<SettingsScope> {
+        self.enabled_config(store).ok()?.map(|(scope, _)| scope)
     }
 }
 

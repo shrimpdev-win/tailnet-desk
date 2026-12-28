@@ -45,8 +45,12 @@
   opacity: 0;
 }
 .i-connect { --ic: url("../assets/icons/connect.svg"); --icf: url("../assets/icons/connect-fill.svg"); }
+.i-connect-off { --ic: url("../assets/icons/connect-off.svg"); --icf: url("../assets/icons/connect-off-fill.svg"); }
+.i-input-off { --ic: url("../assets/icons/input-off.svg"); --icf: url("../assets/icons/input-off-fill.svg"); }
+.i-resolution { --ic: url("../assets/icons/resolution.svg"); --icf: url("../assets/icons/resolution-fill.svg"); }
 .i-eye { --ic: url("../assets/icons/eye.svg"); --icf: url("../assets/icons/eye-fill.svg"); }
 .i-eye-off { --ic: url("../assets/icons/eye-off.svg"); }
+.i-ban { --ic: url("../assets/icons/ban.svg"); }
 .i-window { --ic: url("../assets/icons/window.svg"); --icf: url("../assets/icons/window-fill.svg"); }
 .i-disconnect { --ic: url("../assets/icons/disconnect.svg"); }
 .i-retry { --ic: url("../assets/icons/retry.svg"); }
@@ -110,6 +114,9 @@
 .i-grip { --ic: url("../assets/icons/grip.svg"); }
 .i-magnet { --ic: url("../assets/icons/magnet.svg"); --icf: url("../assets/icons/magnet-fill.svg"); }
 .i-connect::after,
+.i-connect-off::after,
+.i-input-off::after,
+.i-resolution::after,
 .i-eye::after,
 .i-window::after,
 .i-search::after,

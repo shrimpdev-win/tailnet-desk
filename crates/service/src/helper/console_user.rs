@@ -27,6 +27,18 @@ use windows::{
     },
 };
 
+thread_local! {
+    static QUIET: Cell<bool> = const { Cell::new(false) };
+}
+
+/// For somebody who tries again and again, and logs the reason itself. The errors carry it.
+pub(crate) fn quietly<T>(action: impl FnOnce() -> T) -> T {
+    QUIET.set(true);
+    let result = action();
+    QUIET.set(false);
+    result
+}
+
 const DENIED: &str = "Non-elevated console user unavailable";
 type Checked<T> = Result<T, &'static str>;
 
@@ -89,6 +101,11 @@ pub(crate) fn format_diag_line(
 }
 
 pub(crate) fn record_file_diag(stage: &'static str, win32: u32) -> Option<String> {
+    let diag =
+        tailnet_desk_protocol::transfer_reason::sanitize_diag(Some(&format!("{stage}:{win32}")));
+    if QUIET.get() {
+        return diag;
+    }
     let session = crate::current_session().unwrap_or(u32::MAX);
     tracing::warn!(
         source = "files",
@@ -106,7 +123,7 @@ pub(crate) fn record_file_diag(stage: &'static str, win32: u32) -> Option<String
         let line = format_diag_line("files", stage, session, win32, -1, -1, -1);
         crate::store::append_diag_line(&line);
     }
-    tailnet_desk_protocol::transfer_reason::sanitize_diag(Some(&format!("{stage}:{win32}")))
+    diag
 }
 
 impl Drop for Check {
@@ -148,6 +165,9 @@ impl Check {
         let kind = self.kind.unwrap_or(-1);
         let member = self.member.map_or(-1, i32::from);
         self.last_diag.set(Some((stage, win32)));
+        if QUIET.get() {
+            return DENIED;
+        }
         tracing::warn!(
             source,
             stage,

@@ -142,6 +142,18 @@ fn read(rule: &INetFwRule, name: String) -> Result<Rule, TailnetError> {
     }
 }
 
+/// The reason tells whether a rule that cannot be one of ours has our mark.
+fn read_published(rule: &INetFwRule, name: String) -> Result<Rule, TailnetError> {
+    read(rule, name).map_err(|error| {
+        if !matches!(&error, TailnetError::Firewall(detail) if detail.starts_with("foreign")) {
+            return error;
+        }
+        // SAFETY: The interface lives in the calling apartment.
+        let owner = unsafe { rule.Description() }.map_err(com).and_then(text);
+        owner.map_or(error, |owner| refused(&owner))
+    })
+}
+
 fn prepare(ip: Ipv4Addr, owner: &str, alias: &str, exe: &str) -> Result<INetFwRule, TailnetError> {
     // SAFETY: Only configure a detached object. Validate the interface binding
     // and all properties before asking the policy service to publish it.
@@ -258,6 +270,15 @@ fn check_removal(
     Ok(())
 }
 
+/// The search right before a change can take long, and then nobody waits for the change any
+/// more. Undoing what was just added is always fine.
+fn still_wanted(began: Instant, expected: Option<&Rule>) -> Result<(), TailnetError> {
+    if expected.is_some() && began.elapsed() >= LAST_LOOK_BUDGET {
+        return Err(failure("firewall update timed out before apply"));
+    }
+    Ok(())
+}
+
 pub(super) fn execute(op: Operation<'_>) -> Result<Option<Rule>, TailnetError> {
     let _apartment = Apartment::enter()?;
     // SAFETY: No COM interface escapes this apartment. Add and Remove are
@@ -269,7 +290,7 @@ pub(super) fn execute(op: Operation<'_>) -> Result<Option<Rule>, TailnetError> {
         match op {
             Operation::Query => {
                 return query(&rules)?
-                    .map(|(rule, name)| read(&rule, name))
+                    .map(|(rule, name)| read_published(&rule, name))
                     .transpose()
             }
             Operation::Add(ip, owner, alias) => {
@@ -280,8 +301,10 @@ pub(super) fn execute(op: Operation<'_>) -> Result<Option<Rule>, TailnetError> {
                 rules.Add(&rule).map_err(com)?;
             }
             Operation::Remove(owner, expected) => {
+                let began = Instant::now();
                 if let Some(current) = query(&rules)? {
                     check_removal(&current, owner, expected)?;
+                    still_wanted(began, expected)?;
                     rules.Remove(&BSTR::from(current.1)).map_err(com)?;
                 }
             }
@@ -380,6 +403,24 @@ mod tests {
     }
 
     #[test]
+    fn a_removal_that_was_prepared_too_slowly_is_not_made() {
+        let _guard = Apartment::enter().unwrap();
+        let rule = prepare(
+            Ipv4Addr::new(100, 64, 1, 1),
+            "TailnetDesk-v1-0123456789abcdef0123456789abcdef",
+            &local_alias(),
+            &listener_path().unwrap().to_string_lossy(),
+        )
+        .unwrap();
+        let rule = read(&rule, FIREWALL_RULE_NAME.into()).unwrap();
+        let late = Instant::now().checked_sub(LAST_LOOK_BUDGET).unwrap();
+        assert!(still_wanted(Instant::now(), Some(&rule)).is_ok());
+        let refused = still_wanted(late, Some(&rule)).unwrap_err().to_string();
+        assert!(refused.contains("timed out before apply"));
+        assert!(still_wanted(late, None).is_ok());
+    }
+
+    #[test]
     fn only_new_transaction_can_undo_interface_drift() {
         let _guard = Apartment::enter().unwrap();
         let exe = listener_path().unwrap();
@@ -398,6 +439,32 @@ mod tests {
         assert!(check_removal(&candidate, owner, Some(&old)).is_err());
         assert!(check_removal(&candidate, "other", None).is_err());
         assert!(check_removal(&candidate, owner, None).is_ok());
+    }
+
+    #[test]
+    fn a_rule_of_ours_that_lost_its_interface_is_told_from_a_foreign_one() {
+        let _guard = Apartment::enter().unwrap();
+        let exe = listener_path().unwrap();
+        let rule = prepare(
+            Ipv4Addr::new(100, 64, 1, 1),
+            "TailnetDesk-v1-0123456789abcdef0123456789abcdef",
+            &local_alias(),
+            &exe.to_string_lossy(),
+        )
+        .unwrap();
+        let look = || read_published(&rule, FIREWALL_RULE_NAME.into()).map(drop);
+        assert!(look().is_ok());
+        // SAFETY: This object is detached and never added to the machine policy.
+        unsafe { rule.SetInterfaces(&VARIANT::default()).unwrap() };
+        let error = look().unwrap_err().to_string();
+        assert!(error.contains(FIREWALL_OWN_RULE_CHANGED), "{error}");
+        // SAFETY: As above.
+        unsafe { rule.SetDescription(&BSTR::from("other")).unwrap() };
+        assert_eq!(
+            look().unwrap_err().to_string(),
+            foreign().to_string(),
+            "somebody else's"
+        );
     }
 
     #[test]

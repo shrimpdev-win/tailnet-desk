@@ -39,6 +39,30 @@ pub(super) fn undo_tolerance(from_dpi: u32, to_dpi: u32) -> i32 {
     }
 }
 
+/// Correct only an identifiable second DPI conversion at the requested origin.
+/// A different rectangle on the same monitor is not evidence of scaling.
+pub(super) fn rescaled(now: RECT, target: RECT, from_dpi: u32, to_dpi: u32) -> bool {
+    let tolerance = undo_tolerance(from_dpi, to_dpi);
+    if from_dpi == to_dpi
+        || rect_within(now, target, tolerance)
+        || now.left.abs_diff(target.left) > tolerance as u32
+        || now.top.abs_diff(target.top) > tolerance as u32
+    {
+        return false;
+    }
+    let (Ok((width, height)), Ok((wanted_width, wanted_height))) = (size(now), size(target)) else {
+        return false;
+    };
+    let scaled = |num: u32, den: u32| {
+        let close = |actual: i32, wanted: i32| {
+            (i64::from(actual) * i64::from(den) - i64::from(wanted) * i64::from(num)).abs()
+                <= i64::from(tolerance) * i64::from(den)
+        };
+        close(width, wanted_width) && close(height, wanted_height)
+    };
+    scaled(to_dpi, from_dpi) || scaled(from_dpi, to_dpi)
+}
+
 pub(super) fn extended_frame_bounds(hwnd: HWND) -> Option<RECT> {
     let mut rect = RECT::default();
     // SAFETY: DWMWA_EXTENDED_FRAME_BOUNDS writes a single RECT in physical coordinates.
@@ -197,24 +221,69 @@ impl Screen {
         self.fits_with_bounds(placement, None)
     }
 
-    pub(super) fn fits_window(self, hwnd: HWND, placement: Placement) -> bool {
-        self.fits_with_bounds(placement, extended_frame_bounds(hwnd))
+    pub(super) fn matches_frame(
+        self,
+        hwnd: HWND,
+        placement: Placement,
+        target: RECT,
+        from: Screen,
+    ) -> bool {
+        self.matches_bounds(from, placement, target, extended_frame_bounds(hwnd))
     }
 
-    pub(super) fn fits_with_bounds(
+    fn matches_bounds(
         self,
+        from: Screen,
         placement: Placement,
-        visible_bounds: Option<RECT>,
+        target: RECT,
+        visible: Option<RECT>,
     ) -> bool {
+        if !self.fits_from(from, placement, visible) {
+            return false;
+        }
+        // Maximized frames are anchored to the work area by fits_from. A normal
+        // frame must agree with our specific request, not merely fit the monitor.
+        if placement.restore.is_some() {
+            return rect_within(target, self.work, self.dwm_border_tolerance());
+        }
+        let tolerance = undo_tolerance(from.dpi, self.dpi);
+        rect_within(placement.rect, target, tolerance)
+            || visible.is_some_and(|bounds| {
+                rect_within(bounds, target, tolerance)
+                    && rect_within(placement.rect, bounds, self.dwm_border_tolerance())
+            })
+    }
+
+    #[cfg(test)]
+    fn fits_with_bounds(self, placement: Placement, visible_bounds: Option<RECT>) -> bool {
+        self.fits_from(self, placement, visible_bounds)
+    }
+
+    fn fits_from(self, from: Screen, placement: Placement, visible_bounds: Option<RECT>) -> bool {
         let w = self.work;
         if placement.restore.is_some() {
-            let r = visible_bounds.unwrap_or(placement.rect);
             // Maximized frames can extend past the work area by their resize border,
             // while DWM visible bounds or mixed-DPI transitions can sit within ±2px.
-            r.left <= w.left + MIXED_DPI_TOLERANCE
-                && r.top <= w.top + MIXED_DPI_TOLERANCE
-                && r.right >= w.right - MIXED_DPI_TOLERANCE
-                && r.bottom >= w.bottom - MIXED_DPI_TOLERANCE
+            let fits = |r: RECT, border: i32| {
+                r.left <= w.left.saturating_add(MIXED_DPI_TOLERANCE)
+                    && r.top <= w.top.saturating_add(MIXED_DPI_TOLERANCE)
+                    && r.right >= w.right.saturating_sub(MIXED_DPI_TOLERANCE)
+                    && r.bottom >= w.bottom.saturating_sub(MIXED_DPI_TOLERANCE)
+                    && r.left >= w.left.saturating_sub(border)
+                    && r.top >= w.top.saturating_sub(border)
+                    && r.right <= w.right.saturating_add(border)
+                    && r.bottom <= w.bottom.saturating_add(border)
+            };
+            // Only a visible frame matching the work area can justify a larger
+            // invisible source border. Never widen the DWM or fallback check.
+            let border = 2 * self.dwm_border_tolerance();
+            let outer = match visible_bounds {
+                Some(r) if rect_within(r, w, MIXED_DPI_TOLERANCE) => {
+                    border.max(from.dwm_border_tolerance())
+                }
+                _ => border,
+            };
+            fits(placement.rect, outer) && visible_bounds.is_none_or(|r| fits(r, border))
         } else {
             let (r, tol) = match visible_bounds {
                 Some(frame) => (frame, MIXED_DPI_TOLERANCE),
@@ -223,10 +292,10 @@ impl Screen {
             let overlaps =
                 r.right > w.left && r.left < w.right && r.bottom > w.top && r.top < w.bottom;
             overlaps
-                && r.left >= w.left - tol
-                && r.top >= w.top - tol
-                && r.right <= w.right + tol
-                && r.bottom <= w.bottom + tol
+                && r.left >= w.left.saturating_sub(tol)
+                && r.top >= w.top.saturating_sub(tol)
+                && r.right <= w.right.saturating_add(tol)
+                && r.bottom <= w.bottom.saturating_add(tol)
         }
     }
 }
@@ -311,8 +380,12 @@ impl Placement {
             let space = i64::from(dst);
             let start = i64::from(dest);
             let (a, b) = if self.restore.is_some() {
-                let before = scaled((-offset).clamp(0, 64));
-                let after = scaled((offset - free).clamp(0, 64));
+                let border = |overflow: i64| {
+                    scaled(overflow.clamp(0, i64::from(from.dwm_border_tolerance())))
+                        .min(i64::from(to.dwm_border_tolerance()))
+                };
+                let before = border(-offset);
+                let after = border(offset - free);
                 (start - before, start + space + after)
             } else {
                 let span = scaled(i64::from(length)).clamp(1, space);
@@ -343,7 +416,7 @@ impl Placement {
 }
 
 #[cfg(test)]
-pub(super) fn connected_screens() -> Vec<MonitorInfo> {
+pub(crate) fn connected_screens() -> Vec<MonitorInfo> {
     use windows::Win32::{
         Foundation::{BOOL, LPARAM},
         Graphics::Gdi::{EnumDisplayMonitors, HDC},
@@ -620,6 +693,25 @@ mod tests {
         assert!(fhd_100.fits(maximized));
         assert!(fhd_100.fits_with_bounds(maximized, Some(rect(1, 0, 1919, 1040))));
 
+        // A border from a 150% screen still fits. A frame that kept its minimum size of
+        // 2200 x 1048 hides its buttons, whichever of the two bounds is known.
+        let wider_border = Placement {
+            rect: rect(-12, -12, 1932, 1052),
+            ..maximized
+        };
+        assert!(fhd_100.fits(wider_border));
+        let too_wide = Placement {
+            rect: rect(-8, -8, 2192, 1048),
+            ..maximized
+        };
+        assert!(!fhd_100.fits(too_wide));
+        assert!(!fhd_100.fits_with_bounds(too_wide, Some(rect(0, 0, 2184, 1040))));
+        let too_high = Placement {
+            rect: rect(-8, -8, 1928, 1300),
+            ..maximized
+        };
+        assert!(!fhd_100.fits(too_high));
+
         // Truly overflowing or completely outside windows are still rejected.
         let overflowing = Placement {
             rect: rect(-40, 0, 960, 1040),
@@ -632,6 +724,161 @@ mod tests {
             restore: None,
         };
         assert!(!fhd_100.fits(outside_margin));
+    }
+
+    #[test]
+    fn maximized_source_border_requires_visible_confirmation_on_a_smaller_screen() {
+        let source = screen(rect(0, 0, 3840, 2080), 288);
+        let target = screen(rect(-800, 0, 0, 560), 96);
+        let original = Placement {
+            rect: rect(-24, -24, 3864, 2104),
+            restore: Some(rect(0, 0, 3000, 1800)),
+        };
+        let mapped = original.mapped(source, target).unwrap();
+        assert_eq!(mapped.rect, rect(-808, -8, 8, 568));
+        assert_eq!(mapped.restore, Some(target.work));
+
+        let retained = Placement {
+            rect: rect(-824, -24, 24, 584),
+            ..mapped
+        };
+        let visible = Some(target.work);
+        assert!(target.fits_from(source, retained, visible));
+        assert!(target.fits_from(source, retained, Some(rect(-798, 0, 0, 560))));
+        assert!(!target.fits_from(source, retained, None));
+        assert!(!target.fits_from(source, retained, Some(rect(-800, 0, 3, 560))));
+        assert!(!target.fits_from(source, retained, Some(retained.rect)));
+        assert!(!target.fits_from(source, original, visible));
+        let oversized = Placement {
+            rect: rect(-824, -24, 25, 584),
+            ..mapped
+        };
+        assert!(!target.fits_from(source, oversized, visible));
+    }
+
+    #[test]
+    fn maximized_mapping_caps_each_border_before_and_after_scaling() {
+        let source = screen(rect(0, 0, 800, 560), 96);
+        let target = screen(rect(800, 0, 3360, 1360), 192);
+        let oversized = Placement {
+            rect: rect(-100, -4, 1000, 720),
+            restore: Some(rect(0, 0, 500, 300)),
+        };
+        let mapped = oversized.mapped(source, target).unwrap();
+        assert_eq!(mapped.rect, rect(784, -8, 3376, 1376));
+        assert_eq!(mapped.restore, Some(rect(800, 0, 1800, 600)));
+        assert!(target.fits_from(source, mapped, Some(target.work)));
+
+        // At 102 DPI the rounded 9px border would scale to 17px on the target.
+        let fractional = Screen { dpi: 102, ..source };
+        let mapped = oversized.mapped(fractional, target).unwrap();
+        assert_eq!(mapped.rect, rect(784, -8, 3376, 1376));
+
+        // The source limit of 32px scales down to 13px, below the target cap.
+        let dense = Screen { dpi: 480, ..source };
+        let mapped = oversized.mapped(dense, target).unwrap();
+        assert_eq!(mapped.rect, rect(787, -2, 3373, 1373));
+    }
+
+    #[test]
+    fn maximized_bounds_must_agree_on_a_negative_high_dpi_work_area() {
+        let target = Screen {
+            origin: POINT { x: -2560, y: -1440 },
+            ..screen(rect(-2480, -1440, 0, 0), 192)
+        };
+        let maximized = Placement {
+            rect: rect(-2496, -1456, 16, 16),
+            restore: Some(rect(-2400, -1200, -800, -200)),
+        };
+        let rounded = rect(-2478, -1438, -2, -2);
+        assert!(target.fits_with_bounds(maximized, Some(rounded)));
+        assert!(target.fits(Placement {
+            rect: rect(-2512, -1472, 32, 32),
+            ..maximized
+        }));
+
+        for bounds in [
+            rect(-2560, -1440, 0, 0), // Covers the left taskbar.
+            rect(-2513, -1440, 0, 0),
+            rect(-2480, -1473, 0, 0),
+            rect(-2480, -1440, 33, 0),
+            rect(-2480, -1440, 0, 33),
+            rect(-2477, -1440, 0, 0), // Leaves a gap beyond rounding tolerance.
+        ] {
+            let misplaced = Placement {
+                rect: bounds,
+                ..maximized
+            };
+            assert!(!target.fits(misplaced));
+            assert!(!target.fits_with_bounds(misplaced, Some(target.work)));
+            assert!(!target.fits_with_bounds(maximized, Some(bounds)));
+        }
+
+        let snapped = Placement {
+            rect: rect(-2496, -1440, -1224, 16),
+            restore: None,
+        };
+        let visible = Some(rect(-2480, -1440, -1240, 0));
+        assert!(target.fits_with_bounds(snapped, visible));
+        assert!(!target.fits_with_bounds(maximized, visible));
+    }
+
+    #[test]
+    fn normal_move_needs_the_requested_frame_not_just_the_correct_screen() {
+        let source = screen(rect(0, 0, 1920, 1040), 96);
+        let dest = screen(rect(-1920, 0, 0, 1040), 96);
+        let target = rect(-1920, 40, -1120, 640);
+        let normalized = Placement {
+            rect: rect(-1927, 40, -1113, 647),
+            restore: None,
+        };
+        // An invisible resize border needs corroboration by the visible frame.
+        assert!(dest.matches_bounds(source, normalized, target, Some(target)));
+        assert!(!dest.matches_bounds(source, normalized, target, None));
+        let rounded = Placement {
+            rect: rect(-1919, 40, -1118, 639),
+            restore: None,
+        };
+        assert!(dest.matches_bounds(source, rounded, target, Some(rounded.rect)));
+        assert!(!dest.matches_bounds(source, rounded, target, Some(rect(0, 40, 800, 640))));
+        for actual in [rect(-1800, 40, -1000, 640), rect(-1920, 40, -720, 840)] {
+            let misplaced = Placement {
+                rect: actual,
+                restore: None,
+            };
+            assert!(dest.fits(misplaced));
+            assert!(!dest.matches_bounds(source, misplaced, target, Some(actual)));
+            assert!(!dest.matches_bounds(source, misplaced, target, Some(target)));
+        }
+    }
+
+    #[test]
+    fn only_a_window_that_was_resized_for_another_scale_is_placed_again() {
+        let source = screen(rect(0, 0, 1920, 1040), 96);
+        let destination = screen(rect(1920, 0, 4480, 1380), 144);
+        let window = Placement {
+            rect: rect(100, 100, 900, 700),
+            restore: None,
+        };
+        let target = window.mapped(source, destination).unwrap().rect;
+        assert_eq!(size(target), Ok((1200, 900)));
+        // 150% twice. It would still fit on the screen.
+        let twice = rect(
+            target.left,
+            target.top,
+            target.left + 1800,
+            target.top + 1350,
+        );
+        assert!(rescaled(twice, target, 96, 144));
+        assert!(rescaled(twice, target, 144, 96));
+        assert!(!rescaled(twice, target, 96, 96), "the app chose this size");
+        assert!(!rescaled(target, target, 96, 144));
+        let rounded = rect(target.left, target.top, target.right + 1, target.bottom - 2);
+        assert!(!rescaled(rounded, target, 96, 144));
+        let shifted = rect(twice.left + 20, twice.top, twice.right + 20, twice.bottom);
+        assert!(!rescaled(shifted, target, 96, 144));
+        let stretched = rect(target.left, target.top, twice.right, target.bottom);
+        assert!(!rescaled(stretched, target, 96, 144));
     }
 
     #[test]

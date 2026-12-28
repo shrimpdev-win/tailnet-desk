@@ -2,6 +2,8 @@
 (() => {
   'use strict';
   const lines = [
+    ['이 PC의 화질 기억', 'Remember quality for this PC', '记住这台电脑的画质', 'このPCの画質を記憶'],
+    ['이 PC의 화질 설정을 저장할 수 없습니다. 로컬 저장소를 확인하세요.', 'Couldn’t save the quality preference for this PC. Check local storage.', '无法保存这台电脑的画质设置。请检查本地存储。', 'このPCの画質設定を保存できません。ローカルストレージを確認してください。'],
     ['뷰어에서 가져온 파일은 선택한 로컬 폴더에 저장됩니다. Windows 서비스가 직접 받은 파일은 다운로드 폴더의 TailnetDesk에 저장됩니다.', 'Files retrieved in the viewer use your chosen local folder. The Windows service saves incoming files in the TailnetDesk folder under Downloads.', '通过查看器取回的文件保存在所选的本地文件夹中。Windows 服务接收的文件保存在下载目录的 TailnetDesk 文件夹中。', 'ビューアーで取得したファイルは指定したローカルフォルダーに保存します。Windows サービスが受信したファイルはダウンロード内の TailnetDesk フォルダーに保存します。'],
     ['창 옮기기', 'Move window', '移动窗口', 'ウィンドウを移動'],
     ['모니터 메뉴', 'Monitor menu', '显示器菜单', 'モニターメニュー'],
@@ -32,7 +34,7 @@
     ['화면 교체', 'Replace screen', '替换屏幕', '画面を入れ替え'],
     ['이 창으로 가져오기', 'Bring here', '移到此窗口', 'ここに移す'],
     ['교체할 화면을 선택하세요', 'Which screen should be replaced?', '选择要替换的屏幕', '入れ替える画面を選択'],
-    ['원격 PC에 옮길 수 있는 활성 창이 없습니다', 'No active app window to move on the remote PC', '远程电脑上没有可移动的活动窗口', '接続先の PC に移動できるアクティブなウィンドウがありません'],
+    ['옮길 창을 클릭한 뒤 다시 시도하세요. 메뉴와 도구 창은 옮길 수 없습니다', 'Click the window and try again. Menus and tool windows can’t be moved.', '请单击要移动的窗口后重试。菜单和工具窗口无法移动。', '移動するウィンドウをクリックして再試行してください。メニューやツールウィンドウは対象外です'],
     ['다른 화면의 창을 가져오려면 원격 PC의 TailnetDesk를 업데이트하세요', 'Update TailnetDesk on the remote PC to bring a window from another display.', '请更新远程电脑上的 TailnetDesk 以移入其他屏幕的窗口。', '別の画面からウィンドウを移動するには接続先の TailnetDesk を更新してください。'],
     ['현재 권한으로 이 창을 옮길 수 없습니다', 'Insufficient permission to move this window', '当前权限无法移动此窗口', '現在の権限ではこのウィンドウを移動できません'],
     ['창 위치', 'Window', '窗口位置', 'ウィンドウ'],
@@ -41,8 +43,12 @@
     ['시간이 지났습니다. 창을 다시 선택하세요', 'Selection expired. Select the window again.', '选择已过期，请重新选择窗口', '時間切れです。ウィンドウを選び直してください'],
     ['화면을 사용할 수 없습니다. 모니터 연결을 확인하세요', 'Display unavailable. Check the monitor connection.', '屏幕不可用，请检查显示器连接', '画面を使用できません。モニターの接続を確認してください'],
     ['지금은 창을 옮길 권한이 없습니다', 'You cannot move windows right now', '当前没有移动窗口的权限', '現在ウィンドウを移動する権限がありません'],
-    ['이전 요청의 결과를 확인하고 있습니다', 'Checking the previous request', '正在确认上一次请求的结果', '前のリクエストの結果を確認しています'],
-    ['이동 결과를 확인하지 못했습니다. 창 위치를 확인하세요', 'Move unconfirmed. Check the window position.', '无法确认移动结果，请检查窗口位置', '移動結果が不明です。ウィンドウの位置を確認してください'],
+    ['요청이 밀려 창 작업을 시작하지 못했습니다', 'Too many requests. The window operation couldn’t start.', '请求过多，无法开始窗口操作', 'リクエストが多いため、ウィンドウ操作を開始できませんでした'],
+    ['원격 PC의 응답을 기다리고 있습니다', 'Waiting for the remote PC to respond', '正在等待远程电脑响应', '接続先の PC からの応答を待っています'],
+    ['원격 PC의 활성 창을 확인할 수 없습니다', 'Couldn’t identify the active window on the remote PC', '无法确定远程电脑上的活动窗口', '接続先の PC のアクティブなウィンドウを確認できませんでした'],
+    ['창 이동 여부를 확인할 수 없습니다', 'Window move not confirmed', '无法确认窗口是否已移动', 'ウィンドウの移動を確認できませんでした'],
+    ['창을 되돌렸는지 확인할 수 없습니다', 'Couldn’t confirm whether the window was restored', '无法确认是否已撤销窗口移动', 'ウィンドウ移動の取り消しを確認できませんでした'],
+    ['창을 원래 위치로 되돌리지 못했습니다', 'Couldn’t restore the window to its original position', '无法将窗口恢复到原位置', 'ウィンドウを元の位置に戻せませんでした'],
     ['창을 옮기지 못했습니다. 창 상태를 확인하세요', 'Could not move the window. Check its state.', '无法移动窗口，请检查窗口状态', '移動できませんでした。ウィンドウの状態を確認してください'],
     ['창을 원래 위치로 되돌렸습니다', 'Window restored to its original position', '窗口已恢复到原位置', 'ウィンドウを元の位置に戻しました'],
     ['{n}번 모니터로 이동했습니다', 'Moved to monitor {n}', '已移到显示器 {n}', 'モニター{n}に移動しました'],

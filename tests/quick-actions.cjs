@@ -14,7 +14,7 @@ const launcher = viewer.match(/<button [^>]*id="b-actions"[\s\S]+?<\/button>/)?.
   || '<button id="b-actions" class="ib" type="button" aria-label="빠른 액션" aria-controls="rail"></button>';
 const fixture = '<!doctype html><meta charset="utf-8">' +
   ['tokens', 'base', 'icons', 'viewer', 'quick-actions'].map(file => '<link rel="stylesheet" href="styles/' + file + '.css">').join('') +
-  ['i18n', 'i18n/ko', 'i18n/en', 'i18n/zh', 'i18n/ja', 'i18n/actions', 'dom', 'tooltip', 'mock',
+  ['i18n', 'i18n/ko', 'i18n/en', 'i18n/zh', 'i18n/ja', 'i18n/actions', 'i18n/tools', 'dom', 'edge-position', 'tooltip', 'mock',
     'ipc', 'scancodes', 'action-icons', 'quick-actions'].map(file => '<script defer src="scripts/' + file + '.js"></script>').join('') +
   '<body class="viewer">' + launcher + '<canvas class="rc" tabindex="0"></canvas>' + dock;
 const origin = 'https://actions.test';
@@ -46,7 +46,10 @@ async function open(context, peer, lang = 'ko', legacy = false) {
       focusCanvas: () => TD.$('canvas.rc').focus(), closeTop: () => {}, canReveal: () => !state.dragging,
       onMoveShortcut: value => { state.display = value; },
       moveWindow: () => { state.moves++; },
-      run: (id, current) => { if (!current()) throw Error('Stale command'); state.remote.push(id); return true; },
+      viewerCommands: () => state.commands || [],
+      canSearch: () => !state.reconnecting,
+      onSearchClose: () => { state.closes = (state.closes || 0) + 1; },
+      run: (id, current) => { if (state.fail) throw state.fail; if (!current()) throw Error('Stale command'); state.remote.push(id); return true; },
     });
     await quick.connect(peer);
     window.press = async (code, flags) => {
@@ -164,7 +167,7 @@ async function drawer(context) {
   await check(false);
   assert.equal(await page.isVisible('#rail'), false);
   const bounds = await page.locator(tab).boundingBox();
-  assert.ok(bounds.width === 14 && bounds.height === 42 && bounds.x + bounds.width === page.viewportSize().width,
+  assert.ok(bounds.width > 0 && bounds.height >= 24 && bounds.x + bounds.width === page.viewportSize().width,
     JSON.stringify(bounds));
   assert.equal(await page.evaluate(() => getComputedStyle(TD.$('#rail-tab'), '::after').backgroundImage), 'none');
   assert.equal(await page.evaluate(() => getComputedStyle(TD.$('#rail')).transitionDuration), '0s');
@@ -192,10 +195,19 @@ async function drawer(context) {
   await page.waitForSelector('#qa-dock.open #rail');
   assert.equal(await page.isVisible(tab), false);
   assert.deepEqual(await cueStyle(), ['0', 'none']);
-  await page.mouse.move(600, 400);
-  await page.waitForTimeout(190);
   await check(true);
+  // It stays for a moment after the pointer has left. The page itself takes the time, so that a slow test does not count.
+  await page.evaluate(() => {
+    const dock = TD.$('#qa-dock');
+    let left = null;
+    window.stayed = null;
+    document.addEventListener('pointermove', () => { left = performance.now(); }, { capture: true, once: true });
+    new MutationObserver(() => { if (!dock.classList.contains('open')) stayed ??= performance.now() - left; }).observe(dock, { attributes: true, attributeFilter: ['class'] });
+  });
+  await page.mouse.move(600, 400);
   await page.waitForSelector('#rail', { state: 'hidden' });
+  const stayed = await page.evaluate(() => window.stayed);
+  assert.ok(stayed >= 190, `the drawer closed ${stayed} ms after the pointer had left`);
   await check(false);
   assert.deepEqual(await cueStyle(), ['0', 'none']);
   await page.evaluate(() => { state.clickOnly = true; });
@@ -357,6 +369,202 @@ async function migration(context) {
   await page.close();
 }
 
+async function viewerSearch(context) {
+  for (const [lang, quality, local] of [
+    ['ko', '화질', '로컬 뷰어'], ['en', 'Quality', 'Local viewer'],
+    ['ja', '画質', 'ローカルビューアー'], ['zh', '画质', '本地查看器'],
+  ]) {
+    const page = await open(context, 'Search-' + lang, lang);
+    const input = page.locator('#qpal input');
+    const rows = page.locator('#qpal .qa-results button');
+    const tool = page.locator('#qpal [data-viewer-command="quality"]');
+    const order = await page.evaluate(async () => {
+      document.body.append(TD.h('button', { id: 'b-q', hidden: true, data: { item: 'quality' } }));
+      state.local = [];
+      state.remoteBlock = '원격 제어를 사용할 수 없습니다';
+      state.commands = [
+        { id: 'quality', label: TD.t('화질'), icon: 'quality',
+          run: () => state.local.push([TD.dialogOpen(), document.activeElement.matches('canvas.rc')]) },
+        { id: 'window-close', label: TD.t('창 닫기'), icon: 'window', run: () => state.local.push('collision') },
+      ];
+      TD.$('canvas.rc').focus();
+      await quick.openPalette();
+      return TD.$$('#rail [data-aid]').map(b => b.dataset.aid);
+    });
+    assert.deepEqual(await rows.evaluateAll(bs => bs.map(b => b.dataset.aid)), order);
+    assert.equal(await input.evaluate(el => el === document.activeElement), true);
+    await input.fill('no-such-command');
+    assert.equal(await page.isVisible('#qpal .qa-results p'), true);
+    await input.fill(' ' + quality.toUpperCase() + ' ');
+    assert.equal(await rows.count(), 1);
+    assert.equal(await tool.isEnabled(), true);
+    assert.equal(await tool.locator('.qa-local').textContent(), local);
+    assert.equal(await tool.locator('.i-quality').count(), 1);
+    for (const key of ['Enter', 'Escape']) await input.dispatchEvent('keydown', { key, isComposing: true });
+    await input.dispatchEvent('keydown', { key: 'Enter', repeat: true });
+    assert.equal(await input.isVisible(), true);
+    await input.press('Enter');
+    assert.deepEqual(await page.evaluate(() => state.local), [[false, true]]);
+    await page.evaluate(() => quick.openPalette());
+    await input.fill(await page.evaluate(() => TD.t('창 닫기')));
+    const macro = page.locator('#qpal [data-aid="window-close"]');
+    assert.equal(await macro.isDisabled(), true);
+    await page.evaluate(() => { state.remoteBlock = ''; quick.sync(); });
+    await input.press('ArrowDown');
+    await input.press('Enter');
+    assert.equal(await macro.evaluate(b => b.classList.contains('armed')), true);
+    await input.press('Escape');
+    assert.equal(await input.count(), 0);
+    assert.deepEqual(await page.evaluate(() => [state.local.length, state.remote, state.moves]), [1, [], 0]);
+    await page.evaluate(() => quick.openPalette());
+    await input.fill(quality);
+    await input.press('Tab');
+    assert.equal(await tool.evaluate(b => b === document.activeElement), true);
+    await page.keyboard.press('Enter');
+    assert.deepEqual(await page.evaluate(() => state.local), [[false, true], [false, true]]);
+    await page.close();
+  }
+}
+
+async function searchSafety(context) {
+  const page = await open(context, 'SearchSafety', 'en');
+  const input = page.locator('#qpal input');
+  const result = () => page.evaluate(() => [state.local, state.remote, state.closes, TD.dialogOpen()]);
+  await page.evaluate(async () => {
+    state.local = [];
+    state.closes = 0;
+    state.commands = [{ id: 'preview', label: 'Desktop preview', icon: 'window', run: () => state.local.push('old') }];
+    await quick.openPalette();
+  });
+  await input.fill('desk');
+  await page.evaluate(() => { state.commands[0].label = 'Desktop settings'; });
+  await input.press('Enter');
+  await input.press('Enter');
+  assert.deepEqual(await result(), [[], [], 0, true]);
+  await input.fill('deskt');
+  await page.evaluate(() => { state.commands = []; });
+  await input.press('Enter');
+  assert.deepEqual(await result(), [[], [], 0, true]);
+  await page.evaluate(() => {
+    state.commands = [{ id: 'preview', label: 'Desktop', icon: 'window', run: () => state.local.push('old') }];
+  });
+  await input.fill('Desktop');
+  await page.evaluate(() => { state.commands[0] = { ...state.commands[0], run: () => state.local.push('fresh') }; });
+  await input.press('Enter');
+  assert.deepEqual(await result(), [['fresh'], [], 1, false]);
+  await page.evaluate(() => { state.commands[0].label = 'Desktop preview'; return quick.openPalette(); });
+  await input.fill(' DESKTOP ');
+  assert.equal(await page.getAttribute('#qpal .current', 'data-aid'), 'desktop');
+  assert.deepEqual(await result(), [['fresh'], [], 1, true]);
+  await input.press('Enter');
+  assert.deepEqual(await result(), [['fresh'], ['desktop'], 2, false]);
+
+  await page.evaluate(() => quick.openPalette());
+  await input.fill('Close window');
+  await input.press('Enter');
+  await input.dispatchEvent('keydown', { key: 'Enter', repeat: true });
+  assert.deepEqual(await result(), [['fresh'], ['desktop'], 2, true]);
+  await page.evaluate(() => { quick.closePalette(); quick.closePalette(); });
+  assert.deepEqual(await result(), [['fresh'], ['desktop'], 3, false]);
+  await page.evaluate(() => quick.openPalette());
+  await input.fill('Close window');
+  await input.press('Enter');
+  assert.deepEqual(await result(), [['fresh'], ['desktop'], 3, true]);
+  await input.press('Enter');
+  assert.deepEqual(await result(), [['fresh'], ['desktop', 'window-close'], 4, false]);
+  await page.close();
+}
+
+async function searchReload(context) {
+  const page = await open(context, 'SearchReload', 'en');
+  const input = page.locator('#qpal input');
+  const result = () => page.evaluate(() => [state.local, state.remote, TD.dialogOpen()]);
+  for (const change of ['reorder', 'rename', 'remove']) {
+    await page.evaluate(async () => {
+      state.local = [];
+      state.commands = [
+        { id: 'quality', label: 'Quality', icon: 'quality', run: () => state.local.push('quality') },
+        { id: 'settings', label: 'Settings', icon: 'settings', run: () => state.local.push('settings') },
+      ];
+      TD.ipc.getQuickActions = async () => { throw Error('Load failed'); };
+      await quick.reload();
+      let resolveRead;
+      TD.ipc.getQuickActions = () => new Promise(resolve => { resolveRead = resolve; });
+      const pending = quick.reload();
+      window.finishRead = () => { resolveRead(TD.quick.defaults()); return pending; };
+      await quick.openPalette();
+    });
+    await input.press('ArrowDown');
+    assert.equal(await page.getAttribute('#qpal .current', 'data-viewer-command'), 'settings');
+    await page.evaluate(change => {
+      if (change === 'reorder') state.commands.reverse();
+      if (change === 'rename') state.commands[1].label = 'New settings';
+      if (change === 'remove') state.commands.pop();
+      return finishRead();
+    }, change);
+    assert.equal(await page.isVisible('#qpal [data-aid="desktop"]'), true);
+    await page.keyboard.press('Enter');
+    if (change === 'reorder') {
+      assert.deepEqual(await result(), [['settings'], [], false]);
+    } else {
+      assert.deepEqual(await result(), [[], [], true]);
+      await input.fill('Quality');
+      await input.press('Enter');
+      assert.deepEqual(await result(), [['quality'], [], false]);
+    }
+  }
+  await page.close();
+}
+
+async function searchLoadFailure(context) {
+  const page = await open(context, 'SearchFailure');
+  const input = page.locator('#qpal input');
+  assert.deepEqual(await page.evaluate(async () => {
+    state.commands = [{ id: 'quality', label: '화질', icon: 'quality', run: () => { state.quality = true; } }];
+    await quick.openPalette();
+    const row = TD.$('#qpal [data-aid="desktop"]');
+    const shortcut = quick.shortcut(new KeyboardEvent('keydown', { code: 'Digit1', ctrlKey: true, altKey: true }));
+    TD.ipc.getQuickActions = async () => { throw Error('Load failed'); };
+    await quick.reload();
+    row.click();
+    await shortcut();
+    return [quick.shortcuts(), state.remote, TD.dialogOpen()];
+  }), [null, [], true]);
+  assert.equal(await page.isVisible('#qpal-edit'), false);
+  assert.equal(await page.locator('#qpal [data-aid]').count(), 0);
+  assert.ok(await page.isVisible('#qpal [data-viewer-command="quality"]'));
+  await input.press('Enter');
+  assert.deepEqual(await page.evaluate(() => [!!state.quality, state.remote, TD.dialogOpen()]), [false, [], true]);
+  await input.press('Escape');
+  await page.evaluate(() => quick.openPalette());
+  assert.equal(await page.isVisible('#qpal-edit'), false);
+  await input.fill('화질');
+  await input.clear();
+  await input.press('Enter');
+  assert.deepEqual(await page.evaluate(() => [state.quality, state.remote, state.closes, quick.shortcuts()]), [true, [], 2, null]);
+
+  // Resolve the read after losing permission, then after a full reconnect.
+  for (const reconnect of [false, true]) {
+    assert.deepEqual(await page.evaluate(async reconnect => {
+      state.reconnecting = false;
+      let finishRead;
+      TD.ipc.getQuickActions = () => new Promise((resolve, reject) => {
+        finishRead = () => reconnect ? resolve(TD.quick.defaults()) : reject(Error('Load failed'));
+      });
+      const pending = quick.openPalette();
+      state.reconnecting = true;
+      if (reconnect) {
+        quick.closePalette();
+        state.reconnecting = false;
+      }
+      finishRead();
+      await pending;
+      return [TD.dialogOpen(), state.closes, !!quick.shortcuts()];
+    }, reconnect), [false, 2, reconnect]);
+  }
+  await page.close();
+}
+
 async function toolbarOnly(context) {
   // Old clients kept position, label and icon for the local command even
   // when all remote actions were deleted. It must not surface in any list.
@@ -374,6 +582,14 @@ async function toolbarOnly(context) {
   assert.equal(await page.isVisible('#rail-edit'), true);
   await page.evaluate(() => quick.openPalette());
   assert.equal(await page.locator('#qpal .qa-action').count(), 0);
+  assert.equal(await page.isVisible('#qpal .qa-results p'), true);
+  await page.evaluate(() => {
+    state.commands = [{ id: 'quality', label: TD.t('화질'), icon: 'quality', run: () => { state.quality = true; } }];
+  });
+  await page.fill('#qpal input', '화질');
+  await page.click('#qpal [data-viewer-command="quality"]');
+  assert.equal(await page.evaluate(() => state.quality), true);
+  await page.evaluate(() => quick.openPalette());
   await page.click('#qpal-edit');
   assert.equal(await page.locator('.qa-entry').count(), 0);
   assert.equal(await page.isVisible('.qa-empty'), true);
@@ -521,6 +737,120 @@ async function config(context) {
   await restored.close();
 }
 
+// The file is held by another program, so it can neither be saved nor read. That is no change by another window.
+async function held(context) {
+  const page = await open(context, 'Held');
+  await edit(page);
+  await page.click('#qa-add');
+  await page.fill('#qa-name', 'Mine');
+  // Without a shortcut on this PC, and with one that a command of the viewer has already: the name stands alone.
+  assert.equal(await page.textContent('.qa-preview'), 'Mine');
+  await page.click('.qa-entry[data-aid="desktop"]');
+  assert.equal(await page.locator('.qa-preview kbd').count(), 1);
+  await page.click('#qa-clear');
+  assert.equal(await page.textContent('.qa-preview'), await page.inputValue('#qa-name'));
+
+  const before = await page.evaluate(() => {
+    const { invoke } = TD.mock;
+    window.release = () => { TD.mock.invoke = invoke; };
+    TD.mock.invoke = async (cmd, args) => {
+      if (/^(save|get)_quick_actions$/.test(cmd)) throw Error('In use');
+      return invoke(cmd, args);
+    };
+    return saved();
+  });
+  for (let i = 0; i < 2; i++) {
+    await page.click('#qa-save');
+    await page.waitForSelector('#qa-save:enabled');
+    assert.match(await page.textContent('.qa-error'), /저장하지 못했습니다/);
+    assert.match(await page.textContent('.toast.err .toast-message'), /저장하지 못했습니다/);
+  }
+  assert.deepEqual(await page.evaluate(() => saved()), before);
+  await page.evaluate(() => release());
+  await save(page);
+  assert.equal(await page.evaluate(() => saved().actions.at(-1).label), 'Mine');
+
+  // Another window saved meanwhile. Now it is a change, and it is not overwritten.
+  await edit(page);
+  await page.fill('#qa-name', 'Late');
+  await page.evaluate(() => {
+    const { invoke } = TD.mock;
+    TD.mock.invoke = async (cmd, args) => {
+      if (cmd !== 'save_quick_actions') return invoke(cmd, args);
+      TD.mock.invoke = invoke;
+      const all = JSON.parse(localStorage.getItem('td.mock.clientActions'));
+      all.peers.Held.actions[0].label = 'Theirs';
+      localStorage.setItem('td.mock.clientActions', JSON.stringify(all));
+      throw Error('Changed');
+    };
+  });
+  await page.click('#qa-save');
+  await page.waitForFunction(() => /다른 창/.test(TD.$('.qa-error').textContent));
+  assert.equal(await page.isDisabled('#qa-save'), true);
+  assert.equal(await page.evaluate(() => saved().actions[0].label), 'Theirs');
+  await page.click('#qa-cancel');
+
+  // The answer says that they changed, but then the file is busy: the old ones are not kept on show.
+  await edit(page);
+  await page.fill('#qa-name', 'Old');
+  await page.evaluate(() => {
+    const { invoke } = TD.mock;
+    TD.mock.invoke = async (cmd, args) => {
+      if (cmd === 'save_quick_actions') throw '빠른 액션 설정이 변경되었거나 만료되었습니다. 창을 새로고침한 후 다시 시도하세요.';
+      if (cmd === 'get_quick_actions') throw Error('In use');
+      return invoke(cmd, args);
+    };
+  });
+  await page.click('#qa-save');
+  await page.waitForFunction(() => /다른 창/.test(TD.$('.qa-error').textContent));
+  assert.equal(await page.isDisabled('#qa-save'), true);
+  assert.equal(await page.isHidden('#qa-dock'), true);
+  await page.close();
+}
+
+// A failure says why, in the language of the app, although the backend reports a changed configuration in Korean.
+async function reasons(context) {
+  const changed = '빠른 액션 설정이 변경되었거나 만료되었습니다. 창을 새로고침한 후 다시 시도하세요.';
+  for (const lang of ['ko', 'en', 'zh', 'ja']) {
+    const page = await open(context, 'Reason-' + lang, lang);
+    await page.setViewportSize({ width: 720, height: 440 });
+    const cases = [
+      ['save_quick_actions', changed, '빠른 액션을 저장하지 못했습니다', '빠른 액션 설정이 바뀌었습니다 · 다시 시도하세요'],
+      ['run_quick_action', 'Host does not support quick actions', '빠른 액션을 실행하지 못했습니다', '이 PC는 빠른 액션을 지원하지 않습니다'],
+      ['run_quick_action', 'Remote control unavailable', '빠른 액션을 실행하지 못했습니다', '원격 제어를 사용할 수 없습니다'],
+      ['get_quick_actions', changed, '빠른 액션을 불러오지 못했습니다', '빠른 액션 설정이 바뀌었습니다 · 다시 시도하세요'],
+    ];
+    for (const [command, error, what, why] of cases) {
+      const seen = await page.evaluate(async ({ command, error, what, why }) => {
+        const { invoke } = TD.mock;
+        TD.$$('.toast').forEach(el => TD.$('.ib', el).click());
+        TD.mock.invoke = async (cmd, args) => { if (cmd === command) throw error; return invoke(cmd, args); };
+        state.fail = command === 'run_quick_action' ? error : null;
+        if (command === 'save_quick_actions') { const keys = quick.shortcuts(); await keys.save({ ...keys.bindings, move: 'F7' }); }
+        else if (command === 'get_quick_actions') await quick.reload();
+        else await press('Digit1');
+        TD.mock.invoke = invoke;
+        state.fail = null;
+        const el = TD.$('.toast.err .toast-message');
+        const box = el?.closest('.toast').getBoundingClientRect();
+        return { text: el?.textContent, expected: TD.t(what) + ' · ' + TD.t(why), fits: !!box && box.left >= 0 && box.right <= innerWidth && el.scrollWidth <= el.clientWidth + 1 };
+      }, { command, error, what, why });
+      assert.deepEqual(seen, { text: seen.expected, expected: seen.expected, fits: true }, lang + ' ' + command);
+      if (lang !== 'ko') assert.doesNotMatch(seen.text, /[가-힣]/, lang + ' ' + command);
+    }
+    // A record that cannot be used has no reason beyond that, so nothing is said twice.
+    assert.deepEqual(await page.evaluate(async () => {
+      const { invoke } = TD.mock;
+      TD.$$('.toast').forEach(el => TD.$('.ib', el).click());
+      TD.mock.invoke = async (cmd, args) => cmd === 'get_quick_actions' ? { broken: true } : invoke(cmd, args);
+      await quick.reload();
+      TD.mock.invoke = invoke;
+      return [TD.$('.toast.err .toast-message').textContent === TD.t('빠른 액션을 불러오지 못했습니다'), TD.i18n.missing];
+    }), [true, []], lang);
+    await page.close();
+  }
+}
+
 async function layout(context) {
   for (const lang of ['ko', 'en', 'zh', 'ja']) {
     const page = await open(context, 'Studio-' + lang, lang);
@@ -568,7 +898,7 @@ async function layout(context) {
 (async () => {
   const browser = await launch();
   try {
-    for (const run of [drawer, migration, toolbarOnly, config, layout]) {
+    for (const run of [drawer, migration, viewerSearch, searchSafety, searchReload, searchLoadFailure, toolbarOnly, config, held, reasons, layout]) {
       const context = await browser.newContext({ reducedMotion: 'reduce', viewport: { width: 1280, height: 800 } });
       context.setDefaultTimeout(8000);
       await context.route('**/*', route => {

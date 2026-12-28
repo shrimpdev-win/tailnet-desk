@@ -32,9 +32,13 @@ impl Write for JsonBuffer {
     }
 }
 
+const JSON_INITIAL_CAPACITY: usize = 256;
+
 fn json_frame<T: Serialize>(msg: &T, prefix: usize, max: usize) -> Result<Vec<u8>, ProtocolError> {
+    let mut bytes = Vec::with_capacity(prefix + JSON_INITIAL_CAPACITY.min(max));
+    bytes.resize(prefix, 0);
     let mut buffer = JsonBuffer {
-        bytes: vec![0; prefix],
+        bytes,
         limit: max + prefix,
         overflow: None,
     };
@@ -45,8 +49,6 @@ fn json_frame<T: Serialize>(msg: &T, prefix: usize, max: usize) -> Result<Vec<u8
         },
         None => ProtocolError::Serialization(e.to_string()),
     })?;
-    let len = (buffer.bytes.len() - prefix) as u32;
-    buffer.bytes[prefix - 4..prefix].copy_from_slice(&len.to_be_bytes());
     Ok(buffer.bytes)
 }
 
@@ -55,7 +57,10 @@ fn parse_json<T: serde::de::DeserializeOwned>(payload: &[u8]) -> Result<T, Proto
 }
 
 pub fn encode_ipc_message<T: Serialize>(msg: &T) -> Result<Vec<u8>, ProtocolError> {
-    json_frame(msg, 4, MAX_IPC_MESSAGE_BYTES)
+    let mut out = json_frame(msg, 4, MAX_IPC_MESSAGE_BYTES)?;
+    let len = (out.len() - 4) as u32;
+    out[..4].copy_from_slice(&len.to_be_bytes());
+    Ok(out)
 }
 
 pub fn decode_ipc_message<T: serde::de::DeserializeOwned>(
@@ -168,8 +173,10 @@ pub fn encode_wire_message(msg: &WireMessage) -> Result<Vec<u8>, ProtocolError> 
     Ok(out)
 }
 
-pub fn decode_wire_message(bytes: &[u8]) -> Result<(WireMessage, usize), ProtocolError> {
-    let (h, payload) = split(bytes)?;
+fn decode_wire_payload(
+    h: FrameHeader,
+    payload: &[u8],
+) -> Result<(WireMessage, usize), ProtocolError> {
     if matches!(h.kind, FrameKind::Video | FrameKind::FileData)
         || (h.kind == FrameKind::Clipboard && payload.starts_with(&CLIPBOARD_IMAGE_MAGIC))
     {
@@ -186,6 +193,14 @@ pub fn decode_wire_message(bytes: &[u8]) -> Result<(WireMessage, usize), Protoco
     }
     Ok((msg, FRAME_HEADER_LEN + payload.len()))
 }
+
+pub fn decode_wire_message(bytes: &[u8]) -> Result<(WireMessage, usize), ProtocolError> {
+    let (h, payload) = split(bytes)?;
+    decode_wire_payload(h, payload)
+}
+
+const MAX_EXTRA_EXTENSIONS: usize = 16;
+const _: () = assert!(ALL_EXTRA_EXTENSIONS.len() <= MAX_EXTRA_EXTENSIONS);
 
 fn valid_extensions(values: &[String], limit: usize) -> bool {
     values.len() <= limit
@@ -231,6 +246,18 @@ fn layout_ids(ids: &[u32], max: usize, monitors: &[MonitorInfo]) -> bool {
             .all(|(i, id)| !ids[..i].contains(id) && monitors.iter().any(|m| m.id == *id))
 }
 
+fn is_bidi_control(c: char) -> bool {
+    matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+fn is_bad_label_char(c: char) -> bool {
+    c.is_control() || is_bidi_control(c)
+}
+
+fn is_bad_clipboard_file_char(c: char) -> bool {
+    is_bad_label_char(c) || matches!(c, '/' | '\\')
+}
+
 fn validate_message(msg: &WireMessage) -> Result<(), ProtocolError> {
     let valid = match msg {
         WireMessage::Hello {
@@ -247,26 +274,54 @@ fn validate_message(msg: &WireMessage) -> Result<(), ProtocolError> {
                 && !extensions.iter().any(|v| {
                     matches!(
                         v.as_str(),
-                        EXT_DISPLAY_MODE | EXT_HOST_CURTAIN | EXT_HOST_PRIVACY_PAUSE
+                        EXT_DISPLAY_MODE
+                            | EXT_HOST_CURTAIN
+                            | EXT_HOST_PRIVACY_PAUSE
+                            | EXT_VIDEO_HEVC
+                            | EXT_AUDIO_OPUS
+                            | EXT_QUIC_TRANSPORT
+                            | EXT_GHOST_POINTER
+                            | EXT_AUTH_TOTP_OTC
+                            | EXT_HOST_CURSOR_STATE
+                            | EXT_REMOTE_FILE_HANDOFF
                     )
                 })
-                && valid_extensions(extra_extensions, 16)
+                && valid_extensions(extra_extensions, MAX_EXTRA_EXTENSIONS)
                 && !extra_extensions.iter().any(|v| extensions.contains(v))
         }
+        WireMessage::AuthRequest { otp_code, .. } => otp_code
+            .as_deref()
+            .is_none_or(|code| code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit())),
+        WireMessage::PointerPing { norm_x, norm_y, .. } => *norm_x <= 10_000 && *norm_y <= 10_000,
+        WireMessage::VideoCodecFeedback { failed_codec, .. } => failed_codec.is_annex_b(),
         WireMessage::ClipboardFiles { batch_id, files } => {
             valid_request_id(batch_id)
                 && files.len() <= MAX_CLIPBOARD_FILES
                 && files.iter().enumerate().all(|(i, file)| {
                     (1..=255).contains(&file.file_name.chars().count())
-                        && !file
-                            .file_name
-                            .chars()
-                            .any(|c| c.is_control() || matches!(c, '/' | '\\'))
+                        && !file.file_name.chars().any(is_bad_clipboard_file_char)
                         && !files[..i].iter().any(|other| other.item_id == file.item_id)
                 })
         }
         WireMessage::RevealReceivedFile { transfer_id } => valid_reveal_id(transfer_id),
+        WireMessage::HandOffReceivedFile {
+            transfer_id,
+            action,
+        } => {
+            valid_reveal_id(transfer_id)
+                && match action {
+                    FileHandOff::CopyPath => true,
+                    FileHandOff::Drop { norm_x, norm_y, .. } => {
+                        *norm_x <= 10_000 && *norm_y <= 10_000
+                    }
+                }
+        }
         WireMessage::RevealReceivedFileResult {
+            transfer_id,
+            reason,
+            ..
+        }
+        | WireMessage::HandOffReceivedFileResult {
             transfer_id,
             reason,
             ..
@@ -395,7 +450,7 @@ fn validate_message(msg: &WireMessage) -> Result<(), ProtocolError> {
                     )
                 })
         }
-        WireMessage::HostPrivacyState { .. } => true,
+        WireMessage::HostPrivacyState { .. } | WireMessage::HostCursorState { .. } => true,
         WireMessage::SetDisplayMode {
             request_id,
             width,
@@ -452,7 +507,10 @@ pub fn decode_pre_auth_wire_message(bytes: &[u8]) -> Result<(WireMessage, usize)
     if !matches!(h.kind, FrameKind::Control | FrameKind::Error) {
         return Err(ProtocolError::InvalidFrameKind(h.kind as u8));
     }
-    let (msg, n) = decode_wire_message(bytes)?;
+    let payload = bytes[FRAME_HEADER_LEN..]
+        .get(..h.payload_len as usize)
+        .ok_or(ProtocolError::TruncatedFrame)?;
+    let (msg, n) = decode_wire_payload(h, payload)?;
     let allowed = match &msg {
         WireMessage::Hello {
             protocol_version,
@@ -471,11 +529,17 @@ pub fn decode_pre_auth_wire_message(bytes: &[u8]) -> Result<(WireMessage, usize)
             host_name,
             host_fingerprint_sha256,
             auth_modes,
+            totp_required_with_pin,
+            one_time_code_active,
             monitors,
             extensions,
             extra_extensions,
             ..
         } => {
+            let uses_otp = *totp_required_with_pin
+                || *one_time_code_active
+                || auth_modes.contains(&AuthMode::TotpOnly)
+                || auth_modes.contains(&AuthMode::OneTimeCode);
             *protocol_version == PROTOCOL_VERSION
                 && host_name.len() <= 256
                 && host_fingerprint_sha256.len() <= 128
@@ -486,6 +550,7 @@ pub fn decode_pre_auth_wire_message(bytes: &[u8]) -> Result<(WireMessage, usize)
                     || extra_extensions
                         .iter()
                         .any(|ext| ext == EXT_REMEMBER_DEVICE))
+                && (!uses_otp || extra_extensions.iter().any(|ext| ext == EXT_AUTH_TOTP_OTC))
                 && monitors.len() <= 64
                 && monitors.iter().all(|m| m.name.len() <= 512)
         }
@@ -493,6 +558,7 @@ pub fn decode_pre_auth_wire_message(bytes: &[u8]) -> Result<(WireMessage, usize)
             mode,
             pin_or_token,
             requester_label,
+            ..
         } => {
             (*mode != AuthMode::RememberedDevice
                 || pin_or_token
@@ -500,9 +566,7 @@ pub fn decode_pre_auth_wire_message(bytes: &[u8]) -> Result<(WireMessage, usize)
                     .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())))
                 && pin_or_token.as_ref().is_none_or(|s| s.len() <= 1024)
                 && requester_label.chars().count() <= 64
-                && !requester_label.chars().any(|c| {
-                    c.is_control() || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
-                })
+                && !requester_label.chars().any(is_bad_label_char)
         }
         WireMessage::AuthResponse {
             session_id,
@@ -576,10 +640,50 @@ pub(super) fn check_rect(
     Ok(())
 }
 
+/// Enforces Fail-Closed codec gating: `VideoCodec::HevcAnnexB` is rejected
+/// unless `EXT_VIDEO_HEVC` was negotiated for the session.
+pub fn validate_video_codec_negotiated(
+    codec: VideoCodec,
+    hevc_negotiated: bool,
+) -> Result<(), ProtocolError> {
+    if codec == VideoCodec::HevcAnnexB && !hevc_negotiated {
+        return Err(ProtocolError::Serialization(
+            "unnegotiated video codec".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Wire codec transitions are only valid on keyframes (`is_keyframe == true`).
+pub fn validate_codec_transition(
+    previous: Option<VideoCodec>,
+    next: VideoCodec,
+    is_keyframe: bool,
+) -> Result<(), ProtocolError> {
+    if let Some(prev) = previous {
+        if prev != next && !is_keyframe {
+            return Err(ProtocolError::Serialization(
+                "video codec transition requires keyframe".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn encode_encoded_frame(frame: &EncodedFrame) -> Result<Vec<u8>, ProtocolError> {
     let mut out = encode_video(frame, MAX_FRAME_PAYLOAD_BYTES, FRAME_HEADER_LEN)?;
     header(&mut out, FrameKind::Video);
     Ok(out)
+}
+
+/// Encodes a video frame after verifying that `frame.codec` is allowed under
+/// the session's `EXT_VIDEO_HEVC` negotiation state (Fail-Closed).
+pub fn encode_video_frame(
+    frame: &EncodedFrame,
+    hevc_negotiated: bool,
+) -> Result<Vec<u8>, ProtocolError> {
+    validate_video_codec_negotiated(frame.codec, hevc_negotiated)?;
+    encode_encoded_frame(frame)
 }
 
 // Viewer IPC carries the reassembled 34-byte header, table and data without TNDK.
@@ -587,14 +691,29 @@ pub fn encode_video_payload(frame: &EncodedFrame) -> Result<Vec<u8>, ProtocolErr
     encode_video(frame, MAX_ASSEMBLED_BYTES, 0)
 }
 
+const VIDEO_ALLOCATION_FAILED: &str = "video allocation failed";
+
+impl ProtocolError {
+    /// The video was dropped locally, not rejected as an invalid wire message.
+    pub fn is_video_allocation_failure(&self) -> bool {
+        matches!(self, Self::Serialization(reason) if reason == VIDEO_ALLOCATION_FAILED)
+    }
+}
+
+pub(super) fn video_buffer<T>(capacity: usize) -> Result<Vec<T>, ProtocolError> {
+    let mut buffer = Vec::new();
+    buffer
+        .try_reserve_exact(capacity)
+        .map_err(|_| ProtocolError::Serialization(VIDEO_ALLOCATION_FAILED.into()))?;
+    Ok(buffer)
+}
+
 fn encode_video(frame: &EncodedFrame, max: usize, prefix: usize) -> Result<Vec<u8>, ProtocolError> {
     let len = video_len(frame, max)?;
     let total = prefix
         .checked_add(len)
         .ok_or_else(|| ProtocolError::Serialization("video size overflow".into()))?;
-    let mut out = Vec::new();
-    out.try_reserve_exact(total)
-        .map_err(|_| ProtocolError::Serialization("video allocation failed".into()))?;
+    let mut out = video_buffer(total)?;
     out.resize(prefix, 0);
     put_video_metadata(&mut out, frame)?;
     out.extend_from_slice(&frame.payload);
@@ -618,11 +737,7 @@ pub(super) fn put_video_metadata(
     out.put_u32(frame.width);
     out.put_u32(frame.height);
     out.put_u64(frame.timestamp_ms);
-    out.put_u8(match frame.codec {
-        VideoCodec::DirtyRectBgraRaw => 1,
-        VideoCodec::DirtyRectBgraZlib => 2,
-        VideoCodec::H264AnnexB => 3,
-    });
+    out.put_u8(frame.codec.wire_code());
     out.put_u8(frame.is_keyframe.into());
     out.put_u32(frame.rects.len() as u32);
     for r in &frame.rects {
@@ -634,7 +749,19 @@ pub(super) fn put_video_metadata(
     Ok(())
 }
 
+/// Decodes a legacy v1 video frame (`allow_hevc = false`, Fail-Closed against
+/// unnegotiated `VideoCodec::HevcAnnexB`). Use [`decode_video_frame`] once
+/// `EXT_VIDEO_HEVC` has been negotiated.
 pub fn decode_encoded_frame(bytes: &[u8]) -> Result<(EncodedFrame, usize), ProtocolError> {
+    decode_video_frame(bytes, false)
+}
+
+/// Decodes a video frame enforcing the session's `EXT_VIDEO_HEVC` negotiation
+/// state (Fail-Closed when `hevc_negotiated == false`).
+pub fn decode_video_frame(
+    bytes: &[u8],
+    hevc_negotiated: bool,
+) -> Result<(EncodedFrame, usize), ProtocolError> {
     let (h, input) = split(bytes)?;
     if h.flags != 0 {
         return Err(ProtocolError::Serialization(
@@ -644,41 +771,54 @@ pub fn decode_encoded_frame(bytes: &[u8]) -> Result<(EncodedFrame, usize), Proto
     if h.kind != FrameKind::Video {
         return Err(ProtocolError::InvalidFrameKind(h.kind as u8));
     }
-    Ok((decode_video_payload(input)?, FRAME_HEADER_LEN + input.len()))
+    Ok((
+        decode_video_payload_negotiated(input, hevc_negotiated)?,
+        FRAME_HEADER_LEN + input.len(),
+    ))
 }
 
+/// Decodes a v1 video payload (`allow_hevc = false`, Fail-Closed). Use
+/// [`decode_video_payload_negotiated`] for sessions that negotiated `EXT_VIDEO_HEVC`.
 pub fn decode_video_payload(input: &[u8]) -> Result<EncodedFrame, ProtocolError> {
-    let mut decoder = VideoDecoder::new(input.len())?;
-    decoder.append(input)?;
-    decoder.finish()
+    decode_video_payload_negotiated(input, false)
+}
+
+pub fn decode_video_payload_negotiated(
+    input: &[u8],
+    hevc_negotiated: bool,
+) -> Result<EncodedFrame, ProtocolError> {
+    VideoDecoder::decode(input, hevc_negotiated, &mut None)
 }
 
 // Read directly into the final vectors. Only a partial header or rectangle
 // needs scratch space, even if a chunk ends in the middle of a field.
 pub(super) struct VideoDecoder {
     total: usize,
+    allow_hevc: bool,
     scratch: [u8; VIDEO_HEADER],
     used: usize,
-    count: usize,
-    data_len: usize,
+    rects_left: usize,
+    bytes_left: usize,
+    canvas_budget: usize,
     decoded_bytes: usize,
     frame: Option<EncodedFrame>,
+    discarded: bool,
 }
 
 // Grow only for received data. Cap geometric growth at the validated length
 // so spare capacity cannot exceed the monitor's assembly budget.
-fn reserve_received<T>(
+fn append_received<T: Copy>(
     items: &mut Vec<T>,
-    additional: usize,
-    limit: usize,
-) -> Result<(), ProtocolError> {
-    let required = items.len() + additional;
+    data: &[T],
+    remaining: usize,
+) -> Result<(), std::collections::TryReserveError> {
+    let required = items.len() + data.len();
     if required > items.capacity() {
+        let limit = items.len() + remaining;
         let target = required.max(items.capacity().saturating_mul(2)).min(limit);
-        items
-            .try_reserve_exact(target - items.len())
-            .map_err(|_| ProtocolError::Serialization("video allocation failed".into()))?;
+        items.try_reserve_exact(target - items.len())?;
     }
+    items.extend_from_slice(data);
     Ok(())
 }
 
@@ -689,34 +829,63 @@ impl VideoDecoder {
         (frame.rects.capacity(), frame.payload.capacity())
     }
 
-    pub(super) fn new(total: usize) -> Result<Self, ProtocolError> {
+    pub(super) fn new(total: usize, allow_hevc: bool) -> Result<Self, ProtocolError> {
         check_len(total, MAX_ASSEMBLED_BYTES)?;
         if total < VIDEO_HEADER {
             return Err(ProtocolError::TruncatedFrame);
         }
         Ok(Self {
             total,
+            allow_hevc,
             scratch: [0; VIDEO_HEADER],
             used: 0,
-            count: 0,
-            data_len: 0,
+            rects_left: 0,
+            bytes_left: 0,
+            canvas_budget: 0,
             decoded_bytes: 0,
             frame: None,
+            discarded: false,
         })
+    }
+
+    pub(super) fn decode(
+        input: &[u8],
+        allow_hevc: bool,
+        dropped: &mut Option<EncodedFrame>,
+    ) -> Result<EncodedFrame, ProtocolError> {
+        let mut decoder = Self::new(input.len(), allow_hevc)?;
+        decoder.append(input)?;
+        decoder.finish(dropped)
+    }
+
+    // Keep parsing the rest of a dropped picture. Neither a malformed rectangle
+    // nor an invalid chunk sequence may be hidden by local memory pressure.
+    pub(super) fn settle_append(&mut self, result: Result<(), std::collections::TryReserveError>) {
+        if result.is_err() {
+            self.discarded = true;
+            if let Some(frame) = &mut self.frame {
+                frame.rects = Vec::new();
+                frame.payload = Vec::new();
+            }
+        }
+    }
+
+    pub(super) fn header(&self) -> Option<&EncodedFrame> {
+        self.frame.as_ref()
     }
 
     pub(super) fn append(&mut self, mut input: &[u8]) -> Result<(), ProtocolError> {
         while !input.is_empty() {
             let size = match &mut self.frame {
                 None => VIDEO_HEADER,
-                Some(frame) if frame.rects.len() < self.count => RECT_SIZE,
+                Some(_) if self.rects_left != 0 => RECT_SIZE,
                 Some(frame) => {
-                    check_len(
-                        frame.payload.len().saturating_add(input.len()),
-                        self.data_len,
-                    )?;
-                    reserve_received(&mut frame.payload, input.len(), self.data_len)?;
-                    frame.payload.extend_from_slice(input);
+                    check_len(input.len(), self.bytes_left)?;
+                    if !self.discarded {
+                        let result = append_received(&mut frame.payload, input, self.bytes_left);
+                        self.settle_append(result);
+                    }
+                    self.bytes_left -= input.len();
                     break;
                 }
             };
@@ -732,7 +901,7 @@ impl VideoDecoder {
             if let Some(frame) = &mut self.frame {
                 // Partial chunks use only scratch space. Reject oversized tables
                 // before reserving even the first complete rectangle.
-                if self.count > MAX_VIDEO_RECTS {
+                if self.rects_left > MAX_VIDEO_RECTS {
                     return Err(ProtocolError::Serialization(
                         "too many video rectangles".into(),
                     ));
@@ -745,43 +914,58 @@ impl VideoDecoder {
                     data_offset: field.get_u32(),
                     data_len: field.get_u32(),
                 };
-                check_rect(&r, frame.width, frame.height, self.data_len)?;
-                if frame.codec != VideoCodec::H264AnnexB {
-                    let budget = bgra_bytes(frame.width, frame.height)?;
+                check_rect(&r, frame.width, frame.height, self.bytes_left)?;
+                if !frame.codec.is_annex_b() {
                     self.decoded_bytes = self
                         .decoded_bytes
                         .checked_add(bgra_bytes(r.width, r.height)?)
-                        .filter(|&bytes| bytes <= budget)
+                        .filter(|&bytes| bytes <= self.canvas_budget)
                         .ok_or_else(|| {
                             ProtocolError::Serialization(
                                 "decoded rectangles exceed canvas budget".into(),
                             )
                         })?;
                 }
-                reserve_received(&mut frame.rects, 1, self.count)?;
-                frame.rects.push(r);
+                if !self.discarded {
+                    let result = append_received(&mut frame.rects, &[r], self.rects_left);
+                    self.settle_append(result);
+                }
+                self.rects_left -= 1;
             } else {
-                let (frame, count, data_len) = parse_header(field, self.total)?;
-                self.count = count;
-                self.data_len = data_len;
+                let (frame, count, data_len) = parse_header(field, self.total, self.allow_hevc)?;
+                self.canvas_budget = if frame.codec.is_annex_b() {
+                    0
+                } else {
+                    bgra_bytes(frame.width, frame.height)?
+                };
+                self.rects_left = count;
+                self.bytes_left = data_len;
                 self.frame = Some(frame);
             }
         }
         Ok(())
     }
 
-    pub(super) fn finish(self) -> Result<EncodedFrame, ProtocolError> {
-        self.frame
-            .filter(|f| {
-                f.rects.len() == self.count && f.payload.len() == self.data_len && self.used == 0
-            })
-            .ok_or(ProtocolError::TruncatedFrame)
+    pub(super) fn finish(
+        self,
+        dropped: &mut Option<EncodedFrame>,
+    ) -> Result<EncodedFrame, ProtocolError> {
+        if self.rects_left != 0 || self.bytes_left != 0 || self.used != 0 {
+            return Err(ProtocolError::TruncatedFrame);
+        }
+        let frame = self.frame.ok_or(ProtocolError::TruncatedFrame)?;
+        if self.discarded {
+            *dropped = Some(frame);
+            return Err(ProtocolError::Serialization(VIDEO_ALLOCATION_FAILED.into()));
+        }
+        Ok(frame)
     }
 }
 
 fn parse_header(
     mut input: &[u8],
     total: usize,
+    allow_hevc: bool,
 ) -> Result<(EncodedFrame, usize, usize), ProtocolError> {
     let sequence = input.get_u64();
     let monitor_id = input.get_u32();
@@ -793,12 +977,9 @@ fn parse_header(
         ));
     }
     let timestamp_ms = input.get_u64();
-    let codec = match input.get_u8() {
-        1 => VideoCodec::DirtyRectBgraRaw,
-        2 => VideoCodec::DirtyRectBgraZlib,
-        3 => VideoCodec::H264AnnexB,
-        _ => return Err(ProtocolError::Serialization("invalid video codec".into())),
-    };
+    let codec = VideoCodec::from_wire_code(input.get_u8())
+        .ok_or_else(|| ProtocolError::Serialization("invalid video codec".into()))?;
+    validate_video_codec_negotiated(codec, allow_hevc)?;
     let is_keyframe = match input.get_u8() {
         0 => false,
         1 => true,
@@ -863,11 +1044,12 @@ mod video_tests {
         let wire = encode_encoded_frame(&frame).unwrap();
         assert_eq!(&wire[..12], b"TNDK\x00\x01\x02\x00\x00\x00\x00\x3e");
         assert_eq!(&wire[12..], payload);
-        assert!(encode_video(&frame, 62, usize::MAX).is_err());
-        assert!(matches!(
-            encode_video(&frame, 62, isize::MAX as usize),
-            Err(ProtocolError::Serialization(s)) if s == "video allocation failed"
-        ));
+        assert!(!encode_video(&frame, 62, usize::MAX)
+            .unwrap_err()
+            .is_video_allocation_failure());
+        assert!(encode_video(&frame, 62, isize::MAX as usize)
+            .unwrap_err()
+            .is_video_allocation_failure());
     }
 
     #[test]
@@ -880,7 +1062,7 @@ mod video_tests {
         assert_eq!(decode_video_payload(&bytes).unwrap(), frame);
         frame.rects.push(frame.rects[0]);
         let bytes = encode_video_payload(&frame).unwrap();
-        let mut decoder = VideoDecoder::new(bytes.len()).unwrap();
+        let mut decoder = VideoDecoder::new(bytes.len(), false).unwrap();
         assert!(decoder.append(&bytes[..VIDEO_HEADER + RECT_SIZE]).is_err());
         assert_eq!(decoder.capacities(), (0, 0));
     }
@@ -895,7 +1077,7 @@ mod video_tests {
             let mut bytes = encode_video_payload(&frame).unwrap();
             assert_eq!(decode_video_payload(&bytes).unwrap(), frame);
             bytes[15] = 1;
-            let mut decoder = VideoDecoder::new(bytes.len()).unwrap();
+            let mut decoder = VideoDecoder::new(bytes.len(), false).unwrap();
             let split = VIDEO_HEADER + RECT_SIZE + 1;
             decoder.append(&bytes[..split]).unwrap();
             assert!(decoder.append(&bytes[split..]).is_err());

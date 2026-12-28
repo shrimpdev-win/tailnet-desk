@@ -65,8 +65,18 @@
     tip.style.setProperty('--tip-y', '-9999px');
   }
   function watch() {
-    if (!active || !active.isConnected || !active.getClientRects().length || active.closest('[inert]') || safe(active.dataset.tip) !== node.textContent) hide();
+    if (!active || !active.isConnected || safe(active.dataset.tip) !== node.textContent || active.closest('[inert]') || !active.getClientRects().length) hide();
   }
+  /* A tip that only repeats fully visible text adds nothing. It still appears when that text is cut off. */
+  const squash = (v) => safe(v).replace(/[\s·]+/g, '');
+  const clipped = (el) => [el, el.closest('.ell'), ...el.querySelectorAll('.ell')].some((n) => n && (n.scrollWidth > n.clientWidth + 1
+    || (n.scrollHeight > n.clientHeight + 1 && getComputedStyle(n).webkitLineClamp !== 'none')));
+  function shown(el) {
+    const copy = el.cloneNode(true);
+    for (const n of copy.querySelectorAll('.sr-only, .td-sr, [hidden]')) n.remove();
+    return copy.textContent;
+  }
+  const redundant = (el, text) => squash(shown(el)).includes(squash(text)) && !clipped(el);
   function schedule(el) {
     if (el === active) return;
     hide();
@@ -77,14 +87,14 @@
       if (active !== el) return;
       if (!el.isConnected || !el.getClientRects().length || !el.dataset.tip || el.closest('[inert]')) { hide(); return; }
       const text = safe(el.dataset.tip);
-      if (!text) { hide(); return; }
+      if (!text || redundant(el, text)) { hide(); return; }
       node.textContent = text;
       node.classList.toggle('one', el.hasAttribute('data-tip-one'));
       if (!place(el)) { hide(); return; }
       node.classList.add('is-open');
       describe(el, true);
       if (watchTimer) clearInterval(watchTimer);
-      watchTimer = setInterval(watch, 150);
+      watchTimer = setInterval(watch, 300);
     }, warm ? NEXT : FIRST);
   }
   const find = (obj) => (obj instanceof Element ? obj.closest('[data-tip]') : null);

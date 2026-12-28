@@ -1,5 +1,7 @@
 //! Keep directory handles open without delete sharing through publication.
+mod leftovers;
 mod policy;
+pub(super) use leftovers::start as remove_leftovers;
 pub(super) use policy::{known_folder, Root, UNAVAILABLE};
 
 use crate::state::R;
@@ -13,17 +15,18 @@ use std::{
         io::AsRawHandle,
     },
     path::{Component, Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 use tailnet_desk_protocol::{sanitize_transfer_filename, MAX_FILE_TRANSFER_BYTES};
+use tailnet_desk_service::{numbered_file_name, partial_files};
 use windows::core::PCWSTR;
 use windows::Win32::{
-    Foundation::{BOOLEAN, HANDLE},
+    Foundation::HANDLE,
     Storage::FileSystem::{
-        FileDispositionInfo, FileRenameInfo, GetDriveTypeW, SetFileInformationByHandle, DELETE,
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
+        FileRenameInfo, GetDriveTypeW, SetFileInformationByHandle, DELETE,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, FILE_TRAVERSE,
     },
 };
 
@@ -262,18 +265,7 @@ impl Downloads {
             let candidate = if n == 0 {
                 safe.clone()
             } else {
-                let suffix = format!(" ({n}){ext}");
-                let mut utf16 = suffix.encode_utf16().count();
-                let count = 200usize.saturating_sub(suffix.chars().count());
-                let base: String = stem
-                    .chars()
-                    .take(count)
-                    .take_while(|ch| {
-                        utf16 += ch.len_utf16();
-                        utf16 <= 255
-                    })
-                    .collect();
-                let candidate = format!("{base}{suffix}");
+                let candidate = numbered_file_name(stem, ext, n);
                 sanitize_transfer_filename(&candidate).map_err(|_| "Invalid collision name")?
             };
             match fs::symlink_metadata(self.root.path.join(&candidate)) {
@@ -288,6 +280,8 @@ impl Downloads {
 
 pub(super) struct Partial {
     dir: Downloads,
+    note: Option<leftovers::Note>,
+    #[cfg(test)]
     path: PathBuf,
     file: Option<File>,
     hash: Sha256,
@@ -302,6 +296,15 @@ impl Partial {
     }
 
     pub fn create(dir: Downloads, name: &str, expected: u64) -> R<(Self, String)> {
+        Self::create_noted(dir, name, expected, leftovers::journal())
+    }
+
+    fn create_noted(
+        dir: Downloads,
+        name: &str,
+        expected: u64,
+        journal: Option<Arc<leftovers::Journal>>,
+    ) -> R<(Self, String)> {
         if expected > MAX_FILE_TRANSFER_BYTES {
             return Err("File too large".into());
         }
@@ -312,12 +315,16 @@ impl Partial {
             .access_mode(FILE_GENERIC_WRITE.0 | FILE_READ_ATTRIBUTES.0 | DELETE.0)
             .create_new(true)
             .share_mode(0)
+            .attributes(partial_files::UNTOUCHED)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
             .open(&path)
             .map_err(|_| UNAVAILABLE)?;
+        let note = journal.and_then(|journal| journal.note(&path, &file));
         Ok((
             Self {
                 dir,
+                note,
+                #[cfg(test)]
                 path,
                 file: Some(file),
                 hash: Sha256::new(),
@@ -366,7 +373,12 @@ impl Partial {
         let saved = self.dir.available(name)?;
         let dest = self.dir.root.path.join(&saved);
         let file = self.file.as_ref().ok_or("File closed")?;
-        let wide: Vec<u16> = dest.as_os_str().encode_wide().collect();
+        // The root is always a plain drive path. Without this prefix the rename refuses a
+        // path of more than 259 characters.
+        let wide: Vec<u16> = r"\\?\"
+            .encode_utf16()
+            .chain(dest.as_os_str().encode_wide())
+            .collect();
         let name_len = wide.len() * size_of::<u16>();
         let size = size_of::<FILE_RENAME_INFO>() + name_len;
         // Preserve the alignment of the variable-length Win32 record. The zeroed
@@ -376,6 +388,7 @@ impl Partial {
         record[0].FileNameLength = name_len as u32;
         let base = record.as_mut_ptr().cast::<u8>();
         self.dir.root.check_partial(file)?;
+        partial_files::complete(file).map_err(|_| "Cannot write download")?;
         // Waiting for the lock and searching for a free name remain cancellable.
         begin_commit()?;
         // SAFETY: The buffer includes room for the UTF-16 suffix and terminator.
@@ -386,12 +399,15 @@ impl Partial {
                 .cast::<u16>();
             std::ptr::copy_nonoverlapping(wide.as_ptr(), target, wide.len());
             target.add(wide.len()).write(0);
-            SetFileInformationByHandle(
-                HANDLE(file.as_raw_handle()),
-                FileRenameInfo,
-                base.cast(),
-                size as u32,
-            )
+            // A refusal here would delete the complete, verified file.
+            crate::storage::while_busy(|| {
+                SetFileInformationByHandle(
+                    HANDLE(file.as_raw_handle()),
+                    FileRenameInfo,
+                    base.cast(),
+                    size as u32,
+                )
+            })
         }
         .map_err(|_| "Cannot publish download")?;
         self.published = true;
@@ -402,25 +418,13 @@ impl Partial {
 impl Drop for Partial {
     fn drop(&mut self) {
         if !self.published {
-            if let Some(file) = self.file.as_ref() {
-                let info = FILE_DISPOSITION_INFO {
-                    DeleteFile: BOOLEAN(1),
-                };
-                // SAFETY: The owned file grants DELETE and the synchronous call borrows info.
-                let removed = unsafe {
-                    SetFileInformationByHandle(
-                        HANDLE(file.as_raw_handle()),
-                        FileDispositionInfo,
-                        std::ptr::from_ref(&info).cast(),
-                        size_of::<FILE_DISPOSITION_INFO>() as u32,
-                    )
-                };
-                if removed.is_ok() {
-                    return;
-                }
+            let file = self.file.take();
+            let left = file.is_some_and(|file| partial_files::delete(&file).is_err());
+            // Once the handle is closed, the path or the file can belong to somebody else. The
+            // next start looks at that before it removes the file.
+            if let Some(note) = &mut self.note {
+                note.left = left;
             }
-            drop(self.file.take());
-            let _ = fs::remove_file(&self.path);
         }
     }
 }
@@ -536,9 +540,14 @@ pub(super) mod tests {
             }
         };
         let receiver = async {
+            let mut offset = 0;
             for _ in 0..2 {
-                let (offset, data) = crate::files::read_chunk(&mut rx, None).await.unwrap();
-                partial.append(offset, &data).unwrap();
+                let remaining = payload.len() as u64 - offset;
+                let chunk = crate::files::read_chunk(&mut rx, None, offset, remaining)
+                    .await
+                    .unwrap();
+                partial.append(chunk.offset, chunk.bytes()).unwrap();
+                offset += chunk.bytes().len() as u64;
                 assert!(!destination.exists());
             }
         };
@@ -570,6 +579,37 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_taken_name_with_a_very_long_extension_still_gets_a_number() {
+        let home = Profile::new();
+        let long = |stem: &str, ch: &str, count| format!("{stem}.{}", ch.repeat(count));
+        for name in [
+            long("a", "x", 198),
+            long("보고서", "x", 196),
+            // Two UTF-16 units each, so this one is at the other limit.
+            long("😀", "😀", 126),
+            // The cut must not leave a space at the end.
+            format!("a.{} {}", "x".repeat(192), "y".repeat(5)),
+            // An ordinary extension stays whole, and only the stem gets shorter.
+            format!("{}.txt", "b".repeat(196)),
+        ] {
+            let dir = home.downloads();
+            let folder = dir.root.path.clone();
+            assert_eq!(dir.available(&name).unwrap(), name);
+            fs::write(folder.join(&name), b"first").unwrap();
+            let (partial, saved) = Partial::create(dir, &name, 0).unwrap();
+            assert_ne!(saved, name);
+            let (stem, rest) = saved.split_once(" (1)").unwrap();
+            assert!(!stem.is_empty() && name.starts_with(stem), "{saved}");
+            assert!(rest.starts_with('.') && name.contains(rest), "{saved}");
+            assert_eq!(saved.ends_with(".txt"), name.ends_with(".txt"));
+            assert_eq!(partial.publish(&name, || Ok(())).unwrap(), saved);
+            assert_eq!(fs::read(folder.join(&name)).unwrap(), b"first");
+        }
+        assert_eq!(numbered_file_name("파일", ".bin", 12), "파일 (12).bin");
+        assert_eq!(numbered_file_name(".hidden", "", 1), ".hidden (1)");
+    }
+
+    #[test]
     fn failed_hash_wrong_offset_and_cancellation_remove_part() {
         let home = Profile::new();
         let (mut partial, _) = Partial::create(home.downloads(), "download", 2).unwrap();
@@ -581,11 +621,66 @@ pub(super) mod tests {
         let path = partial.path.clone();
         assert!(path.exists());
         drop(partial);
-        assert!(!path.exists());
+        assert!(gone(&path));
         let (partial, _) = Partial::create(home.downloads(), "cancelled", 100).unwrap();
         let path = partial.path.clone();
         drop(partial);
-        assert!(!path.exists());
+        assert!(gone(&path));
+    }
+
+    /// A deleted file keeps its name until every program has closed it. A file
+    /// that was never deleted still fails the test.
+    pub(super) fn gone(path: &Path) -> bool {
+        (0..100).any(|_| {
+            let gone = fs::symlink_metadata(path)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+            if !gone {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            gone
+        })
+    }
+
+    #[test]
+    fn a_received_file_survives_a_folder_that_is_busy_for_a_moment() {
+        use crate::storage::refused;
+        let home = Profile::new();
+        let received = || {
+            let (mut partial, _) = Partial::create(home.downloads(), "report.txt", 4).unwrap();
+            partial.append(0, b"data").unwrap();
+            partial
+                .verify(&format!("{:x}", Sha256::digest(b"data")))
+                .unwrap();
+            partial
+        };
+        // Without write sharing nobody else can add a name to the folder.
+        let hold = |folder: &Path| {
+            OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ.0)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+                .open(folder)
+                .unwrap()
+        };
+        let partial = received();
+        let folder = partial.dir.root.path.clone();
+        let other = hold(&folder);
+        refused::then(move || drop(other));
+        assert_eq!(
+            partial.publish("report.txt", || Ok(())).unwrap(),
+            "report.txt"
+        );
+        assert!(!refused::is_waiting());
+        assert_eq!(fs::read(folder.join("report.txt")).unwrap(), b"data");
+
+        // It does not wait forever, and a failure still leaves nothing behind.
+        let partial = received();
+        let part = partial.path.clone();
+        let other = hold(&folder);
+        assert!(partial.publish("report.txt", || Ok(())).is_err());
+        drop(other);
+        assert!(gone(&part));
+        assert!(!folder.join("report (1).txt").exists());
     }
 
     #[test]
@@ -612,7 +707,7 @@ pub(super) mod tests {
         fs::write(dir.join(&name), b"existing").unwrap();
         let path = partial.path.clone();
         assert!(partial.publish(&name, || Err("Cancelled".into())).is_err());
-        assert!(!path.exists());
+        assert!(gone(&path));
         assert_eq!(fs::read(dir.join(&name)).unwrap(), b"existing");
         assert!(!dir.join("report (1).txt").exists());
     }

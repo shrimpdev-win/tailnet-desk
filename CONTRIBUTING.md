@@ -30,7 +30,7 @@ cargo check --workspace --locked
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --locked
 cargo +stable install cargo-deny --version 0.22.3 --locked
-cargo deny --locked check licenses
+cargo deny --locked check advisories bans licenses
 ```
 
 The license checker builds with stable even when the project uses Rust 1.92.0. Install a current stable toolchain with `rustup toolchain install stable --profile minimal` if needed.
@@ -40,11 +40,11 @@ The license checker builds with stable even when the project uses Rust 1.92.0. I
 - The two entry points are `ui/index.html` and `ui/viewer.html`. Load UI modules locally, use the builders in `ui/scripts/dom.js` and add translations under `ui/scripts/i18n/`. Use the existing style tokens and icons. Include a keyboard path, a cancel path and disabled states for controls.
 - The viewer owns input routing and per-window presentation. `workspace-layout.js` matches display identities and orders tiles. `src-tauri/src/viewer.rs` checks which window owns a stream. An active monitor number is meaningful only in the current host configuration.
 - Define new IPC operations in `ui/scripts/ipc.js`, register their handlers in `src-tauri/src/lib.rs` and add a local fixture in `ui/scripts/mock.js`. Keep host permission checks in Rust. For example, the window picker calls `src-tauri/src/window_move.rs`. Both host paths then use `crates/service/src/window_move.rs` and the Win32 checks in `crates/input/src/window_move/`.
-- The viewer's saved access lives in `src-tauri/src/device_access.rs`. Hosts verify grants in `crates/service/src/store/remember.rs`. Test rejection, revocation and older peers whenever changing the optional capabilities in `crates/protocol`.
+- The viewer's saved access lives in `src-tauri/src/device_access.rs`. Hosts verify remembered grants in `crates/service/src/store/remember.rs`, offline TOTP/one-time access codes in `crates/service/src/store/totp_otc.rs`, and DPAPI-encrypted security logs in `crates/service/src/store/security_log.rs`. Test rejection, revocation and older peers whenever changing the optional capabilities in `crates/protocol`.
 
 ### Viewer and launcher regression tests
 
-After `npm ci --ignore-scripts`, run `npm run test:workspace` with Chrome or Microsoft Edge installed. The stable Windows CI job runs this suite once. Set `CHROME_PATH` to a compatible Chromium executable if needed. The tests use a temporary browser profile, the local UI and mock peers. They exercise keyboard and pointer isolation, monitor identity, splitting and rejoining, toolbar geometry, hidden command execution, dock recovery, file tabs, live theme changes, action editing, consent, expiry and revocation. Use `node tests/workspace-layout.cjs` for just the layout logic.
+After `npm ci --ignore-scripts`, run `npm run test:workspace`. The tests use Playwright's headless shell. Install it once with `npx playwright-core install chromium-headless-shell`; without it the tests stop with an error. They do not switch to the installed Chrome, because each start with a new profile counts as a failed Windows sign-in, so a full run can lock your account for several minutes. Only CI falls back to the installed Chrome or Microsoft Edge. The stable Windows CI job runs this suite once. Set `CHROME_PATH` to use another Chromium executable; full Chrome, Chromium and Edge can add failed sign-ins in the same way. The tests use a temporary browser profile, the local UI and mock peers. They exercise keyboard and pointer isolation, monitor identity, splitting and rejoining, toolbar geometry, hidden command execution, dock recovery, file tabs, live theme changes, action editing, consent, expiry and revocation. Use `node tests/workspace-layout.cjs` for just the layout logic, and run targeted Node regression suites (`tests/v13-settings-auth.cjs`, `tests/v13-loupe-filters.cjs`, `tests/v13-integration-wiring.cjs`, `tests/uac-settings.cjs`, `tests/prelogin-settings.cjs`, `tests/update-check.cjs`, `tests/paste-sync-order.cjs`, `crates/installer/tests/wizard.cjs`) when modifying those areas.
 
 For an isolated Windows check on an interactive desktop with two or more displays, run the following command. It moves a hidden test window between real displays, checks normal and maximized restoration and tests protection flags.
 
@@ -58,6 +58,12 @@ To exercise the shipped viewer in a hidden WebView2 window, run the test below o
 cargo test -p tailnet-desk --lib --locked -j 2 isolated_viewer_webview_uses_native_snapshots -- --ignored --nocapture --test-threads=1
 ```
 
+To check recovery from a WebView2 crash, run the test below on an interactive Windows desktop. It kills only the WebView2 process of its own hidden windows and checks that they return with the same session.
+
+```powershell
+cargo test --workspace --locked windows_and_session_survive_a_dead_webview -- --ignored --nocapture --test-threads=1
+```
+
 ### Check on two authorized Windows PCs
 
 1. Exercise both the ordinary host and the Windows service. With a test document active on monitor 1, use **F8** to move it to a hidden monitor. Confirm that the viewer stays on monitor 1 and the video subscription set is unchanged. Test **View**, **Undo**, a detached viewer and mixed scaling.
@@ -68,7 +74,7 @@ cargo test -p tailnet-desk --lib --locked -j 2 isolated_viewer_webview_uses_nati
 ## Open a pull request
 
 1. Keep the change focused. Explain how to reproduce the issue and add a regression test when practical.
-2. For user-facing text, update Korean, English, Simplified Chinese and Japanese together. For visual changes, use screenshots with fictional data.
+2. For user-facing text, update Korean, English, Simplified Chinese and Japanese together (and keep `README.md`, `README.ko.md`, `README.ja.md` and `README.zh.md` in sync for user-visible features). For visual changes, use screenshots with fictional data.
 3. Describe changes to host consent, desktop access, network messages or stored data. Preserve compatibility with peers that lack optional capabilities.
 4. List checks you ran and any gaps. Leave out generated packages, local configuration and private logs.
 

@@ -3,7 +3,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { origin, launch, context } = require('./browser-support.cjs');
+const { origin, launch, context, reconnecting, reconnected } = require('./browser-support.cjs');
 const shots = process.env.TND_WORKSPACE_SHOTS;
 if (shots) fs.mkdirSync(shots, { recursive: true });
 const errors = [];
@@ -75,13 +75,14 @@ async function preview(p, layout, ids, from, orientation) {
       source: Number(mini.querySelector('.inserted').textContent),
       inside: b.left >= 0 && b.right <= innerWidth && b.top >= 0 && b.bottom <= innerHeight,
       clipped: Array.from(g.querySelectorAll('span')).some(el => el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1),
+      plain: guide.hidden || getComputedStyle(guide).boxShadow === 'rgba(255, 255, 255, 0.92) 0px 0px 0px 1px, rgba(0, 0, 0, 0.6) 0px 0px 0px 2px',
       orientation: guide.hidden ? 'none' : line.width <= 4 ? 'vertical' : line.height <= 4 ? 'horizontal' : 'swap',
       missing: TD.i18n.missing, overflow: document.documentElement.scrollWidth - innerWidth,
       still: Array.from(document.querySelectorAll('.pane')).every(el => original.get(el.dataset.mon) === el.querySelector('canvas')),
       remote,
     };
   });
-  assert.deepEqual(result, { layout, ids, source: from, inside: true, clipped: false, orientation, missing: [], overflow: 0, still: true, remote: [] });
+  assert.deepEqual(result, { layout, ids, source: from, inside: true, clipped: false, plain: true, orientation, missing: [], overflow: 0, still: true, remote: [] });
 }
 
 async function insert(p, full, language, theme) {
@@ -158,6 +159,102 @@ async function rows(p) {
   await ordered(p, 'hero-top-4', [1,2,3,4]);
 }
 
+async function detachedRecovery(browser) {
+  const ctx = await context(browser, errors, { viewport: { width: 1280, height: 800 } });
+  const ready = page => page.waitForFunction(() =>
+    window.TD?.viewerState?.().canInput && !document.querySelector('.pane.waiting'));
+  const lost = page => page.locator('.toast.warn .toast-message', { hasText: '이 모니터가 원격 PC에서 분리되었습니다' });
+  try {
+    const p = await ctx.newPage();
+    await openSplit(p, 3, 'ko', 'recovery');
+    const popup = ctx.waitForEvent('page');
+    await p.click(pane(3) + ' .ptag-more');
+    await p.click('.monitor-menu [data-op="detach"]');
+    const other = await popup;
+    await ready(other);
+    await p.bringToFront();
+    await p.waitForFunction(() => TD.viewerState().winIds.join() === '1,2');
+    await ready(p);
+    await p.locator(pane(2) + ' canvas').click();
+    await p.keyboard.press('Control+Alt+z');
+    await p.locator(pane(2) + '.is-zen').waitFor();
+    for (const page of [p, other]) await page.evaluate(() => {
+      const invoke = TD.mock.invoke;
+      window.input = [];
+      TD.mock.invoke = async (cmd, args) => {
+        const result = await invoke(cmd, args);
+        if (cmd === 'send_session_input' && result) input.push(args.event);
+        return result;
+      };
+    });
+
+    // Disconnect during a captured drag. The host assigns A's old ID to B
+    // and B's old ID to A; a stale zoom would display A instead of B.
+    await p.mouse.move(640, 400);
+    await p.mouse.down();
+    await p.waitForFunction(() => input.some(e => e.kind === 'mouseButton' && e.pressed));
+    const restore = async remove => {
+      await reconnecting(p);
+      await other.waitForFunction(() => TD.viewerState().reconnecting);
+      await p.evaluate(remove => {
+        const id = TD.params().get('sessionId');
+        const sessions = JSON.parse(localStorage.getItem('td.mock.sessions'));
+        const windows = JSON.parse(localStorage.getItem('td.mock.wins'));
+        const remap = remove ? [null, 1, null, 2] : [null, 2, 1, 3];
+        const change = mid => remap[mid];
+        const host = sessions[id];
+        host.monitors = host.monitors.filter(m => change(m.id) != null).map(m => ({
+          ...m, id: change(m.id), isPrimary: remove ? m.id === 1 : m.isPrimary,
+          originX: m.originX - (remove ? 1920 : 0), originY: m.originY + (remove ? 180 : 0),
+        })).reverse();
+        host.activeMonitorId = host.monitors.find(m => m.isPrimary).id;
+        for (const [label, ids] of Object.entries(windows[id].wins)) {
+          windows[id].wins[label] = ids.map(change).filter(mid => mid != null);
+        }
+        localStorage.setItem('td.mock.wins', JSON.stringify(windows));
+        localStorage.setItem('td.mock.sessions', JSON.stringify(sessions));
+        input.length = 0;
+        TD.mock.waitFrame = true;
+      }, remove);
+      await reconnected(p);
+      if (remove) await lost(p).waitFor();
+      else await p.waitForFunction(() => !TD.viewerState().reconnecting && TD.viewerState().activeMid === 1);
+      assert.equal(await p.evaluate(() => TD.viewerState().canInput), false);
+      if (!remove) await p.mouse.up();
+      await p.evaluate(() => {
+        TD.mock.waitFrame = false;
+        for (const id of TD.viewerState().winIds) TD.mock.simulateFrameReady(id);
+      });
+      await ready(p);
+      assert.deepEqual(await p.evaluate(() => input.filter(e => e.kind === 'mouseButton')), []);
+    };
+    const click = async (page, id) => {
+      await page.bringToFront();
+      await ready(page);
+      await page.evaluate(() => { input.length = 0; });
+      await page.locator(pane(id) + ' canvas').click();
+      await page.waitForFunction(() => input.some(e => e.kind === 'mouseButton' && !e.pressed));
+      assert.deepEqual(await page.evaluate(() => input.filter(e => e.kind === 'mouseButton').map(e => e.pressed)), [true, false]);
+      assert.deepEqual(await page.evaluate(() => [...new Set(input.filter(e => e.kind === 'mouseMove').map(e => e.monitorId))]), [id]);
+    };
+    await restore(false);
+    assert.equal(await p.evaluate(() => TD.viewerState().zenMid), 1);
+    assert.equal(await lost(p).count(), 0);
+    await click(p, 1);
+    await click(other, 3);
+
+    // Remove A while B is enlarged. C stays detached but now uses A's ID.
+    await p.bringToFront();
+    await restore(true);
+    assert.deepEqual(await p.evaluate(() => TD.viewerState().winIds), [1]);
+    assert.equal(await p.evaluate(() => TD.viewerState().zenMid), null);
+    await click(p, 1);
+    await click(other, 2);
+    assert.deepEqual(await other.evaluate(() => TD.viewerState().winIds), [2]);
+    assert.deepEqual(errors, []);
+  } finally { await ctx.close(); }
+}
+
 async function run() {
   const browser = await launch();
   const checks = [[1280,800,'ko','dark',3], [960,640,'en','light',4]];
@@ -178,7 +275,8 @@ async function run() {
         throw e;
       } finally { await ctx.close(); }
     }
-    console.log('Pane insertion, keyboard, cancel, undo, restore and video reuse passed in ' + checks.length + ' configurations.');
+    await detachedRecovery(browser);
+    console.log('Pane insertion, keyboard, cancel, undo, video reuse and detached reconnect passed.');
   } finally { await browser.close(); }
 }
 

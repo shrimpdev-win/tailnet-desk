@@ -4,9 +4,11 @@ mod candidate;
 mod geometry;
 mod watch;
 
+#[cfg(test)]
+pub(crate) use self::geometry::connected_screens;
 use self::{
     candidate::Candidate,
-    geometry::{rect_within, size, undo_tolerance, Placement, Screen},
+    geometry::{rect_within, rescaled, size, undo_tolerance, Placement, Screen},
     WindowMoveError::*,
 };
 use std::{
@@ -61,6 +63,9 @@ impl WindowMoveError {
 
 type Result<T> = std::result::Result<T, WindowMoveError>;
 const COMMAND_TIMEOUT: Duration = Duration::from_millis(1500);
+// Leave room for the last 100 ms responsiveness probe, display verification and reply.
+const VERIFY_RESERVE: Duration = Duration::from_millis(200);
+const WRITE_RESERVE: Duration = Duration::from_millis(750);
 // The host expires selection and undo after 30 s each. Bound the worker even
 // if its owner stops processing requests and retains a stale selection.
 const WORKER_LIFETIME: Duration = Duration::from_secs(75);
@@ -84,11 +89,19 @@ struct Permit {
 }
 
 impl Permit {
+    fn can_observe(&self, at: Instant) -> bool {
+        self.deadline.saturating_duration_since(at) > VERIFY_RESERVE
+    }
+
+    fn has_write_budget(&self, at: Instant) -> bool {
+        self.deadline.saturating_duration_since(at) >= WRITE_RESERVE
+    }
+
     fn before_write(&self) -> Result<()> {
         if !(self.allowed)() {
             return Err(Forbidden);
         }
-        if self.deadline.saturating_duration_since(Instant::now()) < Duration::from_millis(750) {
+        if !self.has_write_budget(Instant::now()) {
             return Err(Unavailable);
         }
         Ok(())
@@ -238,6 +251,93 @@ struct Location {
     placement: Placement,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    CorrectScale,
+    SaveRestore(RECT),
+    Confirm,
+}
+
+struct Readback {
+    target: Placement,
+    from_dpi: u32,
+    to_dpi: u32,
+    tolerance: i32,
+    settle: Duration,
+    first: Option<(Step, Placement, Instant)>,
+    corrected: bool,
+    restore_posted: bool,
+}
+
+impl Readback {
+    fn new(target: Placement, from_dpi: u32, to_dpi: u32) -> Self {
+        let slow = target.restore.is_some() || from_dpi != to_dpi;
+        Self {
+            target,
+            from_dpi,
+            to_dpi,
+            tolerance: undo_tolerance(from_dpi, to_dpi),
+            settle: Duration::from_millis(if slow { 120 } else { 45 }),
+            first: None,
+            corrected: false,
+            restore_posted: false,
+        }
+    }
+
+    fn next(
+        &self,
+        now: Placement,
+        on_screen: bool,
+        matches_frame: impl FnOnce() -> bool,
+    ) -> Option<Step> {
+        if !on_screen || now.restore.is_some() != self.target.restore.is_some() {
+            return None;
+        }
+        if !matches_frame() {
+            return (!self.corrected
+                && !self.restore_posted
+                && rescaled(now.rect, self.target.rect, self.from_dpi, self.to_dpi))
+            .then_some(Step::CorrectScale);
+        }
+        // The maximized frame has arrived, but Windows can leave its
+        // independent saved position on the previous screen.
+        match (now.restore, self.target.restore) {
+            (Some(a), Some(b)) if !rect_within(a, b, self.tolerance) => {
+                (!self.restore_posted).then_some(Step::SaveRestore(b))
+            }
+            _ => Some(Step::Confirm),
+        }
+    }
+
+    // Compare against the first qualifying sample, never the previous one: a series
+    // of tiny moves must not let the window creep away from the requested position.
+    fn observe(
+        &mut self,
+        now: Placement,
+        at: Instant,
+        on_screen: bool,
+        matches_frame: impl FnOnce() -> bool,
+    ) -> Option<Step> {
+        let Some(step) = self.next(now, on_screen, matches_frame) else {
+            self.first = None;
+            return None;
+        };
+        let (tolerance, delay) = if step == Step::Confirm {
+            (self.tolerance, self.settle)
+        } else {
+            // A follow-up write needs an unchanged frame, not just a close one.
+            (0, Duration::from_millis(20))
+        };
+        if let Some((previous, anchor, since)) = self.first {
+            if previous == step && now.matches(anchor, tolerance) {
+                return (at.duration_since(since) >= delay).then_some(step);
+            }
+        }
+        self.first = Some((step, now, at));
+        None
+    }
+}
+
 impl Location {
     fn capture(monitors: &[MonitorInfo], hwnd: HWND) -> Result<Self> {
         let (display, screen) = Screen::for_window(monitors, hwnd)?;
@@ -260,6 +360,10 @@ impl Location {
         tolerance: i32,
     ) -> Result<()> {
         window.check(foreground)?;
+        self.verify_position(window, foreground, tolerance)
+    }
+
+    fn verify_position(&self, window: &Candidate, foreground: bool, tolerance: i32) -> Result<()> {
         if Screen::resolve(&self.display)? != self.screen {
             return Err(Unavailable);
         }
@@ -284,7 +388,10 @@ impl Location {
             screen,
             placement,
         };
-        moved.verify(window, false).map_err(|_| Unknown)?;
+        let tolerance = undo_tolerance(self.screen.dpi(), screen.dpi());
+        moved
+            .verify_position(window, false, tolerance)
+            .map_err(|_| Unknown)?;
         Ok(moved)
     }
 
@@ -296,7 +403,7 @@ impl Location {
         }
         self.apply(window, original.screen, original.placement, true, permit)?;
         original
-            .verify_with_tolerance(window, false, tolerance)
+            .verify_position(window, false, tolerance)
             .map_err(|_| Unknown)
     }
 
@@ -308,11 +415,8 @@ impl Location {
         restoring: bool,
         permit: &Permit,
     ) -> Result<Placement> {
-        let tolerance = if restoring {
-            undo_tolerance(self.screen.dpi(), screen.dpi())
-        } else {
-            0
-        };
+        let mut readback = Readback::new(target, self.screen.dpi(), screen.dpi());
+        let tolerance = if restoring { readback.tolerance } else { 0 };
         if !crate::scope::active_default() {
             return Err(Unavailable);
         }
@@ -322,52 +426,61 @@ impl Location {
         window.before_write(false, !restoring)?;
         permit.before_write()?;
         position(window.hwnd, target.rect)?;
-        // A posted request is not a successful move. A maximized frame has
-        // two independent positions, each written at most once.
-        let stop = Instant::now() + Duration::from_millis(550);
-        let mut last = None;
-        let mut since = Instant::now();
-        let mut restore_posted = false;
-        let settle = Duration::from_millis(if target.restore.is_some() { 120 } else { 45 });
-        while Instant::now() < stop {
-            window.poll(true, false).map_err(|_| Unknown)?;
+        // SWP_ASYNCWINDOWPOS only posts a request. Spend the remaining command
+        // budget observing the owner, without extending the window for writes.
+        let sample = |state: &mut Readback| -> Result<Option<(Step, Placement)>> {
             let now = Placement::read(window.hwnd).map_err(|_| Unknown)?;
-            if Some(now) != last {
-                last = Some(now);
-                since = Instant::now();
-            }
-            if screen.contains(window.hwnd)
-                && now.restore.is_some() == target.restore.is_some()
-                && (if restoring {
+            let step = state.observe(now, Instant::now(), screen.contains(window.hwnd), || {
+                if restoring {
                     rect_within(now.rect, target.rect, tolerance)
                 } else {
-                    screen.fits_window(window.hwnd, now)
-                })
+                    screen.matches_frame(window.hwnd, now, target.rect, self.screen)
+                }
+            });
+            // A late native transition can still finish on its own after the
+            // cutoff for follow-up writes. Only observation is allowed then.
+            Ok(step
+                .filter(|&step| step == Step::Confirm || permit.has_write_budget(Instant::now()))
+                .map(|step| (step, now)))
+        };
+        while permit.can_observe(Instant::now()) {
+            window.poll(true, false).map_err(|_| Unknown)?;
+            let Some((step, _)) = sample(&mut readback)? else {
+                thread::sleep(Duration::from_millis(10));
+                continue;
+            };
+            // A resize handler may still be busy even after GetWindowRect changes.
+            // Recheck the complete candidate and sample again after the probe: the
+            // owner's response can itself finish a pending DPI or restore transition.
+            let writing = step != Step::Confirm;
+            if !window
+                .responsive(true, writing && !restoring)
+                .map_err(|_| Unknown)?
             {
-                let restore_matches = match (now.restore, target.restore) {
-                    (Some(a), Some(b)) => rect_within(a, b, tolerance),
-                    (None, None) => true,
-                    _ => false,
-                };
-                if !restore_matches
-                    && !restore_posted
-                    && since.elapsed() >= Duration::from_millis(20)
-                {
-                    // SetWindowPos can leave the saved normal rectangle on the
-                    // old monitor. Update it only after the target frame exists
-                    // and every live guard still permits a second native call.
-                    window.validate(true, !restoring).map_err(|_| Unknown)?;
-                    if Placement::read(window.hwnd).map_err(|_| Unknown)? != now {
-                        return Err(Unknown);
-                    }
-                    permit.before_write().map_err(|_| Unknown)?;
-                    save_restore_position(window.hwnd, target.restore.ok_or(Unknown)?)?;
-                    restore_posted = true;
-                } else if restore_matches && since.elapsed() >= settle {
+                continue;
+            }
+            let Some((verified, now)) = sample(&mut readback)? else {
+                continue;
+            };
+            if verified != step {
+                continue;
+            }
+            match step {
+                Step::Confirm => {
+                    window.settle(now, readback.tolerance);
                     return Ok(now);
                 }
+                Step::CorrectScale => {
+                    permit.before_write().map_err(|_| Unknown)?;
+                    position(window.hwnd, target.rect).map_err(|_| Unknown)?;
+                    readback.corrected = true;
+                }
+                Step::SaveRestore(normal) => {
+                    permit.before_write().map_err(|_| Unknown)?;
+                    save_restore_position(window.hwnd, normal)?;
+                    readback.restore_posted = true;
+                }
             }
-            thread::sleep(Duration::from_millis(10));
         }
         Err(Unknown)
     }
@@ -450,6 +563,105 @@ mod tests {
         assert!(!format!("{target:?}").contains(target.title()));
         drop(requests);
         assert_eq!(target.undo(|| true), Err(Changed));
+    }
+
+    fn frame(x: i32) -> Placement {
+        Placement {
+            rect: RECT {
+                left: x,
+                top: 20,
+                right: x + 800,
+                bottom: 620,
+            },
+            restore: None,
+        }
+    }
+
+    #[test]
+    fn delayed_placement_can_settle_without_extending_the_command() {
+        let start = Instant::now();
+        let permit = Permit {
+            deadline: start + COMMAND_TIMEOUT,
+            allowed: Box::new(|| true),
+        };
+        let mut readback = Readback::new(frame(1920), 96, 144);
+        let mut observe = |ms, at, on_screen| {
+            let when = start + Duration::from_millis(ms);
+            assert!(permit.can_observe(when));
+            readback.observe(frame(at), when, on_screen, || true)
+        };
+        assert_eq!(observe(0, 0, false), None);
+        assert_eq!(observe(640, 0, false), None);
+        assert_eq!(observe(650, 1920, true), None);
+        assert_eq!(observe(730, 1921, true), None);
+        assert_eq!(observe(780, 1922, true), Some(Step::Confirm));
+        assert!(!permit.has_write_budget(start + Duration::from_millis(780)));
+        assert!(!permit.can_observe(permit.deadline));
+    }
+
+    #[test]
+    fn settling_rejects_accumulated_drift_and_interrupted_arrival() {
+        let start = Instant::now();
+        let mut readback = Readback::new(frame(1920), 96, 96);
+        let mut observe = |ms, at, valid| {
+            readback.observe(frame(at), start + Duration::from_millis(ms), true, || valid)
+        };
+        assert_eq!(observe(0, 1918, true), None);
+        assert_eq!(observe(30, 1920, true), None);
+        assert_eq!(observe(60, 1922, true), None);
+        assert_eq!(observe(90, 1922, false), None);
+        assert_eq!(observe(120, 1922, true), None);
+        assert_eq!(observe(180, 1921, true), Some(Step::Confirm));
+    }
+
+    #[test]
+    fn owner_finishing_during_probe_cancels_a_stale_restore_write() {
+        let start = Instant::now();
+        let normal = frame(2000).rect;
+        let target = Placement {
+            restore: Some(normal),
+            ..frame(1920)
+        };
+        let stale = Placement {
+            restore: Some(frame(80).rect),
+            ..target
+        };
+        let mut readback = Readback::new(target, 96, 96);
+        let mut observe = |ms, placement| {
+            readback.observe(placement, start + Duration::from_millis(ms), true, || true)
+        };
+        assert_eq!(observe(0, stale), None);
+        assert_eq!(observe(30, stale), Some(Step::SaveRestore(normal)));
+        // The owner's WM_NULL response can arrive after it has already
+        // normalized the saved position. Do not write the stale plan.
+        assert_eq!(observe(40, target), None);
+        assert_eq!(observe(170, target), Some(Step::Confirm));
+        assert_eq!(observe(200, frame(1920)), None);
+        readback.restore_posted = true;
+        assert_eq!(readback.next(stale, true, || true), None);
+    }
+
+    #[test]
+    fn only_a_confirmed_dpi_conversion_can_request_one_correction() {
+        let target = frame(1920);
+        let mut readback = Readback::new(target, 96, 144);
+        let twice_scaled = Placement {
+            rect: RECT {
+                right: 3120,
+                bottom: 920,
+                ..target.rect
+            },
+            restore: None,
+        };
+        assert_eq!(readback.next(frame(2200), true, || false), None);
+        assert_eq!(readback.next(twice_scaled, false, || false), None);
+        assert_eq!(
+            readback.next(twice_scaled, true, || false),
+            Some(Step::CorrectScale)
+        );
+        readback.corrected = true;
+        assert_eq!(readback.next(twice_scaled, true, || false), None);
+        assert_eq!(readback.next(target, true, || true), Some(Step::Confirm));
     }
 
     #[test]

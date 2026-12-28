@@ -94,11 +94,206 @@ fn reveal_reasons_never_forward_paths_or_arbitrary_text() {
     }
 }
 
+#[test]
+fn hand_off_is_bounded_post_auth_redacted_and_needs_both_parents() {
+    let base = [EXT_DESKTOP_STATE.into(), EXT_FILE_TRANSFER.into()];
+    for offered in [&base[..0], &base[..1], &base[1..], &base[..]] {
+        let mut extra = vec![EXT_REMOTE_FILE_HANDOFF.into()];
+        restrict_file_extensions(offered, &mut extra);
+        assert_eq!(extra.len(), usize::from(offered.len() == 2));
+    }
+    let drop = |norm_x, norm_y| FileHandOff::Drop {
+        monitor_id: 2,
+        norm_x,
+        norm_y,
+    };
+    for (id, action, valid) in [
+        ("private", FileHandOff::CopyPath, true),
+        ("private", drop(0, 10_000), true),
+        ("private", drop(10_001, 0), false),
+        ("private", drop(0, u16::MAX), false),
+        ("", FileHandOff::CopyPath, false),
+        ("a b", drop(1, 1), false),
+    ] {
+        let msg = WireMessage::HandOffReceivedFile {
+            transfer_id: id.into(),
+            action,
+        };
+        let raw = control(&serde_json::to_string(&msg).unwrap());
+        assert_eq!(decode_wire_message(&raw).is_ok(), valid);
+        assert_eq!(encode_wire_message(&msg).is_ok(), valid);
+        assert!(decode_pre_auth_wire_message(&raw).is_err());
+        assert!(!format!("{msg:?}").contains("private"));
+    }
+    for (reason, valid) in [("x".repeat(64), true), ("x".repeat(65), false)] {
+        let msg = WireMessage::HandOffReceivedFileResult {
+            transfer_id: "private".into(),
+            ok: false,
+            reason: Some(reason),
+        };
+        assert_eq!(encode_wire_message(&msg).is_ok(), valid);
+        assert!(!format!("{msg:?}").contains("private"));
+    }
+    use transfer_reason::*;
+    for code in [DESKTOP, BUSY, FILE_MISSING, COPY_FAILED, NOT_DROPPED] {
+        assert_eq!(hand_off_from_wire(Some(code)), code);
+    }
+    for other in [None, Some(r"C:\Users\private")] {
+        assert_eq!(hand_off_from_wire(other), DROP_FAILED);
+    }
+}
+
 fn control(json: &str) -> Vec<u8> {
     let mut wire = vec![0; FRAME_HEADER_LEN];
     wire.extend_from_slice(json.as_bytes());
     codec::header(&mut wire, FrameKind::Control);
     wire
+}
+
+#[test]
+fn v11_and_v12_auth_frames_keep_their_bytes_and_default_new_fields() {
+    assert_eq!(PROTOCOL_VERSION, 1);
+    for ack in [
+        r#"{"type":"helloAck","protocolVersion":1,"hostName":"host","hostFingerprintSha256":"fp","authModes":["unattendedPin"],"monitors":[],"activeDesktop":"default"}"#,
+        r#"{"type":"helloAck","protocolVersion":1,"hostName":"host","hostFingerprintSha256":"fp","authModes":["rememberedDevice"],"monitors":[],"activeDesktop":"default","extensions":["desktopState"],"extraExtensions":["rememberDevice","videoHevc"]}"#,
+    ] {
+        let wire = control(ack);
+        let (msg, n) = decode_pre_auth_wire_message(&wire).unwrap();
+        assert_eq!(n, wire.len());
+        assert!(matches!(
+            msg,
+            WireMessage::HelloAck {
+                totp_required_with_pin: false,
+                one_time_code_active: false,
+                ..
+            }
+        ));
+        assert_eq!(encode_wire_message(&msg).unwrap(), wire);
+    }
+    let wire = control(
+        r#"{"type":"authRequest","mode":"unattendedPin","pinOrToken":"test","requesterLabel":"viewer"}"#,
+    );
+    let (msg, _) = decode_pre_auth_wire_message(&wire).unwrap();
+    assert!(matches!(
+        msg,
+        WireMessage::AuthRequest { otp_code: None, .. }
+    ));
+    assert_eq!(encode_wire_message(&msg).unwrap(), wire);
+}
+
+#[test]
+fn v13_capabilities_use_extra_slots_and_otp_advertisement_requires_negotiation() {
+    use serde_json::json;
+    assert_eq!(EXT_GHOST_POINTER, "ghostPointer");
+    assert_eq!(EXT_AUTH_TOTP_OTC, "authTotpOtc");
+    assert_eq!(ALL_EXTRA_EXTENSIONS.len(), 16);
+    for ext in [EXT_GHOST_POINTER, EXT_AUTH_TOTP_OTC] {
+        assert!(is_extra_extension(ext));
+        let hello = json!({"type":"hello","protocolVersion":1,"clientName":"viewer",
+            "peerId":"n1","capabilities":[],"extensions":[ext]});
+        assert!(decode_pre_auth_wire_message(&control(&hello.to_string())).is_err());
+        assert!(encode_wire_message(&serde_json::from_value(hello).unwrap()).is_err());
+        assert!(!is_resume_extensions_compatible(
+            &[],
+            &[ext.to_owned()],
+            &[],
+            &[]
+        ));
+    }
+    for (mode, pin, active) in [
+        ("totpOnly", false, false),
+        ("oneTimeCode", false, false),
+        ("unattendedPin", true, false),
+        ("hostApprovalPopup", false, true),
+        ("unattendedPin", true, true),
+    ] {
+        let mut ack = json!({"type":"helloAck","protocolVersion":1,"hostName":"host",
+            "hostFingerprintSha256":"fp","authModes":[mode],"monitors":[],
+            "activeDesktop":"default","totpRequiredWithPin":pin,"oneTimeCodeActive":active,
+            "extraExtensions":[EXT_GHOST_POINTER]});
+        assert!(decode_pre_auth_wire_message(&control(&ack.to_string())).is_err());
+        ack["extraExtensions"] = json!(ALL_EXTRA_EXTENSIONS);
+        let (msg, _) = decode_pre_auth_wire_message(&control(&ack.to_string())).unwrap();
+        let bytes = encode_wire_message(&msg).unwrap();
+        assert_eq!(decode_pre_auth_wire_message(&bytes).unwrap().0, msg);
+    }
+}
+
+#[test]
+fn otp_is_optional_exactly_six_ascii_digits_and_redacted() {
+    for (code, valid) in [
+        ("000007", true),
+        ("123456", true),
+        ("", false),
+        ("12345", false),
+        ("1234567", false),
+        ("12-456", false),
+        ("12345 ", false),
+        ("１２", false), // Six bytes, but not ASCII digits.
+        ("１２３４５６", false),
+    ] {
+        let request = WireMessage::AuthRequest {
+            mode: AuthMode::UnattendedPin,
+            pin_or_token: Some("private-pin".into()),
+            otp_code: Some(code.into()),
+            requester_label: "viewer".into(),
+        };
+        let raw = control(&serde_json::to_string(&request).unwrap());
+        assert_eq!(encode_wire_message(&request).is_ok(), valid);
+        assert_eq!(decode_wire_message(&raw).is_ok(), valid);
+        assert_eq!(decode_pre_auth_wire_message(&raw).is_ok(), valid);
+        if valid {
+            assert_eq!(serde_json::to_value(&request).unwrap()["otpCode"], code);
+            let debug = format!("{request:#?}");
+            assert!(!debug.contains("private-pin") && !debug.contains(code));
+            assert_eq!(debug.matches("[REDACTED]").count(), 2);
+        }
+    }
+    for (mode, token, otp) in [
+        (AuthMode::TotpOnly, None, Some("000007".into())),
+        (AuthMode::OneTimeCode, Some("A2BC-DE3F".into()), None),
+    ] {
+        let request = WireMessage::AuthRequest {
+            mode,
+            pin_or_token: token,
+            otp_code: otp,
+            requester_label: String::new(),
+        };
+        let wire = encode_wire_message(&request).unwrap();
+        assert_eq!(decode_pre_auth_wire_message(&wire).unwrap().0, request);
+        let debug = format!("{request:?}");
+        assert!(!debug.contains("A2BC-DE3F") && !debug.contains("000007"));
+    }
+}
+
+#[test]
+fn pointer_ping_is_post_auth_control_with_bounded_coordinates() {
+    for (x, y, valid) in [
+        (0, 10_000, true),
+        (10_000, 0, true),
+        (10_000, 10_000, true),
+        (10_001, 0, false),
+        (0, 10_001, false),
+        (u16::MAX, u16::MAX, false),
+    ] {
+        let msg = WireMessage::PointerPing {
+            monitor_id: 9,
+            norm_x: x,
+            norm_y: y,
+        };
+        let json = serde_json::json!({"type":"pointerPing","monitorId":9,"normX":x,"normY":y});
+        let mut raw = control(&json.to_string());
+        assert_eq!(decode_wire_message(&raw).is_ok(), valid);
+        assert!(decode_pre_auth_wire_message(&raw).is_err());
+        raw[6] = FrameKind::Input as u8;
+        assert!(decode_wire_message(&raw).is_err());
+        let encoded = encode_wire_message(&msg);
+        assert_eq!(encoded.is_ok(), valid);
+        if let Ok(bytes) = encoded {
+            assert_eq!(bytes[6], FrameKind::Control as u8);
+            assert_eq!(decode_wire_message(&bytes).unwrap().0, msg);
+        }
+    }
 }
 
 #[test]
@@ -316,6 +511,7 @@ fn resume_mode_requires_an_advertised_extension_and_clipboard_is_post_auth() {
     let request = WireMessage::AuthRequest {
         mode: AuthMode::SessionResume,
         pin_or_token: Some("private-ticket".into()),
+        otp_code: None,
         requester_label: "viewer".into(),
     };
     assert_eq!(
@@ -331,6 +527,8 @@ fn resume_mode_requires_an_advertised_extension_and_clipboard_is_post_auth() {
             host_name: "host".into(),
             host_fingerprint_sha256: "fp".into(),
             auth_modes: vec![AuthMode::SessionResume],
+            totp_required_with_pin: false,
+            one_time_code_active: false,
             monitors: vec![],
             active_desktop: DesktopKind::Default,
             extra_extensions: Vec::new(),
@@ -500,6 +698,18 @@ fn file_chunk_header_limits_and_consumption() {
 }
 
 #[test]
+fn decode_file_chunk_ref_borrows_wire_slice_without_copying() {
+    let payload = [0x42u8; 64];
+    let mut wire = encode_file_chunk(128, &payload).unwrap();
+    let frame_len = wire.len();
+    wire.extend_from_slice(&[0xff; 8]);
+    let (offset, slice, consumed) = decode_file_chunk_ref(&wire).unwrap();
+    assert_eq!((offset, slice, consumed), (128, &payload[..], frame_len));
+    assert_eq!(slice.as_ptr(), wire[FRAME_HEADER_LEN + 8..].as_ptr());
+    assert!(decode_file_chunk_ref(&wire[..FRAME_HEADER_LEN + 7]).is_err());
+}
+
+#[test]
 fn extension_control_roundtrips_and_redaction() {
     let transfer_id = "xfer".to_string();
     let token = "secret-token".to_string();
@@ -511,11 +721,20 @@ fn extension_control_roundtrips_and_redaction() {
             size_bytes: 123,
             sha256_hex: "ab".repeat(32),
             token: token.clone(),
+            copy_path_to_clipboard: false,
         },
         WireMessage::FileStreamAttach {
             transfer_id: transfer_id.clone(),
             session_id: session_id.clone(),
             token: token.clone(),
+        },
+        WireMessage::FileOffer {
+            transfer_id: transfer_id.clone(),
+            file_name: "clip.mp4".into(),
+            size_bytes: 456,
+            sha256_hex: "cd".repeat(32),
+            token: token.clone(),
+            copy_path_to_clipboard: true,
         },
         WireMessage::FileAccept {
             transfer_id: transfer_id.clone(),
@@ -537,6 +756,15 @@ fn extension_control_roundtrips_and_redaction() {
             saved_path_label: None,
             reason: None,
             diag: None,
+            path_copied: false,
+        },
+        WireMessage::FileComplete {
+            transfer_id: transfer_id.clone(),
+            ok: true,
+            saved_path_label: Some("clip.mp4".into()),
+            reason: None,
+            diag: None,
+            path_copied: true,
         },
         WireMessage::FileComplete {
             transfer_id: transfer_id.clone(),
@@ -544,6 +772,7 @@ fn extension_control_roundtrips_and_redaction() {
             saved_path_label: None,
             reason: Some(transfer_reason::WRITE.into()),
             diag: Some("write_part:112".into()),
+            path_copied: false,
         },
         WireMessage::FileCancel {
             transfer_id,
@@ -787,6 +1016,8 @@ fn device_proof_requires_negotiation_and_enrollment_is_post_auth_only() {
             host_name: "host".into(),
             host_fingerprint_sha256: "fp".into(),
             auth_modes: vec![AuthMode::HostApprovalPopup, AuthMode::RememberedDevice],
+            totp_required_with_pin: false,
+            one_time_code_active: false,
             monitors: vec![],
             active_desktop: DesktopKind::Default,
             extra_extensions: extra,
@@ -804,6 +1035,7 @@ fn device_proof_requires_negotiation_and_enrollment_is_post_auth_only() {
         let request = WireMessage::AuthRequest {
             mode: AuthMode::RememberedDevice,
             pin_or_token: proof,
+            otp_code: None,
             requester_label: String::new(),
         };
         let bytes = encode_wire_message(&request).unwrap();
@@ -873,7 +1105,54 @@ fn file_transfer_diag_field_is_optional_and_backwards_compatible() {
             saved_path_label: None,
             reason: Some(transfer_reason::WRITE.into()),
             diag: None,
+            path_copied: false,
         }
     );
-    assert!(!serde_json::to_string(&decoded).unwrap().contains("diag"));
+    let encoded = serde_json::to_string(&decoded).unwrap();
+    assert!(!encoded.contains("diag"));
+    assert!(!encoded.contains("pathCopied"));
+
+    let legacy_offer = r#"{"type":"fileOffer","transferId":"t3","fileName":"clip.mp4","sizeBytes":42,"sha256Hex":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","token":"secret-token-value-1234567890123456"}"#;
+    let decoded_offer: WireMessage = serde_json::from_str(legacy_offer).unwrap();
+    assert_eq!(
+        decoded_offer,
+        WireMessage::FileOffer {
+            transfer_id: "t3".into(),
+            file_name: "clip.mp4".into(),
+            size_bytes: 42,
+            sha256_hex: "a".repeat(64),
+            token: "secret-token-value-1234567890123456".into(),
+            copy_path_to_clipboard: false,
+        }
+    );
+    assert!(!serde_json::to_string(&decoded_offer)
+        .unwrap()
+        .contains("copyPathToClipboard"));
+}
+
+#[test]
+fn clipboard_files_rejects_bidi_control_characters() {
+    let make = |file_name: &str| WireMessage::ClipboardFiles {
+        batch_id: "b1".into(),
+        files: vec![ClipboardFileEntry {
+            item_id: 1,
+            file_name: file_name.into(),
+            size_bytes: 12,
+            blocked: None,
+        }],
+    };
+    for bad in [
+        "report\u{202a}.txt",
+        "report\u{202e}fdp.exe",
+        "report\u{2066}pdf\u{2069}.exe",
+    ] {
+        let msg = make(bad);
+        let mut wire = control(&serde_json::to_string(&msg).unwrap());
+        codec::header(&mut wire, FrameKind::Clipboard);
+        assert!(encode_wire_message(&msg).is_err(), "{bad:?}");
+        assert!(decode_wire_message(&wire).is_err(), "{bad:?}");
+    }
+    let good = make("보고서_2026.pdf");
+    let wire = encode_wire_message(&good).unwrap();
+    assert_eq!(decode_wire_message(&wire).unwrap().0, good);
 }

@@ -1,10 +1,11 @@
 //! Bounded clipboard image conversions. No Win32 handles are held during codec work.
 use super::{
-    ClipboardImageData, InputError, MAX_CLIPBOARD_DIB_BYTES, MAX_CLIPBOARD_IMAGE_BYTES,
-    MAX_CLIPBOARD_IMAGE_DIM, MAX_CLIPBOARD_IMAGE_PIXELS,
+    ClipboardImageData, ImageFormat, InputError, MAX_CLIPBOARD_DIB_BYTES,
+    MAX_CLIPBOARD_IMAGE_BYTES, MAX_CLIPBOARD_IMAGE_DIM, MAX_CLIPBOARD_IMAGE_PIXELS,
 };
 use png::{BitDepth, ColorType, Compression, Decoder, Encoder, Limits, Transformations};
 use std::io::{self, Cursor, Write};
+use zeroize::{Zeroize, Zeroizing};
 
 #[cfg(test)]
 mod tests;
@@ -21,6 +22,44 @@ fn invalid() -> InputError {
 
 fn too_large() -> InputError {
     InputError::Clipboard("clipboard image exceeds size limit".into())
+}
+
+fn buffer(capacity: usize) -> Result<Vec<u8>, InputError> {
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(capacity)
+        .map_err(|_| InputError::ClipboardMemory)?;
+    Ok(bytes)
+}
+
+fn copy_bytes(source: &[u8]) -> Result<Vec<u8>, InputError> {
+    let mut bytes = buffer(source.len())?;
+    bytes.extend_from_slice(source);
+    Ok(bytes)
+}
+
+/// Keep only the PNG stream or the validated DIB pixel array while the clipboard is unlocked.
+pub(super) enum Snapshot {
+    Png(Vec<u8>),
+    Dib(Dib),
+}
+
+impl Snapshot {
+    pub(super) fn copy(format: ImageFormat, bytes: &[u8]) -> Result<Self, InputError> {
+        match format {
+            ImageFormat::Png | ImageFormat::MimePng => {
+                copy_bytes(complete_png_prefix(bytes)?).map(Self::Png)
+            }
+            ImageFormat::DibV5 | ImageFormat::Dib => copy_dib(bytes).map(Self::Dib),
+        }
+    }
+
+    pub(super) fn decode(self) -> Result<ClipboardImageData, InputError> {
+        match self {
+            Self::Png(bytes) => verified_png(bytes),
+            Self::Dib(dib) => PngBuffer::default().encode(dib),
+        }
+    }
 }
 
 fn rgba_len(width: u32, height: u32) -> Result<usize, InputError> {
@@ -122,7 +161,8 @@ fn decode_png(bytes: &[u8]) -> Result<(Rgba, usize), InputError> {
     {
         return Err(invalid());
     }
-    let mut pixels = vec![0; len];
+    let mut pixels = buffer(len)?;
+    pixels.resize(len, 0);
     let frame = reader.next_frame(&mut pixels).map_err(|_| invalid())?;
     reader.finish().map_err(|_| invalid())?;
     drop(reader);
@@ -140,9 +180,39 @@ fn decode_png(bytes: &[u8]) -> Result<(Rgba, usize), InputError> {
     ))
 }
 
+/// Check the dimensions and locate IEND before copying any allocation padding.
+/// Full codec and CRC checks run after unlock.
+fn complete_png_prefix(bytes: &[u8]) -> Result<&[u8], InputError> {
+    let mut rest = bytes
+        .strip_prefix(b"\x89PNG\r\n\x1a\n")
+        .ok_or_else(invalid)?;
+    let (width, header) = rest
+        .strip_prefix(b"\0\0\0\rIHDR")
+        .and_then(|data| data.split_first_chunk::<4>())
+        .ok_or_else(invalid)?;
+    let height = header.first_chunk::<4>().ok_or_else(invalid)?;
+    rgba_len(u32::from_be_bytes(*width), u32::from_be_bytes(*height))?;
+    loop {
+        let (length, chunk) = rest.split_first_chunk::<4>().ok_or_else(invalid)?;
+        let (kind, data) = chunk.split_first_chunk::<4>().ok_or_else(invalid)?;
+        let len = u32::from_be_bytes(*length) as usize;
+        rest = data
+            .get(len..)
+            .and_then(|crc| crc.get(4..))
+            .ok_or_else(invalid)?;
+        if kind == b"IEND" {
+            if len != 0 {
+                return Err(invalid());
+            }
+            return Ok(&bytes[..bytes.len() - rest.len()]);
+        }
+    }
+}
+
 /// Validate a clipboard PNG stream without allocating a full decoded frame canvas,
 /// then trim any trailing HGLOBAL allocation padding after IEND.
-pub(super) fn verified_png(mut bytes: Vec<u8>) -> Result<ClipboardImageData, InputError> {
+pub(super) fn verified_png(bytes: Vec<u8>) -> Result<ClipboardImageData, InputError> {
+    let mut bytes = Zeroizing::new(bytes);
     if bytes.len() > MAX_CLIPBOARD_IMAGE_BYTES {
         return Err(too_large());
     }
@@ -185,11 +255,12 @@ pub(super) fn verified_png(mut bytes: Vec<u8>) -> Result<ClipboardImageData, Inp
         (width, height)
     };
     let end = cursor.position() as usize;
+    bytes[end..].zeroize();
     bytes.truncate(end);
     Ok(ClipboardImageData {
         width,
         height,
-        png_bytes: bytes,
+        png_bytes: std::mem::take(&mut *bytes),
     })
 }
 
@@ -204,6 +275,9 @@ pub(super) fn write_png_as_dib<T>(
 ) -> Result<(u32, u32, T), InputError> {
     if bytes.len() > MAX_CLIPBOARD_IMAGE_BYTES {
         return Err(too_large());
+    }
+    if complete_png_prefix(bytes)?.len() != bytes.len() {
+        return Err(invalid());
     }
     let mut cursor = Cursor::new(bytes);
     let (width, height, output) = {
@@ -262,7 +336,8 @@ pub(super) fn write_png_as_dib<T>(
 #[cfg(test)]
 pub(super) fn png_to_dib(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), InputError> {
     write_png_as_dib(bytes, |len, fill| {
-        let mut dib = vec![0; len];
+        let mut dib = buffer(len)?;
+        dib.resize(len, 0);
         fill(&mut dib)?;
         Ok(dib)
     })
@@ -295,14 +370,17 @@ impl Channel {
     }
 }
 
-struct DecodedDib {
+pub(super) struct Dib {
     width: u32,
     height: u32,
-    color: ColorType,
-    pixels: Vec<u8>,
+    top_down: bool,
+    pixel_bytes: usize,
+    stride: usize,
+    masks: Option<([Channel; 3], Option<Channel>)>,
+    bits: Vec<u8>,
 }
 
-fn decode_dib_pixels(bytes: &[u8]) -> Result<DecodedDib, InputError> {
+fn copy_dib(bytes: &[u8]) -> Result<Dib, InputError> {
     if bytes.len() > MAX_CLIPBOARD_DIB_BYTES {
         return Err(too_large());
     }
@@ -325,7 +403,7 @@ fn decode_dib_pixels(bytes: &[u8]) -> Result<DecodedDib, InputError> {
         return Err(invalid());
     }
     let width = width as u32;
-    let len = rgba_len(width, height)?;
+    rgba_len(width, height)?;
     let bpp = word(14);
     let compression = dword(16);
     if !matches!((bpp, compression), (24 | 32, BI_RGB) | (32, BI_BITFIELDS)) {
@@ -340,9 +418,24 @@ fn decode_dib_pixels(bytes: &[u8]) -> Result<DecodedDib, InputError> {
     let row = width as usize * pixel_bytes;
     let stride = (row + 3) & !3;
     let size = stride * height as usize;
+    let declared = dword(20) as usize;
+    // Windows can synthesize a V5 DIB from a clipboard bitmap by copying the
+    // old three DWORD masks after the extended header as well as into it.
+    // Treat those 12 bytes as masks only for this exact packed layout: the
+    // first three *real* pixels can also be red, green and blue.
+    let repeated_masks = header == V5
+        && compression == BI_BITFIELDS
+        && signed_height > 0
+        && palette_bytes == 0
+        && dword(52) == 0
+        && dword(112) == 0
+        && dword(116) == 0
+        && declared == size
+        && bytes.len() == V5 + 12 + size
+        && bytes[V5..V5 + 12] == bytes[40..52];
+    let offset = if repeated_masks { V5 + 12 } else { offset };
     let end = offset.checked_add(size).ok_or_else(invalid)?;
     let bits = bytes.get(offset..end).ok_or_else(invalid)?;
-    let declared = dword(20) as usize;
     if declared != 0 && (declared < size || declared > bytes.len() - offset) {
         return Err(invalid());
     }
@@ -373,108 +466,137 @@ fn decode_dib_pixels(bytes: &[u8]) -> Result<DecodedDib, InputError> {
     } else {
         None
     };
-    let pixel_count = (width as usize) * (height as usize);
-    if let Some(([red, green, blue], Some(alpha))) = masks {
-        let mut pixels = Vec::with_capacity(len);
-        let mut all_opaque = true;
-        for y in 0..height as usize {
-            let src_y = if signed_height < 0 {
-                y
-            } else {
-                height as usize - 1 - y
-            };
-            let start = src_y * stride;
-            for px in bits[start..start + row].chunks_exact(pixel_bytes) {
-                let value = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
-                let a = alpha.extract(value);
-                all_opaque &= a == 255;
-                pixels.extend_from_slice(&[
-                    red.extract(value),
-                    green.extract(value),
-                    blue.extract(value),
-                    a,
-                ]);
-            }
-        }
-        let color = if all_opaque {
-            for i in 0..pixel_count {
-                pixels[i * 3] = pixels[i * 4];
-                pixels[i * 3 + 1] = pixels[i * 4 + 1];
-                pixels[i * 3 + 2] = pixels[i * 4 + 2];
-            }
-            pixels.truncate(pixel_count * 3);
-            ColorType::Rgb
-        } else {
-            ColorType::Rgba
-        };
-        return Ok(DecodedDib {
-            width,
-            height,
-            color,
-            pixels,
-        });
-    }
-
-    // No alpha channel: decode directly into compact 3-byte RGB for faster, smaller PNG output.
-    let mut pixels = Vec::with_capacity(pixel_count * 3);
-    for y in 0..height as usize {
-        let src_y = if signed_height < 0 {
-            y
-        } else {
-            height as usize - 1 - y
-        };
-        let start = src_y * stride;
-        for px in bits[start..start + row].chunks_exact(pixel_bytes) {
-            let rgb = if let Some(([red, green, blue], None)) = masks {
-                let value = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
-                [
-                    red.extract(value),
-                    green.extract(value),
-                    blue.extract(value),
-                ]
-            } else {
-                [px[2], px[1], px[0]]
-            };
-            pixels.extend_from_slice(&rgb);
-        }
-    }
-    Ok(DecodedDib {
+    Ok(Dib {
         width,
         height,
-        color: ColorType::Rgb,
-        pixels,
+        top_down: signed_height < 0,
+        pixel_bytes,
+        stride,
+        masks,
+        bits: copy_bytes(bits)?,
     })
+}
+
+impl Dib {
+    // GDI captures can declare alpha and leave every alpha byte at zero. Treat those
+    // as opaque, but retain transparency even if it begins on the last scanline.
+    fn alpha(&self) -> Option<Channel> {
+        let (_, alpha) = self.masks?;
+        let alpha = alpha?;
+        let mut all_opaque = true;
+        let mut any_alpha = false;
+        // Only 32-bit bitfields can carry alpha, so there is no row padding.
+        for px in self.bits.as_chunks::<4>().0 {
+            let a = alpha.extract(u32::from_le_bytes(*px));
+            all_opaque &= a == 255;
+            any_alpha |= a != 0;
+            if !all_opaque && any_alpha {
+                return Some(alpha);
+            }
+        }
+        None
+    }
+
+    // Stream one row at a time rather than retaining a second 48–64 MiB canvas.
+    fn write_rows(&self, alpha: Option<Channel>, out: &mut impl Write) -> Result<(), InputError> {
+        let width = self.width as usize;
+        let height = self.height as usize;
+        let mut line = buffer(width * if alpha.is_some() { 4 } else { 3 })?;
+        for y in 0..height {
+            let src_y = if self.top_down { y } else { height - 1 - y };
+            let start = src_y * self.stride;
+            let row = &self.bits[start..start + width * self.pixel_bytes];
+            line.clear();
+            for px in row.chunks_exact(self.pixel_bytes) {
+                if let Some(([red, green, blue], _)) = self.masks {
+                    let value = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
+                    line.extend_from_slice(&[
+                        red.extract(value),
+                        green.extract(value),
+                        blue.extract(value),
+                    ]);
+                    if let Some(alpha) = alpha {
+                        line.push(alpha.extract(value));
+                    }
+                } else {
+                    line.extend_from_slice(&[px[2], px[1], px[0]]);
+                }
+            }
+            out.write_all(&line).map_err(|error| match error.kind() {
+                io::ErrorKind::OutOfMemory => InputError::ClipboardMemory,
+                _ => too_large(),
+            })?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 fn decode_dib(bytes: &[u8]) -> Result<Rgba, InputError> {
-    let DecodedDib {
-        width,
-        height,
-        color,
-        mut pixels,
-    } = decode_dib_pixels(bytes)?;
-    if color == ColorType::Rgb {
-        let count = (width as usize) * (height as usize);
-        pixels.resize(count * 4, 255);
+    let dib = copy_dib(bytes)?;
+    let len = rgba_len(dib.width, dib.height)?;
+    let mut pixels = buffer(len)?;
+    let alpha = dib.alpha();
+    dib.write_rows(alpha, &mut pixels)?;
+    if alpha.is_none() {
+        pixels.resize(len, 255);
         expand_to_rgba_in_place(&mut pixels, ColorType::Rgb)?;
     }
     Ok(Rgba {
-        width,
-        height,
+        width: dib.width,
+        height: dib.height,
         pixels,
     })
 }
 
 // Bound the compressed output as it is produced, even for high-entropy input.
 #[derive(Default)]
-struct PngBuffer(Vec<u8>);
+struct PngBuffer {
+    bytes: Vec<u8>,
+    // The encoder wraps sink errors, including those while finishing the last chunk.
+    allocation_failed: bool,
+}
+
+impl PngBuffer {
+    fn grow_to(&mut self, target: usize) -> io::Result<()> {
+        self.bytes
+            .try_reserve_exact(target - self.bytes.len())
+            .map_err(|_| {
+                self.allocation_failed = true;
+                io::ErrorKind::OutOfMemory.into()
+            })
+    }
+
+    fn encode(mut self, dib: Dib) -> Result<ClipboardImageData, InputError> {
+        let (width, height) = (dib.width, dib.height);
+        let result = encode_dib(dib, &mut self);
+        if self.allocation_failed {
+            return Err(InputError::ClipboardMemory);
+        }
+        result?;
+        Ok(ClipboardImageData {
+            width,
+            height,
+            png_bytes: self.bytes,
+        })
+    }
+}
+
 impl Write for PngBuffer {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() > MAX_CLIPBOARD_IMAGE_BYTES - self.0.len() {
-            return Err(io::Error::other("PNG size limit exceeded"));
+        if self.allocation_failed {
+            return Err(io::ErrorKind::OutOfMemory.into());
         }
-        self.0.extend_from_slice(bytes);
+        if bytes.len() > MAX_CLIPBOARD_IMAGE_BYTES - self.bytes.len() {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        let needed = self.bytes.len() + bytes.len();
+        if needed > self.bytes.capacity() {
+            // Amortize small encoder writes without doubling past the wire limit.
+            let target = (self.bytes.capacity() * 2).clamp(needed, MAX_CLIPBOARD_IMAGE_BYTES);
+            self.grow_to(target)?;
+        }
+        self.bytes.extend_from_slice(bytes);
         Ok(bytes.len())
     }
 
@@ -483,26 +605,26 @@ impl Write for PngBuffer {
     }
 }
 
+#[cfg(test)]
 pub(super) fn dib_to_png(bytes: &[u8]) -> Result<ClipboardImageData, InputError> {
-    let DecodedDib {
-        width,
-        height,
-        color,
-        pixels,
-    } = decode_dib_pixels(bytes)?;
-    let mut output = PngBuffer::default();
-    let mut encoder = Encoder::new(&mut output, width, height);
+    Snapshot::copy(ImageFormat::Dib, bytes)?.decode()
+}
+
+fn encode_dib(dib: Dib, output: &mut PngBuffer) -> Result<(), InputError> {
+    let alpha = dib.alpha();
+    let color = if alpha.is_some() {
+        ColorType::Rgba
+    } else {
+        ColorType::Rgb
+    };
+    let mut encoder = Encoder::new(output, dib.width, dib.height);
     encoder.set_color(color);
     encoder.set_depth(BitDepth::Eight);
     encoder.set_compression(Compression::Fast);
     let mut writer = encoder.write_header().map_err(|_| invalid())?;
     let mut stream = writer.stream_writer().map_err(|_| invalid())?;
-    stream.write_all(&pixels).map_err(|_| too_large())?;
+    dib.write_rows(alpha, &mut stream)?;
+    drop(dib);
     stream.finish().map_err(|_| too_large())?;
-    writer.finish().map_err(|_| too_large())?;
-    Ok(ClipboardImageData {
-        width,
-        height,
-        png_bytes: output.0,
-    })
+    writer.finish().map_err(|_| too_large())
 }

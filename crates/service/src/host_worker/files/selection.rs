@@ -11,7 +11,7 @@ use std::{
     future::Future,
     io::{Read, Seek},
     os::windows::{
-        fs::OpenOptionsExt,
+        fs::{MetadataExt, OpenOptionsExt},
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
     path::{Component, Path, PathBuf, Prefix},
@@ -31,7 +31,7 @@ use tokio::{
 use windows::{
     core::PCWSTR,
     Win32::{
-        Foundation::HANDLE,
+        Foundation::{ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, HANDLE, WIN32_ERROR},
         Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY},
         Storage::FileSystem::{
             GetDriveTypeW, GetFileType, FILE_ATTRIBUTE_OFFLINE,
@@ -51,6 +51,12 @@ const BUSY: &str = "File transfer busy";
 const NO_USER: &str = "File receive user unavailable";
 const NO_PICKER: &str = "Host file picker unavailable";
 const NO_FILE: &str = "Host file unavailable";
+// Why this file cannot be sent. The viewer knows exactly these. No path and no system error
+// ever goes along with them.
+const TOO_LARGE: &str = "Host file too large";
+const IN_USE: &str = "Host file in use";
+const NOT_LOCAL: &str = "Host file not local";
+const ONLINE_ONLY: &str = "Host file online only";
 const NO_STREAM: &str = "File stream unavailable";
 static PICKER: Semaphore = Semaphore::const_new(1);
 
@@ -73,15 +79,17 @@ impl Access {
 
 type Selection = Result<Option<(Access, PathBuf)>, &'static str>;
 
-pub(crate) async fn serve_service_selection(
+pub(crate) async fn serve_service_selection<Check: Future<Output = bool>>(
     stream: TailnetTlsStream,
     transfer_id: String,
+    permitted: impl Fn() -> Check,
 ) -> Result<(), String> {
     serve(
         stream,
         transfer_id,
         &PICKER,
         PICKER_TIMEOUT,
+        permitted,
         |permit| async move {
             let actor = spawn_blocking(FileActor::query_active_console_user)
                 .await
@@ -129,15 +137,19 @@ fn local_user() -> Result<(), &'static str> {
     Ok(())
 }
 
-pub async fn serve_local_selection(
+/// The caller must recheck the connected viewer, including current tag policy,
+/// each time the selection or the file contents are about to leave this host.
+pub async fn serve_local_selection<Check: Future<Output = bool>>(
     stream: TailnetTlsStream,
     transfer_id: String,
+    permitted: impl Fn() -> Check,
 ) -> Result<(), String> {
     serve(
         stream,
         transfer_id,
         &PICKER,
         PICKER_TIMEOUT,
+        permitted,
         |permit| async move {
             let _permit = permit;
             local_user()?;
@@ -150,28 +162,55 @@ pub async fn serve_local_selection(
     .await
 }
 
-fn allowed_source(attributes: u32, size: u64) -> bool {
+fn check_source(attributes: u32, size: u64) -> Result<(), &'static str> {
     let unavailable = FILE_ATTRIBUTE_OFFLINE.0
         | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0
         | FILE_ATTRIBUTE_RECALL_ON_OPEN.0;
-    attributes & unavailable == 0 && size <= MAX_FILE_TRANSFER_BYTES
+    if attributes & unavailable != 0 {
+        return Err(ONLINE_ONLY);
+    }
+    if size > MAX_FILE_TRANSFER_BYTES {
+        return Err(TOO_LARGE);
+    }
+    Ok(())
+}
+
+/// What may be told about a source that cannot be read. Everything else stays here.
+fn told(reason: &str) -> &'static str {
+    [TOO_LARGE, IN_USE, NOT_LOCAL, ONLINE_ONLY]
+        .into_iter()
+        .find(|known| *known == reason)
+        .unwrap_or(NO_FILE)
+}
+
+fn read_failure(error: std::io::Error) -> &'static str {
+    let code = error.raw_os_error().map(|code| WIN32_ERROR(code as u32));
+    match code {
+        Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION) => IN_USE,
+        _ => NO_FILE,
+    }
 }
 
 fn open_source(path: &Path) -> Result<(File, String, u64), String> {
-    validate_local_path(path).map_err(|e| e.reason)?;
     let Some(Component::Prefix(prefix)) = path.components().next() else {
         return Err(NO_FILE.into());
     };
-    let (Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)) = prefix.kind() else {
-        return Err(NO_FILE.into());
+    let letter = match prefix.kind() {
+        Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => letter,
+        Prefix::UNC(..) | Prefix::VerbatimUNC(..) => return Err(NOT_LOCAL.into()),
+        _ => return Err(NO_FILE.into()),
     };
+    validate_local_path(path).map_err(|e| e.reason)?;
     let root = [letter.into(), b':'.into(), b'\\'.into(), 0];
     // SAFETY: The drive root ends with a slash and a terminating NUL.
     let drive = unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) };
     const DRIVE_REMOVABLE: u32 = 2;
     const DRIVE_FIXED: u32 = 3;
-    if !matches!(drive, DRIVE_REMOVABLE | DRIVE_FIXED) {
-        return Err(NO_FILE.into());
+    const DRIVE_REMOTE: u32 = 4;
+    match drive {
+        DRIVE_REMOVABLE | DRIVE_FIXED => {}
+        DRIVE_REMOTE => return Err(NOT_LOCAL.into()),
+        _ => return Err(NO_FILE.into()),
     }
     let name = path.file_name().and_then(|s| s.to_str()).ok_or(NO_FILE)?;
     let name = sanitize_transfer_filename(name).map_err(|_| NO_FILE)?;
@@ -199,14 +238,13 @@ fn open_source(path: &Path) -> Result<(File, String, u64), String> {
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
         .share_mode(FILE_SHARE_READ.0)
         .open(path)
-        .map_err(|_| NO_FILE)?;
-    let info = check_handle_not_reparse(&file).map_err(|e| e.reason)?;
+        .map_err(read_failure)?;
     let meta = file.metadata().map_err(|_| NO_FILE)?;
+    // First, because a file that is only online can be a reparse point too.
+    check_source(meta.file_attributes(), meta.len())?;
+    check_handle_not_reparse(&file).map_err(|e| e.reason)?;
     // SAFETY: The borrowed handle is live for the duration of the query.
-    if unsafe { GetFileType(HANDLE(file.as_raw_handle())) } != FILE_TYPE_DISK
-        || !allowed_source(info.dwFileAttributes, meta.len())
-        || !meta.is_file()
-    {
+    if unsafe { GetFileType(HANDLE(file.as_raw_handle())) } != FILE_TYPE_DISK || !meta.is_file() {
         return Err(NO_FILE.into());
     }
     Ok((file, name, meta.len()))
@@ -237,7 +275,7 @@ async fn prepare(access: Access, path: PathBuf) -> Result<Source, &'static str> 
                     return Err(CANCELLED.into());
                 }
                 let n = remaining.min(FILE_CHUNK_SIZE as u64) as usize;
-                file.read_exact(&mut buf[..n]).map_err(|_| NO_FILE)?;
+                file.read_exact(&mut buf[..n]).map_err(read_failure)?;
                 hasher.update(&buf[..n]);
                 remaining -= n as u64;
             }
@@ -254,7 +292,7 @@ async fn prepare(access: Access, path: PathBuf) -> Result<Source, &'static str> 
     })
     .await
     .map_err(|_| NO_FILE)?
-    .map_err(|_| NO_FILE)
+    .map_err(|reason| told(&reason))
 }
 
 async fn send_contents(
@@ -313,11 +351,12 @@ async fn cancel(
     Err(reason.into())
 }
 
-async fn serve<'a, Pick: Future<Output = Selection>>(
+async fn serve<'a, Pick: Future<Output = Selection>, Check: Future<Output = bool>>(
     stream: impl AsyncRead + AsyncWrite + Unpin,
     transfer_id: String,
     gate: &'a Semaphore,
     wait: Duration,
+    permitted: impl Fn() -> Check,
     pick: impl FnOnce(SemaphorePermit<'a>) -> Pick,
 ) -> Result<(), String> {
     if !(1..=128).contains(&transfer_id.len()) || !transfer_id.bytes().all(|b| b.is_ascii_graphic())
@@ -333,7 +372,13 @@ async fn serve<'a, Pick: Future<Output = Selection>>(
             .await
             .map_err(|_| NO_PICKER)??
             .ok_or(CANCELLED)?;
-        prepare(access, path).await
+        // The dialog and hashing can both outlive the original tag proof.
+        // Recheck before revealing even a failure specific to the chosen file.
+        let source = prepare(access, path).await;
+        if !permitted().await {
+            return Err(CANCELLED);
+        }
+        source
     };
     let mut byte = [0u8; 1];
     // Before the offer and after acceptance, cancellation or EOF is the only
@@ -361,6 +406,7 @@ async fn serve<'a, Pick: Future<Output = Selection>>(
             size_bytes: size,
             sha256_hex: sha256,
             token: format!("{}{}", random_hex_128(), random_hex_128()),
+            copy_path_to_clipboard: false,
         },
     )
     .await?;
@@ -378,13 +424,26 @@ async fn serve<'a, Pick: Future<Output = Selection>>(
         )) if id == transfer_id && n == reply.len() => {}
         _ => return Err(CANCELLED.into()),
     }
+    // The viewer can publish an empty file as soon as it accepts the offer.
+    // There is no body left to authorize and a late cancel would contradict it.
+    if size == 0 {
+        return Ok(());
+    }
+    // Acceptance is a separate wait. Do not start the read-ahead worker until
+    // the viewer has been authorized again, and keep watching for cancellation.
+    let send = async {
+        if !permitted().await {
+            return Err(CANCELLED);
+        }
+        send_contents(&mut writer, access, file, size).await
+    };
     let result = tokio::select! {
         biased;
         _ = reader.read(&mut byte) => return Err(CANCELLED.into()),
-        result = send_contents(&mut writer, access, file, size) => result,
+        result = send => result,
     };
     match result {
-        Err(NO_FILE) => cancel(&mut writer, transfer_id, NO_FILE).await,
+        Err(reason @ (NO_FILE | CANCELLED)) => cancel(&mut writer, transfer_id, reason).await,
         other => other.map_err(String::from),
     }
 }
@@ -448,11 +507,20 @@ mod tests {
         .unwrap();
     }
 
+    async fn unrestricted() -> bool {
+        true
+    }
+
     async fn selected(stream: DuplexStream, choice: Selection) -> Result<(), String> {
         let gate = Semaphore::new(1);
-        serve(stream, ID.into(), &gate, PICKER_TIMEOUT, |_| async {
-            choice
-        })
+        serve(
+            stream,
+            ID.into(),
+            &gate,
+            PICKER_TIMEOUT,
+            unrestricted,
+            |_| async { choice },
+        )
         .await
     }
 
@@ -470,6 +538,7 @@ mod tests {
                     size_bytes,
                     sha256_hex,
                     token,
+                    ..
                 } = message(&mut peer).await
                 else {
                     panic!("expected offer")
@@ -506,9 +575,14 @@ mod tests {
         let gate = Semaphore::new(1);
         let (host, mut peer) = duplex(4096);
         accept(&mut peer, ID, true).await;
-        let result = serve(host, ID.into(), &gate, PICKER_TIMEOUT, |_| async {
-            panic!("unrequested approval")
-        })
+        let result = serve(
+            host,
+            ID.into(),
+            &gate,
+            PICKER_TIMEOUT,
+            unrestricted,
+            |_| async { panic!("unrequested approval") },
+        )
         .await;
         assert_eq!(result.unwrap_err(), CANCELLED);
         assert_eq!(gate.available_permits(), 1);
@@ -549,6 +623,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_accepted_empty_selection_is_complete_even_if_permission_changes() {
+        let sample = Sample::new(b"");
+        let allowed = std::cell::Cell::new(true);
+        let gate = Semaphore::new(1);
+        let (host, mut peer) = duplex(4096);
+        let sending = serve(
+            host,
+            ID.into(),
+            &gate,
+            PICKER_TIMEOUT,
+            || std::future::ready(allowed.get()),
+            |_| async { sample.choice() },
+        );
+        let viewer = async {
+            assert!(matches!(
+                message(&mut peer).await,
+                WireMessage::FileOffer { size_bytes: 0, .. }
+            ));
+            allowed.set(false);
+            accept(&mut peer, ID, true).await;
+            assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+        };
+        let (result, ()) = tokio::join!(sending, viewer);
+        result.unwrap();
+        assert!(OpenOptions::new().write(true).open(&sample.0).is_ok());
+    }
+
+    #[tokio::test]
+    async fn lost_picker_permission_withholds_the_offer_or_the_accepted_contents() {
+        let sample = Sample::new(b"private contents");
+        for during_picker in [true, false] {
+            let allowed = std::cell::Cell::new(true);
+            let gate = Semaphore::new(1);
+            let (host, mut peer) = duplex(4096);
+            let sending = serve(
+                host,
+                ID.into(),
+                &gate,
+                PICKER_TIMEOUT,
+                || std::future::ready(allowed.get()),
+                |_| async {
+                    if during_picker {
+                        allowed.set(false);
+                    }
+                    sample.choice()
+                },
+            );
+            let viewer = async {
+                if !during_picker {
+                    assert!(matches!(
+                        message(&mut peer).await,
+                        WireMessage::FileOffer { .. }
+                    ));
+                    allowed.set(false);
+                    accept(&mut peer, ID, true).await;
+                }
+                check_cancel(&mut peer, CANCELLED).await;
+            };
+            let (result, ()) = tokio::join!(sending, viewer);
+            assert_eq!(result.unwrap_err(), CANCELLED);
+            assert_eq!(gate.available_permits(), 1);
+            assert!(OpenOptions::new().write(true).open(&sample.0).is_ok());
+        }
+    }
+
+    #[tokio::test]
     async fn cancelled_unavailable_and_impersonation_failures_send_only_safe_reasons() {
         let sample = Sample::new(b"never send this");
         // A file handle is not a token. Impersonation must fail closed, even
@@ -562,18 +702,91 @@ mod tests {
             Access::Local,
             sample.0.with_file_name("private.txt"),
         )));
+        // The way from the picker on. Only the last step refuses it, so the reason is told.
+        let remote = crate::user_picker::selected_path(r"\\peer\share\private.txt".into());
         for (choice, expected) in [
             (Ok(None), CANCELLED),
             (Err(NO_USER), NO_USER),
             (Err(NO_PICKER), NO_PICKER),
             (denied, NO_FILE),
             (missing, NO_FILE),
+            (
+                remote
+                    .map(|path| Some((Access::Local, path)))
+                    .map_err(|_| NO_PICKER),
+                NOT_LOCAL,
+            ),
         ] {
             let (host, mut peer) = duplex(4096);
             let (result, ()) =
                 tokio::join!(selected(host, choice), check_cancel(&mut peer, expected));
             assert_eq!(result.unwrap_err(), expected);
         }
+    }
+
+    #[tokio::test]
+    async fn the_viewer_learns_why_the_file_cannot_be_sent() {
+        let sample = Sample::new(b"in use");
+        let too_large = sample.0.with_file_name("large.bin");
+        // Only the size counts. A sparse file takes no space.
+        let large = File::create(&too_large).unwrap();
+        make_sparse(&large);
+        large.set_len(MAX_FILE_TRANSFER_BYTES + 1).unwrap();
+        drop(large);
+        let offline = sample.0.with_file_name("offline.txt");
+        fs::write(&offline, b"online").unwrap();
+        set_offline(&offline);
+        let _writer = OpenOptions::new().append(true).open(&sample.0).unwrap();
+        for (path, expected) in [
+            (&sample.0, IN_USE),
+            (&too_large, TOO_LARGE),
+            (&offline, ONLINE_ONLY),
+        ] {
+            let (host, mut peer) = duplex(4096);
+            let choice = Ok(Some((Access::Local, path.clone())));
+            let (result, ()) =
+                tokio::join!(selected(host, choice), check_cancel(&mut peer, expected));
+            assert_eq!(result.unwrap_err(), expected);
+        }
+        fs::remove_file(too_large).unwrap();
+        fs::remove_file(offline).unwrap();
+        // Nothing else gets out.
+        for reason in [
+            "",
+            "Reparse point rejected",
+            r"Host file in use: C:\private.txt",
+        ] {
+            assert_eq!(told(reason), NO_FILE);
+        }
+    }
+
+    fn make_sparse(file: &File) {
+        use windows::Win32::System::IO::DeviceIoControl;
+        const FSCTL_SET_SPARSE: u32 = 0x0009_00c4;
+        let handle = HANDLE(file.as_raw_handle());
+        let mut bytes = 0;
+        // SAFETY: The handle is live, and this control has no buffers.
+        unsafe {
+            DeviceIoControl(
+                handle,
+                FSCTL_SET_SPARSE,
+                None,
+                0,
+                None,
+                0,
+                Some(&mut bytes),
+                None,
+            )
+        }
+        .unwrap();
+    }
+
+    fn set_offline(path: &Path) {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::Storage::FileSystem::SetFileAttributesW;
+        let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: The path is NUL-terminated and outlives the call.
+        unsafe { SetFileAttributesW(PCWSTR(wide.as_ptr()), FILE_ATTRIBUTE_OFFLINE) }.unwrap();
     }
 
     #[tokio::test]
@@ -586,6 +799,7 @@ mod tests {
                 ID.into(),
                 &gate,
                 Duration::from_millis(10),
+                unrestricted,
                 |permit| async move {
                     assert_eq!(slots, 1);
                     let _permit = permit;
@@ -608,6 +822,7 @@ mod tests {
             ID.into(),
             &gate,
             PICKER_TIMEOUT,
+            unrestricted,
             |permit| async move {
                 let _permit = permit;
                 started.send(()).unwrap();
@@ -646,11 +861,15 @@ mod tests {
 
     #[test]
     fn invalid_sources_and_active_writers_are_rejected() {
-        assert!(allowed_source(0, MAX_FILE_TRANSFER_BYTES));
-        assert!(!allowed_source(0, MAX_FILE_TRANSFER_BYTES + 1));
-        assert!(!allowed_source(FILE_ATTRIBUTE_OFFLINE.0, 1));
-        assert!(!allowed_source(FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0, 1));
-        assert!(!allowed_source(FILE_ATTRIBUTE_RECALL_ON_OPEN.0, 1));
+        assert!(check_source(0, MAX_FILE_TRANSFER_BYTES).is_ok());
+        assert_eq!(check_source(0, MAX_FILE_TRANSFER_BYTES + 1), Err(TOO_LARGE));
+        for online in [
+            FILE_ATTRIBUTE_OFFLINE,
+            FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+            FILE_ATTRIBUTE_RECALL_ON_OPEN,
+        ] {
+            assert_eq!(check_source(online.0, 1), Err(ONLINE_ONLY));
+        }
         for p in [
             r"relative.txt",
             r"\\peer\share\file",

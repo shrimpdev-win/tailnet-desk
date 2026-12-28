@@ -31,8 +31,9 @@ impl Events {
         }
     }
 
-    fn check(&mut self, moving: bool) -> Result<()> {
-        self.invalid |= self.relocated && !moving;
+    /// `in_place` is only asked after a change, so it sees where the window is by then.
+    fn check(&mut self, in_place: impl FnOnce() -> bool) -> Result<()> {
+        self.invalid |= self.relocated && !in_place();
         self.relocated = false;
         if self.invalid {
             Err(Changed)
@@ -117,11 +118,11 @@ impl Watch {
             }
             watch.0.push(hook);
         }
-        watch.poll(false)?;
+        watch.poll(|| false)?;
         Ok(watch)
     }
 
-    pub(super) fn poll(&self, moving: bool) -> Result<()> {
+    pub(super) fn poll(&self, in_place: impl FnOnce() -> bool) -> Result<()> {
         // This worker owns no windows or timers. PeekMessage delivers WinEvents.
         // Never execute arbitrary posted messages, nor wait on an unbounded queue.
         let mut msg = MSG::default();
@@ -133,7 +134,7 @@ impl Watch {
             },
             || {
                 let mut state = EVENTS.get().ok_or(Unavailable)?;
-                let result = state.check(moving);
+                let result = state.check(in_place);
                 EVENTS.set(Some(state));
                 result
             },
@@ -168,24 +169,24 @@ mod tests {
         for event in [EVENT_OBJECT_DESTROY, EVENT_SYSTEM_MOVESIZESTART] {
             let mut s = state();
             s.observe(event, s.hwnd, OBJID_WINDOW.0, 0);
-            assert_eq!(s.check(true), Err(Changed));
-            assert_eq!(s.check(false), Err(Changed));
+            assert_eq!(s.check(|| true), Err(Changed));
+            assert_eq!(s.check(|| false), Err(Changed));
         }
     }
 
     #[test]
-    fn only_allow_position_changes_while_our_request_is_pending() {
+    fn only_allow_position_changes_that_leave_the_window_in_place() {
         let mut s = state();
         s.observe(EVENT_OBJECT_DESTROY, HWND::default(), 0, 0);
         s.observe(EVENT_OBJECT_DESTROY, s.hwnd, 0, 1);
         s.observe(EVENT_OBJECT_DESTROY, s.hwnd, -4, 0);
-        assert_eq!(s.check(false), Ok(()));
+        assert_eq!(s.check(|| panic!("nothing has moved")), Ok(()));
         s.observe(EVENT_OBJECT_LOCATIONCHANGE, s.hwnd, 0, 0);
-        assert_eq!(s.check(true), Ok(()));
-        assert_eq!(s.check(false), Ok(()));
+        assert_eq!(s.check(|| true), Ok(()));
+        assert_eq!(s.check(|| false), Ok(()));
         s.observe(EVENT_OBJECT_LOCATIONCHANGE, s.hwnd, 0, 0);
-        assert_eq!(s.check(false), Err(Changed));
-        assert_eq!(s.check(true), Err(Changed));
+        assert_eq!(s.check(|| false), Err(Changed));
+        assert_eq!(s.check(|| true), Err(Changed));
     }
 
     #[test]

@@ -20,13 +20,46 @@
     try { localStorage.setItem(key, JSON.stringify(map)); } catch { /* Storage can be disabled. */ }
   };
   // Every toolbar id the preferences may name. 'fileList' and 'help' are legacy ids without a button.
-  TD.TOOLBAR_ITEMS = Object.freeze(['split', 'popout', 'move', 'quality', 'displayMode', 'scale', 'clipboard', 'file', 'fileList', 'actions', 'magnet', 'viewOnly', 'hostCurtain', 'fullscreen', 'keyframe', 'sas', 'help']);
-  // 'hostCurtain' starts hidden: it only works after the host opts in, and the default toolbar must stay on one row at 720px.
-  TD.DEFAULT_HIDDEN = Object.freeze(['scale', 'magnet', 'viewOnly', 'hostCurtain', 'keyframe', 'sas']);
+  TD.TOOLBAR_ITEMS = Object.freeze(['split', 'popout', 'move', 'quality', 'displayMode', 'scale', 'loupe', 'pointerPing', 'clipboard', 'file', 'fileList', 'actions', 'magnet', 'viewOnly', 'hostCurtain', 'fullscreen', 'keyframe', 'sas', 'help']);
+  // 'hostCurtain', 'loupe', and 'pointerPing' start hidden so the default toolbar stays on one row at 720px (all remain reachable from Customize toolbar / Alt-hold).
+  TD.DEFAULT_HIDDEN = Object.freeze(['scale', 'loupe', 'pointerPing', 'magnet', 'viewOnly', 'hostCurtain', 'keyframe', 'sas']);
   TD.toolbarHidden = (p) => {
     const list = p && p.hiddenToolbarItems;
     return Array.isArray(list) && (list.length || p.toolbarDefaultsV2) ? list : TD.DEFAULT_HIDDEN;
   };
+  /** File size for people. What is not a size counts as 0. */
+  TD.fmtSize = (bytes) => {
+    const n = Number.isFinite(bytes) && bytes > 0 ? bytes : 0;
+    return n >= 1073741824 ? (n / 1073741824).toFixed(1) + ' GB'
+      : n >= 1048576 ? (n / 1048576).toFixed(n >= 10485760 ? 0 : 1) + ' MB'
+        : n >= 1024 ? Math.max(1, Math.round(n / 1024)) + ' KB'
+          : Math.round(n) + ' B';
+  };
+  // The receiver still has to confirm the save after the last byte arrives.
+  // Keep the launcher chip, viewer rows and folded toolbar on the same scale.
+  const measurable = (state, sent, total) => state !== 'selecting' && state !== 'hashing' &&
+    Number.isFinite(total) && total > 0 && Number.isFinite(sent) && sent >= 0;
+  const percent = (sent, total) => Math.min(99, Math.floor(sent * 100 / total));
+  function paintTransfer(meta, bar, name, state, sent, total, bps) {
+    const pct = measurable(state, sent, total) ? percent(sent, total) : null;
+    const amount = pct === null ? '' : pct + '%';
+    const confirming = state === 'transferring' && pct !== null && sent >= total;
+    let text;
+    if (state === 'selecting') text = TD.t('원격 PC에서 선택 중…');
+    else if (state === 'hashing') text = TD.t('파일 확인 중…');
+    else {
+      const detail = confirming ? TD.t('확인 중') : state === 'queued' ? TD.t('대기')
+        : bps ? TD.fmtSize(bps) + '/s' : TD.t('처리 중…');
+      const prefix = amount || (total === 0 ? TD.fmtSize(0) : '');
+      text = prefix ? prefix + ' · ' + detail : detail;
+    }
+    meta.textContent = text;
+    if (pct === null) bar.removeAttribute('value');
+    else bar.value = pct;
+    bar.setAttribute('aria-label', TD.safeDisplay(name) + ' ' + (confirming || !amount ? text : amount));
+  }
+  TD.transferProgress = { measurable, percent, paint: paintTransfer };
+
   const BLOCKED_ATTRS = new Set(['style', 'srcdoc']);
 
   /** h('button', { class, text, id, type, attrs, data, on, hidden, disabled }, [children]) */
@@ -203,7 +236,7 @@
     if (o.foot) box.append(o.foot);
     const back = h('div', { class: 'dlg-back' }, [box]);
     const prev = document.activeElement;
-    const entry = { back, close };
+    const entry = { back, close, independent: !!o.independent };
     function close(reason) {
       if (!back.isConnected) return;
       if (o.beforeClose && o.beforeClose(reason) === false) return;
@@ -230,11 +263,41 @@
     if (af) { af.focus(); requestAnimationFrame(() => { if (back.isConnected && !box.contains(document.activeElement)) af.focus(); }); }
     return { el: box, back, close, titleEl: head.firstElementChild };
   }
-  function closeTopDialog() { const e = stack[stack.length - 1]; if (e) { e.close('escape'); return true; } return false; }
+  function closeTopDialog() { const e = stack[stack.length - 1]; if (e) { e.close('escape'); return !e.back.isConnected; } return false; }
+  /* Closes what was opened from a dialog, the topmost first. An `independent` one (a request from another PC) only
+   * happens to lie above it and stays. */
+  function closeAbove(dlg, reason) {
+    const at = stack.findIndex((e) => e.back === dlg.back);
+    if (at < 0) return;
+    for (const e of stack.slice(at + 1).reverse()) if (!e.independent) e.close(reason);
+  }
   function dialogOpen() { return stack.length > 0; }
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && stack.length && !e.defaultPrevented) { e.preventDefault(); closeTopDialog(); }
   });
+
+  /* 빠진 모듈을 다시 불러옴. 한 번 못 불러왔다고 그 화면을 끝까지 못 쓰게 되거나, 확인 없이 지나가지 않게 함 */
+  const MODULE_FILES = { settingsAccess: 'settings-access', authModals: 'auth-modals', securityRecords: 'security-records' };
+  const moduleLoads = new Map();
+  function needModule(name) {
+    if (TD[name]) return Promise.resolve(TD[name]);
+    if (!moduleLoads.has(name)) {
+      moduleLoads.set(name, new Promise((resolve, reject) => {
+        const script = document.createElement('script');
+        const done = () => {
+          script.remove();
+          moduleLoads.delete(name);
+          if (TD[name]) resolve(TD[name]);
+          else reject(new Error('앱 화면의 일부를 불러오지 못했습니다 · 다시 시도하거나 앱을 다시 시작하세요'));
+        };
+        script.addEventListener('load', done);
+        script.addEventListener('error', done);
+        script.src = 'scripts/' + MODULE_FILES[name] + '.js';
+        document.head.append(script);
+      }));
+    }
+    return moduleLoads.get(name);
+  }
 
   function params() { return new URLSearchParams(location.search); }
 
@@ -242,6 +305,7 @@
   // reserving an invisible strip that would intercept remote clicks or drags.
   function edgeCue(button, nearby) {
     let timer = 0, visible = false, lastMove = 0;
+    const controller = new AbortController();
     const hide = () => {
       if (!visible) return;
       clearTimeout(timer);
@@ -260,11 +324,25 @@
     document.addEventListener('pointermove', e => {
       if (!button.hidden && !button.inert && !e.buttons && nearby(e)) reveal();
       else hide();
-    }, { capture: true, passive: true });
-    document.documentElement.addEventListener('pointerleave', hide);
-    window.addEventListener('blur', hide);
-    return { reveal, hide };
+    }, { capture: true, passive: true, signal: controller.signal });
+    document.documentElement.addEventListener('pointerleave', hide, { signal: controller.signal });
+    window.addEventListener('blur', hide, { signal: controller.signal });
+    const destroy = () => { hide(); controller.abort(); };
+    return { reveal, hide, destroy };
   }
 
-  Object.assign(TD, { h, $, $$, icon, ib, setIcon, edgeCue, badge, setBadgeText, switchBtn, seg, toast, dialog, closeTopDialog, dialogOpen, params });
+  // Render time in the local time zone with the app's active language.
+  const deviceTime = (until) => {
+    const date = new Date(until * 1000);
+    const minutes = Math.ceil((date.getTime() - Date.now()) / 60000);
+    if (!Number.isFinite(minutes) || minutes <= 0) return TD.t('만료됨');
+    const time = new Intl.DateTimeFormat(TD.i18n.lang, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }).format(date);
+    const left = minutes < 60 ? TD.t('{m}분 남음', { m: minutes }) : TD.t('{h}시간 {m}분 남음', { h: Math.floor(minutes / 60), m: minutes % 60 });
+    return left + ' · ' + TD.t('{time} 만료', { time });
+  };
+  const deviceScope = (viewOnly) => viewOnly ? TD.t('보기 전용') : TD.t('원격 제어');
+  // The same groups as the native first-contact prompt, so two PCs can be compared by eye.
+  const fpGroups = (fp) => String(fp || '').replace(/[^0-9a-fA-F]/g, '').toUpperCase().match(/.{1,4}/g) || [];
+
+  Object.assign(TD, { deviceTime, deviceScope, fpGroups, h, $, $$, icon, ib, setIcon, edgeCue, badge, setBadgeText, switchBtn, seg, toast, dialog, closeTopDialog, closeAbove, dialogOpen, needModule, params });
 })();

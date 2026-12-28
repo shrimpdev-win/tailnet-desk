@@ -1,10 +1,8 @@
 //! Tailscale-only sockets. A first-contact probe never yields an application stream.
-// The v1.1 contract pins the ring provider and builder_with_protocol_versions API.
-#![allow(deprecated)]
 use super::*;
 use rustls::{
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
-    crypto::{ring::default_provider, verify_tls13_signature},
+    crypto::verify_tls13_signature,
     pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName, UnixTime},
     ClientConfig, DigitallySignedStruct, Error, ServerConfig, SignatureScheme,
 };
@@ -18,14 +16,25 @@ use tokio_rustls::{TlsAcceptor, TlsConnector, TlsStream};
 
 pub type TailnetTlsStream = TlsStream<TcpStream>;
 const HANDSHAKE: Duration = Duration::from_secs(10);
+// Leaves the rest of HANDSHAKE for TLS itself.
+const HANDSHAKE_CLI_TIMEOUT: Duration = Duration::from_secs(8);
 
 fn tls(e: impl std::fmt::Display) -> TailnetError {
     TailnetError::Tls(e.to_string())
 }
 
+/// Windows reports a peer that was gone again before the accept as an error of the accept.
+fn accept_failed(e: std::io::Error) -> TailnetError {
+    use std::io::ErrorKind::{ConnectionAborted, ConnectionReset};
+    match e.kind() {
+        ConnectionAborted | ConnectionReset => TailnetError::PeerNotVerified(e.to_string()),
+        _ => tls(e),
+    }
+}
+
 #[derive(Debug)]
 struct Pinned {
-    expected: Option<[u8; 32]>,
+    expected: [u8; 32],
 }
 
 impl ServerCertVerifier for Pinned {
@@ -38,7 +47,7 @@ impl ServerCertVerifier for Pinned {
         _: UnixTime,
     ) -> Result<ServerCertVerified, Error> {
         let hash: [u8; 32] = Sha256::digest(cert.as_ref()).into();
-        if self.expected != Some(hash) {
+        if self.expected != hash {
             return Err(Error::General("certificate fingerprint mismatch".into()));
         }
         Ok(ServerCertVerified::assertion())
@@ -61,32 +70,32 @@ impl ServerCertVerifier for Pinned {
             msg,
             cert,
             sig,
-            &default_provider().signature_verification_algorithms,
+            &provider().signature_verification_algorithms,
         )
     }
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        default_provider()
+        provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
 }
 
-fn provider() {
-    if rustls::crypto::CryptoProvider::get_default().is_none() {
-        let _ = default_provider().install_default();
-    }
+#[allow(deprecated)] // The workspace pins the ring provider.
+fn provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
 }
 
 pub fn build_tls13_server_config(
     identity: &TlsIdentity,
 ) -> Result<Arc<ServerConfig>, TailnetError> {
-    provider();
     if parse_fingerprint(&identity.fingerprint_sha256)
         != Some(Sha256::digest(&identity.cert_der).into())
     {
         return Err(tls("identity fingerprint mismatch"));
     }
-    let mut config = ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+    let mut config = ServerConfig::builder_with_provider(Arc::new(provider()))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(tls)?
         .with_no_client_auth()
         .with_single_cert(
             vec![identity.cert_der.clone().into()],
@@ -100,16 +109,15 @@ pub fn build_tls13_server_config(
 pub fn build_tls13_client_config(
     expected_fingerprint_sha256: Option<String>,
 ) -> Result<Arc<ClientConfig>, TailnetError> {
-    provider();
     let expected = expected_fingerprint_sha256
         .as_deref()
         .and_then(parse_fingerprint)
         .ok_or_else(|| tls("a confirmed SHA-256 fingerprint is required"))?;
-    let mut config = ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+    let mut config = ClientConfig::builder_with_provider(Arc::new(provider()))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(tls)?
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(Pinned {
-            expected: Some(expected),
-        }))
+        .with_custom_certificate_verifier(Arc::new(Pinned { expected }))
         .with_no_client_auth();
     config.resumption = rustls::client::Resumption::disabled();
     Ok(Arc::new(config))
@@ -134,9 +142,13 @@ async fn verify_endpoint(
     let IpAddr::V4(own) = validate_bind_addr(local)?.ip() else {
         return Err(TailnetError::ForbiddenBindAddress(local));
     };
-    tokio::task::spawn_blocking(move || CliTailscaleClient::new().verified_connection(own, ip))
-        .await
-        .map_err(tls)?
+    tokio::task::spawn_blocking(move || {
+        CliTailscaleClient::new()
+            .with_timeout(HANDSHAKE_CLI_TIMEOUT)
+            .verified_connection(own, ip)
+    })
+    .await
+    .map_err(tls)?
 }
 
 pub struct TailnetTlsListener {
@@ -187,14 +199,17 @@ impl TailnetTlsListener {
     }
 
     /// Return an unauthenticated socket, the local endpoint, then the remote endpoint.
+    /// `Tls` means that the listener itself failed.
     pub async fn accept_tcp(&self) -> Result<(TcpStream, SocketAddr, SocketAddr), TailnetError> {
-        let (socket, remote) = self.listener.accept().await.map_err(tls)?;
-        let local = socket.local_addr().map_err(tls)?;
+        let (socket, remote) = self.listener.accept().await.map_err(accept_failed)?;
+        // From here on it is about this connection, and the listener works.
+        let failed = |e: std::io::Error| TailnetError::PeerNotVerified(e.to_string());
+        let local = socket.local_addr().map_err(failed)?;
         let check = reject_self(local, remote);
         #[cfg(test)]
         let check = if self.loopback { Ok(()) } else { check };
         check?;
-        socket.set_nodelay(true).map_err(tls)?;
+        socket.set_nodelay(true).map_err(failed)?;
         Ok((socket, local, remote))
     }
 
@@ -205,15 +220,16 @@ impl TailnetTlsListener {
         local: SocketAddr,
         remote: SocketAddr,
     ) -> Result<(TailnetTlsStream, VerifiedPeer), TailnetError> {
+        let failed = |e: std::io::Error| TailnetError::PeerNotVerified(e.to_string());
         if local != self.local_addr()?
-            || local != socket.local_addr().map_err(tls)?
-            || remote != socket.peer_addr().map_err(tls)?
+            || local != socket.local_addr().map_err(failed)?
+            || remote != socket.peer_addr().map_err(failed)?
         {
             return Err(TailnetError::PeerNotVerified(
                 "socket endpoint mismatch".into(),
             ));
         }
-        socket.set_nodelay(true).map_err(tls)?;
+        socket.set_nodelay(true).map_err(failed)?;
         timeout(HANDSHAKE, async {
             let verify = verify_endpoint(local, remote);
             #[cfg(test)]
@@ -222,6 +238,8 @@ impl TailnetTlsListener {
                     Ok(VerifiedPeer {
                         peer_id: "loopback".into(),
                         tailnet_name: "test".into(),
+                        tags: Vec::new(),
+                        tags_verified: false,
                         tailscale_ip: Ipv4Addr::LOCALHOST,
                         host_name: "test".into(),
                         dns_name: "test".into(),
@@ -346,6 +364,19 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn a_peer_that_is_gone_before_the_accept_is_no_fault_of_the_listener() {
+        let failed = |code| accept_failed(std::io::Error::from_raw_os_error(code));
+        // WSAECONNABORTED and WSAECONNRESET.
+        for code in [10053, 10054] {
+            assert!(matches!(failed(code), TailnetError::PeerNotVerified(_)));
+        }
+        // WSAEMFILE, WSAENETDOWN and WSAENOTSOCK.
+        for code in [10024, 10050, 10038] {
+            assert!(matches!(failed(code), TailnetError::Tls(_)), "{code}");
+        }
+    }
+
     #[tokio::test]
     async fn verified_connect_rejects_invalid_endpoints_and_mandatory_pin_omission() {
         let addr = "127.0.0.1:41730".parse().unwrap();
@@ -436,7 +467,9 @@ mod tests {
         let wrong = build_tls13_client_config(Some("00".repeat(32))).unwrap();
         let err = handshake(server.clone(), wrong).await.unwrap_err();
         assert!(err.to_string().contains("fingerprint mismatch"));
-        let legacy = ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS12])
+        let legacy = ClientConfig::builder_with_provider(Arc::new(provider()))
+            .with_protocol_versions(&[&rustls::version::TLS12])
+            .unwrap()
             .with_root_certificates(rustls::RootCertStore::empty())
             .with_no_client_auth();
         let error = handshake(server, Arc::new(legacy))

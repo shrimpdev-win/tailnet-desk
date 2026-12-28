@@ -1,12 +1,15 @@
-//! Single-file selection on an unlocked console. A privileged host worker can
-//! launch a picker, but only the interactive user's process may load the UI.
+//! One-shot file and clipboard operations on an unlocked console. A privileged host
+//! worker launches the helper, but only the interactive user's process runs the operation.
 mod cancel;
+mod clipboard;
 mod dialog;
 mod process;
 
 use crate::{
     console_desktop, current_session, live_console, query_active_console_session_id,
-    worker_ipc::{connect_worker_pipe, send_worker_message, validate_worker_nonce},
+    worker_ipc::{
+        connect_worker_pipe, recv_worker_message, send_worker_message, validate_worker_nonce,
+    },
     DesktopKind,
 };
 use serde::{Deserialize, Serialize};
@@ -17,6 +20,7 @@ use std::{
     sync::{atomic::AtomicBool, Arc},
     time::Duration,
 };
+use tailnet_desk_input::{ClipboardPayload, InputError};
 use windows::Win32::{
     Foundation::{LocalFree, HANDLE, HLOCAL},
     Security::{
@@ -28,6 +32,8 @@ use windows::Win32::{
 
 const UNAVAILABLE: &str = "File picker unavailable";
 const START_TIMEOUT: Duration = Duration::from_secs(5);
+/// Longer than the helper's own limits, so its answer normally arrives first.
+const DROP_TIMEOUT: Duration = Duration::from_secs(6);
 type Checked<T> = Result<T, &'static str>;
 
 // Never derive Debug for the path-bearing reply, even for the local pipe.
@@ -38,10 +44,25 @@ enum Reply {
     Failed,
 }
 
+// Path-bearing as well, so no Debug here either.
+#[derive(Deserialize, Serialize)]
+struct DropRequest {
+    path: String,
+    x: i32,
+    y: i32,
+}
+
+#[derive(Deserialize, Serialize)]
+enum DropReply {
+    Dropped,
+    Refused,
+    Failed,
+}
+
 impl Reply {
     fn selection(self) -> Checked<Option<PathBuf>> {
         match self {
-            Self::Selected(path) => local_path(path).map(Some),
+            Self::Selected(path) => selected_path(path).map(Some),
             Self::Cancelled => Ok(None),
             Self::Failed => Err(UNAVAILABLE),
         }
@@ -51,12 +72,29 @@ impl Reply {
 // No file access here. The transfer engine must still open and validate the
 // selected source under the original user token before consuming it.
 fn local_path(text: String) -> Checked<PathBuf> {
+    absolute_path(text, |kind| {
+        matches!(kind, Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+    })
+}
+
+/// A file on another PC cannot be sent either, but the transfer engine tells that reason.
+/// It refuses such a path without opening it.
+pub(crate) fn selected_path(text: String) -> Checked<PathBuf> {
+    absolute_path(text, |kind| {
+        matches!(
+            kind,
+            Prefix::Disk(_) | Prefix::VerbatimDisk(_) | Prefix::UNC(..) | Prefix::VerbatimUNC(..)
+        )
+    })
+}
+
+fn absolute_path(text: String, allowed: impl Fn(Prefix) -> bool) -> Checked<PathBuf> {
     if text.contains('\0') || text.encode_utf16().count() >= 32768 {
         return Err(UNAVAILABLE);
     }
     let path = PathBuf::from(text);
     let mut parts = path.components();
-    if !matches!(parts.next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+    if !matches!(parts.next(), Some(Component::Prefix(p)) if allowed(p.kind()))
         || parts.next() != Some(Component::RootDir)
         || path.file_name().is_none()
         || !parts.all(|p| matches!(p, Component::Normal(s) if !s.to_string_lossy().contains(':')))
@@ -143,14 +181,19 @@ fn system_owner(pipe: &File) -> Checked<bool> {
     }
 }
 
-/// The service binary's dedicated --pick-file entry point. An invocation from
-/// the command line alone cannot display a dialog or obtain its result.
-pub fn run_picker(nonce: &str) -> Result<(), &'static str> {
+fn verified_pipe(nonce: &str) -> Checked<(File, u32)> {
     let name = pipe_name(nonce)?;
     executable()?;
     let session = active_session()?;
     let pipe = connect_worker_pipe(&name, false, START_TIMEOUT).map_err(|_| UNAVAILABLE)?;
     verify_server(&pipe, session)?;
+    Ok((pipe, session))
+}
+
+/// The service binary's dedicated --pick-file entry point. An invocation from
+/// the command line alone cannot display a dialog or obtain its result.
+pub fn run_picker(nonce: &str) -> Result<(), &'static str> {
+    let (pipe, session) = verified_pipe(nonce)?;
     let reply = match dialog::pick(session, None) {
         Ok(Some(path)) => Reply::Selected(
             path.into_os_string()
@@ -162,6 +205,57 @@ pub fn run_picker(nonce: &str) -> Result<(), &'static str> {
     };
     send_worker_message(&pipe, &AtomicBool::new(false), &reply, START_TIMEOUT)
         .map_err(|_| UNAVAILABLE)
+}
+
+/// The --drop-file entry point. The path and position only ever arrive over the pipe that
+/// the host worker owns, never on the command line.
+pub fn run_drop(nonce: &str) -> Result<(), &'static str> {
+    let (pipe, _) = verified_pipe(nonce)?;
+    let stop = AtomicBool::new(false);
+    let request: DropRequest =
+        recv_worker_message(&pipe, &stop, Some(START_TIMEOUT)).map_err(|_| UNAVAILABLE)?;
+    let path = local_path(request.path)?;
+    let reply = match crate::file_drag::drop_at(&path, request.x, request.y) {
+        Ok(true) => DropReply::Dropped,
+        Ok(false) => DropReply::Refused,
+        Err(_) => DropReply::Failed,
+    };
+    send_worker_message(&pipe, &stop, &reply, START_TIMEOUT).map_err(|_| UNAVAILABLE)
+}
+
+/// The --read-shared-clipboard entry point. Only the authenticated host can supply
+/// the sequence and the image policy, and only over this one connection.
+pub fn run_read_shared_clipboard(nonce: &str) -> Result<(), &'static str> {
+    let (pipe, session) = verified_pipe(nonce)?;
+    clipboard::serve(&pipe, session)
+}
+
+/// Blocking. Read one authorized copy as the verified console user.
+pub(crate) fn read_shared_clipboard(
+    token: &OwnedHandle,
+    sequence: u32,
+    allow_images: bool,
+    allowed: &dyn Fn() -> bool,
+) -> Result<(Option<ClipboardPayload>, u32), InputError> {
+    process::read_clipboard(
+        token,
+        clipboard::Request {
+            sequence,
+            allow_images,
+        },
+        allowed,
+    )
+}
+
+/// Blocking. Drops a file for the verified console user at a physical position. `Ok(false)`
+/// means that the window there does not take files.
+pub(crate) fn drop_as_user(
+    token: &OwnedHandle,
+    path: String,
+    x: i32,
+    y: i32,
+) -> Result<bool, &'static str> {
+    process::drop_file(token, &DropRequest { path, x, y })
 }
 
 /// Call on a dedicated blocking thread in a non-elevated desktop host.

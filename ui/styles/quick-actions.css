@@ -1,10 +1,16 @@
+.qa-results .qa-local {
+  flex: none;
+  color: var(--fg2);
+  font-size: 12px;
+}
+
 /* The dock never participates in the canvas layout. */
 #qa-dock {
   --qa-edge: 1;
   --qa-cols: 1;
   position: fixed;
   z-index: 16;
-  top: 50%;
+  top: var(--qa-center, 50%);
   right: 0;
   translate: 0 -50%;
   padding: 8px;
@@ -20,37 +26,8 @@
   top: 50%;
   right: 0;
   translate: 0 -50%;
-  width: 14px;
-  height: 42px;
-  border-radius: 10px 0 0 10px;
-  border-right: 0;
-  cursor: pointer;
 }
-#qa-dock[data-side="left"] #rail-tab {
-  left: 0;
-  right: auto;
-  border-radius: 0 10px 10px 0;
-  border-right: 1px solid var(--cue-border);
-  border-left: 0;
-}
-#rail-tab:is(:hover, :focus-visible) {
-  width: 20px;
-  height: 50px;
-}
-#qa-dock[data-side="left"] #rail-tab:is(:hover, :focus-visible) {
-  border-right-color: var(--cue-hover-border);
-}
-#rail-tab::before {
-  transform: scaleX(var(--qa-edge)) translateX(1.5px) rotate(135deg) scale(0.75);
-}
-#rail-tab:is(:hover, :focus-visible)::before {
-  opacity: 1;
-  transform: scaleX(var(--qa-edge)) translateX(1.5px) rotate(135deg) scale(1);
-}
-#rail-tab::after {
-  width: 3px;
-  height: 18px;
-}
+#qa-dock[data-side="left"] #rail-tab { left: 0; right: auto; }
 #qa-dock.open #rail-tab { visibility: hidden; }
 #rail {
   position: relative;
@@ -59,7 +36,7 @@
   align-items: center;
   gap: 6px;
   padding: 6px;
-  max-height: calc(100vh - 108px);
+  max-height: min(calc(100vh - 108px), var(--qa-room, 100vh));
   translate: calc(var(--qa-edge) * (100% + 8px)) 0;
   opacity: 0;
   visibility: hidden;
@@ -113,7 +90,7 @@
 }
 #rail-pop {
   position: absolute;
-  top: 50%;
+  top: calc(50% + var(--qa-shift, 0px));
   right: calc(100% + 2px);
   translate: 0 -50%;
   width: min(320px, calc(100vw - 136px));

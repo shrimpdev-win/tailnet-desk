@@ -350,6 +350,10 @@ fn never_replace_a_rule_with_other_changes() {
             ..old.clone()
         },
         Rule {
+            local: "*".into(),
+            ..old.clone()
+        },
+        Rule {
             local: QUAD100_IP.to_string(),
             ..old.clone()
         },
@@ -386,19 +390,41 @@ fn never_replace_a_rule_with_other_changes() {
             ..old.clone()
         },
     ] {
-        assert!(apply(IP, "service", "Tailscale 2", |op| {
+        // The rule is left alone in any case. Only what is said about it differs.
+        let refusal = if rule.owner == OWNER {
+            failure(FIREWALL_OWN_RULE_CHANGED)
+        } else {
+            foreign()
+        };
+        assert!(refusal.to_string().contains("foreign"));
+        let is_refused = |answer: Result<(), TailnetError>| {
+            assert_eq!(answer.unwrap_err().to_string(), refusal.to_string());
+        };
+        is_refused(apply(IP, "service", "Tailscale 2", |op| {
             assert!(matches!(op, Operation::Query));
             Ok(Some(rule.clone()))
-        })
-        .is_err());
-        assert!(remove_checked(
+        }));
+        is_refused(remove_checked(
             &rule,
             "service",
             Removal::Revoke(Some(OLD)),
-            &mut |_| panic!()
-        )
-        .is_err());
+            &mut |_| panic!(),
+        ));
+        is_refused(
+            existing_rule_info_with("service", |_| Ok(Some(rule.clone())), |_| panic!()).map(drop),
+        );
+        is_refused(rule.local_ip().and_then(|ip| {
+            let live = checked_live(&rule, ip, "service", "Tailscale");
+            live.map(drop)
+        }));
     }
+    // This one is whole. It only belongs to another adapter.
+    let refusal = checked_live(&old, OLD, "service", "Tailscale 2").unwrap_err();
+    assert_eq!(refusal.to_string(), foreign().to_string());
+    assert_eq!(
+        checked_live(&old, OLD, "service", "Tailscale").unwrap(),
+        OLD
+    );
 }
 
 #[test]
@@ -434,6 +460,51 @@ fn offline_removal_requires_saved_ip_and_exact_program_and_scope() {
 }
 
 #[test]
+fn a_removal_never_begins_late() {
+    let rule = owned(OLD, "Tailscale");
+    let remove = |waited: Duration| {
+        let mut current = Some(rule.clone());
+        let started = Instant::now().checked_sub(waited).unwrap();
+        let answer = revoke(started, "service", Some(OLD), |op| {
+            match op {
+                Operation::Query => return Ok(current.clone()),
+                Operation::Remove(OWNER, Some(_)) => current = None,
+                _ => panic!(),
+            }
+            Ok(None)
+        });
+        (answer.map_err(|err| err.to_string()), current.is_none())
+    };
+    assert_eq!(remove(Duration::ZERO), (Ok(()), true));
+    let (late, removed) = remove(PRE_APPLY_BUDGET);
+    assert!(late.unwrap_err().contains("timed out before apply"));
+    assert!(!removed);
+    // There is nothing to change.
+    let started = Instant::now().checked_sub(PRE_APPLY_BUDGET).unwrap();
+    revoke(started, "service", None, |_| Ok(None)).unwrap();
+    // What a change has added itself is always taken back.
+    let mut run = in_time(started, |_| Ok(None));
+    assert!(run(Operation::Remove(OWNER, None)).is_ok());
+}
+
+#[test]
+fn a_change_that_still_runs_is_named_and_stops_the_next_one() {
+    let lock = Mutex::new(());
+    let running = rule_lock(&lock).unwrap();
+    let refused = rule_lock(&lock).unwrap_err().to_string();
+    assert!(refused.contains(FIREWALL_BUSY), "{refused}");
+    drop(running);
+    std::thread::scope(|scope| {
+        let ended = scope.spawn(|| {
+            let _running = rule_lock(&lock).unwrap();
+            panic!("a change that ended in a panic");
+        });
+        assert!(ended.join().is_err());
+    });
+    assert!(rule_lock(&lock).is_ok());
+}
+
+#[test]
 fn stale_removal_must_be_confirmed_before_add() {
     let mut removed = false;
     let result = apply(IP, "service", "Tailscale", |op| match op {
@@ -446,4 +517,105 @@ fn stale_removal_must_be_confirmed_before_add() {
         Operation::Add(..) => panic!(),
     });
     assert!(removed && result.is_err());
+}
+
+#[test]
+fn existing_rule_ip_requires_independent_tailscale_adapter_evidence() {
+    // Missing rule returns Ok(None).
+    assert_eq!(
+        existing_rule_ip_with("service", |_| Ok(None), |_| panic!("unused")).unwrap(),
+        None
+    );
+
+    // Owned rule on a Tailscale-named interface is accepted offline.
+    assert_eq!(
+        existing_rule_ip_with(
+            "service",
+            |_| Ok(Some(owned(OLD, "Tailscale 2"))),
+            |_| Err(TailnetError::TailscaleUnavailable("offline".into())),
+        )
+        .unwrap(),
+        Some(OLD)
+    );
+
+    // Owned rule on a non-Tailscale interface (e.g. Ethernet) with no matching adapter
+    // MUST be rejected as foreign (never treated as self-authorizing).
+    assert!(existing_rule_ip_with(
+        "service",
+        |_| Ok(Some(owned(OLD, "Ethernet"))),
+        |_| Err(TailnetError::TailscaleUnavailable("offline".into())),
+    )
+    .is_err());
+
+    // Localized alias IS accepted when independent adapter lookup confirms the match.
+    assert_eq!(
+        existing_rule_ip_with(
+            "service",
+            |_| Ok(Some(owned(OLD, "회사 터널"))),
+            |ip| {
+                assert_eq!(ip, OLD);
+                Ok("회사 터널".into())
+            },
+        )
+        .unwrap(),
+        Some(OLD)
+    );
+
+    // Without an adapter to ask, a localized alias proves nothing.
+    assert!(existing_rule_ip_with(
+        "service",
+        |_| Ok(Some(owned(OLD, "회사 터널"))),
+        |_| Err(TailnetError::TailscaleUnavailable("offline".into())),
+    )
+    .is_err());
+
+    // CS-R-001: existing_rule_info_with distinguishes current service exe from legacy GUI exe.
+    let svc_exe = listener_path().unwrap().to_string_lossy().into_owned();
+    let legacy_exe = legacy_listener_path()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let mut svc_rule = owned(OLD, "Tailscale");
+    svc_rule.program = svc_exe.clone();
+    let svc_info = existing_rule_info_with(
+        &svc_exe,
+        |_| Ok(Some(svc_rule.clone())),
+        |_| Err(TailnetError::TailscaleUnavailable("offline".into())),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        svc_info,
+        ExistingFirewallRule {
+            ip: OLD,
+            matches_service_exe: true,
+        }
+    );
+    // The address is on another adapter now, so the rule lets nobody in there. It is still
+    // ours and can be removed.
+    for (now, matches_service_exe) in [("Tailscale 2", false), ("tailscale", true)] {
+        let info =
+            existing_rule_info_with(&svc_exe, |_| Ok(Some(svc_rule.clone())), |_| Ok(now.into()));
+        let expected = ExistingFirewallRule {
+            ip: OLD,
+            matches_service_exe,
+        };
+        assert_eq!(info.unwrap(), Some(expected), "{now}");
+    }
+    let mut legacy_rule = owned(OLD, "Tailscale");
+    legacy_rule.program = legacy_exe;
+    let legacy_info = existing_rule_info_with(
+        &svc_exe,
+        |_| Ok(Some(legacy_rule.clone())),
+        |_| Err(TailnetError::TailscaleUnavailable("offline".into())),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        legacy_info,
+        ExistingFirewallRule {
+            ip: OLD,
+            matches_service_exe: false,
+        }
+    );
 }

@@ -22,7 +22,7 @@ use windows::Win32::{
     },
 };
 
-pub(crate) static MAGNETIC_SNAP: AtomicBool = AtomicBool::new(true);
+static MAGNETIC_SNAP: AtomicBool = AtomicBool::new(true);
 static DETACH_VK: AtomicU16 = AtomicU16::new(VK_MENU.0);
 const THRESHOLD: i32 = 16;
 const SUBCLASS: usize = 1;
@@ -108,6 +108,11 @@ fn member(hwnd: HWND) -> Option<Member> {
         outer,
         frame: visible_bounds(hwnd)?,
     })
+}
+
+/// Window procedures read this copy of the preference. `Inner::commit_preferences` sets it.
+pub(crate) fn set_enabled(enabled: bool) {
+    MAGNETIC_SNAP.store(enabled, Ordering::Relaxed);
 }
 
 fn should_snap(magnetic: bool, detaching: bool) -> bool {

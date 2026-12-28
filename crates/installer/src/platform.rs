@@ -1,5 +1,6 @@
 use rand::{rngs::OsRng, RngCore};
 use std::{
+    error::Error,
     ffi::{c_void, OsString},
     fs::{self, File, OpenOptions},
     io,
@@ -16,13 +17,14 @@ use std::{
 use windows::{
     core::{w, GUID, HSTRING},
     Win32::{
-        Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL, HWND},
+        Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL, HWND, RECT},
         Globalization::GetUserDefaultUILanguage,
         Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND},
         Security::{
-            GetTokenInformation, IsWellKnownSid, TokenElevation, TokenIntegrityLevel,
-            WinMediumLabelSid, SECURITY_ATTRIBUTES, TOKEN_ELEVATION, TOKEN_MANDATORY_LABEL,
-            TOKEN_QUERY,
+            GetLengthSid, GetTokenInformation, IsWellKnownSid, TokenElevation, TokenElevationType,
+            TokenHasRestrictions, TokenIntegrityLevel, TokenUser, WinHighLabelSid,
+            WinMediumLabelSid, SECURITY_ATTRIBUTES, TOKEN_ELEVATION, TOKEN_INFORMATION_CLASS,
+            TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER,
         },
         System::{
             Com::CoTaskMemFree,
@@ -41,7 +43,21 @@ use windows::{
     },
 };
 
+#[repr(C)]
+#[derive(Default)]
+struct MonitorInfo {
+    size: u32,
+    monitor: RECT,
+    work: RECT,
+    flags: u32,
+}
+
 // Only these APIs are outside the workspace windows feature set.
+#[link(name = "user32")]
+extern "system" {
+    fn GetMonitorInfoW(monitor: isize, info: *mut MonitorInfo) -> i32;
+}
+
 #[link(name = "advapi32")]
 extern "system" {
     fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -352,6 +368,17 @@ impl TempDir {
         Ok(file)
     }
 
+    fn remove_payload(&self) -> io::Result<()> {
+        // Payload staging never needs recursive deletion. Delete only the
+        // original image, by handle.
+        match self.checked_payload(true) {
+            Ok(file) => delete_by_handle(&file),
+            // Deleted in an earlier round.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
     fn remove_profile_contents(&self) -> io::Result<()> {
         // Keep the root pinned while removing its children. Never recursively
         // remove the root by name after releasing its no-delete-share handle.
@@ -377,27 +404,19 @@ impl Drop for TempDir {
             return;
         }
         // A busy WebView2 browser can retain profile files for several seconds
-        // after the controller closes. Return immediately once cleanup succeeds.
-        for _ in 0..150 {
+        // after the controller closes. A virus scan can hold the payload, and the
+        // folder with it, for a moment. Return once cleanup succeeds.
+        let staged = self.payload.is_some();
+        for _ in 0..if staged { 20 } else { 150 } {
             if self.check_dirs().is_err() {
                 return;
             }
-            if self.payload.is_some() {
-                // Payload staging never needs recursive deletion. Delete only
-                // the original image and the empty directory, both by handle.
-                let Ok(file) = self.checked_payload(true) else {
-                    return;
-                };
-                if delete_by_handle(&file).is_ok() {
-                    drop(file);
-                    let _ = delete_by_handle(&self.dir.handle);
-                }
-                return;
-            }
-            match self
-                .remove_profile_contents()
-                .and_then(|_| delete_by_handle(&self.dir.handle))
-            {
+            let emptied = if staged {
+                self.remove_payload()
+            } else {
+                self.remove_profile_contents()
+            };
+            match emptied.and_then(|_| delete_by_handle(&self.dir.handle)) {
                 Ok(()) => return,
                 Err(e) if e.kind() == io::ErrorKind::InvalidData => return,
                 Err(_) => thread::sleep(Duration::from_millis(100)),
@@ -434,6 +453,18 @@ pub fn install_dir() -> Option<PathBuf> {
     Some(folder(&FOLDERID_ProgramFiles)?.join("TailnetDesk"))
 }
 
+/// The part of a monitor that the taskbar leaves free, in physical pixels.
+pub fn work_area(monitor: isize) -> Option<RECT> {
+    let mut info = MonitorInfo {
+        size: size_of::<MonitorInfo>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: The structure has the layout and the size that the call expects. An invalid monitor only fails.
+    let known = unsafe { GetMonitorInfoW(monitor, &mut info) } != 0;
+    (known && info.work.right > info.work.left && info.work.bottom > info.work.top)
+        .then_some(info.work)
+}
+
 pub fn round_window(raw: isize) {
     // SAFETY: The window is live and the attribute takes one preference value.
     unsafe {
@@ -446,33 +477,136 @@ pub fn round_window(raw: isize) {
     }
 }
 
-fn medium_shell() -> windows::core::Result<bool> {
-    // SAFETY: Only query the interactive shell. Close both handles even on
-    // query failure. The aligned buffer owns the SID for the duration of use.
+/// How the desktop of the signed-in user runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shell {
+    Medium,
+    /// UAC is off, or this is the built-in Administrator: every app there is elevated.
+    /// The wizard has the same account and the same rights.
+    Elevated,
+    Unknown,
+}
+
+/// Aligned for every token structure.
+type TokenBuffer = [u64; 32];
+
+/// Windows writes a structure whose SID pointer leads into `buf` itself. So the caller
+/// owns the buffer and must neither move nor copy it while it uses the SID.
+///
+/// # Safety
+/// `token` must be a live token handle with `TOKEN_QUERY`.
+unsafe fn token_info(
+    token: HANDLE,
+    class: TOKEN_INFORMATION_CLASS,
+    buf: &mut TokenBuffer,
+) -> windows::core::Result<()> {
+    // Windows takes `TokenElevation` only with exactly the size of its number.
+    let size = if class == TokenElevation {
+        size_of::<TOKEN_ELEVATION>()
+    } else {
+        size_of_val(buf)
+    };
+    let mut len = 0;
+    GetTokenInformation(
+        token,
+        class,
+        Some(buf.as_mut_ptr().cast()),
+        size as u32,
+        &mut len,
+    )
+}
+
+/// What decides how much an app may do that starts with this token.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Rights {
+    account: Vec<u8>,
+    medium: bool,
+    high: bool,
+    elevation: [u64; 2],
+    /// Privileges or groups were taken away.
+    filtered: bool,
+}
+
+/// # Safety
+/// `token` must be a live token handle with `TOKEN_QUERY`.
+unsafe fn rights(token: HANDLE) -> windows::core::Result<Rights> {
+    let number = |class| {
+        let mut buf: TokenBuffer = [0; 32];
+        token_info(token, class, &mut buf).map(|()| buf[0])
+    };
+    // The buffers stay in place while the SIDs in them are used.
+    let mut label: TokenBuffer = [0; 32];
+    let mut user: TokenBuffer = [0; 32];
+    token_info(token, TokenIntegrityLevel, &mut label)?;
+    token_info(token, TokenUser, &mut user)?;
+    let label = (*label.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
+    let user = (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+    let more = || -> windows::core::Result<[u64; 3]> {
+        Ok([
+            number(TokenElevation)?,
+            number(TokenElevationType)?,
+            number(TokenHasRestrictions)?,
+        ])
+    };
+    // Only an elevated desktop needs these. Unknown ones count as filtered there, and a
+    // normal desktop starts the app without them.
+    let [elevated, kind, filtered] = more().unwrap_or([0, 0, 1]);
+    Ok(Rights {
+        account: std::slice::from_raw_parts(user.0.cast::<u8>(), GetLengthSid(user) as usize)
+            .to_vec(),
+        medium: IsWellKnownSid(label, WinMediumLabelSid).as_bool(),
+        high: IsWellKnownSid(label, WinHighLabelSid).as_bool(),
+        elevation: [elevated, kind],
+        filtered: filtered != 0,
+    })
+}
+
+/// An app that the wizard starts itself must not get more than the desktop has.
+fn desktop(shell: &Rights, own: &Rights) -> Shell {
+    if shell.medium {
+        Shell::Medium
+    } else if shell.high && !shell.filtered && shell == own {
+        Shell::Elevated
+    } else {
+        Shell::Unknown
+    }
+}
+
+fn shell() -> windows::core::Result<Shell> {
+    // SAFETY: Only query the interactive shell and this process. Close every handle even
+    // on query failure.
     unsafe {
         let mut pid = 0;
         let hwnd = GetShellWindow();
         if hwnd.is_invalid() || GetWindowThreadProcessId(hwnd, Some(&mut pid)) == 0 || pid == 0 {
-            return Ok(false);
+            return Ok(Shell::Unknown);
         }
+        let read = |process: HANDLE| -> windows::core::Result<Rights> {
+            let mut token = HANDLE::default();
+            OpenProcessToken(process, TOKEN_QUERY, &mut token)?;
+            let rights = rights(token);
+            let _ = CloseHandle(token);
+            rights
+        };
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)?;
-        let mut token = HANDLE::default();
-        let opened = OpenProcessToken(process, TOKEN_QUERY, &mut token);
+        let shell = read(process);
         let _ = CloseHandle(process);
-        opened?;
-        let mut buf = [0u64; 32];
-        let mut len = 0;
-        let result = GetTokenInformation(
-            token,
-            TokenIntegrityLevel,
-            Some(buf.as_mut_ptr().cast()),
-            size_of_val(&buf) as u32,
-            &mut len,
-        );
-        let _ = CloseHandle(token);
-        result?;
-        let label = &*buf.as_ptr().cast::<TOKEN_MANDATORY_LABEL>();
-        Ok(IsWellKnownSid(label.Label.Sid, WinMediumLabelSid).as_bool())
+        Ok(desktop(&shell?, &read(GetCurrentProcess())?))
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Launch {
+    Direct,
+    ThroughShell,
+}
+
+/// Never an elevated app on a normal desktop, and never when the desktop is unknown.
+fn launch_route(elevated: bool, shell: Shell) -> Option<Launch> {
+    match (elevated, shell) {
+        (false, _) | (true, Shell::Elevated) => Some(Launch::Direct),
+        (true, Shell::Medium) => Some(Launch::ThroughShell),
+        (true, Shell::Unknown) => None,
     }
 }
 
@@ -484,10 +618,13 @@ pub fn launch() -> bool {
     if !app.is_file() {
         return false;
     }
-    match elevated() {
-        Ok(false) => return Command::new(app).current_dir(dir).spawn().is_ok(),
-        Ok(true) if medium_shell().unwrap_or(false) => {}
-        _ => return false,
+    let Ok(elevated) = elevated() else {
+        return false;
+    };
+    match launch_route(elevated, shell().unwrap_or(Shell::Unknown)) {
+        Some(Launch::Direct) => return Command::new(app).current_dir(dir).spawn().is_ok(),
+        Some(Launch::ThroughShell) => {}
+        None => return false,
     }
     // Only a manually elevated wizard must delegate to the user's shell.
     let Some(root) = folder(&FOLDERID_Windows) else {
@@ -500,15 +637,38 @@ pub fn launch() -> bool {
         .is_ok()
 }
 
-pub fn unavailable() {
-    let text = match system_language() {
+/// `PinnedDir::ancestors` refuses a temporary folder behind a link or on the network.
+fn is_folder_error(error: &(dyn Error + 'static)) -> bool {
+    error
+        .downcast_ref::<io::Error>()
+        .is_some_and(|e| e.kind() == io::ErrorKind::InvalidData)
+}
+
+fn folder_text(language: &str, temp: &Path) -> String {
+    let text = match language {
+        "ko" => "임시 폴더가 다른 위치로 연결되어 있거나 네트워크에 있어 설치를 시작할 수 없습니다. TEMP와 TMP 환경 변수를 이 PC의 일반 폴더로 바꾼 뒤 다시 실행하세요.",
+        "zh" => "临时文件夹链接到其他位置或位于网络上，因此无法开始安装。请将 TEMP 和 TMP 环境变量改为此电脑上的普通文件夹，然后重新运行。",
+        "ja" => "一時フォルダーが別の場所へのリンクか、ネットワーク上にあるため、セットアップを開始できません。TEMP と TMP の環境変数をこの PC の通常のフォルダーに変更してから、もう一度実行してください。",
+        _ => "Setup cannot start because the temporary folder is a link to another place or is on the network. Set the TEMP and TMP environment variables to a normal folder on this PC, then run setup again.",
+    };
+    format!("{text}\n\n{}", temp.display())
+}
+
+pub fn unavailable(error: &(dyn Error + 'static)) {
+    if is_folder_error(error) {
+        return error_box(&folder_text(system_language(), &std::env::temp_dir()));
+    }
+    error_box(match system_language() {
         "ko" => "설치 화면을 열 수 없습니다. WebView2 런타임과 임시 폴더 권한을 확인하세요.",
         "zh" => "无法打开安装窗口。请检查 WebView2 运行时和临时文件夹权限。",
         "ja" => {
             "セットアップを開けません。WebView2 ランタイムと一時フォルダーの権限をご確認ください。"
         }
         _ => "Cannot open setup. Check the WebView2 Runtime and temporary folder permissions.",
-    };
+    });
+}
+
+fn error_box(text: &str) {
     // SAFETY: Both strings remain live throughout the modal call.
     unsafe {
         let _ = MessageBoxW(
@@ -517,6 +677,138 @@ pub fn unavailable() {
             w!("TailnetDesk"),
             MB_OK | MB_ICONERROR,
         );
+    }
+}
+
+#[test]
+fn elevated_wizard_launches_directly_only_on_an_elevated_desktop() {
+    for shell in [Shell::Medium, Shell::Elevated, Shell::Unknown] {
+        assert_eq!(launch_route(false, shell), Some(Launch::Direct));
+    }
+    assert_eq!(launch_route(true, Shell::Elevated), Some(Launch::Direct));
+    assert_eq!(
+        launch_route(true, Shell::Medium),
+        Some(Launch::ThroughShell)
+    );
+    assert_eq!(launch_route(true, Shell::Unknown), None);
+}
+
+#[test]
+fn only_a_desktop_with_the_same_unfiltered_rights_counts_as_elevated() {
+    let own = Rights {
+        account: vec![1],
+        medium: false,
+        high: true,
+        elevation: [1, 1],
+        filtered: false,
+    };
+    let but = |change: fn(&mut Rights)| {
+        let mut rights = own.clone();
+        change(&mut rights);
+        rights
+    };
+    assert_eq!(desktop(&own, &own), Shell::Elevated);
+    for other in [
+        but(|r| r.account = vec![2]),
+        but(|r| r.high = false),
+        but(|r| r.elevation = [0, 1]),
+        but(|r| r.elevation = [1, 2]),
+        but(|r| r.filtered = true),
+    ] {
+        assert_eq!(desktop(&other, &own), Shell::Unknown, "{other:?}");
+        assert_eq!(desktop(&own, &other), Shell::Unknown, "{other:?}");
+    }
+    let filtered = but(|r| r.filtered = true);
+    assert_eq!(desktop(&filtered, &filtered), Shell::Unknown);
+    let medium = but(|r| (r.medium, r.high) = (true, false));
+    assert_eq!(desktop(&medium, &own), Shell::Medium);
+}
+
+#[test]
+fn the_rights_come_from_the_real_tokens() {
+    use windows::Win32::Security::{CreateRestrictedToken, DISABLE_MAX_PRIVILEGE, TOKEN_DUPLICATE};
+    // SAFETY: Only reads the token of this process and a filtered copy of it.
+    unsafe {
+        let (mut token, mut copy) = (HANDLE::default(), HANDLE::default());
+        let access = TOKEN_QUERY | TOKEN_DUPLICATE;
+        OpenProcessToken(GetCurrentProcess(), access, &mut token).unwrap();
+        CreateRestrictedToken(token, DISABLE_MAX_PRIVILEGE, None, None, None, &mut copy).unwrap();
+        let (own, cut) = (rights(token).unwrap(), rights(copy).unwrap());
+        CloseHandle(copy).unwrap();
+        CloseHandle(token).unwrap();
+        assert_eq!(own.elevation[0] != 0, elevated().unwrap());
+        // Windows knows no type 0: that is what stays if the query fails.
+        assert!(own.elevation[1] != 0 && cut.elevation[1] != 0);
+        assert!(cut.filtered);
+        assert_eq!((&cut.account, cut.high), (&own.account, own.high));
+        assert_ne!(desktop(&cut, &own), Shell::Elevated);
+        // No desktop at all, or a wizard without full rights: never "elevated".
+        if GetShellWindow().is_invalid() || !own.high || own.filtered {
+            assert_ne!(shell().unwrap(), Shell::Elevated);
+        } else {
+            shell().unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_token_sid_lies_in_the_buffer_of_the_caller() {
+    // SAFETY: Only reads the token of this process; the buffers stay in place.
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).unwrap();
+        let mut user: TokenBuffer = [0; 32];
+        let mut label: TokenBuffer = [0; 32];
+        token_info(token, TokenUser, &mut user).unwrap();
+        token_info(token, TokenIntegrityLevel, &mut label).unwrap();
+        CloseHandle(token).unwrap();
+        for (buf, sid) in [
+            (&user, (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid),
+            (
+                &label,
+                (*label.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid,
+            ),
+        ] {
+            assert!(buf.as_ptr_range().contains(&sid.0.cast_const().cast()));
+        }
+    }
+}
+
+#[test]
+fn a_linked_or_remote_temporary_folder_is_named_as_the_cause() {
+    // Not a TempDir: that one keeps its folder locked against being opened as a parent.
+    let base = std::env::temp_dir().join(format!("tnd-setup-link-{:016x}", OsRng.next_u64()));
+    let (real, link) = (base.join("real"), base.join("link"));
+    fs::create_dir_all(&real).unwrap();
+    assert!(Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .args([&link, &real])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let create = |root: &Path| -> Box<dyn Error> {
+        TempDir::create(root.to_owned(), "test", false)
+            .err()
+            .unwrap()
+            .into()
+    };
+    assert!(is_folder_error(create(&link).as_ref()));
+    assert!(is_folder_error(create(&link.join("below")).as_ref()));
+    assert!(is_folder_error(
+        create(Path::new(r"\\server\share\temp")).as_ref()
+    ));
+    // Anything else keeps the general text.
+    assert!(!is_folder_error(create(&real.join("missing")).as_ref()));
+    let other: Box<dyn Error> = "Program Files unavailable".into();
+    assert!(!is_folder_error(other.as_ref()));
+    fs::remove_dir(&link).unwrap();
+    fs::remove_dir_all(&base).unwrap();
+
+    let texts = ["ko", "en", "zh", "ja"].map(|l| folder_text(l, &link));
+    for (i, text) in texts.iter().enumerate() {
+        assert!(text.contains("TEMP") && text.ends_with(&link.display().to_string()));
+        assert!(!texts[..i].contains(text));
     }
 }
 
@@ -577,7 +869,38 @@ fn staged_payload_stays_locked_and_is_removed_by_identity() {
     assert!(fs::remove_file(&path).is_err());
     assert!(fs::rename(&root, root.with_extension("other")).is_err());
     drop((image, launch_guard, dir));
-    assert!(!root.exists());
+    assert!(gone(&root));
+}
+
+/// A deleted folder keeps its name until every program has closed it. A folder
+/// that was never deleted still fails the test.
+#[cfg(test)]
+fn gone(path: &Path) -> bool {
+    (0..100).any(|_| {
+        let gone = !path.exists();
+        if !gone {
+            thread::sleep(Duration::from_millis(20));
+        }
+        gone
+    })
+}
+
+#[test]
+fn a_payload_that_is_open_elsewhere_for_a_moment_leaves_no_folder() {
+    let mut dir = TempDir::webview().unwrap();
+    let root = dir.path().to_owned();
+    drop(dir.create_payload().unwrap());
+    let other = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .open(dir.payload_path())
+        .unwrap();
+    let holder = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(200));
+        drop(other);
+    });
+    drop(dir);
+    holder.join().unwrap();
+    assert!(gone(&root));
 }
 
 #[test]

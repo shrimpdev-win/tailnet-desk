@@ -8,17 +8,42 @@ use bytes::{Buf, BufMut};
 pub const MAX_FILE_CHUNK_BYTES: usize = 256 * 1024;
 const OFFSET_LEN: usize = 8;
 
-/// Both host actions depend on transfer support and live desktop state.
+/// These host actions depend on transfer support and live desktop state.
 pub fn restrict_file_extensions(base: &[String], extra: &mut Vec<String>) {
     if !base.iter().any(|e| e == crate::EXT_FILE_TRANSFER)
         || !base.iter().any(|e| e == crate::EXT_DESKTOP_STATE)
     {
-        extra.retain(|e| e != crate::EXT_HOST_FILE_PICKER && e != crate::EXT_REMOTE_FILE_REVEAL);
+        extra.retain(|e| {
+            e != crate::EXT_HOST_FILE_PICKER
+                && e != crate::EXT_REMOTE_FILE_REVEAL
+                && e != crate::EXT_REMOTE_FILE_HANDOFF
+        });
     }
 }
 
 /// Safe, stable values for the existing FileAccept/FileComplete reason field.
 /// Never pass arbitrary peer text, local paths or OS details to the other side.
+/// What a host answers to `RequestClipboard` when it sends no content. Released
+/// viewers show these as a refused operation. Older hosts do not answer at all.
+pub mod clipboard_answer {
+    use crate::{ErrorCode, WireMessage};
+
+    pub const NOTHING: &str = "Clipboard has nothing to share";
+    pub const BUSY: &str = "Clipboard busy";
+    pub const REFUSED: &str = "Clipboard unavailable";
+
+    pub fn message(answer: &str) -> WireMessage {
+        WireMessage::Error {
+            code: match answer {
+                NOTHING => ErrorCode::Internal,
+                BUSY => ErrorCode::RateLimited,
+                _ => ErrorCode::DesktopAccessDenied,
+            },
+            message: answer.into(),
+        }
+    }
+}
+
 pub mod transfer_reason {
     pub const BUSY: &str = "File transfer busy";
     pub const DESKTOP: &str = "File receive requires control";
@@ -60,6 +85,28 @@ pub mod transfer_reason {
             "Unsafe file name" | "Cannot open destination directory" => DESTINATION,
             _ => reveal_from_wire(Some(error)),
         }
+    }
+
+    pub const FILE_MISSING: &str = "Received file no longer exists";
+    pub const COPY_FAILED: &str = "Cannot copy the remote path";
+    pub const NOT_DROPPED: &str = "Nothing here accepts the file";
+    pub const DROP_FAILED: &str = "Cannot drop the file";
+
+    pub fn hand_off_from_wire(reason: Option<&str>) -> &'static str {
+        [
+            DESKTOP,
+            USER,
+            BUSY,
+            DESTINATION,
+            UNKNOWN,
+            RATE_LIMITED,
+            FILE_MISSING,
+            COPY_FAILED,
+            NOT_DROPPED,
+        ]
+        .into_iter()
+        .find(|code| Some(*code) == reason)
+        .unwrap_or(DROP_FAILED)
     }
 
     pub fn from_wire(reason: Option<&str>, accepted: bool) -> &'static str {
@@ -234,7 +281,8 @@ pub fn encode_file_chunk(offset: u64, data: &[u8]) -> Result<Vec<u8>, ProtocolEr
     Ok(wire)
 }
 
-pub fn decode_file_chunk(wire_bytes: &[u8]) -> Result<(u64, Vec<u8>, usize), ProtocolError> {
+/// Zero-copy counterpart to [`decode_file_chunk`], borrowing the payload slice from `wire_bytes`.
+pub fn decode_file_chunk_ref(wire_bytes: &[u8]) -> Result<(u64, &[u8], usize), ProtocolError> {
     let (h, mut body) = split(wire_bytes)?;
     if h.kind != FrameKind::FileData {
         return Err(ProtocolError::InvalidFrameKind(h.kind as u8));
@@ -244,9 +292,10 @@ pub fn decode_file_chunk(wire_bytes: &[u8]) -> Result<(u64, Vec<u8>, usize), Pro
     }
     let offset = body.get_u64();
     check_chunk(offset, body.len())?;
-    Ok((
-        offset,
-        body.to_vec(),
-        FRAME_HEADER_LEN + OFFSET_LEN + body.len(),
-    ))
+    Ok((offset, body, FRAME_HEADER_LEN + OFFSET_LEN + body.len()))
+}
+
+pub fn decode_file_chunk(wire_bytes: &[u8]) -> Result<(u64, Vec<u8>, usize), ProtocolError> {
+    let (offset, body, consumed) = decode_file_chunk_ref(wire_bytes)?;
+    Ok((offset, body.to_vec(), consumed))
 }

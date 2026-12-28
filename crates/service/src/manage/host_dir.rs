@@ -1,6 +1,6 @@
 //! Protected `%ProgramData%\TailnetDesk` storage directory creation and ACL hardening.
 
-use super::{stage, ManageError};
+use super::{is_io_access_denied, stage, ManageError};
 use crate::store::SYSTEM_DIR_SDDL;
 use std::{
     fs::OpenOptions,
@@ -8,11 +8,11 @@ use std::{
     path::{Path, PathBuf},
 };
 use windows::{
-    core::{w, HSTRING},
+    core::{w, GUID, HSTRING},
     Win32::{
         Foundation::{
-            CloseHandle, GetLastError, LocalFree, BOOL, ERROR_ALREADY_EXISTS, ERROR_SUCCESS,
-            HANDLE, HLOCAL, LUID,
+            CloseHandle, GetLastError, LocalFree, BOOL, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS,
+            ERROR_NOT_ALL_ASSIGNED, ERROR_SUCCESS, HANDLE, HLOCAL, LUID,
         },
         Security::{
             AdjustTokenPrivileges,
@@ -43,19 +43,23 @@ use windows::{
 
 const INITIAL_HOST_DIR_SDDL: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
 
-pub fn program_data_dir() -> Result<PathBuf, ManageError> {
+pub(super) fn known_folder(id: &GUID) -> Result<PathBuf, ManageError> {
     // SAFETY: SHGetKnownFolderPath allocates a UTF-16 string freed via CoTaskMemFree.
     let raw = unsafe {
-        let ptr = SHGetKnownFolderPath(&FOLDERID_ProgramData, KF_FLAG_DEFAULT, None)
-            .map_err(|e| ManageError::failed(format!("Invalid ProgramData root: {e}")))?;
+        let ptr = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None)
+            .map_err(|e| ManageError::failed(format!("Invalid known folder: {e}")))?;
         let text = ptr.to_string();
         CoTaskMemFree(Some(ptr.0.cast()));
-        text.map_err(|_| ManageError::failed("Invalid ProgramData root"))?
+        text.map_err(|_| ManageError::failed("Invalid known folder"))?
     };
     if raw.is_empty() {
-        return Err(ManageError::failed("Invalid ProgramData root"));
+        return Err(ManageError::failed("Invalid known folder"));
     }
-    let path = PathBuf::from(raw);
+    Ok(PathBuf::from(raw))
+}
+
+pub fn program_data_dir() -> Result<PathBuf, ManageError> {
+    let path = known_folder(&FOLDERID_ProgramData)?;
     stage::ensure_existing_dir_not_reparse(&path)
         .map_err(|_| ManageError::failed("Invalid ProgramData root"))?;
     Ok(path)
@@ -77,7 +81,13 @@ impl RestorePrivilegeGuard {
                 TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
                 &mut token,
             )
-            .map_err(|e| ManageError::failed(format!("cannot open process token: {e}")))?;
+            .map_err(|e| {
+                if e.code() == ERROR_ACCESS_DENIED.to_hresult() {
+                    ManageError::access_or_policy(format!("cannot open process token: {e}"))
+                } else {
+                    ManageError::failed(format!("cannot open process token: {e}"))
+                }
+            })?;
         }
 
         let mut luid = LUID::default();
@@ -120,6 +130,12 @@ impl RestorePrivilegeGuard {
             // SAFETY: Close owned token handle on failure.
             unsafe {
                 let _ = CloseHandle(token);
+            }
+            if matches!(last_err, ERROR_ACCESS_DENIED | ERROR_NOT_ALL_ASSIGNED) {
+                return Err(ManageError::access_or_policy(format!(
+                    "cannot enable SeRestorePrivilege ({})",
+                    last_err.0
+                )));
             }
             return Err(ManageError::failed(format!(
                 "cannot enable SeRestorePrivilege ({})",
@@ -205,6 +221,11 @@ pub fn secure_host_directory(path: &Path) -> Result<(), ManageError> {
             match created {
                 Ok(()) => {}
                 Err(e) if e.code() == ERROR_ALREADY_EXISTS.to_hresult() => {}
+                Err(e) if e.code() == ERROR_ACCESS_DENIED.to_hresult() => {
+                    return Err(ManageError::access_or_policy(format!(
+                        "cannot create host storage directory: {e}"
+                    )));
+                }
                 Err(e) => {
                     return Err(ManageError::failed(format!(
                         "cannot create host storage directory: {e}"
@@ -226,7 +247,13 @@ pub fn secure_host_directory(path: &Path) -> Result<(), ManageError> {
         .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
         .open(path)
-        .map_err(|e| ManageError::failed(format!("cannot open host storage directory: {e}")))?;
+        .map_err(|e| {
+            if is_io_access_denied(&e) {
+                ManageError::access_or_policy(format!("cannot open host storage directory: {e}"))
+            } else {
+                ManageError::failed(format!("cannot open host storage directory: {e}"))
+            }
+        })?;
 
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: dir handle is live for the duration of the query.
@@ -237,7 +264,7 @@ pub fn secure_host_directory(path: &Path) -> Result<(), ManageError> {
     if (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY.0 | FILE_ATTRIBUTE_REPARSE_POINT.0))
         != FILE_ATTRIBUTE_DIRECTORY.0
     {
-        return Err(ManageError::failed("Redirected host storage"));
+        return Err(ManageError::access_or_policy("Redirected host storage"));
     }
 
     let mut current_sd = PSECURITY_DESCRIPTOR::default();
@@ -255,13 +282,17 @@ pub fn secure_host_directory(path: &Path) -> Result<(), ManageError> {
             Some(&mut current_sd),
         )
         .ok()
-        .map_err(|e| ManageError::failed(format!("cannot query host storage owner: {e}")))?;
+        .map_err(|e| {
+            ManageError::access_or_policy(format!("cannot query host storage owner: {e}"))
+        })?;
         let trusted = !current_owner.0.is_null()
             && (IsWellKnownSid(current_owner, WinLocalSystemSid).as_bool()
                 || IsWellKnownSid(current_owner, WinBuiltinAdministratorsSid).as_bool());
         let _ = LocalFree(HLOCAL(current_sd.0));
         if !trusted {
-            return Err(ManageError::failed("Untrusted host storage owner"));
+            return Err(ManageError::access_or_policy(
+                "Untrusted host storage owner",
+            ));
         }
     }
 
@@ -308,7 +339,9 @@ pub fn secure_host_directory(path: &Path) -> Result<(), ManageError> {
                 None,
             )
             .ok()
-            .map_err(|e| ManageError::failed(format!("cannot set host storage ACL: {e}")));
+            .map_err(|e| {
+                ManageError::access_or_policy(format!("cannot set host storage ACL: {e}"))
+            });
             let restore_res = guard.restore();
             set_res?;
             restore_res

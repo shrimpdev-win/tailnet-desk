@@ -1,6 +1,7 @@
 /* KeyboardEvent.code → Windows 하드웨어 스캔코드(Set 1) + extended 플래그.
  * 레이아웃과 무관한 물리 키 기준이라 원격 PC의 한글/영문 IME가 그대로 처리합니다.
  * - Lang1(한/영)  → VK_HANGUL 0x15 (scancode 0x72) · Lang2(한자) → VK_HANJA 0x19 (scancode 0x71)
+ * - Pause         → VK_PAUSE 0x13 (scancode 0x45는 Num Lock과 같음)
  * - AltRight      → E0 38 (원격 한국어 레이아웃에서는 OS가 한/영으로 해석)
  * - ControlRight  → E0 1D (원격 레이아웃에서 한자 키로 해석될 수 있음) */
 (function (root) {
@@ -30,7 +31,8 @@
   add('KanaMode', 0x70); add('Convert', 0x79); add('NonConvert', 0x7b);
   // Extended (E0 접두)
   add('NumpadEnter', 0x1c, true); add('ControlRight', 0x1d, true); add('NumpadDivide', 0x35, true);
-  add('PrintScreen', 0x37, true); add('AltRight', 0x38, true); add('Pause', 0x45, false);
+  add('PrintScreen', 0x37, true); add('AltRight', 0x38, true);
+  add('Pause', 0x45, false, 0x13); // Num Lock도 0x45라서 VK_PAUSE로 구분한다
   add('Home', 0x47, true); add('ArrowUp', 0x48, true); add('PageUp', 0x49, true);
   add('ArrowLeft', 0x4b, true); add('ArrowRight', 0x4d, true); add('End', 0x4f, true);
   add('ArrowDown', 0x50, true); add('PageDown', 0x51, true); add('Insert', 0x52, true); add('Delete', 0x53, true);

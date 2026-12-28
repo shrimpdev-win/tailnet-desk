@@ -84,7 +84,7 @@
         on: { change() { draft.detach = detach.value; refresh(); } } },
       keys.detachKeys.map(key => h('option', { attrs: { value: key }, text: t('{key}+드래그', { key }) })));
       const list = h('div', { class: 'sk-list pop-scroll' }, [
-        row('toolbar'), row('cycle'), row('move'), details, row('dock'), row('search'),
+        row('toolbar'), row('cycle'), row('move'), details, row('dock'), row('search'), row('disconnect'),
         h('label', { class: 'sk-row' }, [h('span', { text: keys.name('detach') }), detach]),
       ]);
       function refresh(error, notice) {
@@ -116,6 +116,9 @@
       }
       function assign(id, key) {
         if (!key) { refresh(t('키를 인식하지 못했습니다. 다시 눌러 주세요.')); return; }
+        if (id === 'disconnect' && keys.modifiersOnly(key)) { refresh(t('연결 끊기는 Ctrl · Alt · Shift · Win만으로 지정할 수 없습니다. 다른 키와 함께 누르세요.')); return; }
+        const reserved = keys.reservedName(key);
+        if (reserved) { refresh(conflict(reserved)); return; }
         const other = Object.keys(draft).find(k => k !== 'detach' && k !== id && draft[k] === key);
         if (other) { refresh(conflict(keys.name(other))); return; }
         draft[id] = key;

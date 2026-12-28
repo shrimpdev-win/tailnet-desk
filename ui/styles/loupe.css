@@ -1,0 +1,167 @@
+/* 4K 확대 렌즈(Loupe) — 뷰어 전용 비간섭 돋보기 오버레이.
+ * CSP(style-src 'self'): 좌표(--td-loupe-x / --td-loupe-y)는 이 외부 스타일시트의
+ * .td-loupe CSSStyleRule 에만 기록해 DOM [style] 속성 0건을 유지합니다.
+ * 모양(square · rounded · circle)과 크기(sm · md · lg)는 data-* 속성으로 제어합니다. */
+
+:root,
+[data-theme="dark"] {
+  --td-loupe-bg: #0b0e14;
+  --td-loupe-rim: rgb(255 255 255 / 26%);
+  --td-loupe-contour: rgb(0 0 0 / 64%);
+  --td-loupe-shadow: 0 22px 48px -12px rgb(0 0 0 / 76%), 0 2px 6px rgb(0 0 0 / 44%);
+  --td-loupe-cross: rgb(255 255 255 / 78%);
+  --td-loupe-cross-shadow: 0 0 2px rgb(0 0 0 / 92%);
+  --td-loupe-badge-bg: rgba(14, 16, 20, 0.92);
+  --td-loupe-badge-fg: var(--text-strong, #f9fafb);
+  --td-loupe-badge-edge: rgb(255 255 255 / 16%);
+}
+
+[data-theme="light"] {
+  --td-loupe-bg: #0f131b;
+  --td-loupe-rim: rgb(255 255 255 / 88%);
+  --td-loupe-contour: rgb(15 23 42 / 26%);
+  --td-loupe-shadow: 0 20px 44px -12px rgb(15 23 42 / 34%), 0 2px 6px rgb(15 23 42 / 14%);
+  --td-loupe-cross: rgb(255 255 255 / 82%);
+  --td-loupe-cross-shadow: 0 0 2px rgb(0 0 0 / 92%);
+  --td-loupe-badge-bg: rgba(14, 16, 20, 0.92);
+  --td-loupe-badge-fg: #f9fafb;
+  --td-loupe-badge-edge: rgb(255 255 255 / 18%);
+}
+
+.td-loupe {
+  --td-loupe-x: -9999px;
+  --td-loupe-y: -9999px;
+  --td-loupe-w: 304px;
+  --td-loupe-h: 184px;
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 45;
+  width: var(--td-loupe-w);
+  height: var(--td-loupe-h);
+  transform: translate3d(var(--td-loupe-x), var(--td-loupe-y), 0);
+  pointer-events: none;
+  user-select: none;
+  overflow: hidden;
+  border-radius: 4px;
+  background: var(--td-loupe-bg);
+  box-shadow: 0 0 0 1px var(--td-loupe-rim), 0 0 0 2px var(--td-loupe-contour), var(--td-loupe-shadow);
+  will-change: transform;
+  contain: layout paint style;
+}
+
+.td-loupe[hidden] {
+  display: none !important;
+}
+
+/* 모양 3종 (기본: square 4px) */
+.td-loupe[data-shape="square"] {
+  border-radius: 4px;
+}
+
+.td-loupe[data-shape="rounded"] {
+  border-radius: 14px;
+}
+
+.td-loupe[data-shape="circle"] {
+  border-radius: 50%;
+}
+
+/* 크기 3종 — 사각/라운드 사각 */
+.td-loupe[data-size="sm"] {
+  --td-loupe-w: 240px;
+  --td-loupe-h: 150px;
+}
+
+.td-loupe[data-size="md"] {
+  --td-loupe-w: 304px;
+  --td-loupe-h: 184px;
+}
+
+.td-loupe[data-size="lg"] {
+  --td-loupe-w: 384px;
+  --td-loupe-h: 232px;
+}
+
+/* 크기 3종 — 원형 */
+.td-loupe[data-shape="circle"][data-size="sm"] {
+  --td-loupe-w: 184px;
+  --td-loupe-h: 184px;
+}
+
+.td-loupe[data-shape="circle"][data-size="md"] {
+  --td-loupe-w: 224px;
+  --td-loupe-h: 224px;
+}
+
+.td-loupe[data-shape="circle"][data-size="lg"] {
+  --td-loupe-w: 280px;
+  --td-loupe-h: 280px;
+}
+
+.td-loupe-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+/* 중앙 헤어라인 십자선 */
+.td-loupe-cross {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 15px;
+  height: 15px;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+}
+
+.td-loupe-cross::before,
+.td-loupe-cross::after {
+  content: "";
+  position: absolute;
+  background: var(--td-loupe-cross);
+  box-shadow: var(--td-loupe-cross-shadow);
+}
+
+.td-loupe-cross::before {
+  top: 0;
+  left: 7px;
+  width: 1px;
+  height: 15px;
+}
+
+.td-loupe-cross::after {
+  top: 7px;
+  left: 0;
+  width: 15px;
+  height: 1px;
+}
+
+/* 조용한 배율 배지 (2.0× · tabular-nums) */
+.td-loupe-badge {
+  position: absolute;
+  bottom: 8px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 18px;
+  padding: 0 7px;
+  border-radius: 999px;
+  background: var(--td-loupe-badge-bg);
+  color: var(--td-loupe-badge-fg);
+  box-shadow: inset 0 0 0 1px var(--td-loupe-badge-edge);
+  font: 600 10.5px/1 var(--mono, "Cascadia Mono", Consolas, ui-monospace, monospace);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .td-loupe {
+    transition: none !important;
+  }
+}

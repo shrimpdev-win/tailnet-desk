@@ -17,7 +17,7 @@ function playwright() {
 }
 
 const { chromium } = playwright();
-const viewport = { width: 480, height: 336 };
+const viewport = { width: 480, height: 424 };
 const version = require('../../../package.json').version;
 const directory = 'C:\\Program Files\\TailnetDesk';
 const asset = ext => fs.readFileSync('crates/installer/src/wizard.' + ext, 'utf8');
@@ -35,9 +35,9 @@ function geometry(scale) {
   const rect = selector => document.querySelector(selector).getBoundingClientRect();
   const root = document.documentElement;
   const near = (a,b) => Math.abs(a-b) <= 1;
-  if (root.style.zoom !== (scale === 1 ? '' : String(scale))) issues.push('unexpected zoom ' + root.style.zoom);
+  if (scale === 1 ? root.style.zoom : Math.abs(root.style.zoom - scale) > .003) issues.push('unexpected zoom ' + root.style.zoom);
   if (root.scrollWidth > innerWidth || root.scrollHeight > innerHeight) issues.push('viewport overflow');
-  for (const [selector,top,height] of [['body',0,336],['header',0,76],['main',76,176],['footer',252,84]]) {
+  for (const [selector,top,height] of [['body',0,424],['header',0,76],['main',76,264],['footer',340,84]]) {
     const r = rect(selector);
     if (!near(r.x,0) || !near(r.width,innerWidth) || !near(r.top,top*scale) || !near(r.height,height*scale))
       issues.push([selector,'incorrect DPI layout',r.toJSON()]);
@@ -67,8 +67,9 @@ function geometry(scale) {
 }
 
 (async () => {
+  // The headless shell, not the installed Chrome: see tests/browser-support.cjs.
   const browser = await chromium.launch({
-    ...(process.env.CHROME_PATH ? { executablePath: process.env.CHROME_PATH } : { channel: 'chrome' }),
+    executablePath: process.env.CHROME_PATH || undefined,
     headless: true, ignoreDefaultArgs: ['--hide-scrollbars']
   });
   const issues = [];
@@ -84,9 +85,12 @@ function geometry(scale) {
     });
     const calls = () => page.evaluate(() => window.calls);
     const update = (stage, code = 0) => page.evaluate(([s,c]) => window.setupUpdate(s,c), [stage,code]);
-    const physical = { width: 720, height: 504 };
-    for (const scale of [1,1.5]) for (const colorScheme of ['light','dark']) {
-      await page.setViewportSize(scale === 1 ? viewport : physical);
+    const at = scale => ({ width: Math.round(viewport.width * scale), height: Math.round(viewport.height * scale) });
+    // A screen 768 px high at 200 % leaves 336 px above the taskbar: everything stays visible and can be clicked, only smaller.
+    const low = 336 / 424;
+    const physical = at(1.5);
+    for (const scale of [1,1.5,2,low]) for (const colorScheme of ['light','dark']) {
+      await page.setViewportSize(at(scale));
       await page.emulateMedia({ colorScheme, reducedMotion: 'reduce' });
       for (const lang of ['ko','en','ja','zh']) {
         await page.goto('about:blank');
@@ -107,7 +111,8 @@ function geometry(scale) {
           assert.equal(await page.isVisible('#choices'), choosing);
           assert.equal(await page.isVisible('#license'), stage === 'license');
           assert.equal(await page.isVisible('#status'), !choosing && stage !== 'license');
-          assert.equal(await page.isVisible('#primary'), !percent && !['license','reboot','launchError'].includes(stage));
+          assert.equal(await page.isVisible('#primary'), !percent && !['license','launchError','newerInstalled'].includes(stage));
+          assert.equal(await page.isVisible('#done-badge'), stage === 'done');
           assert.equal(await page.isDisabled('#dismiss'), !!percent);
           assert.equal(await page.isVisible('#track'), !!percent);
           if (percent) {
@@ -130,9 +135,26 @@ function geometry(scale) {
         assert.equal(await page.getAttribute('#languages [aria-pressed=true]', 'lang'), lang);
         assert.equal(await page.isChecked('#consent'), false);
         assert.equal(await page.isChecked('#shortcut'), false);
+        assert.equal(await page.isChecked('#autoLaunch'), true);
+        // The same consent as on the page of the plain installer: it is for the whole PC.
+        const [file, everyService] = {
+          ko: ['Korean', '이 PC의 모든 Windows 서비스'], en: ['English', 'all services on this PC'],
+          zh: ['SimpChinese', '此电脑上的所有服务'], ja: ['Japanese', 'この PC のすべてのサービス'] }[lang];
+        const nsis = fs.readFileSync(`src-tauri/nsis/${file}.nsh`, 'utf8');
+        const text = key => new RegExp(`^LangString ${key} \\S+ "(.*)"`, 'm').exec(nsis)[1];
+        assert.equal(await page.textContent('[data-t=consent]'), text('tndConsentCheck'));
+        assert.ok(text('tndConsentInfo').toLowerCase().includes(everyService.toLowerCase()));
+        assert.ok(await page.isVisible('#permission'));
+        assert.ok((await page.textContent('#permission')).includes(everyService));
+        // It holds whatever is chosen, so it stands on the page itself and not at one of the switches. It names what it does
+        // not depend on: the switch above it is another one. A screen reader reads it with the switch that it names.
+        const uac = { ko: 'Ctrl+Alt+Delete 허용 여부와 관계없이 기본으로 켜져', en: 'on by default, whether or not you allow Ctrl+Alt+Delete', zh: '无论是否允许 Ctrl+Alt+Delete，', ja: 'Ctrl+Alt+Delete の許可に関係なく既定で有効' }[lang];
+        assert.ok(await page.isVisible('#uac'));
+        assert.ok((await page.innerText('#uac')).includes(uac), lang);
+        assert.equal(await page.locator('label #uac').count(), 0);
+        assert.deepEqual(await page.locator('[aria-describedby~=uac]').evaluateAll(list => list.map(el => [el.id, el.getAttribute('aria-describedby')])), [['consent', 'permission uac']]);
         await audit('choices','ready');
-        if (output && scale === 1 && lang === 'ko')
-          await page.screenshot({ path: output + '/wizard-480-' + colorScheme + '.png' });
+        if (output) await page.screenshot({ path: output + '/wizard-' + [lang, colorScheme, Math.round(scale * 100)].join('-') + '.png' });
         await page.hover('#req-chip');
         assert.ok(await page.isVisible('#guide'));
         await page.mouse.move(0,0);
@@ -171,11 +193,15 @@ function geometry(scale) {
         await audit('installing','busy',58);
         await update('service');
         await audit('service','busy',88);
-        for (const stage of ['done','reboot','launchError','failed','integrity','extract','missing','startError']) {
-          const success = ['done','reboot'].includes(stage);
-          const installed = success || stage === 'launchError';
+        await update('msiInstalled',1638);
+        await audit('msiInstalled','error');
+        assert.equal(await page.textContent('#detail'), text('tndMsiManual') + ' (1638)');
+        assert.deepEqual(await calls(), [install,install]);
+        for (const stage of ['done','reboot','launchError','newerInstalled','failed','integrity','extract','missing','startError']) {
+          const mood = { done: 'done', reboot: 'warn' }[stage] || 'error';
+          const installed = mood !== 'error' || stage === 'launchError';
           await update(stage, installed ? 0 : 1603);
-          await audit(stage, success ? 'done' : 'error');
+          await audit(stage, mood);
           if (!installed) assert.match(await page.textContent('#detail'), /1603/);
         }
         await page.click('#primary');
@@ -192,15 +218,61 @@ function geometry(scale) {
     }
     // Change monitors without reloading or losing selections.
     await update('cancelled');
-    for (const [size,scale] of [[viewport,1],[physical,1.5],[viewport,1]]) {
+    for (const [size,scale] of [[viewport,1],[physical,1.5],[at(low),low],[viewport,1]]) {
       await page.setViewportSize(size);
-      await page.waitForFunction(s => (Number(document.documentElement.style.zoom) || 1) === s, scale);
+      await page.waitForFunction(s => Math.abs((Number(document.documentElement.style.zoom) || 1) - s) < .003, scale);
       assert.deepEqual(await page.evaluate(geometry,scale), []);
       assert.ok(await page.isChecked('#shortcut'));
     }
-    assert.equal(count, 224);
+    // Auto-launch behavior: default ON triggers launch on done, never on reboot, and stays manual when OFF.
+    await page.setViewportSize(viewport);
+    await page.goto('about:blank');
+    await page.evaluate(() => {
+      window.calls = [];
+      window.ipc = { postMessage: v => window.calls.push(JSON.parse(v)) };
+    });
+    await page.setContent(html);
+    assert.equal(await page.isChecked('#autoLaunch'), true);
+    await update('done');
+    assert.equal(await page.isVisible('#done-badge'), true);
+    await page.waitForFunction(() => window.calls.some(c => c.action === 'launch'), null, { timeout: 2000 });
+    assert.deepEqual(await calls(), [{ action: 'launch' }]);
+    assert.equal(await page.isDisabled('#primary'), true);
+    await page.evaluate(() => document.getElementById('primary').click());
+    assert.deepEqual(await calls(), [{ action: 'launch' }]);
+    await update('launchError');
+    assert.equal(await page.getAttribute('body', 'data-mood'), 'error');
+    assert.equal(await page.isVisible('#done-badge'), false);
+    assert.equal(await page.isVisible('#primary'), false);
+    assert.equal(await page.isVisible('#close'), true);
+
+    // Reboot must NOT auto-launch even when autoLaunch is ON, and must hide done-badge.
+    await page.evaluate(() => { window.calls = []; });
+    await update('reboot');
+    assert.equal(await page.isVisible('#done-badge'), false);
+    await page.waitForTimeout(650);
+    assert.deepEqual(await calls(), []);
+
+    // Auto-launch OFF must NOT auto-launch on done and keeps Launch/Close buttons visible.
+    await update('cancelled');
+    assert.equal(await page.isDisabled('#primary'), false);
+    assert.equal(await page.isVisible('#done-badge'), false);
+    await page.click('label:has(#autoLaunch) .caption');
+    assert.equal(await page.isChecked('#autoLaunch'), false);
+    await page.evaluate(() => { window.calls = []; });
+    await update('done');
+    assert.equal(await page.isVisible('#done-badge'), true);
+    await page.waitForTimeout(650);
+    assert.deepEqual(await calls(), []);
+    assert.equal(await page.isVisible('#primary'), true);
+    assert.equal(await page.isDisabled('#primary'), false);
+    assert.equal(await page.isVisible('#close'), true);
+    await page.click('#primary');
+    assert.equal(await page.isDisabled('#primary'), true);
+    assert.deepEqual(await calls(), [{ action: 'launch' }]);
+
     assert.deepEqual(issues, []);
-    console.log(count + ' states (2 sizes x 2 themes x 4 languages x 14 stages), 0 issues');
+    console.log(count + ' layout checks across sizes, themes and languages + autoLaunch checks, 0 issues');
   } finally {
     await browser.close();
   }

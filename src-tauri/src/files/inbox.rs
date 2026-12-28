@@ -129,7 +129,7 @@ fn inspect(dir: &Downloads, name: &str) -> Option<(u64, u64)> {
 
 // Both receivers use a random 128-bit hex name; the local write probe uses
 // the same stem with .tmp. These suffixes alone are valid transfer names.
-fn staging_name(name: &str) -> bool {
+pub(super) fn staging_name(name: &str) -> bool {
     name.rsplit_once('.').is_some_and(|(stem, ext)| {
         stem.len() == 32
             && stem.bytes().all(|b| b.is_ascii_hexdigit())
@@ -389,6 +389,7 @@ mod tests {
                 dto,
                 Some(loc.path().join(name)),
                 Some(dir.root.clone()),
+                None,
             );
         }
         let expected: BTreeSet<_> = ordinary
@@ -453,6 +454,7 @@ mod tests {
                 dto,
                 Some(loc.path().join(name)),
                 Some(dir.root.clone()),
+                None,
             );
         }
         assert_eq!(

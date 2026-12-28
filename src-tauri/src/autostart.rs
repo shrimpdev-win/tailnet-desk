@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use windows::{
     core::{w, PCWSTR},
     Win32::{
-        Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS},
+        Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS},
         System::{Com::CoTaskMemFree, Registry::*},
         UI::Shell::{FOLDERID_ProgramFiles, SHGetKnownFolderPath, KF_FLAG_DEFAULT},
     },
@@ -59,6 +59,16 @@ fn matches_command(bytes: &[u8], exe: &Path) -> bool {
     })
 }
 
+/// A registry value as it is, whoever wrote it.
+#[derive(Debug, Clone, PartialEq)]
+struct Value {
+    kind: REG_VALUE_TYPE,
+    data: Vec<u8>,
+}
+
+/// `HKEY_CURRENT_USER`. Tests use a hive of their own.
+struct Root(HKEY);
+
 struct Key(HKEY);
 
 impl Drop for Key {
@@ -71,30 +81,22 @@ impl Drop for Key {
 }
 
 impl Key {
-    fn open(path: PCWSTR, access: REG_SAM_FLAGS) -> R<Option<Self>> {
+    fn open(root: &Root, path: PCWSTR, access: REG_SAM_FLAGS) -> R<Option<Self>> {
         let mut key = HKEY::default();
         // SAFETY: All callers use static, terminated paths and a valid out pointer.
-        match unsafe {
-            RegOpenKeyExW(
-                HKEY_CURRENT_USER,
-                path,
-                0,
-                access | KEY_WOW64_64KEY,
-                &mut key,
-            )
-        } {
+        match unsafe { RegOpenKeyExW(root.0, path, 0, access | KEY_WOW64_64KEY, &mut key) } {
             ERROR_SUCCESS => Ok(Some(Self(key))),
             ERROR_FILE_NOT_FOUND => Ok(None),
             _ => Err(UNAVAILABLE.into()),
         }
     }
 
-    fn create_run() -> R<Self> {
+    fn create_run(root: &Root) -> R<Self> {
         let mut key = HKEY::default();
-        // SAFETY: Only the fixed current-user Run key may be created.
+        // SAFETY: Only the fixed Run key of the live root may be created.
         unsafe {
             RegCreateKeyExW(
-                HKEY_CURRENT_USER,
+                root.0,
                 RUN,
                 0,
                 None,
@@ -111,53 +113,63 @@ impl Key {
     }
 }
 
-fn read(path: PCWSTR, expected: REG_VALUE_TYPE) -> R<Option<Vec<u8>>> {
-    let Some(key) = Key::open(path, KEY_QUERY_VALUE)? else {
+fn read(root: &Root, path: PCWSTR) -> R<Option<Value>> {
+    let Some(key) = Key::open(root, path, KEY_QUERY_VALUE)? else {
         return Ok(None);
     };
     let mut data = vec![0u8; 1024];
-    let mut size = data.len() as u32;
-    let mut kind = REG_VALUE_TYPE::default();
-    // SAFETY: The buffer size is in bytes. Reject oversized or wrong-type values.
-    match unsafe {
-        RegQueryValueExW(
-            key.0,
-            NAME,
-            None,
-            Some(&mut kind),
-            Some(data.as_mut_ptr()),
-            Some(&mut size),
-        )
-    } {
-        ERROR_SUCCESS if kind == expected => {
-            data.truncate(size as usize);
-            Ok(Some(data))
+    loop {
+        let mut size = data.len() as u32;
+        let mut kind = REG_VALUE_TYPE::default();
+        // SAFETY: The buffer size is in bytes.
+        match unsafe {
+            RegQueryValueExW(
+                key.0,
+                NAME,
+                None,
+                Some(&mut kind),
+                Some(data.as_mut_ptr()),
+                Some(&mut size),
+            )
+        } {
+            ERROR_SUCCESS => {
+                data.truncate(size as usize);
+                return Ok(Some(Value { kind, data }));
+            }
+            // `size` is what it needs now. It always grows, so this ends.
+            ERROR_MORE_DATA if size as usize > data.len() => data.resize(size as usize, 0),
+            ERROR_FILE_NOT_FOUND => return Ok(None),
+            _ => return Err(UNAVAILABLE.into()),
         }
-        ERROR_FILE_NOT_FOUND => Ok(None),
-        _ => Err(UNAVAILABLE.into()),
     }
 }
 
-fn disabled_by_windows() -> R<bool> {
+fn disabled_by_windows(root: &Root) -> R<bool> {
     // Task Manager can disable a Run item without deleting it. Never edit its approval.
-    Ok(read(APPROVED, REG_BINARY)?.is_some_and(|data| matches!(data.first(), Some(3 | 7))))
+    match read(root, APPROVED)? {
+        None => Ok(false),
+        Some(value) if value.kind == REG_BINARY => Ok(matches!(value.data.first(), Some(3 | 7))),
+        Some(_) => Err(UNAVAILABLE.into()),
+    }
 }
 
 pub(crate) fn is_auto_start_enabled() -> bool {
-    read(RUN, REG_SZ).ok().flatten().is_some_and(|bytes| {
-        executable().is_ok_and(|exe| matches_command(&bytes, &exe))
-            && matches!(disabled_by_windows(), Ok(false))
+    let root = Root(HKEY_CURRENT_USER);
+    read(&root, RUN).ok().flatten().is_some_and(|value| {
+        value.kind == REG_SZ
+            && executable().is_ok_and(|exe| matches_command(&value.data, &exe))
+            && matches!(disabled_by_windows(&root), Ok(false))
     })
 }
 
-fn write(value: Option<&[u8]>) -> R<()> {
+fn write(root: &Root, value: Option<&Value>) -> R<()> {
     if let Some(value) = value {
-        let key = Key::create_run()?;
-        // SAFETY: A terminated UTF-16 string is passed as a bounded byte slice.
-        unsafe { RegSetValueExW(key.0, NAME, 0, REG_SZ, Some(value)) }
+        let key = Key::create_run(root)?;
+        // SAFETY: The value is passed as a bounded byte slice.
+        unsafe { RegSetValueExW(key.0, NAME, 0, value.kind, Some(&value.data)) }
             .ok()
             .map_err(|_| UNAVAILABLE)?;
-    } else if let Some(key) = Key::open(RUN, KEY_SET_VALUE)? {
+    } else if let Some(key) = Key::open(root, RUN, KEY_SET_VALUE)? {
         // SAFETY: Delete only our value, never the containing key.
         match unsafe { RegDeleteValueW(key.0, NAME) } {
             ERROR_SUCCESS | ERROR_FILE_NOT_FOUND => {}
@@ -168,26 +180,32 @@ fn write(value: Option<&[u8]>) -> R<()> {
 }
 
 pub(crate) fn change<T>(enabled: bool, persist: impl FnOnce() -> R<T>) -> R<T> {
+    let root = Root(HKEY_CURRENT_USER);
     let next = if enabled {
-        let value = reg_sz(&command(&executable()?));
-        if disabled_by_windows()? {
+        let data = reg_sz(&command(&executable()?));
+        if disabled_by_windows(&root)? {
             return Err(
                 "[td:autostart.disabled] Enable TailnetDesk in Windows Startup apps".into(),
             );
         }
-        Some(value)
+        Some(Value { kind: REG_SZ, data })
     } else {
         None
     };
-    let previous = read(RUN, REG_SZ)?;
+    replace(&root, next, persist)
+}
+
+/// The value has our name, so it is replaced whatever another program made of it.
+fn replace<T>(root: &Root, next: Option<Value>, persist: impl FnOnce() -> R<T>) -> R<T> {
+    let previous = read(root, RUN)?;
     if previous == next {
         return persist();
     }
-    write(next.as_deref())?;
+    write(root, next.as_ref())?;
     let result = persist();
     // Preserve an intervening edit made by another process.
-    if result.is_err() && read(RUN, REG_SZ)? == next {
-        write(previous.as_deref())?;
+    if result.is_err() && read(root, RUN)? == next {
+        write(root, previous.as_ref())?;
     }
     result
 }
@@ -195,6 +213,45 @@ pub(crate) fn change<T>(enabled: bool, persist: impl FnOnce() -> R<T>) -> R<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::core::HSTRING;
+
+    #[test]
+    fn a_value_of_another_type_or_length_can_be_replaced_and_put_back() {
+        let dir = std::env::temp_dir().join(format!("tnd-hive-{:032x}", rand::random::<u128>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A registry file that only this test sees. The startup of this PC stays as it is.
+        let mut hive = HKEY::default();
+        let file = HSTRING::from(dir.join("test.hiv").as_os_str());
+        // SAFETY: The path outlives the call, and `hive` takes the new handle.
+        unsafe { RegLoadAppKeyW(&file, &mut hive, KEY_ALL_ACCESS.0, 0, 0) }
+            .ok()
+            .unwrap();
+        let hive = Key(hive);
+        let root = Root(hive.0);
+
+        let on = Value {
+            kind: REG_SZ,
+            data: reg_sz("on"),
+        };
+        for (kind, length) in [(REG_EXPAND_SZ, 8), (REG_DWORD, 4), (REG_SZ, 5000)] {
+            // Windows adds the end of a text when it is missing.
+            let mut data = vec![1; length];
+            data[length - 2..].fill(0);
+            let odd = Value { kind, data };
+            for next in [Some(on.clone()), None] {
+                write(&root, Some(&odd)).unwrap();
+                // The preferences were not saved, so the old value comes back.
+                let failed: R<()> = replace(&root, next.clone(), || Err("disk full".into()));
+                assert_eq!(failed.unwrap_err(), "disk full");
+                assert_eq!(read(&root, RUN).unwrap().as_ref(), Some(&odd));
+                replace(&root, next.clone(), || Ok(())).unwrap();
+                assert_eq!(read(&root, RUN).unwrap(), next);
+            }
+        }
+        drop(hive);
+        // Windows may still hold the file for a moment.
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn startup_requires_quoted_installed_path_and_exact_argument() {

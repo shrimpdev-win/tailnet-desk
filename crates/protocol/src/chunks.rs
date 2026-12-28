@@ -52,13 +52,13 @@ fn split_video(
     let count = len.div_ceil(chunk);
     check_len(count, 65536)?;
     // Only the table needs staging. Copy payload bytes directly into their final chunks.
-    let mut metadata = Vec::with_capacity(len - frame.payload.len());
+    let mut metadata = codec::video_buffer(len - frame.payload.len())?;
     codec::put_video_metadata(&mut metadata, frame)?;
-    let mut result = Vec::with_capacity(count);
+    let mut result = codec::video_buffer(count)?;
     for index in 0..count {
         let start = index * chunk;
         let end = (start + chunk).min(len);
-        let mut wire = Vec::with_capacity(FRAME_HEADER_LEN + envelope + end - start);
+        let mut wire = codec::video_buffer(FRAME_HEADER_LEN + envelope + end - start)?;
         wire.resize(FRAME_HEADER_LEN, 0);
         wire.put_u64(frame.sequence);
         wire.put_u32(start as u32);
@@ -106,20 +106,41 @@ struct Partial {
 /// One ordered TLS stream, one in-flight frame. Any error discards partial data.
 pub struct FrameChunkAssembler {
     limit: usize,
+    allow_hevc: bool,
     pending: Option<Partial>,
+    dropped: Option<EncodedFrame>,
 }
 
 impl FrameChunkAssembler {
+    /// Creates an assembler with `allow_hevc = false` (Fail-Closed).
     pub fn new(max_assembled_bytes: usize) -> Self {
         Self {
             limit: max_assembled_bytes.min(MAX_ASSEMBLED_BYTES),
+            allow_hevc: false,
             pending: None,
+            dropped: None,
         }
     }
+
+    pub fn with_hevc(mut self, allowed: bool) -> Self {
+        self.allow_hevc = allowed;
+        self
+    }
+
+    pub fn set_hevc_allowed(&mut self, allowed: bool) {
+        self.allow_hevc = allowed;
+    }
+
+    /// After a video allocation failure, take the validated header without pixels or rectangles.
+    pub fn take_dropped_frame(&mut self) -> Option<EncodedFrame> {
+        self.dropped.take()
+    }
+
     pub fn push_wire_frame(
         &mut self,
         wire_bytes: &[u8],
     ) -> Result<Option<EncodedFrame>, ProtocolError> {
+        self.dropped = None;
         let pending = self.pending.take();
         let (h, input) = video_packet(wire_bytes, false)?;
         self.push_parts(pending, h, input, None)
@@ -137,7 +158,8 @@ impl FrameChunkAssembler {
                 return Err(invalid());
             }
             check_len(input.len(), self.limit)?;
-            return decode_video_payload(input).map(Some);
+            return codec::VideoDecoder::decode(input, self.allow_hevc, &mut self.dropped)
+                .map(Some);
         }
         let envelope = if tag.is_some() {
             TAGGED_ENVELOPE
@@ -164,7 +186,7 @@ impl FrameChunkAssembler {
             None => Partial {
                 sequence,
                 total,
-                decoder: codec::VideoDecoder::new(total)?,
+                decoder: codec::VideoDecoder::new(total, self.allow_hevc)?,
                 received: 0,
                 chunks: 0,
             },
@@ -183,11 +205,12 @@ impl FrameChunkAssembler {
             self.pending = Some(part);
             return Ok(None);
         }
-        let frame = part.decoder.finish()?;
-        if frame.sequence != sequence || tag.is_some_and(|id| frame.monitor_id != id) {
+        if part.decoder.header().is_some_and(|frame| {
+            frame.sequence != sequence || tag.is_some_and(|id| frame.monitor_id != id)
+        }) {
             return Err(invalid());
         }
-        Ok(Some(frame))
+        part.decoder.finish(&mut self.dropped).map(Some)
     }
 }
 
@@ -201,7 +224,9 @@ struct MonitorSlot {
 /// four-monitor limit also covers complete, unfragmented frames.
 pub struct MultiMonitorChunkAssembler {
     limit: usize,
+    allow_hevc: bool,
     slots: HashMap<u32, MonitorSlot>,
+    dropped: Option<EncodedFrame>,
 }
 
 impl Default for MultiMonitorChunkAssembler {
@@ -211,10 +236,25 @@ impl Default for MultiMonitorChunkAssembler {
 }
 
 impl MultiMonitorChunkAssembler {
+    /// Creates an assembler with `allow_hevc = false` (Fail-Closed).
     pub fn new(max_assembled_bytes: usize) -> Self {
         Self {
             limit: max_assembled_bytes.min(MAX_ASSEMBLED_BYTES),
+            allow_hevc: false,
             slots: HashMap::new(),
+            dropped: None,
+        }
+    }
+
+    pub fn with_hevc(mut self, allowed: bool) -> Self {
+        self.set_hevc_allowed(allowed);
+        self
+    }
+
+    pub fn set_hevc_allowed(&mut self, allowed: bool) {
+        self.allow_hevc = allowed;
+        for slot in self.slots.values_mut() {
+            slot.assembler.set_hevc_allowed(allowed);
         }
     }
     pub fn remove_monitor(&mut self, monitor_id: u32) {
@@ -222,7 +262,14 @@ impl MultiMonitorChunkAssembler {
     }
     pub fn clear(&mut self) {
         self.slots.clear();
+        self.dropped = None;
     }
+
+    /// After a video allocation failure, take the validated header without pixels or rectangles.
+    pub fn take_dropped_frame(&mut self) -> Option<EncodedFrame> {
+        self.dropped.take()
+    }
+
     pub fn push_wire_frame(
         &mut self,
         wire_bytes: &[u8],
@@ -235,6 +282,7 @@ impl MultiMonitorChunkAssembler {
         wire_bytes: &[u8],
         now: Instant,
     ) -> Result<Option<EncodedFrame>, ProtocolError> {
+        self.dropped = None;
         if self.slots.values().any(|s| {
             s.assembler.pending.is_some()
                 && now.saturating_duration_since(s.last_progress) >= Duration::from_secs(5)
@@ -271,8 +319,9 @@ impl MultiMonitorChunkAssembler {
             .filter_map(|(_, slot)| slot.assembler.pending.as_ref().map(|p| p.total))
             .sum();
         let remaining = self.limit.checked_sub(other).ok_or_else(invalid)?;
+        let allow_hevc = self.allow_hevc;
         let slot = self.slots.entry(id).or_insert_with(|| MonitorSlot {
-            assembler: FrameChunkAssembler::new(remaining),
+            assembler: FrameChunkAssembler::new(remaining).with_hevc(allow_hevc),
             last_sequence: None,
             last_progress: now,
         });
@@ -289,7 +338,10 @@ impl MultiMonitorChunkAssembler {
                 Ok(Some(frame))
             }
             Err(error) => {
-                if slot.last_sequence.is_none() {
+                if let Some(frame) = assembler.take_dropped_frame() {
+                    slot.last_sequence = Some(frame.sequence);
+                    self.dropped = Some(frame);
+                } else if slot.last_sequence.is_none() {
                     self.slots.remove(&id);
                 }
                 Err(error)
@@ -329,6 +381,60 @@ fn tiny_tagged_chunk_does_not_allocate_the_declared_frame() {
         let (rects, payload) = part.decoder.capacities();
         assert!(rects <= 1024 && payload <= 256 * 1024);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn dropped_picture_checks_later_rectangles_and_preserves_stream_order() {
+    let mut frame = EncodedFrame {
+        sequence: 1,
+        monitor_id: 7,
+        width: 2,
+        height: 1,
+        timestamp_ms: 5,
+        codec: VideoCodec::DirtyRectBgraRaw,
+        is_keyframe: true,
+        rects: (0..2)
+            .map(|x| DirtyRect {
+                x,
+                y: 0,
+                width: 1,
+                height: 1,
+                data_offset: 4 * x,
+                data_len: 4,
+            })
+            .collect(),
+        payload: vec![7; 8],
+    };
+    let prefix = FRAME_HEADER_LEN + TAGGED_ENVELOPE;
+    let limit = prefix + VIDEO_HEADER + codec::RECT_SIZE;
+    let parts = split_encoded_frame_chunks_tagged(&frame, limit).unwrap();
+    let mut multi = MultiMonitorChunkAssembler::default();
+    for corrupt in [true, false] {
+        assert!(multi.push_wire_frame(&parts[0]).unwrap().is_none());
+        let slot = multi.slots.get_mut(&frame.monitor_id).unwrap();
+        let decoder = &mut slot.assembler.pending.as_mut().unwrap().decoder;
+        // Fail the next reservation without starving unrelated tests of memory.
+        decoder.settle_append(Vec::<u8>::new().try_reserve_exact(usize::MAX));
+        assert_eq!(decoder.capacities(), (0, 0));
+        let mut last = parts[1].clone();
+        if corrupt {
+            last[prefix..prefix + 4].copy_from_slice(&frame.width.to_be_bytes());
+        }
+        let error = multi.push_wire_frame(&last).unwrap_err();
+        assert_eq!(error.is_video_allocation_failure(), !corrupt);
+        if corrupt {
+            assert!(multi.take_dropped_frame().is_none());
+        }
+    }
+    let lost = multi.take_dropped_frame().unwrap();
+    assert_eq!((lost.monitor_id, lost.sequence, lost.width), (7, 1, 2));
+    assert!(lost.rects.is_empty() && lost.payload.is_empty());
+    assert!(multi.push_wire_frame(&parts[0]).is_err());
+    frame.sequence += 1;
+    let next = split_encoded_frame_chunks_tagged(&frame, limit).unwrap();
+    assert!(multi.push_wire_frame(&next[0]).unwrap().is_none());
+    assert_eq!(multi.push_wire_frame(&next[1]).unwrap(), Some(frame));
 }
 
 #[cfg(test)]

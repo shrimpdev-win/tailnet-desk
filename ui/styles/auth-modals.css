@@ -1,0 +1,646 @@
+/* TailnetDesk v1.3.0 — 오프라인 OTP(TOTP) + 1회용 접속 코드 설정 · 모달 스타일
+ * tokens.css / base.css 의 모노크롬 변수 · 6px 커스텀 스크롤바와 1:1 정렬.
+ * 이모지 0 · 버튼/칩/메타 개행 0 · 인라인 style 0. */
+
+/* ---------- 호스트 설정 섹션 ---------- */
+.auth-host-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 16px; /* v1.3.1 U-01/U-02: 다른 .set-group 간격(16px)과 동일 */
+  min-width: 0;
+}
+/* gap 이 간격을 담당하므로 launcher.css 의 .set-group + .set-group 여백(16px) 이중 적용을 막는다 */
+.auth-host-wrap > .set-group + .set-group {
+  margin-top: 0;
+}
+.auth-err-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 11px;
+  border-radius: 9px;
+  background: var(--danger-fill);
+  box-shadow: inset 0 0 0 0.5px var(--danger-ring);
+  color: var(--bad);
+  font-size: 12px;
+  min-width: 0;
+}
+.auth-err-line > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* The answer of the other PC ends with what to do. */
+.auth-client-modal .auth-err-line > span {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.auth-gh-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 0 0 6px; /* v1.3.1 U-08: 우측 끝을 카드 테두리에 맞춤 (.set-ghrow 와 동일) */
+  min-width: 0;
+}
+.auth-gh-row .set-gh {
+  margin: 0 0 0 2px;
+  white-space: nowrap;
+}
+.auth-gh-note {
+  font-size: 11.5px;
+  font-weight: 400;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.auth-kv {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  min-height: 40px; /* v1.3.1 U-03: .set-pane .kv 와 같은 행 리듬 */
+  padding: 6px 0;
+  min-width: 0;
+}
+.auth-kv + .auth-kv {
+  border-top: 1px solid var(--border-divider);
+}
+.auth-kv-l {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.auth-kv-t {
+  display: inline-block;
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 1.35;
+  color: var(--fg);
+  border-radius: 3px;
+}
+.auth-kv-t[data-tip]:hover {
+  color: var(--text-strong);
+}
+.auth-kv-sub {
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--fg3);
+  margin-top: 2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+.auth-kv-sub.is-warn {
+  white-space: normal; /* 해야 할 일은 줄임 없이 */
+  color: var(--warn);
+}
+.auth-kv-r {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.auth-mode-seg {
+  height: 28px;
+  flex-shrink: 0;
+}
+.auth-mode-seg > button {
+  flex: 0 0 auto;
+  height: 24px;
+  padding: 0 9px;
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+@media (max-width: 650px) {
+  .auth-kv {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+  }
+  .auth-kv-r {
+    justify-content: flex-start;
+    flex-wrap: wrap;
+  }
+}
+
+/* 활성 1회용 코드 목록 (평면 1줄 행 + 6px 커스텀 스크롤바)
+ * v1.3.1 U-04: 구분선은 목록 상단 1개 + 행 사이에만 — 스크롤바는 카드 패딩 안쪽으로 */
+.auth-otc-list {
+  max-height: 176px;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+  /* 스크롤바 자리 6px + 간격 6px 을 카드 여백으로 내보내 버튼을 다른 행의 오른쪽 끝에 맞춤 */
+  margin-right: -12px;
+  padding: 1px 6px 0 0;
+  background: linear-gradient(var(--border-divider) 0 0) 0 0 / calc(100% - 12px) 1px no-repeat;
+}
+.auth-otc-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 40px;
+  padding: 7px 0;
+  font-size: 12px;
+}
+.auth-otc-row + .auth-otc-row {
+  border-top: 1px solid var(--border-divider);
+}
+.auth-otc-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.auth-otc-id {
+  font-weight: 600;
+  color: var(--text-strong);
+  white-space: nowrap;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+.auth-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 999px;
+  background: var(--fill);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.auth-otc-rem {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+}
+.sp-controls-mount > .auth-err-line,
+.auth-otc-list > .auth-err-line {
+  margin: 7px 0;
+}
+.auth-otc-empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 38px;
+  padding: 7px 0;
+  color: var(--text-muted);
+  font-size: 12px;
+  text-align: center;
+}
+
+/* ---------- 공용 인증 모달 내부 ---------- */
+.dlg.auth-modal:not(.btn) {
+  width: min(420px, 100%);
+}
+.auth-modal .dlg-b {
+  gap: 12px;
+}
+/* v1.3.1 U-16: 낮은 창에서 탭바·입력이 눌리지 않고 본문이 스크롤되도록 + 빈 오류 줄의 유령 간격 제거 */
+.auth-modal .dlg-b > * {
+  flex-shrink: 0;
+}
+.auth-modal .err-msg:empty {
+  display: none;
+}
+.auth-modal-tabs {
+  width: 100%;
+  height: 30px;
+}
+.auth-modal-tabs > button {
+  flex: 1 1 0;
+  height: 26px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.auth-field-group {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+.auth-field-lbl {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+.auth-field-hint {
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--text-muted);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+/* 한글이 섞인 보조 문구는 본문 글꼴로 — 고정폭 글꼴은 숫자·코드 값에만 */
+.auth-field-hint.mono,
+.auth-otc-rem.mono,
+.auth-inp.mono:not(.auth-otp-inp, .auth-code-inp)::placeholder {
+  font-family: var(--font);
+}
+.auth-field-hint.is-ok {
+  color: var(--ok);
+}
+.auth-field-hint.is-err {
+  color: var(--bad);
+}
+.auth-inp {
+  width: 100%;
+  height: 36px;
+  padding: 0 11px;
+  border-radius: 8px;
+  background: var(--bg-track);
+  box-shadow: inset 0 0 0 1px var(--border-card);
+  color: var(--text-strong);
+  font-size: 13px;
+  font-weight: 500;
+}
+.auth-inp:focus,
+.auth-inp:focus-visible {
+  box-shadow: inset 0 0 0 1px var(--field-focus), 0 0 0 3px var(--field-halo);
+}
+.auth-otp-inp {
+  letter-spacing: 0.34em;
+  padding-left: calc(11px + 0.34em); /* 마지막 글자 뒤 자간만큼 보정해 숫자를 정확히 가운데로 */
+  text-align: center;
+  font-size: 16px;
+  font-variant-numeric: tabular-nums;
+}
+.auth-code-inp {
+  letter-spacing: 0.16em;
+  text-align: center;
+  font-size: 15px;
+  text-transform: uppercase;
+  font-variant-numeric: tabular-nums;
+}
+.auth-secret-inp {
+  font-size: 12px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+.auth-note {
+  font-size: 11.5px;
+  line-height: 1.45;
+  text-wrap: pretty;
+  color: var(--text-muted);
+}
+
+.auth-pin-kept {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.auth-pin-kept[hidden] {
+  display: none;
+}
+.auth-pin-kept > .btn {
+  flex: none;
+}
+.auth-otp-only {
+  align-self: flex-end;
+}
+
+/* ---------- OTP QR 등록 모달 ---------- */
+.auth-qr-box {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 14px;
+  padding: 12px;
+  border-radius: 10px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-card);
+  min-width: 0;
+}
+.auth-qr-frame {
+  /* 여백까지 45칸인 그림을 한 칸 3px로 */
+  width: 135px;
+  height: 135px;
+  flex: none;
+  border-radius: 8px;
+  background: #ffffff;
+  overflow: hidden;
+}
+.auth-qr-img {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+.auth-qr-info {
+  min-width: 0;
+  flex: 1 1 170px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.auth-qr-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-strong);
+}
+.auth-qr-warn {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--text-secondary);
+}
+.auth-secret-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 3px;
+  min-width: 0;
+}
+.auth-secret-pill {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: var(--bg-track);
+  border: 1px solid var(--border-divider);
+  font-size: 11px;
+  color: var(--fg);
+  letter-spacing: 0.06em;
+  /* v1.3.1 U-17: Base32 키 전체가 보이도록 말줄임 대신 줄바꿈 */
+  white-space: normal;
+  word-break: break-all;
+  line-height: 1.35;
+  user-select: text;
+}
+.auth-import-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border-radius: 10px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-card);
+}
+
+/* ---------- 1회용 코드 발급 모달 ---------- */
+.auth-opt-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 30px;
+}
+.auth-opt-lbl {
+  font-size: 12px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+.auth-opt-seg {
+  height: 28px;
+  flex-shrink: 0;
+}
+.auth-opt-seg > button {
+  flex: 0 0 auto;
+  height: 24px;
+  padding: 0 10px;
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+.auth-big-code {
+  padding: 14px 12px;
+  border-radius: 10px;
+  background: var(--bg-track);
+  border: 1px solid var(--border-card);
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+.auth-big-val {
+  font-size: 24px;
+  font-weight: 700;
+  letter-spacing: 0.16em;
+  color: var(--text-strong);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  user-select: text;
+}
+.auth-big-val[data-state="pending"] {
+  color: var(--text-muted);
+  user-select: none;
+}
+.auth-otc-modal .dlg-f .btn {
+  white-space: nowrap;
+}
+.auth-big-meta {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------- 클라이언트 원격 연결 인증 모달 ---------- */
+.auth-host-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.auth-host-peer {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.auth-tab-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  min-width: 0;
+}
+.auth-chk {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  user-select: none;
+}
+.auth-chk input {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  accent-color: var(--primary-bg);
+}
+.auth-client-foot {
+  justify-content: space-between;
+  padding-left: 11px; /* v1.3.1 U-17: ghost 버튼 내부 패딩(9px)만큼 당겨 본문 좌측선(20px)에 맞춤 */
+}
+.auth-client-foot .btn {
+  white-space: nowrap;
+}
+@media (max-width: 520px) {
+  .auth-client-foot {
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+}
+.auth-client-foot .btn.ghost.sm {
+  margin-right: auto;
+  height: var(--btn-h);
+}
+
+/* v1.3.x 설정 접근 보호 (설정 잠금 · 원격 연결 중 설정 변경 · 잠금/복구 모달) */
+.sp-divider {
+  border-top: 1px solid var(--border-divider);
+}
+.sp-subrow {
+  padding-top: 4px;
+}
+.sp-note {
+  margin: 2px 0 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--fg3);
+  text-wrap: pretty;
+}
+/* 선택지 4개가 설명 열을 짓누르지 않도록 설명 아래 한 줄 전체를 쓴다 */
+.auth-kv[data-row="remote-settings-access"] {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+  padding-bottom: 10px;
+}
+.sp-remote-seg {
+  flex: 1 1 auto;
+  flex-wrap: wrap;
+  height: auto;
+  min-height: 28px;
+}
+.sp-remote-seg > button {
+  flex: 1 1 auto;
+}
+.sp-gate-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.sp-gate-body > .sp-note {
+  margin: 0;
+}
+/* 재사용 안내는 OTP 입력칸에, 시각 안내는 오류 문구에 붙여 한 묶음으로 읽히게 */
+.sp-gate-body > .auth-field-group + .sp-note,
+.sp-gate-body > .err-msg + .sp-clock-hint {
+  margin-top: -6px;
+}
+.sp-gate-body > .err-msg {
+  line-height: 1.45;
+  text-wrap: pretty;
+}
+.sp-gate-msg {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--fg2);
+  text-wrap: pretty;
+  white-space: pre-line;
+}
+.sp-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.sp-field-lbl {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--fg2);
+}
+.sp-clock-hint {
+  font-size: 11.5px;
+  line-height: 1.45;
+  text-wrap: pretty;
+  color: var(--fg3);
+  font-variant-numeric: tabular-nums;
+}
+.sp-gate-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-left: 11px; /* .auth-client-foot 와 같은 보정: ghost 글자를 본문 좌측선(20px)에 맞춤 */
+}
+.sp-gate-foot .btn.ghost.sm {
+  height: var(--btn-h);
+}
+.sp-gate-foot-l,
+.sp-gate-foot-r {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.sp-recover-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--fg2);
+  cursor: pointer;
+}
+.sp-recover-check input {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  accent-color: var(--primary-bg);
+}
+
+/* TailnetDesk 6px 커스텀 스크롤바 (base.css:805-830 완전 일치) */
+@media not (forced-colors: active) {
+  :is(.auth-otc-list, .auth-modal .dlg-b)::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  :is(.auth-otc-list, .auth-modal .dlg-b)::-webkit-scrollbar-button {
+    display: none;
+    width: 0;
+    height: 0;
+  }
+  :is(.auth-otc-list, .auth-modal .dlg-b)::-webkit-scrollbar-track,
+  :is(.auth-otc-list, .auth-modal .dlg-b)::-webkit-scrollbar-corner {
+    background: transparent;
+  }
+  :is(.auth-otc-list, .auth-modal .dlg-b)::-webkit-scrollbar-thumb {
+    min-height: 28px;
+    border-radius: 999px;
+    background: var(--scroll-thumb);
+  }
+  :is(.auth-otc-list, .auth-modal .dlg-b)::-webkit-scrollbar-thumb:hover {
+    background: var(--scroll-hover);
+  }
+  :is(.auth-otc-list, .auth-modal .dlg-b)::-webkit-scrollbar-thumb:active {
+    background: var(--scroll-active);
+  }
+}

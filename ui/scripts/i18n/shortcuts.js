@@ -16,6 +16,7 @@
       'このショートカットが「{name}」より優先されます。アイコンからは引き続き実行できます。'],
     ['키나 조합을 누르세요. 같은 항목을 다시 누르면 입력이 취소됩니다.', 'Press a key or combination. Click the row again to cancel.', '按下单个键或组合键。再次点击此项可取消。', 'キーまたは組み合わせを入力します。もう一度押すと取り消します。'],
     ['키를 인식하지 못했습니다. 다시 눌러 주세요.', 'Key not recognized. Please try again.', '未识别按键，请重试。', 'キーを認識できませんでした。もう一度入力してください。'],
+    ['연결 끊기는 Ctrl · Alt · Shift · Win만으로 지정할 수 없습니다. 다른 키와 함께 누르세요.', 'Ctrl, Alt, Shift and Win alone cannot be used to disconnect. Press them together with another key.', '不能只用 Ctrl、Alt、Shift 或 Win 断开连接。请与其他键一起按下。', 'Ctrl・Alt・Shift・Win だけでは切断に割り当てられません。ほかのキーと一緒に押してください。'],
     ['단축키를 저장하지 못했습니다', 'Could not save shortcuts', '无法保存快捷键', 'ショートカットを保存できませんでした'],
     ['단축키를 불러오지 못했습니다', 'Could not load shortcuts', '无法加载快捷键', 'ショートカットを読み込めませんでした'],
     ['다른 창에서 단축키를 변경했습니다. 다시 불러오세요.', 'Shortcuts changed in another window. Reload to continue.', '其他窗口已更改快捷键。请重新加载。', '別のウィンドウでショートカットが変更されました。再読み込みしてください。'],

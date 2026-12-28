@@ -19,6 +19,10 @@ HTML = {
 }
 BROWSER = {
     "HTML mutation": r"\b(?:innerHTML|outerHTML|insertAdjacentHTML)\b|document\.write\s*\(",
+    "unsafe HTML parsing": r"\b(?:DOMParser|createContextualFragment|setHTMLUnsafe)\b",
+    "iframe srcdoc": (
+        r"""\bsrcdoc\b\s*["']?\s*(?:\]\s*)?[=:]|setAttribute\s*\(\s*["']srcdoc["']"""
+    ),
     "dynamic code": r"\beval\s*\(|\bnew\s+Function\b",
     "style injection": r"""setAttribute\s*\(\s*['"]style['"]|\.cssText\s*=""",
 }
@@ -27,8 +31,16 @@ RUST = {
         r"\b(?:trace|debug|info|warn|error|dbg|e?print(?:ln)?)!\s*\("
         r"(?:(?!\)\s*;).)*?\b(?:pin|pin_or_token|key_der|session_id|credential|secret|"
         r"resume_token|resume_ticket|proof|digest|token|window_title|clipboard_text|clipboard_png|png_bytes|"
+        r"secret_base32|otpauth_uri|qr_svg|pin_hash|password|otp|otp_code|otp_raw|"
         r"msg|request|req|dto|identity)\b"
-    )
+    ),
+    "instrument must use skip_all": (
+        r"#\s*\[\s*(?:tracing\s*::\s*)?instrument\b"
+        # Only a top-level option disables automatic argument capture. Ignore
+        # occurrences in quoted names and nested skip(...) or fields(...).
+        r'(?!\s*\(\s*(?:(?:[^()[\],"]|"(?:[^"\\]|\\.)*"|\([^()]*\))+,)*'
+        r'\s*skip_all\s*[,)])'
+    ),
 }
 
 
@@ -36,6 +48,9 @@ def browser_fixtures():
     tests = [
         "<style>p{}</style>", '<div style="display:none">', "<script>run()</script>",
         "a.innerHTML", "a.outerHTML", "a.insertAdjacentHTML(", "eval(x)", "new Function(x)",
+        "new DOMParser()", "range.createContextualFragment(x)", "el.setHTMLUnsafe(x)",
+        'frame.srcdoc = html', '<iframe srcdoc="x">', 'frame.setAttribute("srcdoc", html)',
+        "frame['srcdoc'] = html",
     ]
     for i, text in enumerate(tests):
         if not list(violations("fixture", text, BROWSER | HTML)):
@@ -44,14 +59,36 @@ def browser_fixtures():
     if not list(violations("fixture", 'tracing::warn!("bad {}", req.pin);', RUST)):
         yield "Rust PIN logging rule did not fire"
     for field in ("resume_token", "resume_ticket", "proof", "digest", "token", "window_title",
-                  "clipboard_text", "clipboard_png", "png_bytes"):
+                  "clipboard_text", "clipboard_png", "png_bytes", "session_id", "secret_base32",
+                  "otpauth_uri", "qr_svg", "pin_hash", "password", "otp", "otp_code", "otp_raw"):
         if not list(violations("fixture", f'tracing::debug!("value {{:?}}", data.{field});', RUST)):
             yield f"Rust logging rule missed {field}"
+    for attr in ("#[instrument]", "#[tracing::instrument(skip(key))]", '#[instrument(name="skip_all")]',
+                 "#[instrument(fields(skip_all))]", "#[instrument(skip(skip_all))]"):
+        if not list(violations("fixture", attr, RUST)):
+            yield f"Rust instrumentation rule missed {attr}"
+    yield from violations("safe instrumentation", '#[tracing::instrument(level="info", skip_all)]', RUST)
+    yield from violations("safe instrumentation", "#[instrument(fields(name), skip_all)]", RUST)
+    yield from violations("safe log", 'tracing::debug!("desktop protocol");', RUST)
+    yield from violations("blocked attributes", "new Set(['style', 'srcdoc'])", BROWSER)
+
+
+def csp_violations(csp):
+    directives = [part.split() for part in csp.split(";")] if isinstance(csp, str) else []
+    for name, source in (("default-src", "'self'"), ("script-src", "'self'"), ("object-src", "'none'")):
+        if [d[1:] for d in directives if d and d[0].lower() == name] != [[source]]:
+            yield f"tauri.conf.json must specify exactly {name} {source}"
 
 
 def check(fixtures_only=False):
     root = Path(__file__).resolve().parents[2]
     yield from browser_fixtures()
+    for weak in (None, "", "default-src 'self'; script-src 'self' 'unsafe-inline'; object-src 'none'",
+                 "default-src 'self'; script-src 'self'; object-src 'none'; script-src *"):
+        if not list(csp_violations(weak)):
+            yield "CSP rule missed a missing, weakened or duplicate directive"
+    config = json.loads((root / "src-tauri/tauri.conf.json").read_text(encoding="utf-8"))
+    yield from csp_violations(config.get("app", {}).get("security", {}).get("csp"))
     for path in (() if fixtures_only else (root / "ui").rglob("*")):
         if path.suffix.lower() in {".html", ".js", ".mjs"}:
             rules = BROWSER | HTML if path.suffix.lower() == ".html" else BROWSER

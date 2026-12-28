@@ -1,12 +1,100 @@
 use super::{win32, InputError, InputEvent, MouseButtonKind, ReleaseScope};
 use std::{
     collections::HashSet,
+    ops::Deref,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex, MutexGuard, OnceLock,
     },
 };
 use tailnet_desk_protocol::{is_forbidden_key_chord, KeyChordStep};
+
+/// Stack-resident sequence of 0..=2 items for per-event input translation
+/// without heap allocation on every pointer/key message.
+pub(super) enum SmallPair<T> {
+    Empty,
+    One([T; 1]),
+    Two([T; 2]),
+}
+
+impl<T> SmallPair<T> {
+    pub(super) fn push(&mut self, item: T) {
+        *self = match std::mem::replace(self, Self::Empty) {
+            Self::Empty => Self::One([item]),
+            Self::One([first]) => Self::Two([first, item]),
+            Self::Two(pair) => {
+                debug_assert!(false, "SmallPair capacity (2) exceeded");
+                Self::Two(pair)
+            }
+        };
+    }
+
+    pub(super) fn as_slice(&self) -> &[T] {
+        match self {
+            Self::Empty => &[],
+            Self::One(one) => one,
+            Self::Two(two) => two,
+        }
+    }
+}
+
+impl<T> Deref for SmallPair<T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
+pub(super) struct SmallPairIter<T> {
+    items: [Option<T>; 2],
+    index: usize,
+}
+
+impl<T> Iterator for SmallPairIter<T> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> {
+        while self.index < 2 {
+            let i = self.index;
+            self.index += 1;
+            if let Some(item) = self.items[i].take() {
+                return Some(item);
+            }
+        }
+        None
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let remaining = self.items[self.index..].iter().flatten().count();
+        (remaining, Some(remaining))
+    }
+}
+
+impl<T> ExactSizeIterator for SmallPairIter<T> {}
+
+impl<T> IntoIterator for SmallPair<T> {
+    type Item = T;
+    type IntoIter = SmallPairIter<T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        let items = match self {
+            Self::Empty => [None, None],
+            Self::One([a]) => [Some(a), None],
+            Self::Two([a, b]) => [Some(a), Some(b)],
+        };
+        SmallPairIter { items, index: 0 }
+    }
+}
+
+impl<'a, T> IntoIterator for &'a SmallPair<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_slice().iter()
+    }
+}
 
 // A UTF-16 unit can be outstanding independently of the other unit of a scalar.
 // Keep the scalar and unit index so different characters sharing a high surrogate
@@ -39,8 +127,9 @@ impl Held {
     }
 
     fn chord_key(step: &KeyChordStep) -> Result<Self, InputError> {
-        // An IME transition in a chord already has an explicit matching UP.
-        if let Some(vk @ (0x15 | 0x19)) = step.virtual_key {
+        // Pause shares its scan code with Num Lock, and the IME keys may have none.
+        // Such a transition in a chord already has an explicit matching UP.
+        if let Some(vk @ (0x13 | 0x15 | 0x19)) = step.virtual_key {
             return Ok(Self::Toggle(vk));
         }
         // Set 1 carries the E0 prefix separately. Restrict to the viewer's physical key table.
@@ -138,6 +227,8 @@ const MAX_UNICODE: usize = 16;
 #[derive(Debug, Default)]
 pub struct ModifierTracker {
     held: HashSet<Held>,
+    // The held inputs that were pressed on Winlogon. All others are released on Default only.
+    on_winlogon: HashSet<Held>,
     // submit_with_policy records only the prefix accepted by SendInput.
     pub(super) recorded_down: bool,
     // A distinct allocation also prevents an old injector from surviving an epoch reset.
@@ -203,7 +294,7 @@ impl ModifierTracker {
     pub(super) fn validate(&self, event: &InputEvent) -> Result<(), InputError> {
         let down = match *event {
             InputEvent::Key {
-                virtual_key: Some(vk @ (0x15 | 0x19)),
+                virtual_key: Some(vk @ (0x13 | 0x15 | 0x19)),
                 pressed,
                 ..
             } => pressed.then_some(Held::Toggle(vk)),
@@ -229,7 +320,41 @@ impl ModifierTracker {
         Ok(())
     }
 
+    /// Whether these transitions may be sent on Winlogon. A key-up belongs to the desktop
+    /// where the key was pressed, so one that was pressed on Default never goes there.
+    /// The other way round is fine: Default is always allowed, and a key that was pressed
+    /// on Winlogon must not stay down after that desktop is gone.
+    pub(super) fn may_reach_winlogon(&self, changes: &[(Held, bool)]) -> bool {
+        changes.iter().all(|&(key, pressed)| {
+            self.on_winlogon.contains(&key)
+                || (!self.held.contains(&key) && (pressed || changes.contains(&(key, true))))
+        })
+    }
+
+    pub(super) fn record_on(&mut self, key: Held, pressed: bool, winlogon: bool) {
+        self.record(key, pressed);
+        if winlogon && self.held.contains(&key) {
+            self.on_winlogon.insert(key);
+        }
+    }
+
+    fn forget_held(&mut self) {
+        self.held.clear();
+        self.on_winlogon.clear();
+    }
+
+    /// Hands one input over to `self`. If either side was pressed on Default, it stays there.
+    fn adopt(&mut self, key: Held, winlogon: bool) {
+        let new = self.held.insert(key);
+        if !winlogon {
+            self.on_winlogon.remove(&key);
+        } else if new {
+            self.on_winlogon.insert(key);
+        }
+    }
+
     pub(super) fn record(&mut self, key: Held, pressed: bool) {
+        self.on_winlogon.remove(&key);
         if pressed {
             // Standalone trackers may be fed directly without an injector.
             if !self.can_press(key) {
@@ -243,6 +368,10 @@ impl ModifierTracker {
         } else {
             self.held.remove(&key);
         }
+    }
+
+    pub(super) fn holds(&self, key: Held) -> bool {
+        self.held.contains(&key)
     }
 
     fn other_shift_held(&self, key: Held) -> bool {
@@ -270,8 +399,12 @@ impl ModifierTracker {
         if self.other_shift_held(key) {
             // This transition skips SendInput but changes which key can release
             // the host Shift. Apply the same desktop check before committing it.
-            win32::require_active_desktop(allow_secure_desktop)?;
-            self.record(key, pressed);
+            // Nothing is sent, so the host key stays where the first side pressed it.
+            let winlogon = [Held::LEFT_SHIFT, Held::RIGHT_SHIFT]
+                .iter()
+                .any(|side| self.on_winlogon.contains(side));
+            win32::require_active_desktop(allow_secure_desktop && winlogon)?;
+            self.record_on(key, pressed, winlogon);
             return Ok(true);
         }
         Ok(false)
@@ -302,20 +435,20 @@ impl ModifierTracker {
         }
     }
 
-    pub(super) fn changes(&self, event: &InputEvent) -> Vec<(Held, bool)> {
+    pub(super) fn changes(&self, event: &InputEvent) -> SmallPair<(Held, bool)> {
         match *event {
             InputEvent::Key {
-                virtual_key: Some(vk @ (0x15 | 0x19)),
+                virtual_key: Some(vk @ (0x13 | 0x15 | 0x19)),
                 pressed,
                 ..
             } => {
                 let key = Held::Toggle(vk);
                 if pressed {
-                    vec![(key, true), (key, false)]
+                    SmallPair::Two([(key, true), (key, false)])
                 } else if self.held.contains(&key) {
-                    vec![(key, false)]
+                    SmallPair::One([(key, false)])
                 } else {
-                    Vec::new()
+                    SmallPair::Empty
                 }
             }
             InputEvent::Key {
@@ -323,13 +456,21 @@ impl ModifierTracker {
                 extended,
                 pressed,
                 ..
-            } => vec![(Held::scan(scancode, extended), pressed)],
-            InputEvent::MouseButton { button, pressed } => vec![(Held::Button(button), pressed)],
-            InputEvent::UnicodeChar { ch, pressed } => (0..ch.len_utf16())
-                .map(|n| (Held::Unicode(ch, n as u8), pressed))
-                .filter(|(key, _)| pressed || self.held.contains(key))
-                .collect(),
-            _ => Vec::new(),
+            } => SmallPair::One([(Held::scan(scancode, extended), pressed)]),
+            InputEvent::MouseButton { button, pressed } => {
+                SmallPair::One([(Held::Button(button), pressed)])
+            }
+            InputEvent::UnicodeChar { ch, pressed } => {
+                let mut out = SmallPair::Empty;
+                for n in 0..ch.len_utf16() {
+                    let key = Held::Unicode(ch, n as u8);
+                    if pressed || self.held.contains(&key) {
+                        out.push((key, pressed));
+                    }
+                }
+                out
+            }
+            _ => SmallPair::Empty,
         }
     }
 
@@ -347,7 +488,7 @@ impl ModifierTracker {
             .collect();
         // Mock/protocol events carry whole scalars; native retries use individual units below.
         events.dedup();
-        self.held.clear();
+        self.forget_held();
         events
     }
 
@@ -356,17 +497,17 @@ impl ModifierTracker {
         if (self.owner.is_some() && !pending.owns(self))
             || (self.owner.is_none() && self.first_down_serial < pending.last_transition)
         {
-            self.held.clear();
+            self.forget_held();
             return 0;
         }
         let before = pending.tracker.held.len();
         if !self.held.is_empty() {
             pending.uipi_only = false;
         }
-        pending
-            .tracker
-            .held
-            .extend(self.held.drain().map(Held::host_key));
+        for key in self.held.drain() {
+            let winlogon = self.on_winlogon.remove(&key);
+            pending.tracker.adopt(key.host_key(), winlogon);
+        }
         pending.tracker.held.len() - before
     }
 
@@ -380,14 +521,15 @@ impl ModifierTracker {
     ) {
         let mut pending = queue.lock();
         if !pending.owns(self) {
-            self.held.clear();
+            self.forget_held();
             return;
         }
         let denied = (!pending.tracker.has_pressed_inputs() || pending.uipi_only)
             && error.send_access_denied();
         for (key, _) in self.changes(event) {
+            let winlogon = self.on_winlogon.remove(&key);
             if self.held.remove(&key) && !self.other_shift_held(key) {
-                pending.tracker.held.insert(key.host_key());
+                pending.tracker.adopt(key.host_key(), winlogon);
                 pending.uipi_only = denied;
             }
         }
@@ -483,19 +625,9 @@ impl PendingReleaseQueue {
             .clone()
     }
 
-    pub(super) fn enable_secure_desktop(&self) {
+    pub(super) fn set_secure_desktop(&self, allow: bool) {
         let mut pending = self.lock();
-        if !pending.process_default {
-            pending.allow_secure_desktop = true;
-        }
-    }
-
-    fn sender(&self) -> win32::Sender {
-        if self.lock().allow_secure_desktop {
-            win32::send_input_secure
-        } else {
-            win32::send_input
-        }
+        pending.allow_secure_desktop = allow && !pending.process_default;
     }
 
     fn lock(&self) -> MutexGuard<'_, Pending> {
@@ -541,7 +673,7 @@ impl PendingReleaseQueue {
             pending.owner = ReleaseScope::current(pending.epoch).map(Arc::new);
         }
         if !pending.owns(tracker) {
-            tracker.held.clear();
+            tracker.forget_held();
             tracker.owner = pending.owner.clone();
         }
         pending.owner.as_ref().map(|_| ()).ok_or_else(scope_error)
@@ -588,7 +720,12 @@ impl PendingReleaseQueue {
     }
 
     pub fn retry_pending(&self) -> Result<usize, InputError> {
-        self.retry_with(self.sender())
+        self.retry_with(win32::send_input)
+    }
+
+    /// Never reaches a secure desktop, whatever the policy of this queue was.
+    pub fn retry_on_default_desktop(&self) -> Result<usize, InputError> {
+        self.retry_with(|inputs, _| win32::send_input(inputs, false))
     }
 
     /// Reject stale callers without consuming any newer generation's cleanup.
@@ -596,7 +733,7 @@ impl PendingReleaseQueue {
         self.retry_checked(
             Some(expected_epoch),
             None,
-            self.sender(),
+            win32::send_input,
             ReleaseScope::current,
         )
     }
@@ -620,6 +757,7 @@ impl PendingReleaseQueue {
         &self,
         tracker: &mut ModifierTracker,
         changes: &[(Held, bool)],
+        allow_secure_desktop: bool,
         submit: impl FnOnce() -> Result<(), (usize, InputError)>,
     ) -> Result<(), InputError> {
         let mut pending = self.lock();
@@ -639,7 +777,10 @@ impl PendingReleaseQueue {
             ..
         } = &mut *pending;
         tracker.record_chord_prefix(&changes[..sent], chord_ups);
-        queued.held.extend(chord_ups.iter().copied());
+        let winlogon = allow_secure_desktop && super::scope::thread_on_winlogon();
+        for &key in chord_ups.iter() {
+            queued.adopt(key, winlogon);
+        }
         result.map_err(|(_, error)| error)
     }
 
@@ -686,9 +827,11 @@ impl PendingReleaseQueue {
             if pending.owner.as_deref() != Some(&scope) {
                 return Err(scope_error());
             }
-            match send(&[win32::native(key, false)]) {
+            let secure =
+                pending.allow_secure_desktop && pending.tracker.may_reach_winlogon(&[(key, false)]);
+            match send(&[win32::native(key, false)], secure) {
                 Ok(()) => {
-                    pending.tracker.held.remove(&key);
+                    pending.tracker.record(key, false);
                     pending.chord_ups.retain(|held| *held != key);
                     count += 1;
                 }
@@ -723,7 +866,7 @@ mod scope_tests {
         tracker.record_key(0x1d, false, true);
         PendingReleaseQueue::new().set_desktop_epoch(1);
         assert_eq!(tracker.drain_into_queue(&queue), 1);
-        assert_eq!(queue.retry_with(|_| Ok(())).unwrap(), 1);
+        assert_eq!(queue.retry_with(|_, _| Ok(())).unwrap(), 1);
     }
 
     #[test]
@@ -750,16 +893,21 @@ mod scope_tests {
             }),
         ] {
             assert!(queue
-                .retry_checked(Some(7), None, |_| panic!("wrong owner"), |_| observed)
+                .retry_checked(Some(7), None, |_, _| panic!("wrong owner"), |_| observed)
                 .is_err());
             assert_eq!(queue.len(), 1);
         }
         assert!(queue
-            .retry_checked(Some(6), None, |_| panic!("stale caller"), |_| Some(owner))
+            .retry_checked(
+                Some(6),
+                None,
+                |_, _| panic!("stale caller"),
+                |_| Some(owner)
+            )
             .is_err());
         assert_eq!(
             queue
-                .retry_checked(Some(7), None, |_| Ok(()), |_| Some(owner))
+                .retry_checked(Some(7), None, |_, _| Ok(()), |_| Some(owner))
                 .unwrap(),
             1
         );
@@ -776,23 +924,23 @@ mod scope_tests {
         tracker.drain_into_queue(&queue);
         let mut identity = tracker.owner.as_deref().copied();
         assert!(queue
-            .retry_checked(None, None, |_| Ok(()), |_| identity.take())
+            .retry_checked(None, None, |_, _| Ok(()), |_| identity.take())
             .is_err());
         assert_eq!(queue.len(), 1);
-        assert_eq!(queue.retry_with(|_| Ok(())).unwrap(), 1);
+        assert_eq!(queue.retry_with(|_, _| Ok(())).unwrap(), 1);
     }
 
     #[test]
     fn epoch_change_retires_partial_chord_and_injector_without_touching_new_ups() {
         let queue = PendingReleaseQueue::new();
         let mut old = Win32InputInjector::with_release_queue(queue.clone());
-        old.send = |_| panic!("retired injector sent an UP");
+        old.send = |_, _| panic!("retired injector sent an UP");
         old.tracker.record_key(0x1d, false, true);
         let mut chord = queue.tracker();
         let key = Held::Toggle(0x15);
         let changes = [(key, true), (key, false)];
         assert!(queue
-            .run_chord(&mut chord, &changes, || Err((1, scope_error())))
+            .run_chord(&mut chord, &changes, false, || Err((1, scope_error())))
             .is_err());
         queue.clone().set_desktop_epoch(0);
         assert_eq!(queue.len(), 1);
@@ -805,7 +953,7 @@ mod scope_tests {
         current.drain_into_queue(&queue);
         drop(old);
         assert_eq!(queue.len(), 1);
-        assert_eq!(queue.retry_with(|_| Ok(())).unwrap(), 1);
+        assert_eq!(queue.retry_with(|_, _| Ok(())).unwrap(), 1);
     }
 
     #[test]
@@ -821,5 +969,30 @@ mod scope_tests {
         queue.prepare_input(&mut tracker).unwrap();
         assert!(!tracker.has_pressed_inputs());
         queue.run_input(&mut tracker, None, |_| Ok(())).unwrap();
+    }
+
+    #[test]
+    fn small_pair_preserves_order_and_iteration_without_heap_alloc() {
+        let empty: SmallPair<u8> = SmallPair::Empty;
+        assert!(empty.is_empty());
+        assert!(empty.as_slice().is_empty());
+        assert_eq!(empty.into_iter().len(), 0);
+
+        let mut pair = SmallPair::Empty;
+        pair.push(10u8);
+        assert_eq!(&*pair, &[10]);
+        assert_eq!(pair.iter().copied().collect::<Vec<_>>(), vec![10]);
+
+        pair.push(20u8);
+        assert_eq!(&*pair, &[10, 20]);
+        let borrowed: Vec<u8> = (&pair).into_iter().copied().collect();
+        assert_eq!(borrowed, vec![10, 20]);
+        let mut iter = pair.into_iter();
+        assert_eq!(iter.len(), 2);
+        assert_eq!(iter.next(), Some(10));
+        assert_eq!(iter.len(), 1);
+        assert_eq!(iter.next(), Some(20));
+        assert_eq!(iter.len(), 0);
+        assert_eq!(iter.next(), None);
     }
 }

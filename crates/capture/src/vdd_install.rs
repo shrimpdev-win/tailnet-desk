@@ -11,12 +11,14 @@ use std::{
     },
     path::{Component, PathBuf, Prefix},
     ptr::{null, null_mut},
+    sync::atomic::{AtomicBool, Ordering},
+    thread,
     time::{Duration, Instant},
 };
 use windows::{
     core::{w, HSTRING, PCWSTR},
     Win32::{
-        Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
+        Foundation::{HANDLE, RPC_E_CHANGED_MODE, WAIT_OBJECT_0, WAIT_TIMEOUT},
         Networking::WinHttp::*,
         Security::{
             Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG},
@@ -197,6 +199,9 @@ fn download(out: &mut File) -> Result<(), CaptureError> {
     Err(error("too many redirects"))
 }
 
+const STAGE_PREFIX: &str = "TailnetDesk-VDD-";
+const STAGE_FILE: &str = "setup.exe";
+const ERROR_SHARING_VIOLATION: i32 = 32;
 const FILE_SHARE_READ: u32 = 1;
 const FILE_SHARE_WRITE: u32 = 2;
 const FILE_LIST_DIRECTORY: u32 = 1;
@@ -259,14 +264,14 @@ impl Temporary {
             BCryptGenRandom(None, &mut random, BCRYPT_USE_SYSTEM_PREFERRED_RNG).ok()?;
         }
         let stage = dir.join(format!(
-            "TailnetDesk-VDD-{:032x}",
+            "{STAGE_PREFIX}{:032x}",
             u128::from_le_bytes(random)
         ));
         fs::create_dir(&stage).map_err(|_| error("temporary directory creation failed"))?;
         let stage_handle = pin_directory(&stage).inspect_err(|_| {
             let _ = fs::remove_dir(&stage);
         })?;
-        let path = stage.join("setup.exe");
+        let path = stage.join(STAGE_FILE);
         let writer = match OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -285,8 +290,11 @@ impl Temporary {
     }
 
     fn check_contents(&self) -> Result<(), CaptureError> {
-        let mut entries = fs::read_dir(self.path.parent().unwrap())
-            .map_err(|_| error("cannot inspect staging directory"))?;
+        let Some(parent) = self.path.parent() else {
+            return Err(error("cannot inspect staging directory"));
+        };
+        let mut entries =
+            fs::read_dir(parent).map_err(|_| error("cannot inspect staging directory"))?;
         if entries
             .next()
             .and_then(Result::ok)
@@ -326,9 +334,79 @@ impl Drop for Temporary {
             tracing::warn!("VDD setup temporary file cleanup failed");
         }
         self.directories.pop();
-        if fs::remove_dir(self.path.parent().unwrap()).is_err() {
+        if self
+            .path
+            .parent()
+            .is_none_or(|dir| fs::remove_dir(dir).is_err())
+        {
             tracing::warn!("VDD setup temporary directory cleanup failed");
         }
+    }
+}
+
+fn is_stage_name(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .and_then(|name| name.strip_prefix(STAGE_PREFIX))
+        .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Deletes what earlier installations left in `dir`. Returns false if one still uses its
+/// file, also when another run of the app started it.
+fn remove_old_stages(dir: &std::path::Path) -> bool {
+    let mut unused = true;
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let real = entry.metadata().is_ok_and(|meta| {
+            meta.is_dir() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+        });
+        if !real || !is_stage_name(&entry.file_name()) {
+            continue;
+        }
+        let file = entry.path().join(STAGE_FILE);
+        // Windows refuses write access to a program that runs, and to a download.
+        let opened = OpenOptions::new()
+            .write(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&file);
+        if opened.is_err_and(|e| e.raw_os_error() == Some(ERROR_SHARING_VIOLATION)) {
+            unused = false;
+            continue;
+        }
+        let _ = fs::remove_file(&file);
+        let _ = fs::remove_dir(entry.path());
+    }
+    unused
+}
+
+static INSTALLING: AtomicBool = AtomicBool::new(false);
+
+/// Held as long as an installer of this process may run.
+struct Installing;
+
+impl Installing {
+    fn begin() -> Option<Self> {
+        if INSTALLING.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        Some(Self)
+    }
+}
+
+impl Drop for Installing {
+    fn drop(&mut self) {
+        INSTALLING.store(false, Ordering::Release);
+    }
+}
+
+/// Keeps `owned` until an installer that outlived the wait has ended.
+fn release_after<T: Send + 'static>(ended: impl FnOnce() + Send + 'static, owned: T) {
+    let spawned = thread::Builder::new()
+        .name("vdd-setup-cleanup".into())
+        .spawn(move || {
+            ended();
+            drop(owned);
+        });
+    if let Err(reason) = spawned {
+        tracing::warn!(%reason, "VDD setup files stay until the next installation");
     }
 }
 
@@ -406,6 +484,7 @@ extern "system" {
 }
 
 const INSTALLER_WAIT_MS: u32 = 10 * 60 * 1000;
+const INFINITE: u32 = u32::MAX;
 
 fn wait_for_installer(
     wait: impl FnOnce(u32) -> u32,
@@ -435,7 +514,7 @@ fn system_directory() -> Result<HSTRING, CaptureError> {
     Ok(HSTRING::from_wide(&buf[..n])?)
 }
 
-fn run(path: PCWSTR) -> Result<(), CaptureError> {
+fn run(path: PCWSTR) -> Result<OwnedHandle, CaptureError> {
     let directory = system_directory()?;
     let mut info = ShellExecuteInfo {
         size: size_of::<ShellExecuteInfo>() as u32,
@@ -446,31 +525,42 @@ fn run(path: PCWSTR) -> Result<(), CaptureError> {
         show: SW_SHOWNORMAL.0,
         ..Default::default()
     };
-    // SAFETY: Balance COM on this thread and consume the owned process handle
+    // SAFETY: Balance COM on this thread only when CoInitializeEx succeeded
+    // (never on RPC_E_CHANGED_MODE), and consume the owned process handle
     // only after a successful synchronous ShellExecuteExW with a live path.
     unsafe {
-        CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).ok()?;
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        let needs_uninit = if hr == RPC_E_CHANGED_MODE {
+            false
+        } else {
+            hr.ok()?;
+            true
+        };
         let launched = ShellExecuteExW(&mut info);
         let status = io::Error::last_os_error();
-        CoUninitialize();
+        if needs_uninit {
+            CoUninitialize();
+        }
         if launched == 0 {
             return Err(error(&format!("launch cancelled or failed ({status})")));
         }
         if info.process.is_invalid() {
             return Err(error("installer handle unavailable"));
         }
-        let process = OwnedHandle::from_raw_handle(info.process.0);
-        let raw = HANDLE(process.as_raw_handle());
-        // Drop the process handle on every return. A timeout must not kill an
-        // elevated installer that may be updating the active display driver.
-        wait_for_installer(
-            |ms| WaitForSingleObject(raw, ms),
-            || {
-                let mut exit = 0;
-                (GetExitCodeProcess(raw, &mut exit) != 0).then_some(exit)
-            },
-        )
+        Ok(OwnedHandle::from_raw_handle(info.process.0))
     }
+}
+
+fn wait(process: &OwnedHandle, ms: u32) -> u32 {
+    // SAFETY: The borrowed process handle stays open during the call.
+    unsafe { WaitForSingleObject(HANDLE(process.as_raw_handle()), ms) }
+}
+
+fn exit_code(process: &OwnedHandle) -> Option<u32> {
+    let mut exit = 0;
+    // SAFETY: The borrowed process handle stays open and the output is a valid u32.
+    let read = unsafe { GetExitCodeProcess(HANDLE(process.as_raw_handle()), &mut exit) };
+    (read != 0).then_some(exit)
 }
 
 /// Launch the pinned x64 vendor tool with the normal Windows elevation prompt.
@@ -478,6 +568,11 @@ fn run(path: PCWSTR) -> Result<(), CaptureError> {
 pub fn install_mtt_vdd() -> Result<VirtualDisplayStatus, CaptureError> {
     if !cfg!(target_arch = "x86_64") {
         return Err(error("installer requires x64"));
+    }
+    // Two installers at once could damage the display driver.
+    let installing = Installing::begin().ok_or(CaptureError::VddInstallTimeout)?;
+    if !remove_old_stages(&std::env::temp_dir()) {
+        return Err(CaptureError::VddInstallTimeout);
     }
     let (temp, mut writer) = Temporary::create()?;
     let result = download(&mut writer);
@@ -493,7 +588,18 @@ pub fn install_mtt_vdd() -> Result<VirtualDisplayStatus, CaptureError> {
     let path = PCWSTR(wide.as_ptr());
     verify_signature(&file, path)?;
     temp.check_contents()?;
-    run(path)?;
+    let process = run(path)?;
+    let result = wait_for_installer(|ms| wait(&process, ms), || exit_code(&process));
+    if matches!(result, Err(CaptureError::VddInstallTimeout)) {
+        // Do not kill an elevated installer that may be updating the active display
+        // driver. Its files can only go once it has ended.
+        let ended = move || {
+            wait(&process, INFINITE);
+        };
+        release_after(ended, (file, temp, installing));
+        return Err(CaptureError::VddInstallTimeout);
+    }
+    result?;
     drop(file);
     drop(temp);
     Ok(probe_display_inventory())
@@ -535,6 +641,61 @@ mod tests {
                 code == Some(0)
             );
         }
+    }
+
+    #[test]
+    fn a_second_installation_waits_for_the_end_of_the_first() {
+        let installing = Installing::begin().unwrap();
+        assert!(Installing::begin().is_none());
+        let (temp, writer) = Temporary::create().unwrap();
+        let stage = temp.path.parent().unwrap().to_owned();
+        let (end, ended) = std::sync::mpsc::channel::<()>();
+        // The wait is over, but the installer still runs.
+        release_after(
+            move || {
+                let _ = ended.recv();
+            },
+            (writer, temp, installing),
+        );
+        assert!(Installing::begin().is_none() && stage.exists());
+        drop(end);
+        let limit = Instant::now() + Duration::from_secs(20);
+        while Installing::begin().is_none() {
+            assert!(Instant::now() < limit, "never released");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!stage.exists());
+    }
+
+    #[test]
+    fn old_stages_are_removed_unless_an_installer_still_uses_them() {
+        let (temp, writer) = Temporary::create().unwrap();
+        drop(writer);
+        let dir = temp.path.parent().unwrap();
+        let stage = |id: char| {
+            let stage = dir.join(format!("{STAGE_PREFIX}{}", id.to_string().repeat(32)));
+            fs::create_dir(&stage).unwrap();
+            fs::write(stage.join(STAGE_FILE), b"x").unwrap();
+            stage
+        };
+        let (old, used) = (stage('a'), stage('b'));
+        let other = dir.join(format!("{STAGE_PREFIX}notes"));
+        fs::create_dir(&other).unwrap();
+        let running = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(used.join(STAGE_FILE))
+            .unwrap();
+        assert!(!remove_old_stages(dir));
+        assert!(!old.exists() && used.join(STAGE_FILE).exists());
+        drop(running);
+        assert!(remove_old_stages(dir));
+        assert!(!used.exists() && other.exists());
+        // This is how Windows answers for a program that runs.
+        let this = std::env::current_exe().unwrap();
+        let refused = OpenOptions::new().write(true).open(this).unwrap_err();
+        assert_eq!(refused.raw_os_error(), Some(ERROR_SHARING_VIOLATION));
+        fs::remove_dir(other).unwrap();
     }
 
     #[test]

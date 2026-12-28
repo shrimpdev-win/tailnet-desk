@@ -3,7 +3,10 @@
 :root {
   color-scheme: light dark;
   --base: #f7f8fa; --paper: #fff; --soft: #eceef2; --edge: #dfe2e8;
-  --ink: #111827; --muted: #555e6d; --switch: #828997; --focus: #174fc9; --error: #ac3329;
+  --ink: #111827; --muted: #555e6d; --switch: #828997; --focus: #174fc9; --error: #ac3329; --warn: #9a4d00;
+  --ok: #0284c7; --aurora-a: rgba(14, 165, 233, .13); --aurora-b: rgba(37, 99, 235, .09);
+  --orbit: rgba(37, 99, 235, .11); --logo-shadow: rgba(37, 99, 235, .24);
+  --shimmer: rgba(255, 255, 255, .45);
   font: 13px/1.45 "Segoe UI Variable", "Segoe UI", "Malgun Gothic", "Yu Gothic UI", "Microsoft YaHei", sans-serif;
   font-variant-numeric: tabular-nums;
   background: var(--base); color: var(--ink);
@@ -11,15 +14,36 @@
 @media (prefers-color-scheme: dark) {
   :root {
     --base: #14161a; --paper: #1c1e24; --soft: #282b33; --edge: #353942;
-    --ink: #f5f5f7; --muted: #b3b8c4; --switch: #737987; --focus: #98b7ff; --error: #ffa095;
+    --ink: #f5f5f7; --muted: #b3b8c4; --switch: #737987; --focus: #98b7ff; --error: #ffa095; --warn: #f5b841;
+    --ok: #38bdf8; --aurora-a: rgba(14, 165, 233, .20); --aurora-b: rgba(67, 56, 202, .18);
+    --orbit: rgba(186, 230, 253, .13); --logo-shadow: rgba(46, 107, 255, .32);
+    --shimmer: rgba(20, 22, 26, .42);
   }
 }
 
 /* The WebView may expose physical pixels. syncDpi scales this logical grid once. */
+html { overflow: hidden }
 body {
-  width: 480px; height: 336px; margin: 0; display: grid;
-  grid-template-rows: 76px 176px 84px; grid-template-columns: minmax(0, 1fr);
+  position: relative; overflow: clip;
+  width: 480px; height: 424px; margin: 0; display: grid;
+  grid-template-rows: 76px 264px 84px; grid-template-columns: minmax(0, 1fr);
   user-select: none;
+}
+body::before, body::after {
+  content: ""; position: absolute; pointer-events: none; z-index: 0;
+}
+body::before {
+  inset: 0 0 auto; height: 148px;
+  background:
+    radial-gradient(ellipse 68% 88% at 22% -10%, var(--aurora-a), transparent 72%),
+    radial-gradient(ellipse 64% 84% at 82% -12%, var(--aurora-b), transparent 74%);
+  animation: auroraBreath 7s ease-in-out infinite alternate;
+}
+body::after {
+  width: 560px; height: 196px; top: -136px; left: 50%;
+  border: 1px solid var(--orbit); border-radius: 50%;
+  transform: translateX(-50%) rotate(-7deg);
+  animation: orbitDrift 12s ease-in-out infinite alternate;
 }
 h1, h2, p { margin: 0 }
 button, input { font: inherit; color: inherit; background: none; border: 0; margin: 0; padding: 0; cursor: pointer }
@@ -31,11 +55,17 @@ button:enabled:active { transform: translateY(1px) }
 header, footer, .brand, .name, .tools, #languages, #dismiss, label, .caption, .path, #fixed, #meta, #req-chip, #track {
   display: flex; align-items: center;
 }
-header, main, footer { padding-inline: 20px }
+header, main, footer { position: relative; z-index: 1; padding-inline: 20px }
 header, label, .path { justify-content: space-between }
 header { padding-top: 10px }
 .brand { gap: 11px }
 #logo, .tools { flex: none }
+#logo {
+  filter: drop-shadow(0 3px 8px var(--logo-shadow));
+  animation: logoFloat 3.6s ease-in-out infinite;
+}
+[data-mood=busy] #logo { animation: logoBusy 1.6s ease-in-out infinite }
+[data-mood=busy] .logo-remote { animation: remotePulse 1.3s ease-in-out infinite }
 .name { gap: 8px }
 h1 { font-size: 19px; line-height: 26px; font-weight: 680; letter-spacing: -.65px }
 #ver-chip, code, #percent { font: 12px/16px Consolas, monospace }
@@ -55,9 +85,11 @@ h1 { font-size: 19px; line-height: 26px; font-weight: 680; letter-spacing: -.65p
 main { display: grid; align-items: center }
 section { min-width: 0; border: 1px solid var(--edge); border-radius: 10px; background: var(--paper) }
 label { height: 48px; padding-inline: 15px; cursor: pointer }
-label:first-child { border-radius: 9px 9px 0 0 }
+label:first-child { height: 70px; gap: 14px; border-radius: 9px 9px 0 0 }
+#permission { display: block; margin-top: 2px; color: var(--muted); font-size: 11px; line-height: 15px }
+#uac { padding: 6px 15px; color: var(--muted); font-size: 11px; line-height: 15px }
 label:hover { background: var(--base) }
-label + label, .path { border-top: 1px solid var(--edge) }
+label + label, #uac, .path { border-top: 1px solid var(--edge) }
 .caption { gap: 7px; font-weight: 600; line-height: 20px; letter-spacing: -.25px }
 b { font-size: 10px; line-height: 16px; font-weight: 600; letter-spacing: 0; padding-inline: 5px; border-radius: 4px; background: var(--soft); color: var(--muted) }
 input {
@@ -75,11 +107,28 @@ code { min-width: 0; overflow-wrap: anywhere; user-select: text }
 #fixed { gap: 4px; padding: 2px 6px; white-space: nowrap; cursor: help }
 #fixed .icon, #req-chip .icon { width: 14px; height: 14px }
 
-#license, #status { min-height: 142px; display: grid; align-content: center; gap: 9px; padding: 14px 16px }
+#license, #status { min-height: 190px; max-height: 204px; display: grid; align-content: center; gap: 8px; padding: 14px 16px }
+.status-head { display: flex; align-items: center; gap: 9px }
+#done-badge {
+  flex: none; color: var(--ok); transform-origin: center;
+  animation: donePop .42s cubic-bezier(.34, 1.56, .64, 1) both;
+}
+#done-badge .check {
+  stroke-dasharray: 22; stroke-dashoffset: 0;
+  animation: checkDraw .38s ease-out .12s both;
+}
 h2 { font-size: 17px; letter-spacing: -.45px; line-height: 23px }
 section p { color: var(--muted); text-wrap: pretty }
 #license p { font-size: 12px; line-height: 18px }
+#diag {
+  min-width: 0; max-height: 68px; overflow-y: auto; overflow-wrap: anywhere;
+  padding: 6px 9px; border-radius: 6px; border: 1px solid var(--edge);
+  background: var(--base); color: var(--ink);
+  font: 11.5px/1.4 Consolas, "Segoe UI Variable", "Segoe UI", "Malgun Gothic", sans-serif;
+  user-select: text;
+}
 [data-mood=error] h2 { color: var(--error) }
+[data-mood=warn] h2 { color: var(--warn) }
 footer { border-top: 1px solid var(--edge); gap: 12px; justify-content: flex-end }
 #meta { flex: 1; position: relative; gap: 12px; color: var(--muted) }
 #meta button { font-size: 12px; min-height: 26px }
@@ -95,10 +144,51 @@ footer { border-top: 1px solid var(--edge); gap: 12px; justify-content: flex-end
 #close { color: var(--muted); min-width: 92px; border: 1px solid var(--edge); background: var(--paper) }
 #primary:hover, #back:hover, #close:hover { filter: brightness(.92) }
 #track { width: 100%; gap: 16px }
-.bar { flex: 1; background: var(--edge); border-radius: 4px }
-#fill { height: 6px; background: var(--ink); border-radius: inherit; transition: width .25s }
+.bar { flex: 1; height: 6px; background: var(--edge); border-radius: 4px; overflow: hidden }
+#fill {
+  position: relative; height: 100%; background: var(--ink); border-radius: inherit; overflow: hidden;
+  transition: width .35s cubic-bezier(.22, 1, .36, 1);
+}
+#fill::after {
+  content: ""; position: absolute; inset: 0;
+  background: linear-gradient(90deg, transparent, var(--shimmer), transparent);
+  transform: translateX(-100%);
+  animation: shimmer 1.4s ease-in-out infinite;
+}
+@keyframes auroraBreath {
+  from { opacity: .82; transform: scale(1) }
+  to { opacity: 1; transform: scale(1.04) }
+}
+@keyframes orbitDrift {
+  from { transform: translateX(-50%) rotate(-8deg) }
+  to { transform: translateX(-50%) rotate(5deg) }
+}
+@keyframes logoFloat {
+  0%, 100% { transform: translateY(0) }
+  50% { transform: translateY(-2px) }
+}
+@keyframes logoBusy {
+  0%, 100% { filter: drop-shadow(0 3px 8px var(--logo-shadow)); transform: scale(1) }
+  50% { filter: drop-shadow(0 0 12px rgba(46, 107, 255, .55)); transform: scale(1.03) }
+}
+@keyframes remotePulse {
+  0%, 100% { opacity: 1 }
+  50% { opacity: .6 }
+}
+@keyframes shimmer {
+  0% { transform: translateX(-100%) }
+  100% { transform: translateX(100%) }
+}
+@keyframes donePop {
+  0% { opacity: 0; transform: scale(.55) }
+  100% { opacity: 1; transform: scale(1) }
+}
+@keyframes checkDraw {
+  0% { stroke-dashoffset: 22 }
+  100% { stroke-dashoffset: 0 }
+}
 @media (prefers-reduced-motion: reduce) {
-  input, input::after, #fill { transition: none }
+  *, *::before, *::after { animation: none !important; transition: none !important }
 }
 @media (forced-colors: active) {
   input { appearance: auto }

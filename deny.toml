@@ -1,6 +1,14 @@
 [graph]
 targets = [{ triple = "x86_64-pc-windows-msvc" }]
 
+# Fails on a known vulnerability, also in a library that came with another one.
+[advisories]
+version = 2
+
+# Only a hint: most second versions come with Tauri and go away with its updates.
+[bans]
+multiple-versions = "warn"
+
 [licenses]
 confidence-threshold = 0.93
 allow = [

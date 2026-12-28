@@ -1,8 +1,48 @@
 use super::*;
-use std::{path::PathBuf, sync::Mutex};
+use std::{
+    path::PathBuf,
+    sync::{Mutex, MutexGuard, TryLockError},
+    time::{Duration, Instant},
+};
 use tailnet_desk_protocol::DEFAULT_PORT;
 
+/// Maximum elapsed time before a change of Windows Firewall begins. Strictly below the 35s IPC read timeout so a stalled
+/// validation can never commit a rule after the client has already timed out.
+const PRE_APPLY_BUDGET: Duration = Duration::from_secs(20);
+
+/// For the search right before a removal. Both together stay below those 35 seconds as well.
+const LAST_LOOK_BUDGET: Duration = Duration::from_secs(10);
+
+/// Held while a rule is changed, also after whoever asked for that has given up.
 static RULE_LOCK: Mutex<()> = Mutex::new(());
+
+/// An earlier change has not ended yet. It cannot be stopped, so nothing new begins before.
+pub const FIREWALL_BUSY: &str = "another firewall update is still running";
+
+fn rule_lock(lock: &Mutex<()>) -> Result<MutexGuard<'_, ()>, TailnetError> {
+    match lock.try_lock() {
+        Ok(guard) => Ok(guard),
+        // It protects nothing that a panic could have left half done.
+        Err(TryLockError::Poisoned(err)) => Ok(err.into_inner()),
+        Err(TryLockError::WouldBlock) => Err(failure(FIREWALL_BUSY)),
+    }
+}
+
+/// Never begins a late change. Looking, and undoing what this change added, is always fine.
+fn in_time(
+    started: Instant,
+    mut run: impl FnMut(Operation<'_>) -> Result<Option<Rule>, TailnetError>,
+) -> impl FnMut(Operation<'_>) -> Result<Option<Rule>, TailnetError> {
+    move |op| {
+        if matches!(op, Operation::Add(..) | Operation::Remove(_, Some(_)))
+            && started.elapsed() >= PRE_APPLY_BUDGET
+        {
+            return Err(failure("firewall update timed out before apply"));
+        }
+        run(op)
+    }
+}
+
 #[derive(Default)]
 pub struct WindowsFirewallManager;
 
@@ -14,6 +54,28 @@ use windows::Win32::NetworkManagement::WindowsFirewall::{
 
 fn foreign() -> TailnetError {
     failure("foreign or ambiguous firewall rule")
+}
+
+/// What is refused about a rule with the mark of TailnetDesk that is not as TailnetDesk makes
+/// it. It begins like every refusal of a rule that is not ours, because nothing else differs:
+/// such a rule is never replaced or removed either. Only the advice for the owner does.
+pub const FIREWALL_OWN_RULE_CHANGED: &str = "foreign firewall rule: ours, but changed";
+
+fn refused(owner: &str) -> TailnetError {
+    if own_mark(owner) {
+        failure(FIREWALL_OWN_RULE_CHANGED)
+    } else {
+        foreign()
+    }
+}
+
+fn own_mark(owner: &str) -> bool {
+    owner.strip_prefix("TailnetDesk-v1-").is_some_and(|token| {
+        token.len() == 32
+            && token
+                .bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    })
 }
 
 fn failure(msg: impl std::fmt::Display) -> TailnetError {
@@ -48,36 +110,17 @@ impl Rule {
 
     fn local_ip(&self) -> Result<Ipv4Addr, TailnetError> {
         let address = self.local.split(['/', '-']).next().unwrap_or_default();
-        validate_tailscale_ip(
-            address
-                .parse()
-                .map_err(|_| failure("foreign firewall rule"))?,
-        )
-        .map_err(|_| failure("foreign firewall rule"))
+        let ip = address.parse().map_err(|_| refused(&self.owner))?;
+        validate_tailscale_ip(ip).map_err(|_| refused(&self.owner))
     }
 
     fn matches(&self, ip: Ipv4Addr, exe: &str, alias: &str) -> bool {
         native::reserved_name(&self.name)
-            && self
-                .owner
-                .strip_prefix("TailnetDesk-v1-")
-                .is_some_and(|token| {
-                    token.len() == 32
-                        && token
-                            .bytes()
-                            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-                })
+            && own_mark(&self.owner)
             && self.program.eq_ignore_ascii_case(exe)
-            && self.port == DEFAULT_PORT.to_string()
+            && matches_port(&self.port)
             && matches!(self.remote_port.as_str(), "*" | "")
-            && [
-                ip.to_string(),
-                format!("{ip}/32"),
-                // COM can return a singleton range for a NetSecurity rule.
-                format!("{ip}-{ip}"),
-                format!("{ip}/255.255.255.255"),
-            ]
-            .contains(&self.local)
+            && matches_local_ip(&self.local, ip)
             && matches!(
                 self.remote.as_str(),
                 TAILNET_CIDR | "100.64.0.0/255.192.0.0"
@@ -89,6 +132,25 @@ impl Rule {
             && self.profile == NET_FW_PROFILE2_ALL.0
             && platform::literal_alias(&self.alias)
             && self.alias.eq_ignore_ascii_case(alias)
+    }
+}
+
+fn matches_port(port: &str) -> bool {
+    port.starts_with(|c: char| ('1'..='9').contains(&c)) && port.parse::<u16>() == Ok(DEFAULT_PORT)
+}
+
+fn matches_local_ip(local: &str, ip: Ipv4Addr) -> bool {
+    let exact = |s: &str| s.parse::<Ipv4Addr>() == Ok(ip);
+    if let Some(prefix) = local
+        .strip_suffix("/32")
+        .or_else(|| local.strip_suffix("/255.255.255.255"))
+    {
+        exact(prefix)
+    } else if let Some((left, right)) = local.split_once('-') {
+        // COM can return a singleton range for a NetSecurity rule.
+        exact(left) && exact(right)
+    } else {
+        exact(local)
     }
 }
 
@@ -127,7 +189,7 @@ fn remove_checked(
 ) -> Result<(), TailnetError> {
     let ip = rule.local_ip()?;
     if !rule.removable(ip, exe, &rule.alias)? {
-        return Err(failure("foreign firewall rule"));
+        return Err(refused(&rule.owner));
     }
     // A saved address permits offline revocation even for a localized alias.
     // Without that address keep requiring independent adapter evidence.
@@ -147,6 +209,20 @@ fn remove_checked(
         return Err(failure("firewall removal failed"));
     }
     Ok(())
+}
+
+/// Removes the rule, if there is one.
+fn revoke(
+    started: Instant,
+    exe: &str,
+    expected: Option<Ipv4Addr>,
+    run: impl FnMut(Operation<'_>) -> Result<Option<Rule>, TailnetError>,
+) -> Result<(), TailnetError> {
+    let mut run = in_time(started, run);
+    match run(Operation::Query)? {
+        Some(rule) => remove_checked(&rule, exe, Removal::Revoke(expected), &mut run),
+        None => Ok(()),
+    }
 }
 
 fn apply(
@@ -190,6 +266,70 @@ fn apply(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExistingFirewallRule {
+    pub ip: Ipv4Addr,
+    /// True only when the rule targets the current `tailnet-desk-svc.exe` executable, and
+    /// its address is not on another adapter now.
+    /// Legacy `tailnet-desk.exe` rules remain revocable/migratable (`false`) without
+    /// falsely counting as active inbound coverage for the current service listener.
+    pub matches_service_exe: bool,
+}
+
+fn existing_rule_info_with(
+    exe: &str,
+    mut run: impl FnMut(Operation<'_>) -> Result<Option<Rule>, TailnetError>,
+    adapter: impl FnOnce(Ipv4Addr) -> Result<String, TailnetError>,
+) -> Result<Option<ExistingFirewallRule>, TailnetError> {
+    let Some(rule) = run(Operation::Query)? else {
+        return Ok(None);
+    };
+    let ip = rule.local_ip()?;
+    if !rule.removable(ip, exe, &rule.alias)? {
+        return Err(refused(&rule.owner));
+    }
+    // Require the exact same independent Tailscale interface evidence as Removal::Revoke(None)
+    // so an offline rule bound to a non-Tailscale adapter (e.g. Ethernet) is never trusted.
+    // Offline there is no adapter to ask, and the name has to do.
+    let on_adapter = adapter(ip)
+        .ok()
+        .map(|alias| rule.alias.eq_ignore_ascii_case(&alias));
+    let authorized = platform::tailscale_name(&rule.alias) || on_adapter == Some(true);
+    if !authorized {
+        return Err(foreign());
+    }
+    Ok(Some(ExistingFirewallRule {
+        ip,
+        matches_service_exe: on_adapter != Some(false) && rule.matches(ip, exe, &rule.alias),
+    }))
+}
+
+/// `ip` and `alias` are those of the adapter that is there now.
+fn checked_live(
+    rule: &Rule,
+    ip: Ipv4Addr,
+    exe: &str,
+    alias: &str,
+) -> Result<Ipv4Addr, TailnetError> {
+    if rule.matches(ip, exe, alias) {
+        Ok(ip)
+    } else if rule.removable(ip, exe, &rule.alias)? {
+        // It is whole, but for another adapter or an older version.
+        Err(foreign())
+    } else {
+        Err(refused(&rule.owner))
+    }
+}
+
+#[cfg(test)]
+fn existing_rule_ip_with(
+    exe: &str,
+    run: impl FnMut(Operation<'_>) -> Result<Option<Rule>, TailnetError>,
+    adapter: impl FnOnce(Ipv4Addr) -> Result<String, TailnetError>,
+) -> Result<Option<Ipv4Addr>, TailnetError> {
+    existing_rule_info_with(exe, run, adapter).map(|info| info.map(|rule| rule.ip))
+}
+
 impl WindowsFirewallManager {
     pub fn new() -> Self {
         Self
@@ -198,31 +338,57 @@ impl WindowsFirewallManager {
     pub fn remove_tailnet_rule_at(&self, ip: Ipv4Addr) -> Result<(), TailnetError> {
         self.remove_owned(Some(validate_tailscale_ip(ip)?))
     }
+
+    /// Inspects any existing TailnetDesk firewall rule and returns both its local
+    /// Tailscale IPv4 and whether it targets the current `tailnet-desk-svc.exe` binary.
+    pub fn existing_rule_info(&self) -> Result<Option<ExistingFirewallRule>, TailnetError> {
+        let exe = listener_path()?.to_string_lossy().into_owned();
+        existing_rule_info_with(&exe, execute, platform::adapter)
+    }
+
+    /// Inspects any existing TailnetDesk firewall rule and returns its local
+    /// Tailscale IPv4 if and only if the rule is verified as owned by TailnetDesk
+    /// AND bound to an independently verified Tailscale interface alias.
+    /// Returns `Ok(None)` when no rule exists and `Err(foreign)` for foreign rules.
+    pub fn existing_rule_ip(&self) -> Result<Option<Ipv4Addr>, TailnetError> {
+        self.existing_rule_info()
+            .map(|info| info.map(|rule| rule.ip))
+    }
+
+    /// Inspects and validates any existing TailnetDesk firewall rule against the
+    /// live Tailscale status and adapter, returning its verified Tailscale IPv4.
+    pub fn verified_rule_ip(&self) -> Result<Option<Ipv4Addr>, TailnetError> {
+        let Some(rule) = execute(Operation::Query)? else {
+            return Ok(None);
+        };
+        let ip = rule.local_ip()?;
+        let alias = CliTailscaleClient::new().validate_local_ip(ip)?;
+        checked_live(&rule, ip, &listener_path()?.to_string_lossy(), &alias).map(Some)
+    }
+
     fn remove_owned(&self, expected: Option<Ipv4Addr>) -> Result<(), TailnetError> {
+        let started = Instant::now();
         let exe = Self::owner()?;
-        let _guard = RULE_LOCK
-            .try_lock()
-            .map_err(|_| failure("firewall unavailable"))?;
-        if let Some(rule) = execute(Operation::Query)? {
-            remove_checked(&rule, &exe, Removal::Revoke(expected), &mut execute)?;
-        }
-        Ok(())
+        let _guard = rule_lock(&RULE_LOCK)?;
+        revoke(started, &exe, expected, execute)
     }
 
     fn owner() -> Result<String, TailnetError> {
         let path = installed_service_path()?;
+        let expected = path.to_string_lossy();
         if !std::env::current_exe()
             .map_err(failure)?
             .to_string_lossy()
-            .eq_ignore_ascii_case(&path.to_string_lossy())
+            .eq_ignore_ascii_case(&expected)
         {
             return Err(failure("firewall permission denied"));
         }
-        Ok(listener_path()?.to_string_lossy().into_owned())
+        Ok(expected.into_owned())
     }
 }
 impl FirewallManager for WindowsFirewallManager {
     fn enable_tailnet_rule(&self, ip: Ipv4Addr, port: u16) -> Result<(), TailnetError> {
+        let started = Instant::now();
         validate_ip(ip)?;
         if port != DEFAULT_PORT {
             return Err(failure("unapproved port"));
@@ -231,25 +397,18 @@ impl FirewallManager for WindowsFirewallManager {
         if !std::path::Path::new(&exe).is_file() {
             return Err(failure("installed listener unavailable"));
         }
-        let _guard = RULE_LOCK
-            .try_lock()
-            .map_err(|_| failure("firewall unavailable"))?;
+        let _guard = rule_lock(&RULE_LOCK)?;
         let alias = CliTailscaleClient::new().validate_local_ip(ip)?;
-        apply(ip, &exe, &alias, execute)
+        if started.elapsed() >= PRE_APPLY_BUDGET {
+            return Err(failure("firewall update timed out before apply"));
+        }
+        apply(ip, &exe, &alias, in_time(started, execute))
     }
     fn remove_tailnet_rule(&self) -> Result<(), TailnetError> {
         self.remove_owned(None)
     }
     fn rule_exists(&self) -> Result<bool, TailnetError> {
-        let Some(rule) = execute(Operation::Query)? else {
-            return Ok(false);
-        };
-        let ip = rule.local_ip()?;
-        let alias = CliTailscaleClient::new().validate_local_ip(ip)?;
-        if !rule.matches(ip, &listener_path()?.to_string_lossy(), &alias) {
-            return Err(foreign());
-        }
-        Ok(true)
+        self.verified_rule_ip().map(|ip| ip.is_some())
     }
 }
 

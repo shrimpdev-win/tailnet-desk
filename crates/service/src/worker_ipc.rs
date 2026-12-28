@@ -1,27 +1,26 @@
 //! Private SYSTEM-only named pipe IPC between Session 0 `HostManager` and `--host-worker`.
-use super::ServiceError;
+use super::{pipe_io, HostStop, ServiceError};
 use serde::{Deserialize, Serialize};
 use std::{
     fmt,
     fs::{File, OpenOptions},
     os::windows::{
         fs::OpenOptionsExt,
-        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        io::{AsRawHandle, FromRawHandle},
     },
     sync::atomic::{AtomicBool, Ordering},
     thread::sleep,
     time::{Duration, Instant},
 };
 use tailnet_desk_protocol::{
-    decode_ipc_message, encode_ipc_message, ServiceApprovalItem, ServiceHostOptions,
-    ServiceHostSession, MAX_IPC_MESSAGE_BYTES,
+    EffectiveInboundPolicy, HostNotReceiving, ServiceApprovalItem, ServiceHostOptions,
+    ServiceHostSession,
 };
 use windows::{
     core::HSTRING,
     Win32::{
         Foundation::{
-            LocalFree, ERROR_ACCESS_DENIED, ERROR_IO_PENDING, ERROR_PIPE_BUSY,
-            ERROR_PIPE_CONNECTED, HANDLE, HLOCAL, WAIT_OBJECT_0, WAIT_TIMEOUT,
+            LocalFree, ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY, HANDLE, HLOCAL, WAIT_TIMEOUT,
         },
         Security::{
             Authorization::{
@@ -30,8 +29,8 @@ use windows::{
             PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
         },
         Storage::FileSystem::{
-            ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
-            PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
+            FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
+            SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
         },
         System::{
             Pipes::{
@@ -39,12 +38,10 @@ use windows::{
                 GetNamedPipeServerSessionId, SetNamedPipeHandleState, PIPE_READMODE_MESSAGE,
                 PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE, PIPE_WAIT,
             },
-            Threading::{CreateEventW, WaitForSingleObject},
-            IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
+            Threading::WaitForSingleObject,
         },
     },
 };
-use zeroize::Zeroizing;
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Envelope<T> {
@@ -85,79 +82,162 @@ pub(crate) fn exchange_worker(
 
 /// Strictly LocalSystem only: zero user or administrator access.
 pub const WORKER_PIPE_SDDL: &str = "D:P(A;;GA;;;SY)";
-const WORKER_BUFFER: u32 = (MAX_IPC_MESSAGE_BYTES + 4) as u32;
+const WORKER_BUFFER: u32 = 64 * 1024 + 4;
 const POLL: Duration = Duration::from_millis(15);
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub(crate) enum WorkerCommand {
     GetSnapshot,
+    /// Close admission before reporting whether an established session remains.
+    PrepareDisarm,
     RespondApproval {
         request_id: String,
         allow: bool,
         #[serde(default)]
         remember: bool,
+        /// Not carried out after this moment of `worker_ticks`. The user has been told by
+        /// then that the outcome is not known.
+        #[serde(default)]
+        expires: Option<u32>,
     },
-    Disconnect,
+    /// Ends this session and no later one.
+    Disconnect {
+        session_id: String,
+    },
     SetPrivacyPaused {
         paused: bool,
+        /// Only this session. `None` means whoever is connected.
+        #[serde(default)]
+        session_id: Option<String>,
+        /// Resumes only this pause, see `ActiveSlot::pause`. `None` means any.
+        #[serde(default)]
+        pause: Option<u64>,
+        /// Not resumed after this moment, as for an approval.
+        #[serde(default)]
+        expires: Option<u32>,
     },
     ReloadPin,
+    /// Private SYSTEM pipe only. End the transport using this revoked grant.
+    RevokeDeviceLease {
+        id: String,
+    },
+    /// Remembering is off: end every transport that uses such a grant.
+    RevokeAllDeviceLeases,
+    EnforcePeerPolicy {
+        network: String,
+        peer_id: String,
+        policy: EffectiveInboundPolicy,
+    },
+    EnforcePeerViewOnly {
+        network: String,
+        peer_id: String,
+    },
+    /// Re-evaluate every live peer against the saved policy.
+    EnforceDefaultPolicy,
+    /// Recheck admission from the committed policy, never from pipe-supplied tags.
+    EnforcePeerTagPolicy,
     UpdateOptions {
         options: ServiceHostOptions,
+        /// Only a deliberate SetAllowHevc(true) may clear the crash history.
+        #[serde(default)]
+        retry_hevc: bool,
     },
-    Shutdown,
+    WakeListener,
+    Shutdown {
+        #[serde(default)]
+        cause: HostStop,
+    },
+}
+
+impl WorkerCommand {
+    pub(crate) fn update_options(options: ServiceHostOptions) -> Self {
+        Self::UpdateOptions {
+            options,
+            retry_hevc: false,
+        }
+    }
 }
 
 impl fmt::Debug for WorkerCommand {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::GetSnapshot => f.write_str("GetSnapshot"),
+            Self::PrepareDisarm => f.write_str("PrepareDisarm"),
             Self::RespondApproval { allow, .. } => f
                 .debug_struct("RespondApproval")
                 .field("allow", allow)
                 .finish_non_exhaustive(),
-            Self::Disconnect => f.write_str("Disconnect"),
+            Self::Disconnect { .. } => f.write_str("Disconnect(..)"),
             Self::SetPrivacyPaused { .. } => f.write_str("SetPrivacyPaused(..)"),
             Self::ReloadPin => f.write_str("ReloadPin"),
+            Self::RevokeDeviceLease { .. } => f.write_str("RevokeDeviceLease(..)"),
+            Self::RevokeAllDeviceLeases => f.write_str("RevokeAllDeviceLeases"),
+            Self::EnforcePeerPolicy { policy, .. } => f
+                .debug_struct("EnforcePeerPolicy")
+                .field("policy", policy)
+                .finish_non_exhaustive(),
+            Self::EnforcePeerViewOnly { .. } => f.write_str("EnforcePeerViewOnly(..)"),
+            Self::EnforceDefaultPolicy => f.write_str("EnforceDefaultPolicy"),
+            Self::EnforcePeerTagPolicy => f.write_str("EnforcePeerTagPolicy"),
             Self::UpdateOptions { .. } => f.write_str("UpdateOptions(..)"),
-            Self::Shutdown => f.write_str("Shutdown"),
+            Self::WakeListener => f.write_str("WakeListener"),
+            Self::Shutdown { cause } => f.debug_tuple("Shutdown").field(cause).finish(),
         }
     }
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WorkerReceive {
+    pub(crate) user_sid: String,
+    pub(crate) windows_session: u32,
+    pub(crate) id: String,
+    pub(crate) saved_name: String,
+    pub(crate) size_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) expires_at_tick: Option<u32>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WorkerSnapshot {
+    pub(crate) bind_ip: Option<String>,
+    pub(crate) port: u16,
+    pub(crate) unattended_pin_configured: bool,
+    pub(crate) host_fingerprint_sha256: Option<String>,
+    pub(crate) allow_uac_control: bool,
+    #[serde(default)]
+    pub(crate) allow_hevc: bool,
+    pub(crate) active_session: Option<ServiceHostSession>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) active_network: Option<String>,
+    /// Only the worker can attest which tailnet the viewer was verified on.
+    /// Older workers supply no proof, even if the display name matches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) active_dns_suffix: Option<String>,
+    pub(crate) pending_approvals: Vec<ServiceApprovalItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) recent_receives: Vec<WorkerReceive>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) not_receiving: Option<HostNotReceiving>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "res", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub(crate) enum WorkerReply {
-    Snapshot {
-        bind_ip: Option<String>,
-        port: u16,
-        unattended_pin_configured: bool,
-        host_fingerprint_sha256: Option<String>,
-        allow_uac_control: bool,
-        active_session: Option<ServiceHostSession>,
-        pending_approvals: Vec<ServiceApprovalItem>,
-    },
-    Ack {
-        ok: bool,
-        detail: String,
-    },
-    Error {
-        message: String,
-    },
+    Snapshot(Box<WorkerSnapshot>),
+    Ack { ok: bool, detail: String },
+    Error { message: String },
 }
 
 impl fmt::Debug for WorkerReply {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Snapshot {
-                active_session,
-                pending_approvals,
-                ..
-            } => f
+            Self::Snapshot(snapshot) => f
                 .debug_struct("Snapshot")
-                .field("active_session", active_session)
-                .field("pending_count", &pending_approvals.len())
+                .field("active_session", &snapshot.active_session)
+                .field("pending_count", &snapshot.pending_approvals.len())
                 .finish_non_exhaustive(),
             Self::Ack { ok, .. } => f.debug_tuple("Ack").field(ok).finish(),
             Self::Error { .. } => f.write_str("Error(..)"),
@@ -223,53 +303,7 @@ pub(crate) fn create_worker_pipe(name: &str, sddl: &str) -> Result<File, Service
     }
 }
 
-fn overlapped_io(
-    pipe: &File,
-    stop: &AtomicBool,
-    deadline: Option<Instant>,
-    child: Option<HANDLE>,
-    start: impl FnOnce(HANDLE, *mut OVERLAPPED) -> windows::core::Result<()>,
-) -> Result<u32, ServiceError> {
-    let handle = raw_file(pipe);
-    // SAFETY: Private unnamed manual-reset event owned until kernel completion.
-    let owned = unsafe { OwnedHandle::from_raw_handle(CreateEventW(None, true, false, None)?.0) };
-    let event = HANDLE(owned.as_raw_handle());
-    let mut ov = OVERLAPPED {
-        hEvent: event,
-        ..Default::default()
-    };
-    let mut count = 0u32;
-    if let Err(err) = start(handle, &mut ov) {
-        if err.code() == ERROR_PIPE_CONNECTED.to_hresult() {
-            return Ok(0);
-        }
-        if err.code() != ERROR_IO_PENDING.to_hresult() {
-            return Err(pipe_error(err));
-        }
-        loop {
-            // SAFETY: event stays owned until CancelIoEx + GetOverlappedResult drain completes.
-            let state = unsafe { WaitForSingleObject(event, 25) };
-            if state == WAIT_OBJECT_0 {
-                break;
-            }
-            let child_exited = child
-                .is_some_and(|proc_h| unsafe { WaitForSingleObject(proc_h, 0) } != WAIT_TIMEOUT);
-            let expired = deadline.is_some_and(|end| Instant::now() >= end);
-            if state != WAIT_TIMEOUT || stop.load(Ordering::Acquire) || expired || child_exited {
-                // SAFETY: Cancel only this operation and wait before releasing ov/buffers.
-                unsafe {
-                    let _ = CancelIoEx(handle, Some(&ov));
-                }
-                // Completion can win the cancellation race. Drain and use its actual byte count.
-                break;
-            }
-        }
-    }
-    // SAFETY: Operation finished or event signalled.
-    unsafe { GetOverlappedResult(handle, &ov, &mut count, true) }.map_err(pipe_error)?;
-    Ok(count)
-}
-
+#[cfg(test)]
 pub(crate) fn accept_worker_pipe(
     pipe: &File,
     child: Option<HANDLE>,
@@ -277,13 +311,31 @@ pub(crate) fn accept_worker_pipe(
     stop: &AtomicBool,
     timeout: Duration,
 ) -> Result<(), ServiceError> {
-    overlapped_io(
+    let stopped = || stop.load(Ordering::Acquire);
+    accept_worker_pipe_unless(pipe, child, expected_pid, &stopped, timeout)
+}
+
+/// Wait for the expected worker, giving up when the caller cancels.
+pub(crate) fn accept_worker_pipe_unless(
+    pipe: &File,
+    child: Option<HANDLE>,
+    expected_pid: Option<u32>,
+    stopped: &dyn Fn() -> bool,
+    timeout: Duration,
+) -> Result<(), ServiceError> {
+    let deadline = Instant::now() + timeout;
+    pipe_io::overlapped_io(
         pipe,
-        stop,
-        Some(Instant::now() + timeout),
-        child,
+        || {
+            let child_exited = child.is_some_and(|proc_h| {
+                // SAFETY: Caller supplies a live child process handle for polling exit.
+                unsafe { WaitForSingleObject(proc_h, 0) != WAIT_TIMEOUT }
+            });
+            stopped() || Instant::now() >= deadline || child_exited
+        },
+        None,
         |h, ov| {
-            // SAFETY: overlapped_io pins ov through completion/cancellation.
+            // SAFETY: `overlapped_io` pins `ov` through completion/cancellation.
             unsafe { ConnectNamedPipe(h, Some(ov)) }
         },
     )?;
@@ -350,15 +402,14 @@ pub(crate) fn send_worker_message<T: Serialize>(
     value: &T,
     timeout: Duration,
 ) -> Result<(), ServiceError> {
-    let bytes = Zeroizing::new(encode_ipc_message(value)?);
-    let written = overlapped_io(pipe, stop, Some(Instant::now() + timeout), None, |h, ov| {
-        // SAFETY: bytes stays pinned until overlapped_io returns.
-        unsafe { WriteFile(h, Some(&bytes), None, Some(ov)) }
-    })?;
-    if written as usize != bytes.len() {
-        return Err(pipe_error("incomplete worker pipe write"));
-    }
-    Ok(())
+    let deadline = Instant::now() + timeout;
+    pipe_io::write_message(
+        pipe,
+        || stop.load(Ordering::Acquire) || Instant::now() >= deadline,
+        None,
+        "incomplete worker pipe write",
+        value,
+    )
 }
 
 pub(crate) fn recv_worker_message<T: serde::de::DeserializeOwned>(
@@ -366,23 +417,59 @@ pub(crate) fn recv_worker_message<T: serde::de::DeserializeOwned>(
     stop: &AtomicBool,
     timeout: Option<Duration>,
 ) -> Result<T, ServiceError> {
-    let mut buf = Zeroizing::new(vec![0u8; WORKER_BUFFER as usize]);
     let deadline = timeout.map(|d| Instant::now() + d);
-    let n = overlapped_io(pipe, stop, deadline, None, |h, ov| {
-        // SAFETY: buf stays pinned until overlapped_io returns.
-        unsafe { ReadFile(h, Some(&mut buf), None, Some(ov)) }
-    })? as usize;
-    let (value, used) =
-        decode_ipc_message(&buf[..n]).map_err(|_| pipe_error("invalid worker pipe message"))?;
-    if used != n {
-        return Err(pipe_error("trailing worker pipe data"));
-    }
-    Ok(value)
+    pipe_io::read_message(
+        pipe,
+        || stop.load(Ordering::Acquire) || deadline.is_some_and(|end| Instant::now() >= end),
+        None,
+        "invalid worker pipe message",
+        "trailing worker pipe data",
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn service_receive_notice_snapshot_compatibility_and_redaction() {
+        let mut reply: WorkerReply = serde_json::from_value(serde_json::json!({
+            "res": "snapshot", "port": 41730, "unattendedPinConfigured": false,
+            "allowUacControl": false, "pendingApprovals": []
+        }))
+        .unwrap();
+        let empty = serde_json::to_value(&reply).unwrap();
+        assert!(empty.get("recentReceives").is_none());
+        let WorkerReply::Snapshot(snapshot) = &mut reply else {
+            panic!("expected snapshot");
+        };
+        assert!(snapshot.active_dns_suffix.is_none());
+        snapshot.active_dns_suffix = Some("private.ts.net".into());
+        snapshot.recent_receives.push(WorkerReceive {
+            user_sid: "test-owner".into(),
+            windows_session: 7,
+            id: "opaque".into(),
+            saved_name: "private.txt".into(),
+            size_bytes: 42,
+            expires_at_tick: Some(1234),
+        });
+        let debug = format!("{reply:?}");
+        assert!(!debug.contains("test-owner") && !debug.contains("private.txt"));
+        assert!(!debug.contains("private.ts.net"));
+        let mut value = serde_json::to_value(&reply).unwrap();
+        assert_eq!(value["recentReceives"][0]["windowsSession"], 7);
+        assert_eq!(value["recentReceives"][0]["expiresAtTick"], 1234);
+        let round_trip: WorkerReply = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(round_trip, reply);
+        value["recentReceives"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("expiresAtTick");
+        let WorkerReply::Snapshot(legacy) = serde_json::from_value(value).unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(legacy.recent_receives[0].expires_at_tick, None);
+    }
 
     #[test]
     fn worker_pipe_sddl_allows_only_system_and_validates_nonce() {
@@ -432,7 +519,7 @@ mod tests {
                 &client,
                 &stop,
                 &mut seq,
-                &WorkerCommand::Disconnect,
+                &WorkerCommand::WakeListener,
                 Duration::from_millis(100)
             )
             .is_err());
@@ -445,7 +532,9 @@ mod tests {
                 &stop,
                 &Envelope {
                     seq: 3,
-                    body: WorkerCommand::Shutdown,
+                    body: WorkerCommand::Shutdown {
+                        cause: HostStop::Restart,
+                    },
                 },
                 wait,
             )
@@ -473,12 +562,13 @@ mod tests {
                 let cmd: WorkerCommand =
                     recv_worker_message(&server, &stop, Some(Duration::from_secs(3))).unwrap();
                 assert_eq!(cmd, WorkerCommand::GetSnapshot);
-                let out = WorkerReply::Snapshot {
+                let out = WorkerReply::Snapshot(Box::new(WorkerSnapshot {
                     bind_ip: Some("100.64.0.9".into()),
                     port: 41730,
                     unattended_pin_configured: true,
                     host_fingerprint_sha256: Some("a".repeat(64)),
                     allow_uac_control: true,
+                    allow_hevc: false,
                     active_session: Some(ServiceHostSession {
                         session_id: "secret-session-id".into(),
                         peer_id: "peer-1".into(),
@@ -489,10 +579,17 @@ mod tests {
                         active_desktop: tailnet_desk_protocol::DesktopKind::Winlogon,
                         uac_control_active: true,
                         privacy_paused: false,
+                        pause: None,
                         host_curtain_active: false,
+                        origin_auth_mode: None,
+                        otp_verified: false,
                     }),
+                    active_network: Some("work".into()),
+                    active_dns_suffix: Some("office.ts.net".into()),
                     pending_approvals: vec![],
-                };
+                    recent_receives: vec![],
+                    not_receiving: None,
+                }));
                 assert!(!format!("{out:?}").contains("secret-session-id"));
                 send_worker_message(&server, &stop, &out, Duration::from_secs(3)).unwrap();
             });
@@ -511,11 +608,9 @@ mod tests {
         });
         assert!(matches!(
             reply,
-            WorkerReply::Snapshot {
-                allow_uac_control: true,
-                unattended_pin_configured: true,
-                ..
-            }
+            WorkerReply::Snapshot(s) if s.allow_uac_control && s.unattended_pin_configured
+                && s.active_network.as_deref() == Some("work")
+                && s.active_dns_suffix.as_deref() == Some("office.ts.net")
         ));
     }
 }

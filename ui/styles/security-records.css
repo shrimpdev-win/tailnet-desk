@@ -1,0 +1,546 @@
+/* TailnetDesk v1.3.0 — 보안 기록 탭 (1안 · 리스트 최우선 정석형)
+ * tokens.css / base.css 의 모노크롬 변수 · 6px 커스텀 스크롤바와 1:1 정렬.
+ * 이모지 0 · 중첩 3-박스 미터 0 · 버튼/칩 개행 0 · 인라인 style 0. */
+
+.sr-panel {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  min-width: 0;
+  color: var(--fg);
+}
+
+/* 1줄 헤더: 다른 설정 탭의 첫 h4.set-gh 와 y=+13px 로 0px 일치하도록 높이(28px)·상단 보정(-5px) 고정.
+ * 720px · 4개 언어에서도 줄바꿈 없이 한 줄을 유지한다 (flex-wrap 없음). */
+.sr-panel > .sr-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 28px;
+  margin-top: -5px;
+  margin-bottom: 6px;
+  flex: none;
+  flex-wrap: nowrap;
+  min-width: 0;
+}
+.sr-top .sr-title {
+  margin: 0 0 0 2px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 18px;
+  min-height: 18px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  flex: none;
+}
+.sr-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  margin-left: auto;
+}
+/* v1.3.1 보기 방식 (PC별 · 시간순) 2-버튼 세그먼트 */
+.sr-view-seg {
+  flex-shrink: 0;
+  border-radius: 7px;
+}
+.sr-view-seg > button {
+  flex: 0 0 auto;
+  padding: 0 8px;
+  white-space: nowrap;
+}
+.sr-acts .btn {
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 7px;
+  font-size: 12px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.sr-btn-ip {
+  min-width: 82px;
+}
+:lang(ja) .sr-btn-ip {
+  min-width: 92px;
+}
+.sr-btn-ip.is-active {
+  background: var(--sel-bg);
+  box-shadow: inset 0 0 0 0.5px var(--sel-ring);
+  color: var(--text-strong);
+}
+
+/* 2줄 탭 바: 3-탭 세그먼트 + 탭별 우측 액션 1개 (항상 단일 행) */
+.sr-tab-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  row-gap: 6px;
+  margin-bottom: 10px;
+  flex: none;
+  min-width: 0;
+}
+.sr-tabs {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: auto;
+  height: 30px;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--bg-track);
+  box-shadow: inset 0 0 0 1px var(--border-card);
+}
+.sr-tabs > button {
+  flex: 0 0 auto;
+  height: 26px;
+  padding: 0 10px;
+  gap: 5px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.sr-cnt {
+  font-size: 11px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.sr-tabs > button[aria-selected="true"] .sr-cnt,
+.sr-tabs > button[aria-pressed="true"] .sr-cnt {
+  color: var(--text-secondary);
+}
+.sr-ctx-btn {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 7px;
+  font-size: 12px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.sr-ctx-btn.ghost {
+  padding: 0 8px;
+}
+
+/* 인라인 오류 1줄 (발생 시에만 표시) */
+.sr-err-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 11px;
+  margin-bottom: 10px;
+  border-radius: 9px;
+  background: var(--danger-fill);
+  box-shadow: inset 0 0 0 0.5px var(--danger-ring);
+  color: var(--bad);
+  font-size: 12px;
+  flex: none;
+  min-width: 0;
+}
+.sr-err-txt {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sr-err-line .btn {
+  flex-shrink: 0;
+  color: var(--fg);
+}
+
+/* 본문 리스트: 단일 평면 .set-card + TailnetDesk 6px 커스텀 스크롤바 */
+.sr-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  margin-right: -12px;
+  padding-right: 6px;
+  scrollbar-gutter: stable;
+}
+.sr-card {
+  padding: 1px 13px;
+  border-radius: 11px;
+  border: 1px solid var(--border-card);
+  background: var(--bg-surface);
+}
+.sr-row {
+  display: grid;
+  grid-template-columns: 10px minmax(0, 1fr) auto;
+  column-gap: 10px;
+  row-gap: 0;
+  align-items: center;
+  min-height: 48px;
+  padding: 8px 0;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 48px;
+}
+.sr-row + .sr-row {
+  border-top: 1px solid var(--border-divider);
+}
+/* 누를 수 있는 행은 좌우로 6px 넓으므로 구분선만 일반 행과 같은 폭으로 줄임 */
+.sr-row + :is(.sr-row.is-link, .sr-diag-row) {
+  border-image: linear-gradient(90deg, transparent 6px, var(--border-divider) 6px calc(100% - 6px), transparent calc(100% - 6px)) 1;
+}
+
+/* v1.3.1 PC 타임라인을 여는 행: 왼쪽 본문(버튼 역할) + 오른쪽 독립 액션(형제 요소) */
+.sr-row.is-link {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 -6px;
+  padding: 0;
+}
+.sr-row-hit {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: 10px minmax(0, 1fr) auto;
+  column-gap: 10px;
+  align-items: center;
+  min-height: 48px;
+  padding: 8px 6px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.sr-row-hit:hover {
+  background: var(--fill);
+}
+.sr-row-hit:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+.sr-row-acts {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  padding-right: 6px;
+}
+.sr-chev {
+  flex: none;
+  font-size: 15px;
+  line-height: 1;
+  color: var(--text-muted);
+}
+.sr-row-hit:hover .sr-chev {
+  color: var(--text-secondary);
+}
+.sr-ip-changed {
+  align-self: center;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--warn) 14%, transparent);
+  color: var(--warn);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+}
+.sr-blocked-badge {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 6px;
+  background: var(--fill);
+  box-shadow: inset 0 0 0 0.5px var(--border-card);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.sr-row-main {
+  min-width: 0;
+}
+.sr-row-t {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-strong);
+}
+.sr-peer {
+  min-width: 0;
+  unicode-bidi: isolate;
+}
+.sr-ip {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  font-weight: 400;
+  white-space: nowrap;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+.sr-dup {
+  font-size: 11px;
+  color: var(--warn);
+  font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+.sr-dup.is-quiet {
+  color: var(--text-muted);
+}
+.sr-row-sub {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  margin-top: 1px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.sr-row-r {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.sr-time {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.sr-blk-btn {
+  min-width: 46px;
+  white-space: nowrap;
+}
+
+/* 진단 행: 클릭 시에만 1줄 세부 모노스페이스 코드 조용히 펼침 */
+.sr-diag-row {
+  cursor: pointer;
+  margin: 0 -6px;
+  padding: 8px 6px;
+  border-radius: 6px;
+}
+.sr-diag-row:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+.sr-diag-code {
+  grid-column: 2 / -1;
+  margin-top: 6px;
+  padding: 6px 9px;
+  border-radius: 7px;
+  background: var(--bg-track);
+  border: 1px solid var(--border-divider);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  word-break: break-all;
+  user-select: text;
+}
+
+/* 빈 상태 */
+.sr-empty {
+  padding: 36px 8px;
+  text-align: center;
+  color: var(--text-muted);
+  font-size: 12.5px;
+}
+
+/* 조용한 하단 1줄 상태 푸터 (3-박스 미터 0) */
+.sr-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 10px;
+  margin-top: 8px;
+  border-top: 1px solid var(--border-divider);
+  font-size: 11.5px;
+  color: var(--text-muted);
+  flex: none;
+  min-width: 0;
+}
+.sr-foot-l {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+}
+.sr-foot-r {
+  white-space: nowrap;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+/* 720px 폭: 꼬리말 안내문이 말줄임 없이 한 줄에 다 보이도록 살짝 조임 */
+@media (max-width: 780px) {
+  .sr-foot {
+    gap: 8px;
+    font-size: 11px;
+  }
+}
+
+/* 진단 요약 저장 (.txt) 미리보기 모달 */
+.dlg.sr-export-modal:not(.btn) {
+  width: min(480px, 100%);
+}
+.sr-export-note {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--ok);
+  white-space: nowrap;
+}
+.sr-export-pre {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border-card);
+  background: var(--bg-track);
+  color: var(--fg);
+  font-size: 11.5px;
+  line-height: 1.5;
+  max-height: 210px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: text;
+}
+
+/* v1.3.1 PC 타임라인 모달 (최대 520px · 내부 단일 스크롤) */
+.dlg.sr-peer-modal:not(.btn) {
+  width: min(520px, 100%);
+  max-width: 520px;
+}
+.sr-peer-modal .dlg-b {
+  overflow: hidden;
+  min-height: 0;
+  gap: 10px;
+}
+.sr-modal-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  flex: none;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.sr-modal-ip {
+  color: var(--fg);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  user-select: text;
+}
+.sr-peer-id {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 5px;
+  background: var(--bg-track);
+  box-shadow: inset 0 0 0 1px var(--border-card);
+  color: var(--text-secondary);
+  font-size: 11px;
+  white-space: nowrap;
+}
+.sr-modal-cap {
+  margin-left: auto;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.sr-modal-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: 420px;
+  overflow-y: auto;
+  padding: 1px 12px;
+  border: 1px solid var(--border-card);
+  border-radius: 11px;
+  background: var(--bg-surface);
+}
+.sr-modal-row {
+  display: grid;
+  grid-template-columns: auto 10px minmax(0, 1fr) auto;
+  column-gap: 9px;
+  align-items: center;
+  min-height: 36px;
+  padding: 6px 0;
+}
+.sr-modal-row + .sr-modal-row {
+  border-top: 1px solid var(--border-divider);
+}
+.sr-modal-time {
+  min-width: 58px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.sr-modal-ev {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  font-size: 12.5px;
+  color: var(--text-strong);
+}
+.sr-modal-ev > .ell {
+  min-width: 0;
+}
+.sr-modal-empty {
+  padding: 28px 8px;
+  text-align: center;
+  color: var(--text-muted);
+  font-size: 12.5px;
+}
+
+/* v1.3.1 차단 확인 대화상자 */
+.sr-confirm-warn {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: var(--danger-fill);
+  box-shadow: inset 0 0 0 0.5px var(--danger-ring);
+  color: var(--bad);
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+
+/* TailnetDesk 6px 커스텀 스크롤바 (base.css:805-830 완전 일치) */
+@media not (forced-colors: active) {
+  :is(.sr-scroll, .sr-export-pre, .sr-modal-list)::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  :is(.sr-scroll, .sr-export-pre, .sr-modal-list)::-webkit-scrollbar-button {
+    display: none;
+    width: 0;
+    height: 0;
+  }
+  :is(.sr-scroll, .sr-export-pre, .sr-modal-list)::-webkit-scrollbar-track,
+  :is(.sr-scroll, .sr-export-pre, .sr-modal-list)::-webkit-scrollbar-corner {
+    background: transparent;
+  }
+  :is(.sr-scroll, .sr-export-pre, .sr-modal-list)::-webkit-scrollbar-thumb {
+    min-height: 28px;
+    border-radius: 999px;
+    background: var(--scroll-thumb);
+  }
+  :is(.sr-scroll, .sr-export-pre, .sr-modal-list)::-webkit-scrollbar-thumb:hover {
+    background: var(--scroll-hover);
+  }
+  :is(.sr-scroll, .sr-export-pre, .sr-modal-list)::-webkit-scrollbar-thumb:active {
+    background: var(--scroll-active);
+  }
+}

@@ -135,15 +135,13 @@ impl PinCredential {
         }) || (1..=digits.len() / 2).any(|n| digits[n..] == digits[..digits.len() - n])
     }
     fn derive(pin: &str, salt: &[u8; 16]) -> HmacSha256 {
-        // Retain the v1 KDF and domain separation. Zeroize the derived key
-        // and the owned PIN copy on all exits, including unwinding.
+        // Retain the v1 KDF and domain separation, zeroizing the derived key on all exits.
         let mut key = Zeroizing::new([0u8; 32]);
-        let secret = Zeroizing::new(pin.as_bytes().to_vec());
         ring::pbkdf2::derive(
             ring::pbkdf2::PBKDF2_HMAC_SHA256,
             std::num::NonZeroU32::new(600_000).unwrap(),
             salt,
-            &secret,
+            pin.as_bytes(),
             &mut key[..],
         );
         let mut tag = HmacSha256::new_from_slice(&key[..]).expect("fixed key size");

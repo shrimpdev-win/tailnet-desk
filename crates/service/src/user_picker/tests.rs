@@ -9,6 +9,14 @@ fn picker_replies_are_one_local_file_or_explicit_cancellation() {
         Reply::Selected(valid.into()).selection().unwrap(),
         Some(PathBuf::from(valid))
     );
+    // The transfer engine refuses these, and it can say why.
+    for remote in [r"\\server\share\doc", r"\\?\UNC\server\share\doc"] {
+        assert_eq!(
+            Reply::Selected(remote.into()).selection(),
+            Ok(Some(remote.into()))
+        );
+        assert_eq!(local_path(remote.into()), Err(UNAVAILABLE));
+    }
     assert_eq!(Reply::Cancelled.selection(), Ok(None));
     assert_eq!(Reply::Failed.selection(), Err(UNAVAILABLE));
     for invalid in [
@@ -18,7 +26,6 @@ fn picker_replies_are_one_local_file_or_explicit_cancellation() {
         r"C:\",
         r"C:\reports\..\secret",
         r"C:\report.txt:stream",
-        r"\\server\share\doc",
         r"\\.\pipe\server",
         "C:\\a\0b",
     ] {

@@ -346,17 +346,48 @@ async fn stalled(
     let (entered, entered_rx) = tokio::sync::oneshot::channel();
     let entered = Cell::new(Some(entered));
     let (release, release_rx) = std::sync::mpsc::channel();
-    queue
+    let refusal = queue
         .submit(req(1, inspect()), single(), tx, move || {
-            entered.take().unwrap().send(()).unwrap();
-            release_rx.recv_timeout(Duration::from_secs(5)).is_ok()
+            if let Some(entered) = entered.take() {
+                entered.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(5)).is_ok()
+            } else {
+                true
+            }
         })
         .unwrap();
+    assert!(refusal.is_none());
     tokio::time::timeout(Duration::from_secs(3), entered_rx)
         .await
         .unwrap()
         .unwrap();
     release
+}
+
+#[tokio::test]
+async fn blocked_control_handler_allows_move_receipts_but_session_exit_stops_the_worker() {
+    let (tx, mut rx) = mpsc::channel(1);
+    let (finish, blocked) = tokio::sync::oneshot::channel();
+    let session = WindowMoves::with_reader(move |mut queue| async move {
+        // A valid but unissued token exercises the real move path without a native window.
+        let movement = req(1, send(&"a".repeat(32)));
+        assert!(queue.submit(movement, scope(), &tx, || true)?.is_none());
+        blocked.await.unwrap();
+        // The next packet is followed immediately by a disconnect.
+        assert_eq!(
+            queue.submit(req(1, status()), scope(), &tx, || true),
+            Ok(None)
+        );
+        Ok(())
+    });
+    tokio::pin!(session);
+    tokio::select! {
+        result = &mut session => panic!("reader ended while blocked: {result:?}"),
+        () = next(&mut rx, 1, Code::Expired) => {}
+    }
+    finish.send(()).unwrap();
+    session.await.unwrap();
+    assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Disconnected));
 }
 
 #[tokio::test]
@@ -366,31 +397,41 @@ async fn a_stalled_move_leaves_pong_unblocked_and_rejects_overflow_without_repla
     let (tx, mut rx) = mpsc::channel(16);
     let release = stalled(&mut queue, &tx).await;
     for id in 2..=5 {
-        queue
+        let refusal = queue
             .submit(req(id, inspect()), single(), &tx, || true)
             .unwrap();
+        assert!(refusal.is_none());
     }
     // Neither a status probe nor an identical retry may mask the actual receipt.
     for request in [req(1, status()), req(3, inspect()), req(5, status())] {
-        queue.submit(request, single(), &tx, || true).unwrap();
+        assert!(queue
+            .submit(request, single(), &tx, || true)
+            .unwrap()
+            .is_none());
     }
     tx.try_send(WireMessage::Pong { timestamp_ms: 9 }).unwrap();
     assert_eq!(rx.try_recv(), Ok(WireMessage::Pong { timestamp_ms: 9 }));
-    queue
+    let busy = queue
         .submit(req(6, inspect()), single(), &tx, || true)
         .unwrap();
-    next(&mut rx, 6, Code::Busy).await;
+    assert_eq!(busy, Some(Reply::new(6, Code::Busy)));
+    let status_reply = queue
+        .submit(req(6, status()), single(), &tx, || true)
+        .unwrap();
+    assert_eq!(status_reply, Some(Reply::new(6, Code::Unknown)));
     release.send(()).unwrap();
     for id in 1..=5 {
         next(&mut rx, id, Code::Unavailable).await;
     }
-    queue
+    assert!(queue
         .submit(req(6, inspect()), single(), &tx, || true)
-        .unwrap();
+        .unwrap()
+        .is_none());
     next(&mut rx, 6, Code::Unknown).await;
-    queue
+    assert!(queue
         .submit(req(5, status()), single(), &tx, || true)
-        .unwrap();
+        .unwrap()
+        .is_none());
     next(&mut rx, 5, Code::Unavailable).await;
     drop(queue);
     worker.await.unwrap().unwrap();
@@ -405,24 +446,27 @@ async fn revocation_cancels_pending_work_even_when_control_is_immediately_restor
     let release = stalled(&mut queue, &tx).await;
     let attempted = Arc::new(AtomicBool::new(false));
     let call = attempted.clone();
-    queue
+    let refusal = queue
         .submit(req(2, inspect()), single(), &tx, move || {
             call.store(true, Ordering::SeqCst);
             true
         })
         .unwrap();
+    assert!(refusal.is_none());
     queue.revoke();
-    queue
+    assert!(queue
         .submit(req(3, inspect()), single(), &tx, || true)
-        .unwrap();
+        .unwrap()
+        .is_none());
     release.send(()).unwrap();
     next(&mut rx, 1, Code::Forbidden).await;
     next(&mut rx, 2, Code::Forbidden).await;
     next(&mut rx, 3, Code::Unavailable).await;
     assert!(!attempted.load(Ordering::SeqCst));
-    queue
+    assert!(queue
         .submit(req(2, inspect()), single(), &tx, || true)
-        .unwrap();
+        .unwrap()
+        .is_none());
     next(&mut rx, 2, Code::Unknown).await;
     drop(queue);
     worker.await.unwrap().unwrap();
@@ -434,13 +478,177 @@ async fn session_drop_must_not_drain_jobs_or_deliver_late_results() {
     let worker = tokio::spawn(worker);
     let (tx, mut rx) = mpsc::channel(8);
     let release = stalled(&mut queue, &tx).await;
-    queue
+    assert!(queue
         .submit(req(2, inspect()), single(), &tx, || true)
-        .unwrap();
+        .unwrap()
+        .is_none());
     drop(queue);
     drop(tx);
     worker.abort();
     assert!(worker.await.unwrap_err().is_cancelled());
     release.send(()).unwrap();
     assert_eq!(rx.recv().await, None);
+}
+
+#[test]
+fn revoked_placements_keep_their_receipt_ahead_of_probes_and_retries() {
+    let token = "a".repeat(32);
+    for op in [send(&token), undo(&token)] {
+        let (mut queue, _worker) = WindowMoves::queue();
+        let (tx, _rx) = mpsc::channel(1);
+        let request = req(7, op);
+        assert_eq!(
+            queue.submit(request.clone(), scope(), &tx, || true),
+            Ok(None)
+        );
+        queue.revoke();
+        for probe in [req(7, status()), request] {
+            let mut denied = scope();
+            denied.allowed = false;
+            assert_eq!(queue.submit(probe.clone(), denied, &tx, || false), Ok(None));
+            let mut changed = scope();
+            changed.epoch += 1;
+            assert_eq!(queue.submit(probe, changed, &tx, || true), Ok(None));
+        }
+        // A different ID still needs a real refusal.
+        let mut denied = scope();
+        denied.allowed = false;
+        assert_eq!(
+            queue.submit(req(8, status()), denied, &tx, || false),
+            Ok(Some(Reply::new(8, Code::Forbidden)))
+        );
+    }
+}
+
+#[tokio::test]
+async fn losing_access_while_a_reply_is_blocked_revokes_the_receipt_and_strips_secrets() {
+    for op in [inspect(), send(&"a".repeat(32)), undo(&"b".repeat(32))] {
+        let request = req(7, op);
+        let result = match request.operation {
+            Op::Inspect { .. } => {
+                let mut ready = Reply::new(7, Code::Ready);
+                ready.title = Some("Private title".into());
+                ready.token = Some("a".repeat(32));
+                ready
+            }
+            Op::Move { .. } => {
+                let mut moved = Reply::new(7, Code::Moved);
+                moved.token = Some("b".repeat(32));
+                moved
+            }
+            Op::Undo { .. } => Reply::new(7, Code::Undone),
+            Op::Status { .. } => unreachable!(),
+        };
+        let expected = if result.code == Code::Ready {
+            Code::Forbidden
+        } else {
+            Code::Unknown
+        };
+        let mut moves = WindowMoves::default();
+        moves.0.epoch = Some(request.epoch);
+        moves.0.high_water = request.request_id;
+        moves.0.history.push_back(Receipt {
+            request: request.clone(),
+            reply: result.clone(),
+            at: Instant::now(),
+        });
+        let (tx, mut rx) = mpsc::channel(1);
+        let held = tx.try_reserve().unwrap();
+        let live = Cell::new(true);
+        {
+            let deliver = moves.deliver(&request, result, &tx, || live.get());
+            tokio::pin!(deliver);
+            tokio::select! {
+                biased;
+                _ = &mut deliver => panic!("reply bypassed the full queue"),
+                _ = std::future::ready(()) => {}
+            }
+            live.set(false);
+            drop(held);
+            tokio::time::timeout(Duration::from_secs(3), deliver)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        next(&mut rx, 7, expected).await;
+        let receipt = moves
+            .0
+            .handle(req(7, status()), &scope(), Instant::now(), || true);
+        assert_eq!(receipt, Reply::new(7, Code::Unknown));
+    }
+}
+
+#[test]
+fn revocation_after_completed_mutation_returns_unknown_without_leaking_token() {
+    let move_op = send(&"a".repeat(32));
+    let undo_op = Op::Undo {
+        source_id: 0,
+        token: "a".repeat(32),
+    };
+    let mut moved = Reply::new(7, Code::Moved);
+    moved.token = Some("a".repeat(32));
+    let after_move = revoked_reply(7, &move_op, &moved);
+    assert_eq!(after_move.code, Code::Unknown);
+    assert!(after_move.token.is_none());
+    assert!(after_move.title.is_none());
+
+    let undone = Reply::new(8, Code::Undone);
+    let after_undo = revoked_reply(8, &undo_op, &undone);
+    assert_eq!(after_undo.code, Code::Unknown);
+    assert!(after_undo.token.is_none());
+
+    // Post-SetWindowPos revocation returns Unknown from the placement worker; preserve it.
+    assert_eq!(
+        revoked_reply(10, &move_op, &Reply::new(10, Code::Unknown)).code,
+        Code::Unknown
+    );
+    assert_eq!(
+        revoked_reply(11, &undo_op, &Reply::new(11, Code::Unknown)).code,
+        Code::Unknown
+    );
+    // Non-mutating operations (Inspect/Status) remain Forbidden on revocation.
+    assert_eq!(
+        revoked_reply(12, &status(), &Reply::new(12, Code::Unknown)).code,
+        Code::Forbidden
+    );
+
+    let mut ready = Reply::new(9, Code::Ready);
+    ready.token = Some("b".repeat(32));
+    ready.title = Some("Sensitive title".into());
+    let after_inspect = revoked_reply(9, &inspect(), &ready);
+    assert_eq!(after_inspect.code, Code::Forbidden);
+    assert!(after_inspect.token.is_none());
+    assert!(after_inspect.title.is_none());
+}
+
+#[tokio::test]
+async fn a_full_reply_queue_cannot_hide_a_refusal_or_make_its_id_replayable() {
+    for blocked in [false, true] {
+        let (mut queue, worker) = WindowMoves::queue();
+        let worker = tokio::spawn(worker);
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.try_send(WireMessage::Pong { timestamp_ms: 1 }).unwrap();
+        for _ in 0..2 {
+            let mut request = req(7, inspect());
+            let mut scope = single();
+            let expected = if blocked {
+                scope.allowed = false;
+                Code::Forbidden
+            } else {
+                request.epoch += 1;
+                Code::Changed
+            };
+            let refusal = queue.submit(request, scope, &tx, || true).unwrap();
+            assert_eq!(refusal, Some(Reply::new(7, expected)));
+        }
+        assert_eq!(rx.try_recv(), Ok(WireMessage::Pong { timestamp_ms: 1 }));
+        // Even after control or the right epoch is restored, this ID must not inspect.
+        assert!(queue
+            .submit(req(7, inspect()), single(), &tx, || true)
+            .unwrap()
+            .is_none());
+        next(&mut rx, 7, Code::Unknown).await;
+        drop(queue);
+        worker.await.unwrap().unwrap();
+    }
 }

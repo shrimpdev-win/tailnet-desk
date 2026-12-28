@@ -41,16 +41,19 @@ pub fn notify_session_change(event: u32) {
     EPOCH.fetch_add(1, Ordering::AcqRel);
     DEFAULT_SESSION.store(0, Ordering::Release);
     if let Some(manager) = super::host_manager::global_manager() {
-        // Logon, logoff, lock and unlock only invalidate the user helper.
-        if !matches!(event, 5..=8) || !manager.has_live_worker() {
-            manager.wake();
+        // Windows lock, logoff, console disconnect, and user switch invalidate local settings leases.
+        manager.invalidate_local_settings_leases();
+        // Logon, logoff, lock and unlock only invalidate the user helper;
+        // still wake a running worker's listener retry loop on logon/unlock or when no worker is live.
+        if !matches!(event, 6 | 7) || !manager.has_live_worker() {
+            manager.request_listener_wake();
         }
     }
 }
 
 pub fn notify_power_resume() {
     if let Some(manager) = super::host_manager::global_manager() {
-        manager.wake();
+        manager.request_listener_wake();
     }
 }
 
@@ -277,4 +280,51 @@ pub fn run_desktop_observer(value: &str) -> Result<(), ServiceError> {
         thread::sleep(TICK);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn observer_nonce_event_name_and_sid_sddl_validation_fail_closed() {
+        assert_eq!(
+            event_name(0),
+            HSTRING::from(r"Global\TailnetDesk.Default.00000000000000000000000000000000")
+        );
+        assert_eq!(
+            event_name(0x0123_4567_89ab_cdef_fedc_ba98_7654_3210),
+            HSTRING::from(r"Global\TailnetDesk.Default.0123456789abcdeffedcba9876543210")
+        );
+
+        // SDDL injection or non-user SIDs fail in validate_sid before any Win32 object is created.
+        for bad_sid in [
+            "",
+            "WD",
+            "S-1-5-18",
+            "S-1-5-21-1-2-3)(A;;GA;;;WD",
+            "S-1-5-21-1-2-3-1000\0",
+        ] {
+            assert!(
+                matches!(signal(bad_sid, 1), Err(ServiceError::InvalidSid(_))),
+                "{bad_sid:?}"
+            );
+        }
+
+        // Nonce must be exactly 32 ASCII hex characters.
+        let short = "a".repeat(31);
+        let long = "a".repeat(33);
+        let bad_char = format!("{}g", "0".repeat(31));
+        let non_ascii = format!("{}é", "0".repeat(30));
+        let with_space = format!(" {}", "0".repeat(31));
+        for bad_nonce in [&short, &long, &bad_char, &non_ascii, &with_space] {
+            assert!(
+                matches!(
+                    run_desktop_observer(bad_nonce),
+                    Err(ServiceError::AccessDenied(_))
+                ),
+                "{bad_nonce:?}"
+            );
+        }
+    }
 }

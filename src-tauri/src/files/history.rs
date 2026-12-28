@@ -1,46 +1,57 @@
 //! Terminal transfers are process-local. Only the public DTO may cross IPC.
-use super::{disk, AppState, FileTransferDto, R};
-use std::{collections::VecDeque, path::PathBuf};
+use super::{disk, mpsc, same_link, AppState, FileTransferDto, WireMessage, R};
+use std::{collections::VecDeque, path::PathBuf, sync::Arc};
 use tailnet_desk_protocol::sanitize_transfer_filename;
 
 const HISTORY_LIMIT: usize = 64;
 
-#[derive(Clone)]
 pub(super) struct Entry {
     dto: FileTransferDto,
     local_path: Option<PathBuf>,
     root_dir: Option<disk::Root>,
+    // Keep the identity of the authenticated upload link, never its lifetime.
+    sent_by: Option<mpsc::WeakSender<WireMessage>>,
 }
 
 #[derive(Default)]
-pub(super) struct TransferHistory(VecDeque<Entry>);
+pub(super) struct TransferHistory(VecDeque<Arc<Entry>>);
 
 impl TransferHistory {
-    pub(super) fn reveal_entry(&self, session: &str, id: &str, host: bool) -> Option<Entry> {
-        self.0
-            .iter()
-            .find(|entry| {
-                let dto = &entry.dto;
-                dto.transfer_id == id
-                    && dto.session_id == session
-                    && dto.state == "done"
-                    && dto.is_host == host
-                    && dto.direction == if host { "receive" } else { "send" }
-            })
-            .cloned()
+    pub(super) fn reveal_entry(&self, session: &str, id: &str, host: bool) -> Option<&Arc<Entry>> {
+        self.0.iter().find(|entry| {
+            let dto = &entry.dto;
+            dto.transfer_id == id
+                && dto.session_id == session
+                && dto.state == "done"
+                && dto.is_host == host
+                && dto.direction == if host { "receive" } else { "send" }
+        })
+    }
+
+    // A transfer ID can be reused after eviction, even on the same connection.
+    pub(super) fn retains(&self, receipt: &Arc<Entry>) -> bool {
+        self.0.iter().any(|entry| Arc::ptr_eq(entry, receipt))
     }
 
     pub fn contains(&self, id: &str) -> bool {
         self.0.iter().any(|entry| entry.dto.transfer_id == id)
     }
 
-    pub fn recent<'a>(&'a self, id: &'a str) -> impl Iterator<Item = FileTransferDto> + 'a {
+    pub fn recent<'a>(
+        &'a self,
+        id: &'a str,
+        current: Option<&'a mpsc::Sender<WireMessage>>,
+    ) -> impl Iterator<Item = FileTransferDto> + 'a {
         self.0
             .iter()
             .rev()
             .filter(move |entry| entry.dto.session_id == id)
             .take(20)
-            .map(|entry| entry.dto.clone())
+            .map(move |entry| {
+                let mut dto = entry.dto.clone();
+                dto.remote_expired = entry.remote_expired(current);
+                dto
+            })
     }
 
     // Snapshot only names published into this exact directory. The caller
@@ -66,19 +77,21 @@ impl TransferHistory {
         dto: FileTransferDto,
         local_path: Option<PathBuf>,
         root_dir: Option<disk::Root>,
+        sent_by: Option<mpsc::WeakSender<WireMessage>>,
     ) {
         if self.0.len() == HISTORY_LIMIT {
             self.0.pop_front();
         }
-        self.0.push_back(Entry {
+        self.0.push_back(Arc::new(Entry {
             dto,
             local_path,
             root_dir,
-        });
+            sent_by,
+        }));
     }
 }
 
-fn entry(state: &AppState, label: &str, id: &str) -> R<Entry> {
+fn entry(state: &AppState, label: &str, id: &str) -> R<Arc<Entry>> {
     let record = state
         .transfers
         .0
@@ -102,6 +115,19 @@ fn entry(state: &AppState, label: &str, id: &str) -> R<Entry> {
 }
 
 impl Entry {
+    pub(super) fn session_id(&self) -> &str {
+        &self.dto.session_id
+    }
+
+    pub(super) fn remote_expired(&self, current: Option<&mpsc::Sender<WireMessage>>) -> bool {
+        self.dto.sent_to_host()
+            && self
+                .sent_by
+                .as_ref()
+                .and_then(mpsc::WeakSender::upgrade)
+                .is_none_or(|origin| !same_link(&origin, current))
+    }
+
     pub(super) fn target(&self) -> R<disk::RevealTarget> {
         let path = self
             .local_path
@@ -150,6 +176,19 @@ pub(super) fn explorer_path() -> R<PathBuf> {
 pub(super) fn reveal(state: &AppState, label: &str, id: &str) -> R<bool> {
     let target = entry(state, label, id)?.target()?;
     super::explorer(&target.path, target.select)
+}
+
+/// A finished download that is still in place, ready to be dragged out.
+pub(super) fn received(state: &AppState, label: &str, id: &str) -> R<disk::RevealTarget> {
+    let entry = entry(state, label, id)?;
+    if entry.dto.direction != "receive" {
+        return Err("Invalid transfer direction".into());
+    }
+    let target = entry.target()?;
+    if !target.select {
+        return Err(tailnet_desk_protocol::transfer_reason::FILE_MISSING.into());
+    }
+    Ok(target)
 }
 
 pub(super) fn copy(state: &AppState, label: &str, id: &str) -> R<bool> {
@@ -203,6 +242,8 @@ mod tests {
             saved_name: Some("report (1).txt".into()),
             error: None,
             diag: None,
+            path_copied: false,
+            remote_expired: false,
         }
     }
 
@@ -216,7 +257,7 @@ mod tests {
                     item.is_host = host;
                     item.direction = direction;
                     item.state = state;
-                    history.push(item, None, None);
+                    history.push(item, None, None, None);
                     assert_eq!(
                         history.reveal_entry("session-a", "id", true).is_some(),
                         host && direction == "receive" && state == "done"
@@ -241,6 +282,7 @@ mod tests {
                 registry.history.push(
                     dto(&n.to_string()),
                     Some(r"C:\private\report.txt".into()),
+                    None,
                     None,
                 );
             }
@@ -270,12 +312,13 @@ mod tests {
             .lock()
             .unwrap()
             .history
-            .push(failed, None, None);
+            .push(failed, None, None, None);
         assert!(entry(&state, "main", "failed").is_err());
         let mut record = Entry {
             dto: dto("test"),
             local_path: None,
             root_dir: None,
+            sent_by: None,
         };
         assert!(record.target().is_err());
         assert_eq!(record.remote_label().unwrap(), "report (1).txt");

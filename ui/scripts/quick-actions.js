@@ -16,12 +16,12 @@
   const defaultViewer = Object.freeze({
     toolbar: 'Ctrl+Alt+Home', cycle: 'Ctrl+Alt+KeyM', dock: 'Ctrl+Alt+KeyQ', search: 'Ctrl+Alt+Space',
     monitor1: 'Ctrl+Alt+Shift+Digit1', monitor2: 'Ctrl+Alt+Shift+Digit2',
-    monitor3: 'Ctrl+Alt+Shift+Digit3', monitor4: 'Ctrl+Alt+Shift+Digit4', detach: 'Alt',
+    monitor3: 'Ctrl+Alt+Shift+Digit3', monitor4: 'Ctrl+Alt+Shift+Digit4', disconnect: null, detach: 'Alt',
   });
   const viewerCommands = Object.keys(defaultViewer).filter(k => k !== 'detach');
   const keyLabel = id => /^monitor[1-4]$/.test(id) ? t('모니터 {n}', { n: id.slice(-1) }) : t({
     toolbar: '툴바 열기 · 닫기', cycle: '모니터 순환', dock: '독 표시 전환', search: '빠른 액션 검색 및 편집',
-    move: '창 옮기기', detach: '붙은 창 분리',
+    move: '창 옮기기', disconnect: '연결 끊기', detach: '붙은 창 분리',
   }[id]);
   const detachKeys = ['Alt', 'Ctrl', 'Shift'];
   const functionKeys = Array.from({ length: 24 }, (_, i) => 'F' + (i + 1));
@@ -41,8 +41,14 @@
     ? t(a.label) : a.label;
   const sharedCommand = (cfg, key) => key && (cfg.moveWindow.localShortcut === key ? 'move' :
     viewerCommands.find(id => cfg.viewerShortcuts[id] === key));
+  // viewer.js handles this key itself in split view. Only new assignments are refused: a stored one must still load.
+  const reservedName = key => (key === 'Ctrl+Alt+KeyZ' ? t('모니터 확대') : '');
+  // Ctrl, Alt, Shift and Win are let go after many other things, such as the magnifier. That must never end the connection.
+  const modifiersOnly = key => !!key && modifierNames.includes(key.split('+').at(-1));
   const tooltip = (a, cfg) => [displayName(a), a.keysDisplay,
     !sharedCommand(cfg, a.localShortcut) && pretty(a.localShortcut)].filter(Boolean).join(' · ');
+  // Editor rows already show both parts, so this tip only appears when one of them is cut off.
+  const entryTip = a => [displayName(a) || t('새 액션'), a.keysDisplay].filter(Boolean).join(' · ');
   const text = (s, max) => typeof s === 'string' && s.trim() && [...s].length <= max && !/[\x00-\x1f\x7f-\x9f]/.test(s);
   const exact = (o, fields) => o && Object.keys(o).sort().join(' ') === fields;
 
@@ -134,9 +140,12 @@
       assigned.add(key);
       return key;
     }
+    // The backend leaves this one out while no key is set.
+    config = { ...config, viewerShortcuts: { disconnect: null, ...config.viewerShortcuts } };
     if (!exact(config.viewerShortcuts, Object.keys(defaultViewer).sort().join(' ')) || !detachKeys.includes(config.viewerShortcuts.detach))
       throw Error('지원하지 않는 단축키입니다');
     const viewerShortcuts = { ...config.viewerShortcuts };
+    if (modifiersOnly(canonical(viewerShortcuts.disconnect))) viewerShortcuts.disconnect = null;
     for (const id of viewerCommands) viewerShortcuts[id] = unique(viewerShortcuts[id]);
     function validated(a, fields) {
       if (!a || typeof a !== 'object' || !text(a.icon, 64) || !/^[a-zA-Z0-9_-]+$/.test(a.icon))
@@ -210,13 +219,64 @@
   const nameSpan = a => h('span', { class: 'ell', text: displayName(a) });
 
   function create({ blocked, run, focusCanvas, closeTop, moveWindow, moveBlock, onMoveShortcut, peerName,
-    canReveal = () => true, clickOnly = () => false, retractMs = 350, sharedSettings = () => [] }) {
+    canReveal = () => true, barInput, clickOnly = () => false, retractMs = 350, sharedSettings = () => [],
+    viewerCommands: getViewerCommands = () => [], canSearch = () => true, onSearchClose = () => {} }) {
     const dock = $('#qa-dock'), rail = $('#rail'), tab = $('#rail-tab'), pop = $('#rail-pop'), launcher = $('#b-actions');
     let peer, config, sequence = 0, loading = false, saving = false, running = false, armed = null, timer, grace;
-    let palette, editor, previous = 'drawer', heldOpen = false, inside = false, suppressHover = false;
+    let palette, searchRequest = 0, editor, previous = 'drawer', heldOpen = false, inside = false, suppressHover = false;
+    const position = TD.edgePosition.create({
+      field: 'actionsY', place: scheduleDock, allowed: canReveal, ...barInput,
+      dropped() {
+        inside = dock.matches(':hover');
+        leave();
+      },
+    });
+    let dockFrame = 0, centerY = innerHeight / 2, toolbar = null, lastBar = null;
+    function avoidToolbar(bar = lastBar) {
+      lastBar = bar;
+      const r = bar && dock.getBoundingClientRect();
+      toolbar = bar && r.left < bar.right && r.right > bar.left ? bar : null;
+      // Reflow the scrollable actions rather than hiding Close behind a wide
+      // toolbar. Both the closed cue and the open rail use this same box.
+      const room = toolbar ? Math.max(toolbar.top, innerHeight - toolbar.bottom) - 16 : innerHeight;
+      if (dock.style.getPropertyValue('--qa-room') !== room + 'px') dock.style.setProperty('--qa-room', room + 'px');
+      scheduleDock();
+    }
+    function travel() {
+      const height = dock.offsetHeight, free = Math.max(0, innerHeight - height);
+      let top = position.offset(free, free / 2);
+      if (toolbar && top < toolbar.bottom && top + height > toolbar.top) {
+        const above = toolbar.top - height, below = toolbar.bottom;
+        top = above >= 0 && (below > free || top - above < below - top) ? above : Math.min(below, free);
+      }
+      return { travel: free, top };
+    }
+    function placeDock() {
+      dockFrame = 0;
+      if (dock.hidden) return;
+      const { top, travel: free } = travel();
+      centerY = top + (innerHeight - free) / 2;
+      const room = pop.hidden ? 0 : pop.offsetHeight / 2 + 12;
+      const shift = Math.max(room, Math.min(innerHeight - room, centerY)) - centerY;
+      dock.style.setProperty('--qa-center', centerY + 'px');
+      pop.style.setProperty('--qa-shift', shift + 'px');
+    }
+    function scheduleDock() {
+      if (!dockFrame) dockFrame = requestAnimationFrame(placeDock);
+    }
+    const sizes = new ResizeObserver(() => avoidToolbar());
+    sizes.observe(dock);
+    sizes.observe(pop);
+    window.addEventListener('resize', scheduleDock);
+    position.bind(tab, travel);
     const cue = TD.edgeCue(tab, e => (dock.dataset.side === 'left' ? e.clientX : innerWidth - e.clientX) <= 48 &&
-      Math.abs(e.clientY - innerHeight / 2) <= 54 && canReveal());
+      Math.abs(e.clientY - centerY) <= 54 && canReveal());
     const note = (message, tone = 'warn') => TD.toast(t(message), tone, { key: 'actions' });
+    // Say what failed and why. A stored record that is not valid has no other reason to give.
+    const failed = (message, e) => {
+      const why = ipc.errText(e);
+      TD.toast(t(message) + (why === t('빠른 액션을 저장하지 못했습니다') ? '' : ' · ' + why), 'err', { key: 'actions' });
+    };
     const moveShortcut = () => pretty(config?.moveWindow.localShortcut);
     function boundModifiers(cfg) {
       const keys = cfg?.viewerShortcuts || defaultViewer;
@@ -246,14 +306,14 @@
         button.setAttribute('aria-expanded', String(shown));
         button.setAttribute('aria-controls', 'rail');
         button.setAttribute('aria-label', t(label));
-        button.dataset.tip = t(label);
+        button.dataset.tip = button === tab ? t(label) + ' · ' + t('위아래로 끌어 이동') : t(label);
       }
     }
     function leave() {
       clearTimeout(grace);
       if (rail.inert || heldOpen || clickOnly() || config?.mode !== 'drawer') return;
       grace = setTimeout(() => {
-        if (!heldOpen && !inside && !clickOnly() && pop.hidden && !rail.querySelector(':focus-visible')) expand(false);
+        if (!heldOpen && !inside && !clickOnly() && !position.moving() && pop.hidden && !rail.querySelector(':focus-visible')) expand(false);
       }, retractMs);
     }
     function closePop() {
@@ -287,10 +347,12 @@
         if (config[field] !== value) save({ ...config, [field]: value });
       }), ...sharedSettings());
       pop.hidden = false;
+      scheduleDock();
       $('#rail-settings').setAttribute('aria-expanded', 'true');
     }
     function draw() {
       if (!config) return;
+      position.cancel();
       const { mode, side, columns } = config;
       const hidden = mode === 'hidden';
       const wasOpen = dock.classList.contains('open');
@@ -325,7 +387,12 @@
           if (!e.detail) $('[aria-pressed="true"]', pop)?.focus();
         }, { id: 'rail-settings', attrs: { 'aria-expanded': 'false', 'aria-haspopup': 'dialog', 'aria-controls': 'rail-pop' } }),
       ]));
+      if (mode === 'drawer') position.bind(collapse, travel, true);
+      const settingsButton = $('#rail-settings');
+      position.bind(settingsButton, travel, true);
+      settingsButton.dataset.tip = t('독 설정') + ' · ' + t('위아래로 끌어 이동');
       expand(wasOpen, heldOpen);
+      avoidToolbar();
       sync();
       if (keepSettings) {
         showSettings();
@@ -345,7 +412,9 @@
       onMoveShortcut(moveShortcut());
       disarm(); draw(); editor?.changed();
     }
-    async function load() {
+    /* `keep`: nobody has said that the stored actions changed, so those on show stay if they cannot be read. */
+    async function load(keep = false) {
+      if (loading) keep = false; // The load that this one replaces may be about a change.
       const seq = ++sequence;
       loading = true;
       sync();
@@ -354,18 +423,20 @@
         if (seq !== sequence) return;
         loading = false;
         adopt(next);
-      } catch {
+      } catch (e) {
         if (seq !== sequence) return;
         loading = false;
+        if (keep) { sync(); return; }
         disarm();
         config = null;
         heldModifiers = boundModifiers();
         expand(false);
         onMoveShortcut('');
         dock.hidden = true;
-        palette?.close();
+        if (palette && canSearch() && getViewerCommands().length) palette.render();
+        else palette?.close();
         editor?.changed();
-        note('빠른 액션을 불러오지 못했습니다', 'err');
+        failed('빠른 액션을 불러오지 못했습니다', e);
       }
     }
     async function save(next, expected = config) {
@@ -381,9 +452,10 @@
         if (seq === sequence) adopt(normalize(saved));
         else await load(); // A change event may arrive before the save response.
         return true;
-      } catch {
-        note('빠른 액션을 저장하지 못했습니다', 'err');
-        await load();
+      } catch (e) {
+        failed('빠른 액션을 저장하지 못했습니다', e);
+        // This answer means that the stored actions are not the ones on show.
+        await load(ipc.errText(e) !== t('빠른 액션 설정이 바뀌었습니다 · 다시 시도하세요'));
         return false;
       } finally { saving = false; sync(); }
     }
@@ -413,8 +485,8 @@
       try {
         const ok = await run(a.id, () => config?.actions.includes(a) && !loading && !saving);
         if (!ok) note('빠른 액션을 실행하지 못했습니다');
-      } catch {
-        note('빠른 액션을 실행하지 못했습니다', 'err');
+      } catch (e) {
+        failed('빠른 액션을 실행하지 못했습니다', e);
         await load();
       } finally { running = false; sync(); }
     }
@@ -497,38 +569,119 @@
       if (!launcher?.contains(e.target) && !TD.dialogOpen() && !rail.inert) expand(false);
     }, true);
     window.addEventListener('blur', disarm);
+    function closePalette() {
+      ++searchRequest;
+      palette?.close();
+    }
     async function openPalette() {
+      if (!canSearch() || TD.dialogOpen()) return;
+      const request = ++searchRequest;
       if (!config && !loading && peer) await load();
-      if (!config || TD.dialogOpen()) return;
+      if (request !== searchRequest || !canSearch() || TD.dialogOpen()) return;
+      if (!config && !getViewerCommands().length) return;
       closePop(); closeTop(); disarm();
-      const input = h('input', { class: 'inp', type: 'search', attrs: { placeholder: t('빠른 액션 검색'), 'aria-label': t('빠른 액션 검색') } });
+      const input = h('input', { class: 'inp', type: 'search' });
       const list = h('div', { class: 'qa-results pop-scroll' });
-      let index = 0;
-      function select(i) {
-        const items = $$('button', list);
-        index = items.length ? (i + items.length) % items.length : 0;
-        items.forEach((b, n) => b.classList.toggle('current', n === index));
-        items[index]?.scrollIntoView({ block: 'nearest' });
+      let current, shownActions;
+      function select(row) {
+        current?.classList.remove('current');
+        current = row;
+        current?.classList.add('current');
+        current?.scrollIntoView({ block: 'nearest' });
       }
-      function render() {
+      function viewerRow({ id, label, icon: glyphName }) {
+        return h('button', { type: 'button', data: { viewerCommand: id },
+          on: { click: e => {
+            if (!canSearch() || !list.contains(e.currentTarget) || !list.isConnected) return;
+            const command = getViewerCommands().find(c => c.id === id && c.label === label);
+            if (!command || command.disabled || typeof command.run !== 'function') {
+              // Keep Enter on the unavailable row until the user changes the selection.
+              select(e.currentTarget);
+              e.currentTarget.disabled = true;
+              input.focus();
+              return;
+            }
+            dialog.close();
+            command.run();
+          } } }, [
+          icon(glyphName), h('span', { class: 'ell', text: label }),
+          h('span', { class: 'qa-local', text: t('로컬 뷰어') }),
+        ]);
+      }
+      function render(keepSelection = false) {
+        // Only opening the palette or editing the query may pick the first result.
+        const previous = keepSelection ? current : null;
+        const localId = previous?.dataset.viewerCommand;
+        const actionId = previous?.dataset.aid;
+        const action = actionId && shownActions.find(a => a.id === actionId);
+        let next;
         const query = input.value.trim().toLowerCase();
-        const matches = config.actions.filter(a => tooltip(a, config).toLowerCase().includes(query));
-        list.replaceChildren(...matches.map(a => h('button', { type: 'button', class: 'qa-action', data: actionData(a, config),
-          on: { click: () => execute(a) } }, [glyph(a), nameSpan(a), h('kbd', { text: a.keysDisplay || pretty(a.localShortcut) })])));
-        if (!matches.length) list.append(h('p', { text: t('검색 결과가 없습니다') }));
-        select(0); sync();
+        const commands = getViewerCommands();
+        const hint = !config ? t('뷰어 기능 검색') : commands.length ? t('빠른 액션 및 뷰어 기능 검색') : t('빠른 액션 검색');
+        input.placeholder = hint;
+        input.setAttribute('aria-label', hint);
+        dialog.titleEl.textContent = config ? t('빠른 액션') : t('로컬 뷰어');
+        if (list.contains(document.activeElement) || (!config && document.activeElement === edit)) input.focus();
+        edit.hidden = !config;
+        const exact = [], partial = [];
+        // Keep a local choice visible even if the dock loads with an empty query.
+        if (query || !config || localId) {
+          for (const command of commands) {
+            const label = command.label.toLowerCase();
+            if (command.disabled || !label.includes(query)) continue;
+            const same = localId === command.id && $('.ell', previous).textContent === command.label;
+            if (!query && config && !same) continue;
+            const row = viewerRow(command);
+            if (same) next = row;
+            (label === query ? exact : partial).push(row);
+          }
+        }
+        shownActions = config?.actions || [];
+        for (const a of shownActions) {
+          if (!tooltip(a, config).toLowerCase().includes(query)) continue;
+          const group = query && displayName(a).toLowerCase() === query && !reason(false) ? exact : partial;
+          const row = h('button', { type: 'button', class: 'qa-action', data: actionData(a, config),
+            on: { click: e => {
+              if (canSearch() && list.isConnected && list.contains(e.currentTarget)) execute(a);
+            } } }, [glyph(a), nameSpan(a), h('kbd', { text: a.keysDisplay || pretty(a.localShortcut) })]);
+          // Editing a chord can reuse its ID.
+          if (action?.id === a.id && action.label === a.label && action.doubleClickConfirm === a.doubleClickConfirm
+            && action.keysDisplay === a.keysDisplay && JSON.stringify(action.keys) === JSON.stringify(a.keys)) next = row;
+          group.push(row);
+        }
+        list.replaceChildren(...exact, ...partial);
+        if (!list.childElementCount) list.append(h('p', { text: t('검색 결과가 없습니다') }));
+        select(keepSelection ? next : $('button', list)); sync();
       }
       input.addEventListener('input', () => { disarm(); render(); });
-      input.addEventListener('keydown', e => {
-        if (e.isComposing) return;
-        if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); select(index + (e.key === 'ArrowDown' ? 1 : -1)); }
-        if (e.key === 'Enter') { e.preventDefault(); if (!e.repeat) $$('button', list)[index]?.click(); }
+      list.addEventListener('focusin', e => { if (e.target.matches('button')) select(e.target); });
+      // Prevented keydowns reach the viewer's keyup guard even if closing restores canvas focus.
+      list.addEventListener('keydown', e => {
+        if (e.key !== 'Enter' || !e.target.matches('button')) return;
+        e.preventDefault();
+        if (!e.repeat && !e.isComposing && e.keyCode !== 229) e.target.click();
       });
-      const edit = button('편집', () => { palette.close(); openEditor(); }, 'qpal-edit', 'sm ghost');
+      input.addEventListener('keydown', e => {
+        if (e.isComposing || e.keyCode === 229) {
+          if (e.key === 'Escape') e.stopPropagation();
+          return;
+        }
+        if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+          e.preventDefault();
+          select(e.key === 'ArrowDown' ? current?.nextElementSibling || $('button', list)
+            : current?.previousElementSibling || $('button:last-child', list));
+        }
+        if (e.key === 'Enter') { e.preventDefault(); if (!e.repeat) current?.click(); }
+      });
+      const edit = button('편집', () => { if (config && canSearch()) { dialog.close(); openEditor(); } }, 'qpal-edit', 'sm ghost');
       const dialog = TD.dialog({ title: t('빠른 액션'), headExtra: [edit], initialFocus: input,
-        body: h('div', { class: 'dlg-b' }, [input, list]), onClose: () => { palette = null; disarm(); if (config) dock.inert = config.mode === 'hidden'; } });
+        body: h('div', { class: 'dlg-b' }, [input, list]), onClose: () => {
+          palette = null; disarm();
+          if (config) dock.inert = config.mode === 'hidden';
+          onSearchClose();
+        } });
       dialog.el.id = 'qpal';
-      palette = { render, close: dialog.close };
+      palette = { render: () => render(true), close: dialog.close };
       render();
     }
 
@@ -620,7 +773,7 @@
         remove.disabled = !size;
         list.replaceChildren(...draft.actions.map((a, i) => h('button', {
           class: 'qa-entry' + (i === index ? ' current' : ''), type: 'button',
-          attrs: { 'aria-pressed': String(i === index), 'data-tip': tooltip(a, draft) }, data: actionData(a, draft),
+          attrs: { 'aria-pressed': String(i === index), 'data-tip': entryTip(a) }, data: actionData(a, draft),
           on: { click: () => { select(i); $('.current', list).focus(); } },
         }, [
           glyph(a), h('span', { class: 'qa-entry-text' }, [
@@ -658,9 +811,10 @@
         const previewTitle = h('strong', { class: 'ell' });
         function updatePreview() {
           previewTitle.textContent = TD.safeDisplay(displayName(a) || t('새 액션'));
+          const works = a.localShortcut && !sharedCommand(draft, a.localShortcut);
           preview.replaceChildren(h('span', { class: 'qa-preview-icon' }, [glyph(a)]), previewTitle,
-            a.localShortcut && !sharedCommand(draft, a.localShortcut) && h('kbd', { text: pretty(a.localShortcut) }));
-          preview.dataset.tip = tooltip(a, draft);
+            ...(works ? [h('kbd', { text: pretty(a.localShortcut) })] : []));
+          preview.dataset.tip = previewTitle.textContent;
         }
         const name = h('input', { id: 'qa-name', type: 'text', class: 'inp', attrs: {
           maxlength: 64, 'aria-label': t('표시 이름'), placeholder: t('새 액션'),
@@ -671,7 +825,7 @@
           if (!invalidShortcut) error('');
           const entry = $('.qa-entry.current', list);
           $('strong', entry).textContent = TD.safeDisplay(name.value || t('새 액션'));
-          entry.dataset.tip = tooltip(a, draft);
+          entry.dataset.tip = entryTip(a);
           updatePreview();
         });
 
@@ -748,6 +902,8 @@
         }
         function assignShortcut(next) {
           if (!next) { validateKey('지원하지 않는 단축키입니다'); return; }
+          const reserved = reservedName(next);
+          if (reserved) { validateKey('‘{name}’에서 이미 사용하는 단축키입니다.', { name: reserved }); return; }
           const command = sharedCommand(draft, next);
           if (command) { validateKey('‘{name}’에서 이미 사용하는 단축키입니다.', { name: keyLabel(command) }); return; }
           const conflict = draft.actions.find(other => other !== a && other.localShortcut === next);
@@ -852,12 +1008,14 @@
     }
 
     return {
+      position, avoidToolbar,
       async connect(peerId) {
         peer = peerId;
+        position.connect(peerId);
         await ipc.listen(ipc.EVENTS.quickActionsChanged, e => { if (e?.shared || e?.peerId === peer) load(); });
         await load();
       },
-      reload: load, sync, toggle, openPalette, moveShortcut,
+      reload: () => load(), sync, toggle, openPalette, closePalette, moveShortcut,
       holdsModifier: code => heldModifiers.has(modifierCode.get(code)),
       relabel: draw,
       viewerKey: id => pretty((config?.viewerShortcuts || defaultViewer)[id]),
@@ -891,5 +1049,5 @@
     };
   }
   TD.quick = { create, defaults, normalize, fromStored,
-    keys: { defaults: () => ({ ...defaultViewer, move: defaultMoveKey }), detachKeys, name: keyLabel, pretty, shortcutOf, recorder } };
+    keys: { defaults: () => ({ ...defaultViewer, move: defaultMoveKey }), detachKeys, name: keyLabel, reservedName, modifiersOnly, pretty, shortcutOf, recorder } };
 })();

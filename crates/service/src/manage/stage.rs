@@ -1,6 +1,6 @@
 //! Stage path, security descriptor, reparse-point, and SHA-256 payload checks.
 
-use super::{is_valid_sha256_hex, ManageError, ServicePaths};
+use super::{is_io_access_denied, is_valid_sha256_hex, ManageError, ServicePaths};
 use sha2::{Digest, Sha256};
 use std::{
     ffi::c_void,
@@ -13,8 +13,8 @@ use windows::{
     core::{w, HSTRING},
     Win32::{
         Foundation::{
-            GetLastError, LocalFree, BOOL, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, GENERIC_ALL,
-            GENERIC_WRITE, HANDLE, HLOCAL,
+            GetLastError, LocalFree, BOOL, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND,
+            ERROR_PATH_NOT_FOUND, GENERIC_ALL, GENERIC_WRITE, HANDLE, HLOCAL,
         },
         Security::{
             AclSizeInformation,
@@ -84,13 +84,21 @@ pub fn reject_reparse_point_path(path: &Path) -> Result<(), ManageError> {
         if matches!(err, ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) {
             return Ok(());
         }
+        if err == ERROR_ACCESS_DENIED {
+            return Err(ManageError::access_or_policy(format!(
+                "access denied inspecting path attributes ({})",
+                err.0
+            )));
+        }
         return Err(ManageError::failed(format!(
             "cannot inspect path attributes ({})",
             err.0
         )));
     }
     if attrs & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
-        return Err(ManageError::failed("Refusing a redirected service path"));
+        return Err(ManageError::access_or_policy(
+            "Refusing a redirected service path",
+        ));
     }
     Ok(())
 }
@@ -103,7 +111,9 @@ pub fn ensure_existing_dir_not_reparse(path: &Path) -> Result<(), ManageError> {
         return Err(ManageError::failed("required directory missing"));
     }
     if attrs & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 || attrs & FILE_ATTRIBUTE_DIRECTORY.0 == 0 {
-        return Err(ManageError::failed("Refusing a redirected service path"));
+        return Err(ManageError::access_or_policy(
+            "Refusing a redirected service path",
+        ));
     }
     Ok(())
 }
@@ -206,17 +216,21 @@ fn is_creator_owner_sid(sid: PSID) -> bool {
 /// write/delete/DAC/owner/generic-write/all permission granted to non-admin SIDs.
 pub fn validate_stage_sd(sd: PSECURITY_DESCRIPTOR) -> Result<(), ManageError> {
     if sd.0.is_null() {
-        return Err(ManageError::failed("Unprotected service staging directory"));
+        return Err(ManageError::access_or_policy(
+            "Unprotected service staging directory",
+        ));
     }
     let mut owner = PSID::default();
     let mut owner_defaulted = BOOL::default();
     // SAFETY: sd is a valid Windows security descriptor supplied by the caller.
     unsafe {
         GetSecurityDescriptorOwner(sd, &mut owner, &mut owner_defaulted)
-            .map_err(|_| ManageError::failed("Unprotected service staging directory"))?;
+            .map_err(|_| ManageError::access_or_policy("Unprotected service staging directory"))?;
     }
     if !is_trusted_stage_sid(owner) {
-        return Err(ManageError::failed("Unprotected service staging directory"));
+        return Err(ManageError::access_or_policy(
+            "Unprotected service staging directory",
+        ));
     }
 
     let mut dacl_present = BOOL::default();
@@ -225,10 +239,12 @@ pub fn validate_stage_sd(sd: PSECURITY_DESCRIPTOR) -> Result<(), ManageError> {
     // SAFETY: sd is valid and dacl receives an internal pointer into sd.
     unsafe {
         GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl, &mut dacl_defaulted)
-            .map_err(|_| ManageError::failed("Unprotected service staging directory"))?;
+            .map_err(|_| ManageError::access_or_policy("Unprotected service staging directory"))?;
     }
     if !dacl_present.as_bool() || dacl.is_null() {
-        return Err(ManageError::failed("Unprotected service staging directory"));
+        return Err(ManageError::access_or_policy(
+            "Unprotected service staging directory",
+        ));
     }
 
     let mut info = ACL_SIZE_INFORMATION::default();
@@ -240,17 +256,20 @@ pub fn validate_stage_sd(sd: PSECURITY_DESCRIPTOR) -> Result<(), ManageError> {
             size_of::<ACL_SIZE_INFORMATION>() as u32,
             AclSizeInformation,
         )
-        .map_err(|_| ManageError::failed("Invalid service staging permissions"))?;
+        .map_err(|_| ManageError::access_or_policy("Invalid service staging permissions"))?;
     }
 
     for index in 0..info.AceCount {
         let mut ace_ptr: *mut c_void = std::ptr::null_mut();
         // SAFETY: index < AceCount; ace_ptr points inside dacl.
         unsafe {
-            GetAce(dacl, index, &mut ace_ptr)
-                .map_err(|_| ManageError::failed("Invalid service staging permissions"))?;
+            GetAce(dacl, index, &mut ace_ptr).map_err(|_| {
+                ManageError::access_or_policy("Invalid service staging permissions")
+            })?;
             if ace_ptr.is_null() {
-                return Err(ManageError::failed("Invalid service staging permissions"));
+                return Err(ManageError::access_or_policy(
+                    "Invalid service staging permissions",
+                ));
             }
             let header = &*ace_ptr.cast::<ACE_HEADER>();
             match header.AceType {
@@ -263,12 +282,16 @@ pub fn validate_stage_sd(sd: PSECURITY_DESCRIPTOR) -> Result<(), ManageError> {
                         let allowed = is_trusted_stage_sid(sid)
                             || (inherit_only && is_creator_owner_sid(sid));
                         if !allowed {
-                            return Err(ManageError::failed("Invalid service staging permissions"));
+                            return Err(ManageError::access_or_policy(
+                                "Invalid service staging permissions",
+                            ));
                         }
                     }
                 }
                 _ => {
-                    return Err(ManageError::failed("Invalid service staging permissions"));
+                    return Err(ManageError::access_or_policy(
+                        "Invalid service staging permissions",
+                    ));
                 }
             }
         }
@@ -304,7 +327,13 @@ pub fn pin_and_verify_stage_dir(stage_dir: &Path) -> Result<File, ManageError> {
         .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
         .open(stage_dir)
-        .map_err(|e| ManageError::failed(format!("cannot open staging directory: {e}")))?;
+        .map_err(|e| {
+            if is_io_access_denied(&e) {
+                ManageError::access_or_policy(format!("cannot open staging directory: {e}"))
+            } else {
+                ManageError::failed(format!("cannot open staging directory: {e}"))
+            }
+        })?;
 
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: dir handle is live for the duration of the query.
@@ -362,7 +391,13 @@ pub(crate) fn open_verified_payload_with_policy(
         .share_mode(FILE_SHARE_READ.0)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
         .open(exe_path)
-        .map_err(|e| ManageError::failed(format!("cannot open service payload: {e}")))?;
+        .map_err(|e| {
+            if is_io_access_denied(&e) {
+                ManageError::access_or_policy(format!("cannot open service payload: {e}"))
+            } else {
+                ManageError::failed(format!("cannot open service payload: {e}"))
+            }
+        })?;
 
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: file handle is live for the duration of the query.
@@ -374,7 +409,9 @@ pub(crate) fn open_verified_payload_with_policy(
     if info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT.0 | FILE_ATTRIBUTE_DIRECTORY.0) != 0
         || info.nNumberOfLinks != 1
     {
-        return Err(ManageError::failed("Refusing a redirected service payload"));
+        return Err(ManageError::access_or_policy(
+            "Refusing a redirected service payload",
+        ));
     }
     if size == 0 {
         return Err(ManageError::failed("Service payload is empty"));
@@ -396,11 +433,13 @@ pub(crate) fn open_verified_payload_with_policy(
                 Some(&mut sd),
             )
             .ok()
-            .map_err(|_| ManageError::failed("Untrusted service payload owner"))?;
+            .map_err(|_| ManageError::access_or_policy("Untrusted service payload owner"))?;
             let trusted = is_trusted_stage_sid(owner);
             let _ = LocalFree(HLOCAL(sd.0));
             if !trusted {
-                return Err(ManageError::failed("Untrusted service payload owner"));
+                return Err(ManageError::access_or_policy(
+                    "Untrusted service payload owner",
+                ));
             }
         }
     }
@@ -434,7 +473,13 @@ pub fn copy_verified_payload(source: &mut File, dest: &Path) -> Result<(), Manag
         .share_mode(0)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
         .open(dest)
-        .map_err(|e| ManageError::failed(format!("cannot create service binary: {e}")))?;
+        .map_err(|e| {
+            if is_io_access_denied(&e) {
+                ManageError::access_or_policy(format!("cannot create service binary: {e}"))
+            } else {
+                ManageError::failed(format!("cannot create service binary: {e}"))
+            }
+        })?;
     io::copy(source, &mut target)
         .map_err(|e| ManageError::failed(format!("cannot write service binary: {e}")))?;
     target

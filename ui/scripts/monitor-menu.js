@@ -11,10 +11,13 @@
     old.controller.abort();
     old.layer.remove();
     old.anchor.setAttribute('aria-expanded', 'false');
-    if (restore && old.anchor.isConnected) old.anchor.focus({ preventScroll: true });
+    if (restore && old.anchor.isConnected && !old.anchor.inert && !old.anchor.hidden) {
+      old.anchor.focus({ preventScroll: true });
+    }
+    if (old.onClose) old.onClose();
   }
 
-  function open(anchor, title, entries, swallow) {
+  function open(anchor, title, entries, swallow, point = null, onClose = null) {
     close(false);
     tooltip.hide();
     const controller = new AbortController();
@@ -31,14 +34,23 @@
       box.append(button);
     }
     const items = [...box.querySelectorAll('button:enabled')];
-    active = { layer, controller, anchor };
+    active = { layer, controller, anchor, onClose };
     anchor.setAttribute('aria-expanded', 'true');
     document.body.append(layer);
-    const r = anchor.getBoundingClientRect();
     const size = box.getBoundingClientRect();
-    box.style.left = Math.max(6, Math.min(r.left, innerWidth - size.width - 6)) + 'px';
-    box.style.top = Math.max(6, Math.min(r.top > size.height + 12 ? r.top - size.height - 6 : r.bottom + 6,
-      innerHeight - size.height - 6)) + 'px';
+    let left, top;
+    if (point && Number.isFinite(point.x) && Number.isFinite(point.y)) {
+      left = Math.max(6, Math.min(point.x, innerWidth - size.width - 6));
+      top = Math.max(6, Math.min(point.y > size.height + 12 ? point.y - size.height - 6 : point.y + 6,
+        innerHeight - size.height - 6));
+    } else {
+      const r = anchor.getBoundingClientRect();
+      left = Math.max(6, Math.min(r.left, innerWidth - size.width - 6));
+      top = Math.max(6, Math.min(r.top > size.height + 12 ? r.top - size.height - 6 : r.bottom + 6,
+        innerHeight - size.height - 6));
+    }
+    box.style.left = left + 'px';
+    box.style.top = top + 'px';
     layer.addEventListener('pointerdown', e => {
       e.stopPropagation();
       if (e.target === layer) { e.preventDefault(); close(); }

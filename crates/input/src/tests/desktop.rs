@@ -2,7 +2,11 @@
 //! Only the OS desktop observations and final SendInput syscall are simulated.
 use super::*;
 use std::cell::RefCell;
-use windows::Win32::UI::Input::KeyboardAndMouse::INPUT;
+use windows::Win32::{
+    Foundation::{POINT, RECT},
+    Graphics::Gdi::MONITORINFOEXW,
+    UI::Input::KeyboardAndMouse::INPUT,
+};
 
 #[derive(Clone, Copy, Debug)]
 enum Switch {
@@ -23,7 +27,9 @@ struct Native {
     blocked: Option<Switch>,
     after_send: Option<Switch>,
     blocked_probes: usize,
+    on_winlogon: bool,
     calls: Vec<usize>,
+    unheard: bool,
 }
 
 thread_local! {
@@ -64,10 +70,65 @@ pub(crate) fn probe() -> Option<(u32, u32, Option<&'static str>)> {
     })
 }
 
+pub(crate) fn keys_unheard() -> bool {
+    OS.with_borrow(|os| os.as_ref().is_some_and(|os| os.unheard))
+}
+
+/// Windows drops a key that is sent while a window of an administrator is in front, and
+/// answers that it was taken.
+#[test]
+fn a_key_let_go_behind_a_window_of_an_administrator_is_let_go_later() {
+    use crate::win32::{has_unheard_keys, let_go_of_unheard_keys};
+    let bounds = VirtualDesktopBounds::from_monitors(&monitors()).unwrap();
+    let _reset = default_desktop();
+    let behind = |unheard| OS.with_borrow_mut(|os| os.as_mut().unwrap().unheard = unheard);
+    let calls = || OS.with_borrow(|os| os.as_ref().unwrap().calls.len());
+    let mut input = Win32InputInjector::with_release_queue(PendingReleaseQueue::new());
+    let mut press = |down| input.inject(&key((0x7b, false), down), &[], &bounds);
+
+    // For the session the key is released, so nothing waits for it.
+    press(true).unwrap();
+    behind(true);
+    press(false).unwrap();
+    let before = calls();
+    let_go_of_unheard_keys();
+    assert!(has_unheard_keys() && calls() == before);
+    behind(false);
+    let_go_of_unheard_keys();
+    assert!(!has_unheard_keys() && calls() == before + 1);
+    let_go_of_unheard_keys();
+    assert_eq!(calls(), before + 1);
+
+    // The next key comes first: it must find the old one released, and stay down itself.
+    press(true).unwrap();
+    behind(true);
+    press(false).unwrap();
+    behind(false);
+    let before = calls();
+    press(true).unwrap();
+    assert!(!has_unheard_keys() && calls() == before + 2);
+    press(false).unwrap();
+    assert!(!has_unheard_keys() && calls() == before + 3);
+
+    // The end of a session lets go of everything, also behind such a window.
+    press(true).unwrap();
+    behind(true);
+    input.release_all_stuck_keys().unwrap();
+    assert!(input.queue.is_empty() && has_unheard_keys());
+    behind(false);
+    let_go_of_unheard_keys();
+    assert!(!has_unheard_keys());
+}
+
+pub(crate) fn sent_on_winlogon() -> Option<bool> {
+    OS.with_borrow(|os| os.as_ref().map(|os| os.on_winlogon))
+}
+
 pub(crate) fn send(inputs: &[INPUT]) -> usize {
     OS.with_borrow_mut(|os| {
         let os = os.as_mut().expect("unexpected native input in unit test");
         os.calls.push(inputs.len());
+        os.on_winlogon = matches!(os.blocked, Some(Switch::Winlogon));
         os.blocked = os.after_send.take();
         // A chord is interrupted after two DOWNs. Single UPs always succeed.
         inputs.len().min(2)
@@ -87,6 +148,185 @@ fn assert_blocked_then_recover(queue: &PendingReleaseQueue, prior: &[usize], pen
     OS.with_borrow(|os| {
         assert_eq!(os.as_ref().unwrap().calls[prior.len()..], vec![1; pending]);
     });
+}
+
+thread_local! {
+    static LAYOUT: RefCell<Option<Vec<MonitorInfo>>> = const { RefCell::new(None) };
+    static POINTS: RefCell<Vec<(i32, i32)>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(super) struct Layout;
+impl Drop for Layout {
+    fn drop(&mut self) {
+        LAYOUT.set(None);
+    }
+}
+
+/// The screens that Windows itself has now, whatever list the injector gets.
+pub(super) fn layout(screens: &[MonitorInfo]) -> Layout {
+    LAYOUT.set(Some(screens.to_vec()));
+    Layout
+}
+
+pub(crate) fn layout_bounds() -> Option<VirtualDesktopBounds> {
+    LAYOUT.with_borrow(|screens| {
+        let screens = screens.as_ref()?;
+        Some(VirtualDesktopBounds::from_monitors(screens).unwrap())
+    })
+}
+
+pub(crate) fn layout_screen(at: POINT) -> Option<Option<MONITORINFOEXW>> {
+    LAYOUT.with_borrow(|screens| {
+        let mut found = screens.as_ref()?.iter().map(|screen| {
+            let (left, top) = (screen.origin_x, screen.origin_y);
+            let mut info = MONITORINFOEXW::default();
+            info.monitorInfo.rcMonitor = RECT {
+                left,
+                top,
+                right: left + screen.width as i32,
+                bottom: top + screen.height as i32,
+            };
+            for (to, from) in info.szDevice.iter_mut().zip(screen.name.encode_utf16()) {
+                *to = from;
+            }
+            info
+        });
+        Some(found.find(|info| {
+            let r = info.monitorInfo.rcMonitor;
+            (r.left..r.right).contains(&at.x) && (r.top..r.bottom).contains(&at.y)
+        }))
+    })
+}
+
+fn screen(id: u32, (origin_x, origin_y): (i32, i32), (width, height): (u32, u32)) -> MonitorInfo {
+    MonitorInfo {
+        id,
+        name: format!(r"\\.\DISPLAY{id}"),
+        width,
+        height,
+        origin_x,
+        origin_y,
+        ..monitors()[0].clone()
+    }
+}
+
+fn pointer() -> Win32InputInjector {
+    POINTS.take();
+    let mut input = Win32InputInjector::with_release_queue(PendingReleaseQueue::new());
+    input.send = |inputs, _| {
+        // SAFETY: These tests only send mouse records.
+        let mouse = unsafe { inputs[0].Anonymous.mi };
+        POINTS.with_borrow_mut(|points| points.push((mouse.dx, mouse.dy)));
+        Ok(())
+    };
+    input
+}
+
+fn move_to(monitor_id: u32, norm: f32) -> InputEvent {
+    InputEvent::MouseMove {
+        monitor_id,
+        norm_x: norm,
+        norm_y: norm,
+    }
+}
+
+const CLICK: InputEvent = InputEvent::MouseButton {
+    button: MouseButtonKind::Left,
+    pressed: true,
+};
+
+#[test]
+fn a_screen_that_cannot_be_captured_does_not_stop_the_pointer() {
+    // The list has only screen 2. Windows also has screen 1, which cannot be captured.
+    for (hidden, listed, first, last) in [
+        // Left of it: 3200 x 1080 in total.
+        (
+            screen(1, (0, 0), (1280, 800)),
+            screen(2, (1280, 0), (1920, 1080)),
+            (26222, 0),
+            (65535, 65535),
+        ),
+        // Above it: 1920 x 1880 in total.
+        (
+            screen(1, (0, -800), (1280, 800)),
+            screen(2, (0, 0), (1920, 1080)),
+            (0, 27902),
+            (65535, 65535),
+        ),
+        // Right of it: 3200 x 1080 in total.
+        (
+            screen(1, (1920, 0), (1280, 800)),
+            screen(2, (0, 0), (1920, 1080)),
+            (0, 0),
+            (39313, 65535),
+        ),
+    ] {
+        let _layout = layout(&[hidden, listed.clone()]);
+        let list = [listed];
+        let bounds = VirtualDesktopBounds::from_monitors(&list).unwrap();
+        let mut input = pointer();
+        input.inject(&move_to(2, 0.0), &list, &bounds).unwrap();
+        input.inject(&move_to(2, 1.0), &list, &bounds).unwrap();
+        input.inject(&CLICK, &list, &bounds).unwrap();
+        assert_eq!(POINTS.take(), [first, last, (0, 0)]);
+    }
+}
+
+#[test]
+fn an_old_monitor_list_still_moves_and_clicks_nothing() {
+    let list = [
+        screen(1, (0, 0), (1920, 1080)),
+        screen(2, (1920, 0), (1920, 1080)),
+    ];
+    let bounds = VirtualDesktopBounds::from_monitors(&list).unwrap();
+    let [first, second] = list.clone();
+    let swapped = [
+        MonitorInfo {
+            origin_x: 1920,
+            ..first.clone()
+        },
+        MonitorInfo {
+            origin_x: 0,
+            ..second.clone()
+        },
+    ];
+    for now in [
+        // Unplugged, moved, resized, or replaced. The last two keep the outer bounds.
+        vec![first.clone()],
+        vec![first.clone(), screen(2, (-1920, 0), (1920, 1080))],
+        vec![first.clone(), screen(2, (1920, 0), (1280, 800))],
+        vec![first.clone(), screen(2, (1920, 0), (2560, 1440))],
+        vec![first.clone(), screen(3, (1920, 0), (1920, 1080))],
+        swapped.to_vec(),
+    ] {
+        let _layout = layout(&now);
+        let mut input = pointer();
+        for event in [move_to(1, 0.5), move_to(2, 0.5), CLICK] {
+            assert!(matches!(
+                input.inject(&event, &list, &bounds),
+                Err(InputError::InvalidBounds)
+            ));
+        }
+        assert!(POINTS.take().is_empty());
+        assert!(!input.tracker.has_pressed_inputs());
+    }
+    let _layout = layout(&list);
+    let mut input = pointer();
+    input.inject(&move_to(2, 0.0), &list, &bounds).unwrap();
+    assert_eq!(POINTS.take(), [(32776, 0)]);
+}
+
+#[test]
+fn the_screens_of_this_pc_match_their_own_list() {
+    let _dpi = win32::physical_dpi().unwrap();
+    let list = crate::window_move::connected_screens();
+    let (_, desktop) = win32::validate_desktop(&list).unwrap();
+    assert_eq!(desktop, VirtualDesktopBounds::from_monitors(&list).unwrap());
+    // One of several screens is enough, but it must be the same one.
+    let mut one = list[..1].to_vec();
+    assert!(win32::validate_desktop(&one).is_ok());
+    one[0].width += 1;
+    assert!(win32::validate_desktop(&one).is_err());
 }
 
 const SECURE_BLOCKED_SWITCHES: [Switch; 3] =
@@ -122,7 +362,7 @@ fn fresh_session_retires_epoch_zero_cleanup_and_preserves_secure_policy() {
     queue.clear_for_new_session();
     assert!(queue.is_empty());
     let mut current = queue.tracker();
-    current.record_key(0x1e, false, true);
+    current.record_on(crate::tracking::Held::Scan(0x1e, false), true, true);
     assert_eq!(current.drain_into_queue(&queue), 1);
     drop(old);
     assert_eq!(queue.retry_pending_for_epoch(0).unwrap(), 1);
@@ -198,14 +438,13 @@ fn default_mode_rejects_winlogon_and_secure_mode_still_blocks_screensaver() {
 fn secure_desktop_injector_accepts_default_and_winlogon_but_rejects_screensaver() {
     let bounds = VirtualDesktopBounds::from_monitors(&monitors()).unwrap();
 
-    // Inject across Default -> Winlogon transition including overlapping Shift and drop cleanup.
-    let _reset = simulate(None, Some(Switch::Winlogon));
+    // Overlapping Shift, an ordinary key, releases and drop cleanup all work on Winlogon.
+    let _reset = simulate(Some(Switch::Winlogon), Some(Switch::Winlogon));
     let queue = PendingReleaseQueue::new();
     let mut input = Win32InputInjector::with_secure_desktop(queue.clone(), true);
     input
         .inject(&key((0x36, false), true), &[], &bounds)
         .unwrap();
-    // Now on Winlogon: second Shift, ordinary key, releases, and drop all succeed.
     input
         .inject(&key((0x2a, false), true), &[], &bounds)
         .unwrap();
@@ -239,10 +478,88 @@ fn secure_desktop_injector_accepts_default_and_winlogon_but_rejects_screensaver(
     // Epoch change preserves secure desktop policy on this queue.
     queue.set_desktop_epoch(2);
     let mut tracker = queue.tracker();
-    tracker.record_key(0x1d, false, true);
+    tracker.record_on(crate::tracking::Held::Scan(0x1d, false), true, true);
     tracker.drain_into_queue(&queue);
     assert_eq!(queue.retry_pending_for_epoch(2).unwrap(), 1);
     assert!(queue.is_empty());
+}
+
+#[test]
+fn a_key_pressed_on_default_is_never_released_on_winlogon() {
+    let bounds = VirtualDesktopBounds::from_monitors(&monitors()).unwrap();
+    let sent = || OS.with_borrow(|os| os.as_ref().unwrap().calls.len());
+    let switch = |to| OS.with_borrow_mut(|os| os.as_mut().unwrap().blocked = to);
+    // UAC control is allowed, and the prompt appears right after the key press.
+    let _reset = simulate(None, Some(Switch::Winlogon));
+    let queue = PendingReleaseQueue::new();
+    let mut input = Win32InputInjector::with_secure_desktop(queue.clone(), true);
+    let shift = |scan, pressed| key((scan, false), pressed);
+    input.inject(&shift(0x36, true), &[], &bounds).unwrap();
+    // Not the second Shift, a repeat, the key-up, the retry timer or the epoch change.
+    assert!(input.inject(&shift(0x2a, true), &[], &bounds).is_err());
+    assert!(input.inject(&shift(0x36, false), &[], &bounds).is_err());
+    for _ in 0..2 {
+        assert!(input.retry_pending().is_err());
+        assert!(queue.retry_pending().is_err());
+        assert!(input.release_all_stuck_keys().is_err());
+    }
+    assert_eq!((queue.len(), sent()), (1, 1));
+    drop(input);
+    assert_eq!((queue.len(), sent()), (1, 1));
+    switch(None);
+    assert_eq!(queue.retry_pending().unwrap(), 1);
+    assert_eq!(sent(), 2);
+
+    // A key-up without a press, such as one from before the switch, stays away too.
+    switch(Some(Switch::Winlogon));
+    let mut input = Win32InputInjector::with_secure_desktop(queue.clone(), true);
+    assert!(input.inject(&shift(0x1d, false), &[], &bounds).is_err());
+    assert_eq!(sent(), 2);
+    // A key that was pressed on Winlogon is released there, or on Default once it is gone.
+    for back in [Some(Switch::Winlogon), None] {
+        switch(Some(Switch::Winlogon));
+        let before = sent();
+        input.inject(&shift(0x1e, true), &[], &bounds).unwrap();
+        switch(back);
+        assert_eq!(input.release_all_stuck_keys().unwrap(), 1);
+        assert_eq!(sent(), before + 2);
+    }
+}
+
+#[test]
+fn a_held_key_is_not_released_on_winlogon_after_the_policy_is_turned_off() {
+    let bounds = VirtualDesktopBounds::from_monitors(&monitors()).unwrap();
+    let sent = || OS.with_borrow(|os| os.as_ref().unwrap().calls.len());
+    let _reset = simulate(None, Some(Switch::Winlogon));
+    let queue = PendingReleaseQueue::new();
+    let mut input = Win32InputInjector::with_secure_desktop(queue.clone(), true);
+    input
+        .inject(&key((0x1d, false), true), &[], &bounds)
+        .unwrap();
+    input.set_secure_desktop(false);
+    assert!(input.release_all_stuck_keys().is_err());
+    // The same queue may outlive the injector and move to a new desktop epoch.
+    drop(input);
+    assert!(queue.retry_pending().is_err());
+    assert_eq!((queue.len(), sent()), (1, 1));
+    OS.with_borrow_mut(|os| os.as_mut().unwrap().blocked = None);
+    assert_eq!(queue.retry_pending().unwrap(), 1);
+
+    // An injector that is built without the policy turns it off for the queue as well.
+    let _reset = simulate(Some(Switch::Winlogon), None);
+    let queue = PendingReleaseQueue::new();
+    let mut held = queue.tracker();
+    held.record_key(0x1d, false, true);
+    held.drain_into_queue(&queue);
+    let _secure = Win32InputInjector::with_secure_desktop(queue.clone(), true);
+    // A release that was set aside waits for the Default desktop even while it is allowed.
+    assert!(queue.retry_on_default_desktop().is_err());
+    assert_eq!((queue.len(), sent()), (1, 0));
+    let _strict = Win32InputInjector::with_secure_desktop(queue.clone(), false);
+    assert!(queue.retry_pending().is_err());
+    assert_eq!((queue.len(), sent()), (1, 0));
+    OS.with_borrow_mut(|os| os.as_mut().unwrap().blocked = None);
+    assert_eq!(queue.retry_on_default_desktop().unwrap(), 1);
 }
 
 #[test]
