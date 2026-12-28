@@ -2629,10 +2629,10 @@ impl WorkerState {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.admission_closed()
             || inner.pin_generation != pin_generation
-            || !inner
+            || inner
                 .attempt_in_flight
                 .as_ref()
-                .is_some_and(|a| a.id == attempt_id)
+                .is_none_or(|a| a.id != attempt_id)
             || inner.active.is_some()
         {
             return Err("Session reservation lost".into());

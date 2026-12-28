@@ -143,12 +143,12 @@ impl HevcHeaders {
         ];
         units.retain(|unit| {
             let kind = hevc_nal_type(unit).expect("validated above");
-            !is_hevc_filler_nal(unit)
-                && !(idr
-                    && matches!(
-                        kind,
-                        HEVC_NAL_VPS | HEVC_NAL_SPS | HEVC_NAL_PPS | HEVC_NAL_AUD
-                    ))
+            let replaced_header = idr
+                && matches!(
+                    kind,
+                    HEVC_NAL_VPS | HEVC_NAL_SPS | HEVC_NAL_PPS | HEVC_NAL_AUD
+                );
+            !(is_hevc_filler_nal(unit) || replaced_header)
         });
         let out = assemble_annex_b(
             if idr { &headers } else { &[] },

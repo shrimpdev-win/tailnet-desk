@@ -7,7 +7,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { origin, launch, context, until, chosen, becomes } = require('./browser-support.cjs');
+const { origin, launch, context, until, chosen, becomes, drawn } = require('./browser-support.cjs');
 
 const errors = [];
 const shots = process.env.TND_ACCESS_SHOTS;
@@ -1738,20 +1738,16 @@ async function busyLauncher(p) {
   await p.locator('#refresh').click();
   await row(p, 'extra11').waitFor({ state: 'attached' });
   await p.locator('[data-fk="' + PARENTS + ':connect"]').click();
-  await p.locator('.connect .dlg-f .primary').click();
+  // The live badge can precede viewer startup. A late focus change or monitor update dismisses the menu.
+  const [viewer] = await Promise.all([p.waitForEvent('popup'), p.locator('.connect .dlg-f .primary').click()]);
+  await viewer.waitForFunction(() => window.TD?.viewerState?.().canInput);
+  await p.bringToFront();
   await row(p, PARENTS).locator('.state.live').waitFor();
   await p.evaluate(() => TD.mock.simulateHost());
   await p.waitForFunction(() => TD.launcherState().hostSession);
-  await row(p, PARENTS).evaluate(el => el.scrollIntoView({ block: 'end' }));
   await clearToasts(p);
-  // A list that is drawn again closes the menu: wait until it is quiet.
-  await p.evaluate(() => new Promise(done => {
-    let timer = 0;
-    const quiet = () => { clearTimeout(timer); timer = setTimeout(() => { watch.disconnect(); done(); }, 400); };
-    const watch = new MutationObserver(quiet);
-    watch.observe(TD.$('#list'), { childList: true });
-    quiet();
-  }));
+  await row(p, PARENTS).evaluate(el => el.scrollIntoView({ block: 'end' }));
+  await drawn(p); // Deliver the list scroll before opening a menu that closes on outside scroll.
   await p.evaluate(() => {
     window.changes = [];
     const invoke = TD.mock.invoke;

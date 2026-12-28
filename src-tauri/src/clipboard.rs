@@ -558,7 +558,7 @@ impl Sent {
 
     /// Whether a paste can rely on what was sent before.
     fn has_for_paste(&self, seq: u32) -> bool {
-        self.was_sent_sequence(seq) && !self.refused.is_some_and(|(s, _)| s == seq)
+        self.was_sent_sequence(seq) && self.refused.is_none_or(|(s, _)| s != seq)
     }
 }
 

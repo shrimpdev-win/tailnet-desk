@@ -1000,10 +1000,9 @@ pub(crate) fn sign_in_settings(
 ) -> R<Option<Arc<tailnet_desk_tailnet::PinCredential>>> {
     let s = state.lock()?;
     if s.disarming()
-        || !s
-            .host
+        || s.host
             .as_ref()
-            .is_some_and(|h| h.generation == host_generation)
+            .is_none_or(|h| h.generation != host_generation)
     {
         return Err("Host disabled".into());
     }

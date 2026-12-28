@@ -2729,7 +2729,7 @@ impl AppState {
     /// another one hosts by now.
     pub(crate) fn begin_stop_of(&self, generation: u64) -> R<Option<(u64, bool)>> {
         let mut s = self.lock()?;
-        if !s.host.as_ref().is_some_and(|h| h.generation == generation) {
+        if s.host.as_ref().is_none_or(|h| h.generation != generation) {
             return Ok(None);
         }
         Self::change_host(&mut s, false).map(Some)
