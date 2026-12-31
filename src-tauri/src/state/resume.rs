@@ -2,6 +2,7 @@
 //! marker, never a copy of the digest or the token.
 use super::*;
 use sha2::{Digest, Sha256};
+use tailnet_desk_protocol::recovery::PEER_UNAVAILABLE;
 use tailnet_desk_protocol::{Capability, EXT_SESSION_RESUME};
 
 const GRACE: Duration = Duration::from_secs(30);
@@ -301,7 +302,7 @@ impl Inner {
             return None;
         }
         let peer = s.peer.as_mut()?;
-        if reason == "Peer verification unavailable" {
+        if reason == PEER_UNAVAILABLE {
             // A network outage may keep an unrestricted session's ticket alive,
             // but old tags must not survive a failed lookup or a later gate edit.
             peer.invalidate_tags();

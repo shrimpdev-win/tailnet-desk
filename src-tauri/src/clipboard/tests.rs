@@ -1,8 +1,17 @@
 use super::*;
-use crate::state::SessionInfoDto;
+use crate::{focus::SimulatedForeground, state::SessionInfoDto};
 use tailnet_desk_protocol::{
     decode_wire_message, is_clipboard_image_frame, QualityProfile, CLIPBOARD_IMAGE_CHUNK_BYTES,
 };
+
+const VIEWER_HWND: usize = 0x1001;
+const OTHER_VIEWER_HWND: usize = 0x1002;
+const LOCAL_APP_HWND: usize = 0x9001;
+
+fn register_window(session: &mut Session, label: &str, monitors: Vec<u32>, hwnd: usize) {
+    session.window_monitors.insert(label.into(), monitors);
+    session.set_window_hwnd(label, hwnd);
+}
 
 #[test]
 fn escaped_text_is_bounded_after_encoding() {
@@ -206,6 +215,7 @@ fn host_off_on_invalidates_queued_auto_and_pull_before_the_next_poll() {
     let state = AppState::default();
     let (host, mut rx) = session();
     let mut inner = state.lock().unwrap();
+    inner.prefs.share_clipboard_to_viewer = true;
     inner.incoming = Some(host);
     let auto = Link::bind(&inner, "s", true, Operation::Auto).unwrap();
     let Pull(pull) = Pull::bind(&inner, "s", 91).unwrap();
@@ -242,12 +252,13 @@ fn a_viewer_is_told_when_a_queued_pull_is_dropped() {
     host.sender = Some(responses);
     let Pull(pull) = {
         let mut inner = state.lock().unwrap();
+        inner.prefs.share_clipboard_to_viewer = true;
         inner.incoming = Some(host);
         Pull::bind(&inner, "s", 91).unwrap()
     };
     let queued = |last: bool| {
         let mut frame = QueuedFrame::new(&state, &pull, Zeroizing::new(vec![1]));
-        frame.sent = last.then(|| (91, digest("item")));
+        frame.delivered = last.then(Delivered::default);
         frame
     };
     // Something else was copied before the last bytes could leave.
@@ -268,10 +279,12 @@ fn switching_a_b_a_resets_both_watchers_but_split_focus_keeps_the_same_epoch() {
     let (mut a, _a_rx) = session();
     let (mut b, _b_rx) = session();
     b.info.session_id = "b".into();
-    a.window_monitors.insert("viewer-s-w0".into(), vec![0]);
-    a.window_monitors.insert("viewer-s-w1".into(), vec![1]);
-    b.window_monitors.insert("viewer-b-w0".into(), vec![0]);
+    register_window(&mut a, "viewer-s-w0", vec![0], VIEWER_HWND);
+    register_window(&mut a, "viewer-s-w1", vec![1], VIEWER_HWND + 10);
+    register_window(&mut b, "viewer-b-w0", vec![0], OTHER_VIEWER_HWND);
+    let fg = SimulatedForeground::set(VIEWER_HWND);
     let mut inner = state.lock().unwrap();
+    inner.prefs.clipboard_auto_sync = true;
     inner.viewers.insert("s".into(), a);
     inner.viewers.insert("b".into(), b);
     inner.activate_viewer("s");
@@ -283,13 +296,16 @@ fn switching_a_b_a_resets_both_watchers_but_split_focus_keeps_the_same_epoch() {
         reply: oneshot::channel().0,
         image_started: false,
     });
+    fg.update(VIEWER_HWND + 10);
     inner.activate_viewer("s");
     assert!(a.check(&inner).unwrap().clipboard_pull.is_some());
+    fg.update(OTHER_VIEWER_HWND);
     inner.activate_viewer("b");
     assert!(inner.viewer("s").unwrap().clipboard_pull.is_none());
     let b = Link::bind(&inner, "b", false, Operation::Auto).unwrap();
     let mut other = Some((0, 50));
     assert!(!changed_since_poll(&mut other, b.epoch, 51));
+    fg.update(VIEWER_HWND);
     inner.activate_viewer("s");
     assert_eq!(inner.viewer("b").unwrap().clipboard_epoch, b.epoch + 1);
     let new = Link::bind(&inner, "s", false, Operation::Auto).unwrap();
@@ -414,8 +430,11 @@ async fn internal_paths_survive_sequence_churn_and_unrelated_remote_writes() {
 #[test]
 fn controllable_winlogon_still_blocks_automatic_clipboard_and_pending_links() {
     let state = AppState::default();
+    let _fg = SimulatedForeground::set(VIEWER_HWND);
     let mut inner = state.lock().unwrap();
-    let (viewer, _rx) = session();
+    inner.prefs.clipboard_auto_sync = true;
+    let (mut viewer, _rx) = session();
+    register_window(&mut viewer, "v", vec![0], VIEWER_HWND);
     inner.viewers.insert("s".into(), viewer);
     inner.activate_viewer("s");
     let pending = Link::bind(&inner, "s", false, Operation::Auto).unwrap();
@@ -436,8 +455,11 @@ fn controllable_winlogon_still_blocks_automatic_clipboard_and_pending_links() {
 #[test]
 fn viewer_rechecks_focus_preferences_direction_and_resumed_channel() {
     let state = AppState::default();
+    let _fg = SimulatedForeground::set(VIEWER_HWND);
     let mut inner = state.lock().unwrap();
-    let (viewer, _rx) = session();
+    inner.prefs.clipboard_auto_sync = true;
+    let (mut viewer, _rx) = session();
+    register_window(&mut viewer, "v", vec![0], VIEWER_HWND);
     inner.viewers.insert("s".into(), viewer);
     assert!(Link::bind(&inner, "s", false, Operation::Auto).is_err());
     inner.active_viewer = Some("s".into());
@@ -448,8 +470,9 @@ fn viewer_rechecks_focus_preferences_direction_and_resumed_channel() {
     inner.prefs.clipboard_auto_sync = true;
     inner.session("s").unwrap().info.view_only = true;
     assert!(link.check(&inner).is_err());
-    assert!(Link::bind(&inner, "s", false, Operation::Pull).is_ok());
-    assert!(Link::bind(&inner, "s", false, Operation::Receive).is_ok());
+    // View-only sessions are blocked from both sending and reading host clipboard.
+    assert!(Link::bind(&inner, "s", false, Operation::Pull).is_err());
+    assert!(Link::bind(&inner, "s", false, Operation::Receive).is_err());
     inner.session("s").unwrap().info.view_only = false;
     assert!(link.check(&inner).is_ok());
     let (tx, _new_rx) = channel();
@@ -461,18 +484,27 @@ fn viewer_rechecks_focus_preferences_direction_and_resumed_channel() {
 }
 
 #[test]
-fn host_sharing_and_view_only_are_independent() {
+fn host_sharing_and_view_only_block_all_clipboard_directions() {
     let state = AppState::default();
     let mut inner = state.lock().unwrap();
     let (host, _rx) = session();
     inner.incoming = Some(host);
-    inner.prefs.share_clipboard_to_viewer = false;
+    // Fresh default has share_clipboard_to_viewer == false.
+    assert!(!inner.prefs.share_clipboard_to_viewer);
     assert!(Link::bind(&inner, "s", true, Operation::Auto).is_err());
     assert!(Link::bind(&inner, "s", true, Operation::Push).is_err());
+    assert!(Pull::bind(&inner, "s", 1).is_err());
     assert!(Link::bind(&inner, "s", true, Operation::Receive).is_ok());
+    // Even with share_clipboard_to_viewer == true, a view-only peer cannot read or write clipboard.
     inner.prefs.share_clipboard_to_viewer = true;
+    let live_auto = Link::bind(&inner, "s", true, Operation::Auto).unwrap();
+    let Pull(live_pull) = Pull::bind(&inner, "s", 1).unwrap();
     inner.session("s").unwrap().info.view_only = true;
-    assert!(Link::bind(&inner, "s", true, Operation::Auto).is_ok());
+    assert!(live_auto.check(&inner).is_err());
+    assert!(live_pull.check_with_sequence(&inner, || 1).is_err());
+    assert!(Link::bind(&inner, "s", true, Operation::Auto).is_err());
+    assert!(Link::bind(&inner, "s", true, Operation::Push).is_err());
+    assert!(Pull::bind(&inner, "s", 1).is_err());
     assert!(Link::bind(&inner, "s", true, Operation::Receive).is_err());
 }
 
@@ -529,13 +561,15 @@ fn host_pull_rechecks_each_queued_chunk_before_writing() {
 #[tokio::test(start_paused = true)]
 async fn disabled_sync_accepts_one_timely_pull_only_after_successful_request() {
     let state = AppState::default();
+    let _fg = SimulatedForeground::set(VIEWER_HWND);
     let (mut viewer, _rx) = session();
     let (tx, mut commands) = mpsc::channel(1);
     viewer.sender = Some(tx);
-    viewer.window_monitors.insert("viewer-s-w0".into(), vec![0]);
-    viewer.window_monitors.insert("viewer-s-w1".into(), vec![1]);
+    register_window(&mut viewer, "viewer-s-w0", vec![0], VIEWER_HWND);
+    register_window(&mut viewer, "viewer-s-w1", vec![1], VIEWER_HWND + 10);
     {
         let mut inner = state.lock().unwrap();
+        inner.prefs.clipboard_auto_sync = true;
         inner.active_viewer = Some("s".into());
         inner.viewers.insert("s".into(), viewer);
         assert!(set_session_sync(&mut inner, "other", "s", false).is_err());
@@ -602,17 +636,21 @@ async fn disabled_sync_accepts_one_timely_pull_only_after_successful_request() {
     assert!(inner.viewer("s").unwrap().clipboard_pull.is_none());
 }
 
-fn image_viewer() -> (AppState, Frames, mpsc::Receiver<WireMessage>) {
-    let (state, frames) = viewer_state();
+fn image_viewer() -> (
+    AppState,
+    Frames,
+    mpsc::Receiver<WireMessage>,
+    SimulatedForeground,
+) {
+    let (state, frames, fg) = viewer_state();
     let (tx, commands) = mpsc::channel(4);
     {
         let mut inner = state.lock().unwrap();
         let session = inner.session("s").unwrap();
         session.info.capabilities.push(EXT_CLIPBOARD_IMAGE.into());
         session.sender = Some(tx);
-        session.window_monitors.insert("v".into(), vec![0]);
     }
-    (state, frames, commands)
+    (state, frames, commands, fg)
 }
 
 fn png_payload(width: u32, height: u32) -> Sensitive {
@@ -640,7 +678,7 @@ fn image_chunks(sequence: u64, width: u32, height: u32, size: usize) -> Vec<Vec<
 
 #[tokio::test]
 async fn an_automatic_image_cannot_answer_a_pull_requested_between_chunks() {
-    let (state, _frames, _commands) = image_viewer();
+    let (state, _frames, _commands, _fg) = image_viewer();
     let mut images = ViewerImages::new();
     let wide = image_chunks(1, 470, 236, CLIPBOARD_IMAGE_CHUNK_BYTES + 1);
     assert!(images.push(&state, "s", &wide[0]).is_none());
@@ -658,7 +696,7 @@ async fn an_automatic_image_cannot_answer_a_pull_requested_between_chunks() {
 
 #[tokio::test(start_paused = true)]
 async fn a_partial_image_cannot_cross_opt_in_or_claim_a_replacement_pull() {
-    let (state, _frames, _commands) = image_viewer();
+    let (state, _frames, _commands, _fg) = image_viewer();
     let mut images = ViewerImages::new();
     let wide = image_chunks(1, 470, 236, CLIPBOARD_IMAGE_CHUNK_BYTES + 1);
     let sync = |enabled| set_session_sync(&mut state.lock().unwrap(), "v", "s", enabled).unwrap();
@@ -688,7 +726,7 @@ async fn a_partial_image_cannot_cross_opt_in_or_claim_a_replacement_pull() {
 
 #[tokio::test]
 async fn a_broken_image_leaves_the_pull_open_for_the_hosts_answer() {
-    let (state, _frames, _commands) = image_viewer();
+    let (state, _frames, _commands, _fg) = image_viewer();
     set_session_sync(&mut state.lock().unwrap(), "v", "s", false).unwrap();
     let answer = request_pull(&mut state.lock().unwrap(), "s").unwrap();
     let mut images = ViewerImages::new();
@@ -706,7 +744,7 @@ async fn a_broken_image_leaves_the_pull_open_for_the_hosts_answer() {
 
 #[tokio::test]
 async fn a_closed_pull_cannot_admit_text_or_finish_a_partial_image() {
-    let (state, _frames, _commands) = image_viewer();
+    let (state, _frames, _commands, _fg) = image_viewer();
     set_session_sync(&mut state.lock().unwrap(), "v", "s", false).unwrap();
     let answer = request_pull(&mut state.lock().unwrap(), "s").unwrap();
     let mut images = ViewerImages::new();
@@ -724,7 +762,7 @@ async fn a_closed_pull_cannot_admit_text_or_finish_a_partial_image() {
 async fn closed_or_expired_pulls_never_turn_into_automatic_copies() {
     let wide = image_chunks(1, 470, 236, CLIPBOARD_IMAGE_CHUNK_BYTES + 1);
     for enabled in [false, true] {
-        let (state, _frames, _commands) = image_viewer();
+        let (state, _frames, _commands, _fg) = image_viewer();
         set_session_sync(&mut state.lock().unwrap(), "v", "s", enabled).unwrap();
         let mut images = ViewerImages::new();
         let pull = || request_pull(&mut state.lock().unwrap(), "s").unwrap();
@@ -753,7 +791,7 @@ async fn closed_or_expired_pulls_never_turn_into_automatic_copies() {
 
 #[tokio::test(start_paused = true)]
 async fn a_queued_pull_must_still_be_live_at_native_commit() {
-    let (state, _frames, _commands) = image_viewer();
+    let (state, _frames, _commands, _fg) = image_viewer();
     set_session_sync(&mut state.lock().unwrap(), "v", "s", false).unwrap();
     let pull = || request_pull(&mut state.lock().unwrap(), "s").unwrap();
     let inbox = Inbox::default();
@@ -793,7 +831,7 @@ fn only_automatic_write_failures_warn_the_viewer_without_clipboard_contents() {
 
 #[tokio::test(start_paused = true)]
 async fn a_second_pull_is_busy_until_the_first_one_is_answered_or_expires() {
-    let (state, _frames) = viewer_state();
+    let (state, _frames, _fg) = viewer_state();
     let (tx, mut commands) = mpsc::channel(4);
     state.lock().unwrap().session("s").unwrap().sender = Some(tx);
     let pull = || request_pull(&mut state.lock().unwrap(), "s");
@@ -819,7 +857,7 @@ async fn a_second_pull_is_busy_until_the_first_one_is_answered_or_expires() {
 
 #[test]
 fn a_manual_pull_before_the_first_desktop_cannot_leave_an_unanswerable_request() {
-    let (state, _frames) = viewer_state();
+    let (state, _frames, _fg) = viewer_state();
     let (tx, mut commands) = mpsc::channel(1);
     let mut inner = state.lock().unwrap();
     let viewer = inner.session("s").unwrap();
@@ -841,7 +879,7 @@ fn a_manual_pull_before_the_first_desktop_cannot_leave_an_unanswerable_request()
 
 #[test]
 fn a_pull_waits_for_the_ack_of_a_new_layout() {
-    let (state, _frames) = viewer_state();
+    let (state, _frames, _fg) = viewer_state();
     let (tx, mut commands) = mpsc::channel(4);
     let mut inner = state.lock().unwrap();
     let viewer = inner.session("s").unwrap();
@@ -867,12 +905,13 @@ fn a_pull_waits_for_the_ack_of_a_new_layout() {
 #[test]
 fn session_opt_in_survives_an_unrelated_global_save_without_leaking_to_other_viewers() {
     let state = AppState::default();
+    let _fg = SimulatedForeground::set(VIEWER_HWND);
     let (mut a, _a_rx) = session();
     let (mut b, _b_rx) = session();
-    a.window_monitors.insert("viewer-s-w0".into(), vec![0]);
-    a.window_monitors.insert("viewer-s-w1".into(), vec![1]);
+    register_window(&mut a, "viewer-s-w0", vec![0], VIEWER_HWND);
+    register_window(&mut a, "viewer-s-w1", vec![1], VIEWER_HWND + 10);
     b.info.session_id = "b".into();
-    b.window_monitors.insert("viewer-b-w0".into(), vec![0]);
+    register_window(&mut b, "viewer-b-w0", vec![0], OTHER_VIEWER_HWND);
     let mut inner = state.lock().unwrap();
     inner.prefs.clipboard_auto_sync = false;
     inner.viewers.insert("s".into(), a);
@@ -902,11 +941,12 @@ fn session_opt_in_survives_an_unrelated_global_save_without_leaking_to_other_vie
 #[test]
 fn disabling_sync_revokes_pending_receives_without_opting_in_another_viewer() {
     let state = AppState::default();
+    let _fg = SimulatedForeground::set(VIEWER_HWND);
     let (mut viewer, _rx) = session();
     let (mut other, _other_rx) = session();
-    viewer.window_monitors.insert("v".into(), vec![0]);
+    register_window(&mut viewer, "v", vec![0], VIEWER_HWND);
     other.info.session_id = "other".into();
-    other.window_monitors.insert("w".into(), vec![0]);
+    register_window(&mut other, "w", vec![0], OTHER_VIEWER_HWND);
     {
         let mut inner = state.lock().unwrap();
         inner.prefs.clipboard_auto_sync = false;
@@ -944,6 +984,7 @@ fn queued_text_for_a_text_only_peer_is_revoked_when_disabled_even_after_reenable
     viewer.window_monitors.insert("v".into(), vec![0]);
     {
         let mut inner = state.lock().unwrap();
+        inner.prefs.clipboard_auto_sync = true;
         inner.active_viewer = Some("s".into());
         inner.viewers.insert("s".into(), viewer);
     }
@@ -994,6 +1035,7 @@ async fn a_saturated_queue_stops_waiting_when_sharing_is_revoked() {
     let (host, mut rx) = session();
     let link = {
         let mut inner = state.lock().unwrap();
+        inner.prefs.share_clipboard_to_viewer = true;
         inner.incoming = Some(host);
         Link::bind(&inner, "s", true, Operation::Auto).unwrap()
     };
@@ -1015,9 +1057,12 @@ async fn a_saturated_queue_stops_waiting_when_sharing_is_revoked() {
 #[test]
 fn queued_viewer_frames_recheck_permission_and_connection_at_dequeue() {
     let state = AppState::default();
-    let (viewer, mut rx) = session();
+    let fg = SimulatedForeground::set(VIEWER_HWND);
+    let (mut viewer, mut rx) = session();
+    register_window(&mut viewer, "v", vec![0], VIEWER_HWND);
     let link = {
         let mut inner = state.lock().unwrap();
+        inner.prefs.clipboard_auto_sync = true;
         inner.viewers.insert("s".into(), viewer);
         inner.active_viewer = Some("s".into());
         Link::bind(&inner, "s", false, Operation::Auto).unwrap()
@@ -1029,6 +1074,11 @@ fn queued_viewer_frames_recheck_permission_and_connection_at_dequeue() {
     };
     assert_eq!(queued().wire_if(Ok(())).unwrap().as_slice(), &[7]);
     assert!(queued().wire_if(Err(DENIED.into())).is_none());
+
+    let frame = queued();
+    fg.update(LOCAL_APP_HWND);
+    assert!(frame.wire_if(Ok(())).is_none());
+    fg.update(VIEWER_HWND);
 
     let frame = queued();
     state.lock().unwrap().prefs.clipboard_auto_sync = false;
@@ -1069,6 +1119,7 @@ fn file_drop_suppresses_the_shared_auto_push_and_request_payload_before_text_rea
 fn privacy_blocks_both_directions_and_retires_previously_issued_permits() {
     let state = AppState::default();
     let mut inner = state.lock().unwrap();
+    inner.prefs.share_clipboard_to_viewer = true;
     let (host, _rx) = session();
     inner.incoming = Some(host);
     let old = Link::bind(&inner, "s", true, Operation::Auto).unwrap();
@@ -1462,6 +1513,7 @@ async fn paste_sync_sends_local_and_other_viewer_items_but_never_echoes_or_forwa
     // 5. view_only viewer, host role, and auto-sync opt-out cannot bind Operation::PasteSync.
     let state = AppState::default();
     let mut inner = state.lock().unwrap();
+    inner.prefs.clipboard_auto_sync = true;
     let (mut viewer, _rx_v) = session();
     viewer.info.session_id = "viewer-b".into();
     viewer.info.view_only = true;
@@ -1477,19 +1529,21 @@ async fn paste_sync_sends_local_and_other_viewer_items_but_never_echoes_or_forwa
     assert!(Link::bind(&inner, "viewer-b", false, Operation::PasteSync).is_err());
 }
 
-fn viewer_state() -> (AppState, Frames) {
+fn viewer_state() -> (AppState, Frames, SimulatedForeground) {
     let state = AppState::default();
-    let (viewer, rx) = session();
+    let (mut viewer, rx) = session();
+    register_window(&mut viewer, "v", vec![0], VIEWER_HWND);
     let mut inner = state.lock().unwrap();
+    inner.prefs.clipboard_auto_sync = true;
     inner.viewers.insert("s".into(), viewer);
     inner.activate_viewer("s");
     drop(inner);
-    (state, rx)
+    (state, rx, SimulatedForeground::set(VIEWER_HWND))
 }
 
 #[test]
 fn delayed_render_binds_paste_and_pull_to_the_rendered_item_only() {
-    let (state, _frames) = viewer_state();
+    let (state, _frames, _fg) = viewer_state();
     let mut inner = state.lock().unwrap();
     let mut paste = Link::bind(&inner, "s", false, Operation::PasteSync).unwrap();
     paste.paste_source = Some((1, 30));
@@ -1518,7 +1572,7 @@ fn delayed_render_binds_paste_and_pull_to_the_rendered_item_only() {
 
 #[tokio::test(start_paused = true)]
 async fn paste_waits_only_for_the_same_screen_and_same_item() {
-    let (state, _frames) = viewer_state();
+    let (state, _frames, _fg) = viewer_state();
     let link = {
         let mut inner = state.lock().unwrap();
         let viewer = inner.session("s").unwrap();
@@ -1561,7 +1615,7 @@ async fn paste_waits_only_for_the_same_screen_and_same_item() {
 
 #[tokio::test(start_paused = true)]
 async fn a_pending_clipboard_ack_does_not_delay_a_remote_file_path_paste() {
-    let (state, _frames) = viewer_state();
+    let (state, _frames, _fg) = viewer_state();
     let mut link = {
         let mut inner = state.lock().unwrap();
         let viewer = inner.session("s").unwrap();
@@ -1581,7 +1635,7 @@ async fn a_pending_clipboard_ack_does_not_delay_a_remote_file_path_paste() {
 #[cfg(windows)]
 #[tokio::test(start_paused = true)]
 async fn losing_the_paste_window_cancels_the_chord_before_the_first_ack() {
-    let (state, _frames) = viewer_state();
+    let (state, _frames, _fg) = viewer_state();
     let mut link = {
         let mut inner = state.lock().unwrap();
         inner
@@ -1604,7 +1658,7 @@ async fn losing_the_paste_window_cancels_the_chord_before_the_first_ack() {
 #[tokio::test(start_paused = true)]
 async fn paste_on_a_direct_app_host_does_not_require_a_nonzero_epoch() {
     for video in [false, true] {
-        let (state, _frames) = viewer_state();
+        let (state, _frames, _fg) = viewer_state();
         let (tx, mut commands) = mpsc::channel(1);
         let mut link = {
             let mut inner = state.lock().unwrap();
@@ -1643,7 +1697,7 @@ async fn paste_on_a_direct_app_host_does_not_require_a_nonzero_epoch() {
 #[tokio::test(start_paused = true)]
 async fn paste_crosses_only_the_initial_grant_on_the_same_connection() {
     for change in ["none", "focus", "option", "channel", "source", "locked"] {
-        let (state, _frames) = viewer_state();
+        let (state, _frames, _fg) = viewer_state();
         let mut bind = {
             let mut inner = state.lock().unwrap();
             inner
@@ -1703,7 +1757,7 @@ async fn paste_crosses_only_the_initial_grant_on_the_same_connection() {
 #[tokio::test(start_paused = true)]
 async fn first_desktop_notice_between_poll_and_prepare_retries_only_the_live_copy() {
     for revoke in [false, true] {
-        let (state, _frames) = viewer_state();
+        let (state, _frames, _fg) = viewer_state();
         let mut watcher = Watcher::default();
         let old = {
             let mut inner = state.lock().unwrap();
@@ -1746,7 +1800,7 @@ async fn first_desktop_notice_between_poll_and_prepare_retries_only_the_live_cop
 
 #[tokio::test]
 async fn viewer_uploads_wait_for_each_layout_ack_without_losing_the_copy() {
-    let (state, mut rx) = viewer_state();
+    let (state, mut rx, _fg) = viewer_state();
     let bind = |op| Link::bind(&state.lock().unwrap(), "s", false, op).unwrap();
     let mut watcher = Watcher::default();
     let native = Native::default();
@@ -1805,12 +1859,12 @@ async fn viewer_uploads_wait_for_each_layout_ack_without_losing_the_copy() {
         assert!(watcher.wants(&state, &auto, seq));
         let link = bind(op);
         admit(&link).unwrap();
-        let flushed = queue(&link).await.unwrap();
+        let wait = queue(&link).await.unwrap();
         let frame = rx.try_recv().unwrap();
         let (_, signal) = frame.outgoing_if_current(Ok(()), || 0).unwrap();
         signal.unwrap().raise();
         if op == Operation::PasteSync {
-            flushed.await.unwrap();
+            wait.unwrap().confirm(&state, &link, seq).await.unwrap();
         } else {
             assert_eq!(watcher.unsent.finished((auto.epoch, seq), &Ok(true)), None);
             assert!(!watcher.wants(&state, &auto, seq));
@@ -1825,7 +1879,7 @@ async fn viewer_uploads_wait_for_each_layout_ack_without_losing_the_copy() {
 
 #[test]
 fn legacy_viewers_and_hosts_do_not_wait_for_viewer_layout_acks() {
-    let (state, _frames) = viewer_state();
+    let (state, _frames, _fg) = viewer_state();
     let mut inner = state.lock().unwrap();
     let (mut host, _host_frames) = session();
     host.info.capabilities.push(EXT_DESKTOP_STATE.into());
@@ -1854,7 +1908,7 @@ async fn paste_waits_until_the_last_image_chunk_is_flushed_and_the_key_follows_i
     use tailnet_desk_protocol::{InputEvent, MAX_FRAME_PAYLOAD_BYTES};
 
     for op in [Operation::PasteSync, Operation::Auto] {
-        let (state, frames, _commands) = image_viewer();
+        let (state, frames, _commands, _fg) = image_viewer();
         let link = {
             let mut inner = state.lock().unwrap();
             inner.prefs.clipboard_auto_sync = false;
@@ -1893,7 +1947,7 @@ async fn paste_waits_until_the_last_image_chunk_is_flushed_and_the_key_follows_i
         let done = flushed.clone();
         let sent_key = chord.clone();
         let paste = async {
-            let receiver = enqueue(&state, &link, wires, key, || Ok(())).await.unwrap();
+            let wait = enqueue(&state, &link, wires, key, || Ok(())).await.unwrap();
             assert!(state
                 .lock()
                 .unwrap()
@@ -1902,13 +1956,9 @@ async fn paste_waits_until_the_last_image_chunk_is_flushed_and_the_key_follows_i
                 .clipboard_sent
                 .was_sent_sequence(77));
             if op == Operation::PasteSync {
-                receiver.await.unwrap();
-                check_paste_upload(&state, &link, key.0).unwrap();
+                wait.unwrap().confirm(&state, &link, key.0).await.unwrap();
             } else {
-                assert!(
-                    receiver.await.is_err(),
-                    "only a paste upload reports its flush"
-                );
+                assert!(wait.is_none(), "only a paste upload waits for its flush");
                 let paste =
                     Link::bind(&state.lock().unwrap(), "s", false, Operation::PasteSync).unwrap();
                 fence(&state, &paste, key.0).await.unwrap();
@@ -1956,12 +2006,33 @@ async fn paste_waits_until_the_last_image_chunk_is_flushed_and_the_key_follows_i
 
 #[tokio::test(start_paused = true)]
 async fn a_first_image_paste_cannot_pass_a_discarded_or_refused_upload() {
-    for refusal in [
-        None,
-        Some(clipboard_answer::BUSY),
-        Some(clipboard_answer::REFUSED),
+    use tailnet_desk_protocol::InputEvent;
+
+    let chord =
+        [(0x1d, true), (0x2f, true), (0x2f, false), (0x1d, false)].map(|(scancode, pressed)| {
+            InputEvent::Key {
+                scancode,
+                extended: false,
+                pressed,
+                virtual_key: None,
+            }
+        });
+    for (refusal, late_reply) in [
+        (None, false),
+        (Some(clipboard_answer::BUSY), false),
+        (Some(clipboard_answer::REFUSED), false),
+        (Some(clipboard_answer::REFUSED), true),
     ] {
-        let (state, mut frames, _commands) = image_viewer();
+        let (state, mut frames, mut commands, _fg) = image_viewer();
+        let deliver = |ready: R<()>| -> R<()> {
+            ready?;
+            let mut inner = state.lock()?;
+            let viewer = inner.session("s")?;
+            for event in &chord {
+                viewer.send_input(event.clone())?;
+            }
+            Ok(())
+        };
         let bind = |op| Link::bind(&state.lock().unwrap(), "s", false, op).unwrap();
         let auto = bind(Operation::Auto);
         let mut payload = png_payload(4, 3);
@@ -1988,7 +2059,26 @@ async fn a_first_image_paste_cannot_pass_a_discarded_or_refused_upload() {
                 let (wire, signal) = outgoing.unwrap();
                 assert!(is_clipboard_image_frame(&wire));
                 signal.unwrap().raise();
-                pull_refused(&mut state.lock().unwrap(), "s", answer);
+                if late_reply {
+                    let pull = request_pull(&mut state.lock().unwrap(), "s").unwrap();
+                    assert!(matches!(
+                        commands.try_recv(),
+                        Ok(WireMessage::SessionControl(
+                            ControlCommand::RequestClipboard
+                        ))
+                    ));
+                    let mut images = ViewerImages::new();
+                    let reply = image_chunks(1, 470, 236, CLIPBOARD_IMAGE_CHUNK_BYTES + 1);
+                    assert!(images.push(&state, "s", &reply[0]).is_none());
+                    pull_refused(&mut state.lock().unwrap(), "s", answer);
+                    assert_eq!(pulled(pull).await, Err(DENIED.into()));
+                    assert!(
+                        images.push(&state, "s", &reply[1]).is_none(),
+                        "late reply published before the paste fence"
+                    );
+                } else {
+                    pull_refused(&mut state.lock().unwrap(), "s", answer);
+                }
             } else {
                 assert!(outgoing.is_none());
             }
@@ -1997,6 +2087,8 @@ async fn a_first_image_paste_cannot_pass_a_discarded_or_refused_upload() {
             signal.unwrap().raise();
         };
         let (result, ()) = tokio::join!(fence(&state, &paste, key.0), writer);
+        let result = deliver(result);
+        assert!(commands.is_empty(), "failed upload allowed a stale paste");
         assert_eq!(result, Err(DENIED.into()));
 
         // The very same image is eligible again, without copying text or reconnecting.
@@ -2004,26 +2096,87 @@ async fn a_first_image_paste_cannot_pass_a_discarded_or_refused_upload() {
         let native = Native::default();
         admit_upload(&mut state.lock().unwrap(), &paste, &native, key.0, key.1).unwrap();
         let wires = encode(&mut payload, paste.images(&state).unwrap()).unwrap();
-        let flushed = enqueue(&state, &paste, wires, key, || Ok(()))
+        let wait = enqueue(&state, &paste, wires, key, || Ok(()))
             .await
-            .unwrap();
+            .unwrap()
+            .expect("paste receipt");
         let queued = frames.try_recv().unwrap();
         let (wire, signal) = queued.outgoing_if_current(Ok(()), || key.0).unwrap();
         let mut assembler = ClipboardImageAssembler::new();
         let received = assembler.push_wire_frame(&wire).unwrap().unwrap();
-        signal.unwrap().raise();
-        flushed.await.unwrap();
-        check_paste_upload(&state, &paste, key.0).unwrap();
-        assert_eq!(
-            ClipboardPayload::from_shared_png(received.png_bytes).unwrap(),
-            payload.0
+        assert!(
+            ClipboardPayload::from_shared_png(received.png_bytes).unwrap() == payload.0,
+            "retry delivered a different image"
         );
+        assert!(frames.is_empty(), "retry queued more than one image");
+        assert_eq!(
+            check_paste_upload(&state, &paste, key.0),
+            Err(DENIED.into()),
+            "retry became eligible before flush"
+        );
+        assert!(commands.is_empty(), "paste preceded the retry flush");
+        signal.unwrap().raise();
+        deliver(wait.confirm(&state, &paste, key.0).await).expect("retry blocked after flush");
+        for (index, expected) in chord.iter().enumerate() {
+            assert!(
+                matches!(commands.try_recv(), Ok(WireMessage::Input(event)) if &event == expected),
+                "retry chord diverged at event {index}"
+            );
+        }
+        assert!(commands.is_empty(), "extra input after retry chord");
     }
 }
 
 #[tokio::test(start_paused = true)]
+async fn late_image_cancellation_only_retires_its_own_paste() -> R<()> {
+    for retry in [None, Some(77), Some(78)] {
+        let (state, mut frames, _commands, _fg) = image_viewer();
+        let mut image = png_payload(4, 3);
+        let digest = echo_digest(&image.0);
+        let native = Native::default();
+        let paste = Link::bind(&*state.lock()?, "s", false, Operation::PasteSync)?;
+        let wires = encode(&mut image, paste.images(&state)?)?;
+        let wait = enqueue(&state, &paste, wires, (77, digest), || Ok(()))
+            .await?
+            .expect("paste receipt");
+        let old = frames.try_recv().expect("original image");
+        let Some(seq) = retry else {
+            // The socket fails after dequeue, before a disconnect notification.
+            let (_, signal) = old.outgoing_if_current(Ok(()), || 77).expect("admitted");
+            drop(signal);
+            assert_eq!(wait.confirm(&state, &paste, 77).await, Err(DENIED.into()));
+            admit_upload(&mut *state.lock()?, &paste, &native, 77, digest)?;
+            continue;
+        };
+
+        // A manual resend wins before the old frame is rejected. Its paste
+        // must remain blocked until the new final byte is actually flushed.
+        let push = Link::bind(&*state.lock()?, "s", false, Operation::Push)?;
+        admit_upload(&mut *state.lock()?, &push, &native, seq, digest)?;
+        let wires = encode(&mut image, push.images(&state)?)?;
+        let manual = enqueue(&state, &push, wires, (seq, digest), || Ok(())).await?;
+        assert!(manual.is_none());
+        assert!(old.outgoing_if_current(Err(DENIED.into()), || 77).is_none());
+        assert_eq!(check_paste_upload(&state, &paste, seq), Err(DENIED.into()));
+
+        let next = frames.try_recv().expect("replacement image");
+        let (wire, signal) = next.outgoing_if_current(Ok(()), || seq).expect("admitted");
+        assert!(is_clipboard_image_frame(&wire));
+        signal.expect("replacement flush").raise();
+        assert_eq!(wait.confirm(&state, &paste, 77).await, Err(DENIED.into()));
+        check_paste_upload(&state, &paste, seq)?;
+        let auto = Link::bind(&*state.lock()?, "s", false, Operation::Auto)?;
+        assert_eq!(
+            admit_upload(&mut *state.lock()?, &auto, &native, seq + 1, digest),
+            Err(EMPTY.into())
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_discarded_upload_fails_the_paste_wait_and_can_be_sent_again() {
-    let (state, mut rx) = viewer_state();
+    let (state, mut rx, _fg) = viewer_state();
     let (mut other, _other_rx) = session();
     other.info.session_id = "b".into();
     state.lock().unwrap().viewers.insert("b".into(), other);
@@ -2041,6 +2194,8 @@ async fn a_discarded_upload_fails_the_paste_wait_and_can_be_sent_again() {
         enqueue(state, &link, wires, (9, digest("item")), || Ok(()))
             .await
             .unwrap()
+            .expect("paste receipt")
+            .flushed
     }
 
     // The viewer loses focus while the upload is still queued.
@@ -2080,7 +2235,7 @@ async fn a_discarded_upload_fails_the_paste_wait_and_can_be_sent_again() {
 
 #[tokio::test]
 async fn an_upload_that_went_with_the_connection_can_be_sent_again() {
-    let (state, mut rx) = viewer_state();
+    let (state, mut rx, _fg) = viewer_state();
     let item = digest("item");
     let reconnect = || {
         let mut inner = state.lock().unwrap();
@@ -2137,7 +2292,7 @@ async fn an_upload_that_went_with_the_connection_can_be_sent_again() {
 /// afterwards without copying it again.
 #[tokio::test]
 async fn a_paste_sends_content_again_that_the_other_pc_could_not_take() {
-    let (state, mut rx) = viewer_state();
+    let (state, mut rx, _fg) = viewer_state();
     let (tx, _commands) = mpsc::channel(4);
     state.lock().unwrap().session("s").unwrap().sender = Some(tx);
     let item = digest("item");
@@ -2237,7 +2392,7 @@ async fn delivered_push(state: &AppState, frames: &mut Frames, seq: u32) {
 
 #[tokio::test(start_paused = true)]
 async fn a_first_image_reply_after_refusal_is_verified_but_never_published() {
-    let (state, mut frames, _commands) = image_viewer();
+    let (state, mut frames, _commands, _fg) = image_viewer();
     set_session_sync(&mut state.lock().unwrap(), "v", "s", false).unwrap();
     let push = Link::bind(&state.lock().unwrap(), "s", false, Operation::Push).unwrap();
     let mut images = ViewerImages::new();
@@ -2278,7 +2433,7 @@ async fn a_first_image_reply_after_refusal_is_verified_but_never_published() {
 
 #[tokio::test(start_paused = true)]
 async fn an_interleaved_image_refusal_only_retires_the_original_upload() {
-    let (state, mut frames, _commands) = image_viewer();
+    let (state, mut frames, _commands, _fg) = image_viewer();
     let mut images = ViewerImages::new();
     let wide = image_chunks(1, 470, 236, CLIPBOARD_IMAGE_CHUNK_BYTES + 1);
     for newer in [false, true] {
@@ -2303,7 +2458,7 @@ async fn an_interleaved_image_refusal_only_retires_the_original_upload() {
 
 #[tokio::test(start_paused = true)]
 async fn refused_pull_content_cannot_overwrite_or_reject_a_newer_copy() {
-    let (state, mut frames, _commands) = image_viewer();
+    let (state, mut frames, _commands, _fg) = image_viewer();
     let refuse = || {
         let answer = request_pull(&mut state.lock().unwrap(), "s").unwrap();
         assert!(pull_refused(
@@ -2346,7 +2501,7 @@ async fn refused_pull_content_cannot_overwrite_or_reject_a_newer_copy() {
 
 #[tokio::test(start_paused = true)]
 async fn a_late_nothing_cannot_refuse_an_unrelated_upload() {
-    let (state, mut frames, _commands) = image_viewer();
+    let (state, mut frames, _commands, _fg) = image_viewer();
     let link = Link::bind(&state.lock().unwrap(), "s", false, Operation::Auto).unwrap();
     let pull = || request_pull(&mut state.lock().unwrap(), "s").unwrap();
     let answer = |message| pull_refused(&mut state.lock().unwrap(), "s", message);
@@ -2391,7 +2546,7 @@ async fn a_late_nothing_cannot_refuse_an_unrelated_upload() {
 
 #[tokio::test(start_paused = true)]
 async fn only_a_waiting_pull_can_consume_an_upload_refusal() {
-    let (state, mut frames, _commands) = image_viewer();
+    let (state, mut frames, _commands, _fg) = image_viewer();
     let link = Link::bind(&state.lock().unwrap(), "s", false, Operation::Auto).unwrap();
     let item = digest("item");
     let native = Native::default();
@@ -2454,7 +2609,7 @@ async fn only_a_waiting_pull_can_consume_an_upload_refusal() {
 /// the first copy. That second copy is not sent then, so it has to go after the answer.
 #[tokio::test]
 async fn a_copy_made_before_the_refusal_arrived_goes_after_it() {
-    let (state, mut rx) = viewer_state();
+    let (state, mut rx, _fg) = viewer_state();
     let item = digest("item");
     let own = Native::default();
     let link = Link::bind(&state.lock().unwrap(), "s", false, Operation::Auto).unwrap();
@@ -2542,7 +2697,7 @@ fn a_relay_that_was_lost_with_the_connection_only_goes_with_a_paste() {
 /// Clipboard sharing is turned off while the upload of a paste is still under way.
 #[test]
 fn turning_sharing_off_cancels_only_the_paste_that_was_sending() {
-    let (state, _rx) = viewer_state();
+    let (state, _rx, _fg) = viewer_state();
     let link = Link::bind(&state.lock().unwrap(), "s", false, Operation::PasteSync).unwrap();
     let paste = |tried| paste_without_content(&state, &link, tried);
     // Something else is on the clipboard now, for example content from that same PC.
@@ -2709,4 +2864,172 @@ fn a_copy_says_that_it_failed_and_never_what_was_copied() {
     );
     // An empty text would only clear what is on the clipboard.
     assert_eq!(copy_with("", |_| unreachable!()), Err(EMPTY.into()));
+}
+
+#[test]
+fn fresh_defaults_are_safe_and_mid_session_view_only_downgrade_stops_host_clipboard() {
+    let state = AppState::default();
+    let (mut host, mut rx) = session();
+    let (tx, _cmd_rx) = mpsc::channel(4);
+    host.sender = Some(tx);
+    let mut inner = state.lock().unwrap();
+    assert!(!inner.prefs.allow_uac_control);
+    assert!(!inner.prefs.share_clipboard_to_viewer);
+    assert!(!inner.prefs.clipboard_auto_sync);
+
+    inner.prefs.share_clipboard_to_viewer = true;
+    inner.incoming = Some(host);
+    let auto = Link::bind(&inner, "s", true, Operation::Auto).unwrap();
+    let Pull(pull) = Pull::bind(&inner, "s", 41).unwrap();
+    let auto_frame = QueuedFrame::new(&state, &auto, Zeroizing::new(vec![1]));
+    let pull_frame = QueuedFrame::new(&state, &pull, Zeroizing::new(vec![2]));
+    assert!(auto.tx.try_send(auto_frame).is_ok());
+    assert!(pull.tx.try_send(pull_frame).is_ok());
+
+    // Downgrading the host session to view-only revokes clipboard epoch and blocks queued & new sends.
+    let updated = inner
+        .update_host_view_only("s", true, || false)
+        .unwrap()
+        .unwrap();
+    assert!(updated.view_only);
+    assert!(Link::bind(&inner, "s", true, Operation::Auto).is_err());
+    assert!(Link::bind(&inner, "s", true, Operation::Push).is_err());
+    assert!(Link::bind(&inner, "s", true, Operation::Receive).is_err());
+    assert!(Pull::bind(&inner, "s", 41).is_err());
+    drop(inner);
+    for _ in 0..2 {
+        assert!(rx
+            .try_recv()
+            .unwrap()
+            .wire_if_current(Ok(()), || 41)
+            .is_none());
+    }
+}
+
+#[test]
+fn unfocused_viewer_blocks_auto_sync_and_host_pushes_and_never_leaks_local_copies_on_return() {
+    let state = AppState::default();
+    let (mut viewer, mut rx) = session();
+    let (cmd_tx, mut cmd_rx) = mpsc::channel(4);
+    viewer.sender = Some(cmd_tx);
+    viewer.info.capabilities.push(EXT_CLIPBOARD_IMAGE.into());
+    register_window(&mut viewer, "viewer-s-w0", vec![0], VIEWER_HWND);
+    register_window(&mut viewer, "viewer-s-w1", vec![1], VIEWER_HWND + 10);
+
+    // Fresh default has clipboard_auto_sync == false.
+    {
+        let mut inner = state.lock().unwrap();
+        assert!(!inner.prefs.clipboard_auto_sync);
+        inner.viewers.insert("s".into(), viewer);
+        inner.activate_viewer("s");
+        let _fg = SimulatedForeground::set(VIEWER_HWND);
+        assert!(Link::bind(&inner, "s", false, Operation::Auto).is_err());
+        assert!(Link::bind(&inner, "s", false, Operation::Receive).is_err());
+        // Opt into auto-sync for foreground-gating checks below.
+        inner.prefs.clipboard_auto_sync = true;
+    }
+
+    let fg = SimulatedForeground::set(VIEWER_HWND);
+    let mut watcher = Watcher::default();
+    let mut images = ViewerImages::new();
+
+    // 1. Focused viewer establishes baseline and syncs a copy made while focused.
+    let link = Link::bind(&state.lock().unwrap(), "s", false, Operation::Auto).unwrap();
+    assert!(!watcher.wants(&state, &link, 10));
+    assert!(watcher.wants(&state, &link, 11));
+
+    // Queue an auto upload and an incoming automatic host push while still focused.
+    let queued_auto = QueuedFrame::new(&state, &link, Zeroizing::new(vec![9]));
+    assert!(link.tx.try_send(queued_auto).is_ok());
+    let queued_receive =
+        Incoming::admit(&state, "s", false, ClipboardPayload::Text("host".into())).unwrap();
+
+    // 2. User switches to a local password manager / browser (active_viewer is STILL "s").
+    fg.update(LOCAL_APP_HWND);
+    assert_eq!(state.lock().unwrap().active_viewer.as_deref(), Some("s"));
+    // Queued auto frame and queued incoming host push are dropped immediately.
+    assert!(rx.try_recv().unwrap().wire_if(Ok(())).is_none());
+    assert!(queued_receive.commit_guard(&state, || Ok(())).is_none());
+    // New automatic upload & automatic host text/image pushes are rejected while unfocused.
+    assert!(Link::bind(&state.lock().unwrap(), "s", false, Operation::Auto).is_err());
+    assert!(Link::bind(&state.lock().unwrap(), "s", false, Operation::Receive).is_err());
+    assert!(Incoming::admit(&state, "s", false, ClipboardPayload::Text("swap".into())).is_err());
+    let hostile_img = image_chunks(1, 238, 143, 64);
+    assert!(images.push(&state, "s", &hostile_img[0]).is_none());
+    // Null foreground (UAC/lock screen) also fails closed.
+    fg.update(0);
+    assert!(Link::bind(&state.lock().unwrap(), "s", false, Operation::Auto).is_err());
+    assert!(Link::bind(&state.lock().unwrap(), "s", false, Operation::Receive).is_err());
+
+    // Manual explicit Push and Pull/PullResponse still work without requiring auto foreground gate.
+    fg.update(LOCAL_APP_HWND);
+    assert!(Link::bind(&state.lock().unwrap(), "s", false, Operation::Push).is_ok());
+    let _pull_rx = request_pull(&mut state.lock().unwrap(), "s").unwrap();
+    assert!(matches!(
+        cmd_rx.try_recv(),
+        Ok(WireMessage::SessionControl(
+            ControlCommand::RequestClipboard
+        ))
+    ));
+    let manual =
+        Incoming::admit(&state, "s", false, ClipboardPayload::Text("pulled".into())).unwrap();
+    assert!(manual.pull.is_some());
+    assert!(manual.commit_guard(&state, || Ok(())).is_some());
+
+    // 3. Slow return: watch() saw the interruption while unfocused, user copied password seq=12
+    //    locally, then returns focus to viewer -> password MUST NOT be uploaded.
+    watcher.interrupted();
+    fg.update(VIEWER_HWND);
+    let returned = Link::bind(&state.lock().unwrap(), "s", false, Operation::Auto).unwrap();
+    assert!(
+        !watcher.wants(&state, &returned, 12),
+        "local copy made while unfocused must become new baseline, never uploaded"
+    );
+    // A brand-new copy made while focused DOES sync.
+    assert!(watcher.wants(&state, &returned, 13));
+
+    // 4. Fast Alt-Tab (< 300ms between polls): blur calls note_focus_lost() while foreground is
+    //    local app, user copies password seq=14 and returns before watch() polls -> still NOT uploaded!
+    fg.update(LOCAL_APP_HWND);
+    state
+        .lock()
+        .unwrap()
+        .session("s")
+        .unwrap()
+        .note_focus_lost();
+    fg.update(VIEWER_HWND);
+    let after_fast_return =
+        Link::bind(&state.lock().unwrap(), "s", false, Operation::Auto).unwrap();
+    assert!(after_fast_return.focus_epoch > returned.focus_epoch);
+    assert!(
+        !watcher.wants(&state, &after_fast_return, 14),
+        "fast focus loss and return must reset baseline without leaking local copy"
+    );
+    assert!(watcher.wants(&state, &after_fast_return, 15));
+
+    // 5. Split viewer (w0 -> w1 of same session): stays foreground, focus_epoch unchanged.
+    let ep_before = state
+        .lock()
+        .unwrap()
+        .viewer("s")
+        .unwrap()
+        .clipboard_focus_epoch;
+    fg.update(VIEWER_HWND + 10);
+    state
+        .lock()
+        .unwrap()
+        .session("s")
+        .unwrap()
+        .note_focus_lost();
+    assert_eq!(
+        state
+            .lock()
+            .unwrap()
+            .viewer("s")
+            .unwrap()
+            .clipboard_focus_epoch,
+        ep_before
+    );
+    let split = Link::bind(&state.lock().unwrap(), "s", false, Operation::Auto).unwrap();
+    assert!(watcher.wants(&state, &split, 16));
 }

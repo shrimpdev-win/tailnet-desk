@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([switch]$VerifyOnly)
+param([switch]$VerifyOnly, [string]$CandidateScope)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -125,7 +125,7 @@ function Publish-ModernSetup([string]$Source, [string]$Destination) {
 
 $repoRoot = [System.IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot))
 $hadPayloadEnv = Test-Path -LiteralPath 'Env:TND_NSIS_PAYLOAD'; $prevPayloadEnv = if ($hadPayloadEnv) { $env:TND_NSIS_PAYLOAD } else { $null }
-$stagingPath = $null; $pushed = $false; $exitCode = 0
+$stagingPath = $null; $receipt = $null; $pushed = $false; $exitCode = 0
 
 try {
     Push-Location -LiteralPath $repoRoot; $pushed = $true
@@ -149,6 +149,7 @@ try {
     $cargoModernExe = Join-Path $releaseDir $meta.InstallerExe
 
     if ($VerifyOnly) {
+        if ($CandidateScope) { throw 'Candidate evidence requires a fresh build.' }
         $raw = Test-RawNsis $rawPath $meta
         $mod = Test-ModernSetup $modernPath $raw $meta
         Write-Host ("[verify] Raw NSIS OK:     {0} (sha256={1}, bytes={2})" -f $raw.Path, $raw.Sha256, $raw.Bytes.Length)
@@ -158,13 +159,33 @@ try {
         $tauriJs = Join-Path $repoRoot 'node_modules\@tauri-apps\cli\tauri.js'
         if (-not (Test-Path -LiteralPath $tauriJs -PathType Leaf)) { throw "Local Tauri CLI not found: $tauriJs (run 'npm ci --ignore-scripts')." }
         if (Test-Path -LiteralPath 'Env:TND_NSIS_PAYLOAD') { Remove-Item -LiteralPath 'Env:TND_NSIS_PAYLOAD' }
+        $record = Join-Path $PSScriptRoot 'verify\release.cjs'
+        $buildId = if ($CandidateScope) {
+            (Invoke-Native $nodeExe @($record, 'begin', $CandidateScope) -CaptureOutput).Trim()
+        } else {
+            [guid]::NewGuid().ToString('D')
+        }
+        [IO.Directory]::CreateDirectory($releaseDir) | Out-Null
+        $reserved = Join-Path $releaseDir "tailnet-desk.exe.$buildId.sha256"
+        [IO.File]::Open($reserved, [IO.FileMode]::CreateNew).Dispose()
+        $receipt = $reserved
         $previousWrite = [System.IO.File]::GetLastWriteTimeUtc($rawPath)
-        Invoke-Native $nodeExe (@($tauriJs, 'build', '--bundles', 'nsis', '--ci') + $targetArgs)
+        $previousBuildId = $env:TND_NSIS_BUILD_ID
+        try {
+            $env:TND_NSIS_BUILD_ID = $buildId
+            Invoke-Native $nodeExe (@($tauriJs, 'build', '--bundles', 'nsis', '--ci') + $targetArgs)
+        } finally {
+            $env:TND_NSIS_BUILD_ID = $previousBuildId
+        }
         if ([System.IO.File]::GetLastWriteTimeUtc($rawPath) -eq $previousWrite) {
             throw "Tauri did not produce a fresh NSIS installer at the expected path: $rawPath"
         }
         $raw = Test-RawNsis $rawPath $meta
-
+        $service = Join-Path $releaseDir 'tailnet-desk-svc.exe'
+        $evidence = @($buildId, $receipt, $service, $raw.Sha256)
+        $bundled = Invoke-Native $nodeExe (@($record, 'payload') + $evidence) -CaptureOutput
+        Write-Host "[setup] NSIS binaries: $bundled"
+ 
         $env:TND_NSIS_PAYLOAD = $rawPath
         Invoke-Native $cargoExe @('build', '--locked', '--release', '-p', 'tailnet-desk-installer')
         if (-not (Test-Path -LiteralPath $cargoModernExe -PathType Leaf)) { throw "Expected cargo output not found: $cargoModernExe" }
@@ -176,6 +197,10 @@ try {
         $mod = Test-ModernSetup $stagingPath $raw $meta
         Publish-ModernSetup $stagingPath $modernPath
         $stagingPath = $null
+        if ($CandidateScope) {
+            $manifest = Invoke-Native $nodeExe (@($record, 'seal', $modernPath, $mod.Sha256) + $evidence) -CaptureOutput
+            Write-Host "[setup] Verification candidate: $manifest"
+        }
 
         Write-Host ("[setup] Raw NSIS preserved: {0} (sha256={1}, bytes={2})" -f $raw.Path, $raw.Sha256, $raw.Bytes.Length)
         Write-Host ("[setup] Modern setup ready: {0} (sha256={1}, bytes={2}, payload={3}, hash={4})" -f $modernPath, $mod.Sha256, $mod.Size, $mod.PayloadOffset, $mod.HashOffset)
@@ -187,5 +212,9 @@ try {
     if ($stagingPath -and (Test-Path -LiteralPath $stagingPath -PathType Leaf)) { Remove-Item -LiteralPath $stagingPath -Force -ErrorAction SilentlyContinue }
     if ($hadPayloadEnv) { $env:TND_NSIS_PAYLOAD = $prevPayloadEnv } elseif (Test-Path -LiteralPath 'Env:TND_NSIS_PAYLOAD') { Remove-Item -LiteralPath 'Env:TND_NSIS_PAYLOAD' }
     if ($pushed) { Pop-Location }
+    if ($receipt) {
+        try { [IO.File]::Delete($receipt) }
+        catch { Write-Warning "Could not remove build receipt: $receipt" }
+    }
 }
 exit $exitCode

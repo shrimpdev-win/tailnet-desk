@@ -2338,7 +2338,10 @@ mod tests {
             {
                 *settings_scope = scope;
                 *checked_host_options = supported;
-                *options = Some(Box::new(crate::store::default_host_options()));
+                *options = Some(Box::new(ServiceHostOptions {
+                    allow_uac_control: true,
+                    ..crate::store::default_host_options()
+                }));
                 *state = number;
             }
             Ok(reply)

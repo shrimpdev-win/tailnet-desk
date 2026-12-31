@@ -148,7 +148,7 @@ function geometry(scale) {
         assert.ok((await page.textContent('#permission')).includes(everyService));
         // It holds whatever is chosen, so it stands on the page itself and not at one of the switches. It names what it does
         // not depend on: the switch above it is another one. A screen reader reads it with the switch that it names.
-        const uac = { ko: 'Ctrl+Alt+Delete 허용 여부와 관계없이 기본으로 켜져', en: 'on by default, whether or not you allow Ctrl+Alt+Delete', zh: '无论是否允许 Ctrl+Alt+Delete，', ja: 'Ctrl+Alt+Delete の許可に関係なく既定で有効' }[lang];
+        const uac = { ko: 'Ctrl+Alt+Delete 허용 여부와 관계없이 기본으로 꺼져', en: 'off by default, whether or not you allow Ctrl+Alt+Delete', zh: '无论是否允许 Ctrl+Alt+Delete，对 UAC 提示的远程控制都默认关闭', ja: 'Ctrl+Alt+Delete の許可に関係なく既定でオフ' }[lang];
         assert.ok(await page.isVisible('#uac'));
         assert.ok((await page.innerText('#uac')).includes(uac), lang);
         assert.equal(await page.locator('label #uac').count(), 0);

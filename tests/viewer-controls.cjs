@@ -2211,8 +2211,8 @@ async function codecWiring(browser) {
         if (action === 'throw') throw new Error('bad keyframe');
         if (action === 'error') return queueMicrotask(() => this.init.error(new Error('lost reference')));
         const frame = document.createElement('canvas');
-        frame.displayWidth = frame.width = 320;
-        frame.displayHeight = frame.height = 180;
+        frame.displayWidth = frame.width = 1280;
+        frame.displayHeight = frame.height = 720;
         frame.close = () => {};
         this.init.output(frame);
         window.hevcOutputs++;
@@ -3168,16 +3168,21 @@ async function v131PerfAndUiRegressions(browser) {
 // P2-4: keys waiting behind a slow Ctrl+V clipboard sync belong to the control session that queued them.
 // A session-state event that takes control away must discard them, not send them once the sync ends.
 async function viewOnlyDropsPendingPaste(browser) {
-  for (const order of ['viewOnly while syncing', 'viewOnly then control again']) {
+  const lateGrant = 'revoked before the control request resolves';
+  for (const order of ['viewOnly while syncing', 'viewOnly then control again', lateGrant]) {
     const p = await open(browser, { monitors: 1, prefs: { clipboardAutoSync: true } });
     await p.waitForFunction(() => TD.viewerState().canInput);
-    await p.evaluate(() => {
+    await p.evaluate(delayGrant => {
       const invoke = TD.mock.invoke;
       window.sent = [];
       window.syncs = 0;
       TD.mock.invoke = (cmd, args) => {
+        if (delayGrant && cmd === 'send_session_control' && args.command.kind === 'setViewOnly' && !args.command.viewOnly) {
+          return new Promise(resolve => { window.finishGrant = () => resolve(true); });
+        }
         if (cmd === 'clipboard_sync_for_paste') {
           syncs += 1;
+          if (syncs > 1) return Promise.resolve(true);
           return new Promise(resolve => { window.finishSync = () => resolve(true); });
         }
         if (cmd === 'send_session_input') {
@@ -3190,28 +3195,67 @@ async function viewOnlyDropsPendingPaste(browser) {
       // The mock host changes the mode itself, so the viewer only learns about it from the event.
       window.hostViewOnly = viewOnly => invoke('send_session_control',
         { sessionId: new URLSearchParams(location.search).get('sessionId'), command: { kind: 'setViewOnly', viewOnly } });
+    }, order === lateGrant);
+    if (order === lateGrant) {
+      // The grant event enables input before the request itself returns.
+      await p.evaluate(() => hostViewOnly(true));
+      await p.waitForFunction(() => !TD.viewerState().canInput);
+      await p.evaluate(() => TD.$('#b-mode').click());
+      await p.waitForFunction(() => !!window.finishGrant);
+      await p.evaluate(() => hostViewOnly(false));
+      await p.waitForFunction(() => TD.viewerState().canInput);
+    }
+    await p.evaluate(holdCtrl => {
       TD.$('#remote-canvas').focus();
       const key = (type, code, k, ctrlKey) => window.dispatchEvent(
         new KeyboardEvent(type, { bubbles: true, cancelable: true, code, key: k, ctrlKey }));
+      window.releaseCtrl = () => key('keyup', 'ControlLeft', 'Control', false);
+      window.tryDeniedKey = () => {
+        key('keydown', 'KeyD', 'd', true);
+        key('keyup', 'KeyD', 'd', true);
+      };
       key('keydown', 'ControlLeft', 'Control', true);
       key('keydown', 'KeyV', 'v', true);
       key('keyup', 'KeyV', 'v', true);
-      key('keyup', 'ControlLeft', 'Control', false);
-      key('keydown', 'KeyA', 'a', false);
-      key('keyup', 'KeyA', 'a', false);
-    });
+      if (holdCtrl) {
+        // This second paste is still queued when the host revokes control.
+        key('keydown', 'KeyV', 'v', true);
+        key('keyup', 'KeyV', 'v', true);
+      } else releaseCtrl();
+      key('keydown', 'KeyA', 'a', holdCtrl);
+      key('keyup', 'KeyA', 'a', holdCtrl);
+    }, order === lateGrant);
     await p.waitForFunction(() => syncs === 1);
     assert.deepEqual(await p.evaluate(() => sent), ['29:down'], order + ': only Ctrl precedes the pending sync');
 
     await p.evaluate(() => hostViewOnly(true));
     await p.waitForFunction(() => !TD.viewerState().canInput);
-    if (order === 'viewOnly then control again') {
+    if (order === lateGrant) {
+      await p.evaluate(() => finishGrant());
+      await p.waitForFunction(() => !TD.$('#b-mode').hasAttribute('aria-busy'));
+      assert.equal(await p.getAttribute('#b-mode', 'aria-pressed'), 'true', order);
+      assert.equal(await p.evaluate(() => TD.viewerState().canInput), false, order);
+      await p.evaluate(() => tryDeniedKey());
+    }
+    if (order !== 'viewOnly while syncing') {
       await p.evaluate(() => hostViewOnly(false));
       await p.waitForFunction(() => TD.viewerState().canInput);
     }
-    await p.evaluate(() => finishSync());
-    await p.waitForTimeout(250);
-    assert.deepEqual(await p.evaluate(() => sent), ['29:down'], order + ': keys of the old generation must not reach the host');
+    if (order !== lateGrant) await p.evaluate(() => finishSync());
+    const expected = ['29:down'];
+    if (order !== 'viewOnly while syncing') {
+      await p.focus('#remote-canvas');
+      if (order === lateGrant) await p.evaluate(() => releaseCtrl());
+      // A fresh key-up marks the end of the FIFO, including any stale key or modifier events.
+      await p.keyboard.press('b');
+      expected.push('48:down', '48:up');
+      if (order === lateGrant) {
+        assert.deepEqual(await p.evaluate(() => sent), expected, order + ': fresh input must not wait for stale paste');
+        await p.evaluate(() => finishSync());
+      }
+    }
+    assert.deepEqual(await p.evaluate(() => sent), expected, order + ': keys of the old generation must not reach the host');
+    assert.equal(await p.evaluate(() => syncs), 1, order + ': queued paste must not start');
     await p.context().close();
   }
   console.log('P2-4: a view-only session-state event discards keys waiting for the paste sync.');
@@ -4581,8 +4625,8 @@ async function hiddenViewerReleasesFrames(browser) {
     window.EncodedVideoChunk = class { constructor(init) { Object.assign(this, init); } };
     const oldFrame = () => {
       const f = document.createElement('canvas');
-      f.displayWidth = f.width = 10;
-      f.displayHeight = f.height = 10;
+      f.displayWidth = f.width = 1;
+      f.displayHeight = f.height = 1;
       f.close = () => { closed++; };
       return f;
     };
@@ -4779,13 +4823,18 @@ async function clicksHitThePaintedPixel() {
     await p.evaluate(() => {
       const invoke = TD.mock.invoke;
       window.moves = [];
+      window.parkedMids = new Set();
       TD.mock.invoke = (cmd, args) => {
-        if (cmd === 'poll_viewer_frame') return new Promise(() => {}); // keep the painted pattern
+        if (cmd === 'poll_viewer_frame') {
+          parkedMids.add(args.monitorId);
+          return new ArrayBuffer(0); // keep the painted pattern without tripping poll timeout
+        }
         if (cmd === 'send_session_input' && args.event.kind === 'mouseMove') moves.push(args.event);
         return invoke(cmd, args);
       };
+      for (const mid of TD.viewerState().winIds) TD.mock.simulateFrameReady(mid);
     });
-    await p.waitForTimeout(150);
+    await p.waitForFunction((n) => parkedMids.size === n, monitors);
     await p.evaluate(() => {
       for (const canvas of TD.$$('.pane canvas.rc')) {
         const image = new ImageData(canvas.width, canvas.height);
@@ -5712,11 +5761,16 @@ async function manualClipboardRerender(browser) {
 
   await p.evaluate(() => TD.ipc.sendSessionControl(TD.params().get('sessionId'), { kind: 'setViewOnly', viewOnly: true }));
   await p.waitForSelector('#clip-push:disabled');
+  await p.waitForSelector('#clip-pull:disabled');
+  assert.ok(await p.isDisabled('#clip-push'));
+  assert.ok(await p.isDisabled('#clip-pull'));
+  await p.evaluate(() => TD.ipc.sendSessionControl(TD.params().get('sessionId'), { kind: 'setViewOnly', viewOnly: false }));
+  await p.waitForSelector('#clip-push:enabled');
+  await p.waitForSelector('#clip-pull:enabled');
   await p.click('#clip-pull');
   assert.equal(await p.evaluate(() => requests[2].cmd), 'clipboardPull');
   await p.evaluate(() => requests[2].resolve(true));
   await p.waitForSelector('#clip-pull:enabled');
-  assert.ok(await p.isDisabled('#clip-push'));
   await p.context().close();
 }
 
@@ -5903,11 +5957,170 @@ async function automaticQuality(browser) {
   }
 }
 
+async function videoDecoderSecurityHardening(browser) {
+  const p = await open(browser, { monitors: 1, params: '&hevc=1' });
+  const result = await p.evaluate(async () => {
+    const queue = [];
+    const decoders = [];
+    let nextOutputDims = null;
+    let closedBadFrames = 0;
+    let now = performance.now();
+    const origNow = performance.now.bind(performance);
+    performance.now = () => now;
+    const origVD = window.VideoDecoder, origChunk = window.EncodedVideoChunk;
+    const origPoll = TD.ipc.pollViewerFrame;
+    const tick = () => new Promise(resolve => setTimeout(resolve, 15));
+
+    const makeVideo = (codec, w, h, key = true, rc = 0) => {
+      const payload = new Uint8Array([0, 0, 0, 1, codec === 4 ? 0x26 : 0x65, 0x01]);
+      const buf = new ArrayBuffer(34 + rc * 24 + payload.length), dv = new DataView(buf);
+      dv.setBigUint64(0, 10n);
+      dv.setUint32(8, 1);
+      dv.setUint32(12, w);
+      dv.setUint32(16, h);
+      dv.setBigUint64(20, 100n);
+      dv.setUint8(28, codec);
+      dv.setUint8(29, key ? 1 : 0);
+      dv.setUint32(30, rc);
+      new Uint8Array(buf, 34 + rc * 24).set(payload);
+      return buf;
+    };
+    const makeRaw1x1 = () => {
+      const buf = new ArrayBuffer(62), dv = new DataView(buf);
+      for (const off of [8, 12, 16, 30, 42, 46]) dv.setUint32(off, 1);
+      dv.setUint8(28, TD.frame.CODEC.RAW);
+      dv.setUint8(29, 1);
+      dv.setUint32(54, 4);
+      new Uint8Array(buf, 58).set([10, 20, 30, 255]);
+      return buf;
+    };
+
+    window.EncodedVideoChunk = class { constructor(init) { Object.assign(this, init); } };
+    window.VideoDecoder = class {
+      constructor(init) { this.init = init; this.state = 'unconfigured'; this.decodeQueueSize = 0; decoders.push(this); }
+      configure(cfg) { this.cfg = cfg; this.state = 'configured'; }
+      decode() {
+        const dims = nextOutputDims;
+        if (!dims) return;
+        const f = document.createElement('canvas');
+        f.displayWidth = dims[0];
+        f.displayHeight = dims[1];
+        if (dims[3]) {
+          f.codedWidth = dims[3][0];
+          f.codedHeight = dims[3][1];
+        }
+        f.width = Math.min(dims[0], 16);
+        f.height = Math.min(dims[1], 16);
+        f.close = () => { if (dims[2]) closedBadFrames++; };
+        this.init.output(f);
+      }
+      close() { this.state = 'closed'; }
+    };
+    TD.ipc.pollViewerFrame = async () => queue.shift() || new ArrayBuffer(0);
+    const feed = async (buf) => { queue.push(buf); TD.mock.simulateFrameReady(1); await tick(); };
+
+    try {
+      // 1) Annex-B with rect_count > 0 fails closed in parseFrame without allocating rects.
+      let h264RectErr = '', hevcRectErr = '';
+      try { TD.frame.parseFrame(makeVideo(TD.frame.CODEC.H264, 1280, 720, true, 1)); } catch (e) { h264RectErr = e.message; }
+      try { TD.frame.parseFrame(makeVideo(TD.frame.CODEC.HEVC, 1280, 720, true, 1)); } catch (e) { hevcRectErr = e.message; }
+
+      // 2) Legitimate 1280x720 H.264 frame sizes canvas cleanly.
+      const canvas = TD.$('.pane canvas.rc');
+      nextOutputDims = [1280, 720, false];
+      await feed(makeVideo(TD.frame.CODEC.H264, 1280, 720, true));
+      await new Promise(requestAnimationFrame);
+      const ok1280 = [canvas.width, canvas.height];
+
+      // 3) Oversized SPS (16384x16384), SPS-cropped oversized coded surface (8192x4320 -> 1280x720),
+      //    and mismatched SPS (1920x1080) on 1280x720 header must immediately close VideoFrame,
+      //    never resize canvas, and accumulate backoff even when 1x1 Raw frames are interleaved.
+      nextOutputDims = [16384, 16384, true];
+      await feed(makeVideo(TD.frame.CODEC.H264, 1280, 720, true));
+      const afterOversize = [canvas.width, canvas.height, closedBadFrames, decoders.at(-1).cfg.hardwareAcceleration];
+
+      // Interleave 1x1 Raw frame (closes p.video) then send SPS-cropped 8K coded surface -> must switch to prefer-software!
+      await feed(makeRaw1x1());
+      nextOutputDims = [1280, 720, true, [8192, 4320]];
+      await feed(makeVideo(TD.frame.CODEC.H264, 1280, 720, true));
+      const after2ndBad = [canvas.width, canvas.height, closedBadFrames];
+
+      // Interleave another 1x1 Raw frame -> 3rd H.264 decoder MUST start at prefer-software (accelIndex=1)
+      // and on 3rd failure MUST enter backoff (200ms) even after another 1x1 Raw frame!
+      await feed(makeRaw1x1());
+      nextOutputDims = [1920, 1080, true];
+      await feed(makeVideo(TD.frame.CODEC.H264, 1280, 720, true));
+      const accelAfterRaw = decoders.at(-1).cfg.hardwareAcceleration;
+
+      // Interleave 1x1 Raw while backed off -> next H.264 keyframe at same timestamp must NOT spawn a decoder!
+      await feed(makeRaw1x1());
+      const countBeforeHeld = decoders.length;
+      nextOutputDims = [1280, 720, false];
+      await feed(makeVideo(TD.frame.CODEC.H264, 1280, 720, true));
+      const countWhileHeld = decoders.length;
+
+      // 4) After backoff expires, a legitimate resolution update (wire header + SPS = 1920x1080) succeeds!
+      now += 250;
+      nextOutputDims = [1920, 1080, false];
+      await feed(makeVideo(TD.frame.CODEC.H264, 1920, 1080, true));
+      await new Promise(requestAnimationFrame);
+      const ok1920 = [canvas.width, canvas.height];
+
+      // 5) HEVC errors interleaved with 1x1 Raw frames still accumulate and lock HEVC on 3rd error!
+      nextOutputDims = [4096, 2160, true];
+      await feed(makeVideo(TD.frame.CODEC.HEVC, 1920, 1080, true));
+      await feed(makeRaw1x1());
+      await feed(makeVideo(TD.frame.CODEC.HEVC, 1920, 1080, true));
+      await feed(makeRaw1x1());
+      const lockedBefore3rd = TD.viewerState().hevcFallbackLocked;
+      await feed(makeVideo(TD.frame.CODEC.HEVC, 1920, 1080, true));
+      const lockedAfter3rd = TD.viewerState().hevcFallbackLocked;
+
+      // 6) Saturated decoder retired by DesktopStateChanged epoch bump must respect recreate cooldown!
+      now += 6000;
+      nextOutputDims = null;
+      await feed(makeVideo(TD.frame.CODEC.H264, 1920, 1080, true));
+      decoders.at(-1).decodeQueueSize = TD.frame.MAX_DECODE_QUEUE;
+      const countBeforeEpoch = decoders.length;
+      const sessionId = TD.params().get('sessionId');
+      TD.mock.emit('tailnet://desktop-state', {
+        sessionId, desktop: 'default', displayState: 'ready', controllable: true, uipiBlocked: false, epoch: 99,
+      });
+      await feed(makeVideo(TD.frame.CODEC.H264, 1920, 1080, true));
+      const countDuringEpochCooldown = decoders.length;
+
+      return {
+        h264RectErr, hevcRectErr, ok1280, afterOversize, after2ndBad, accelAfterRaw,
+        countBeforeHeld, countWhileHeld, ok1920, lockedBefore3rd, lockedAfter3rd,
+        countBeforeEpoch, countDuringEpochCooldown,
+      };
+    } finally {
+      performance.now = origNow;
+      window.VideoDecoder = origVD;
+      window.EncodedVideoChunk = origChunk;
+      TD.ipc.pollViewerFrame = origPoll;
+    }
+  });
+  assert.match(result.h264RectErr, /annex-b/);
+  assert.match(result.hevcRectErr, /annex-b/);
+  assert.deepEqual(result.ok1280, [1280, 720]);
+  assert.deepEqual(result.afterOversize, [1280, 720, 1, 'prefer-hardware']);
+  assert.deepEqual(result.after2ndBad, [1, 1, 2]);
+  assert.equal(result.accelAfterRaw, 'prefer-software');
+  assert.equal(result.countWhileHeld, result.countBeforeHeld, 'backoff must survive Raw frame interleaving');
+  assert.deepEqual(result.ok1920, [1920, 1080]);
+  assert.equal(result.lockedBefore3rd, false);
+  assert.equal(result.lockedAfter3rd, true, 'HEVC errors must survive Raw frame interleaving and lock on 3rd error');
+  assert.equal(result.countDuringEpochCooldown, result.countBeforeEpoch, 'epoch bump on saturated decoder must engage recreate cooldown');
+  await p.context().close();
+  console.log('Video decoder security hardening: SPS bounds, Raw-interleaved backoff/fallback persistence, and Annex-B rect rejection passed.');
+}
+
 (async () => {
   const browser = await launch();
   try {
     for (const run of chosen([edgeBarPlacement, findViewerTools, foldedTransfer, fileSaveConfirmation, peerQualityChoices, peerEdgeSnap, automaticQuality, manualClipboardRerender, manualClipboardReconnect, copiedFiles, remoteTransferReconnect, hiddenViewerReleasesFrames, latePollRestoresBaseline,
-      answersAreNews, lateAnswersKeepNewerPrefs, commands, files, remoteReveal, rowDrag, rawPointer, clicksHitThePaintedPixel, sessionLatency, toolbarKeyStartsAtMonitor, cursorSurvivesRecovery, cursorWaitsForItsPane, v12ReconnectAndPointerRegressions, hostCursorBakedFailOpen, hostCursorShapesAndCopyPolish, v131PerfAndUiRegressions, pinnedToolbarLeavesLabels, viewOnlyDropsPendingPaste, lateModeResponseKeepsHostDenial, fileManagerRegressions, fileDrop, deliberateReveal, toolbarIntro, leavingOnPurpose, unconfirmedTransfers, disconnectFails, disconnectNeverAnswers, disconnectWaitEnds, fullscreenRefused, refusedMonitorSwitch, removalSaysSo, virtualDisplayLimits, virtualDisplayBusy, reconnectNotStored, loupeButtonFollowsLens, loupeSaveFails, loupeSavesInTurn, staleTransfersSayRefreshFailed, oldFrameErrorIsIgnored, slowReconnectAnswerIsUsed, startSurvivesListeners, resolutionFollowsMonitor, pendingModeKeepsMonitor, endedCardAboveFiles, filesAboveFullCards, badgeStaysWhileScrolling, monitorBarDrawer, surfaces, preferences, sprint3Regressions, codecWiring, codecPerMonitor, codecFallbackAnswer, rebootRecovery, matrix, pauseBlocksFileAndSas], process.env.TND_CONTROLS || undefined)) {
+      answersAreNews, lateAnswersKeepNewerPrefs, commands, files, remoteReveal, rowDrag, rawPointer, clicksHitThePaintedPixel, sessionLatency, toolbarKeyStartsAtMonitor, cursorSurvivesRecovery, cursorWaitsForItsPane, v12ReconnectAndPointerRegressions, hostCursorBakedFailOpen, hostCursorShapesAndCopyPolish, v131PerfAndUiRegressions, pinnedToolbarLeavesLabels, viewOnlyDropsPendingPaste, lateModeResponseKeepsHostDenial, fileManagerRegressions, fileDrop, deliberateReveal, toolbarIntro, leavingOnPurpose, unconfirmedTransfers, disconnectFails, disconnectNeverAnswers, disconnectWaitEnds, fullscreenRefused, refusedMonitorSwitch, removalSaysSo, virtualDisplayLimits, virtualDisplayBusy, reconnectNotStored, loupeButtonFollowsLens, loupeSaveFails, loupeSavesInTurn, staleTransfersSayRefreshFailed, oldFrameErrorIsIgnored, slowReconnectAnswerIsUsed, startSurvivesListeners, resolutionFollowsMonitor, pendingModeKeepsMonitor, endedCardAboveFiles, filesAboveFullCards, badgeStaysWhileScrolling, monitorBarDrawer, surfaces, preferences, sprint3Regressions, codecWiring, codecPerMonitor, codecFallbackAnswer, videoDecoderSecurityHardening, rebootRecovery, matrix, pauseBlocksFileAndSas], process.env.TND_CONTROLS || undefined)) {
       await run(browser);
       assert.deepEqual(errors, []);
     }

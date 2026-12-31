@@ -323,11 +323,11 @@
   const PRESETS = ['primary', 'split', 'allWindows', 'last'];
   const QUALITY_FPS = new Map([['auto', 60], ['sharpText', 30], ['balanced', 60], ['lowBandwidth', 24]]);
   const DEFAULT_PREFS = {
-    theme: 'system', closeToTray: true, defaultQuality: 'auto', showRemoteBanner: false, language: 'system', hiddenToolbarItems: TD.DEFAULT_HIDDEN, toolbarDefaultsV2: true, clipboardAutoSync: true, shareClipboardToViewer: true, autoCopySentFilePath: false, peerConnectPresets: {},
+    theme: 'system', closeToTray: true, defaultQuality: 'auto', showRemoteBanner: false, language: 'system', hiddenToolbarItems: TD.DEFAULT_HIDDEN, toolbarDefaultsV2: true, clipboardAutoSync: false, shareClipboardToViewer: false, autoCopySentFilePath: false, peerConnectPresets: {},
     monitorBarCollapsed: false,
     minimizePowerSave: true,
     // v0.4 (§11.4)
-    toolbarClickOnly: false, fileReceiveDir: null, peerAliases: {}, magneticSnap: true, autoCreateVddOnHeadless: false, allowRemoteVddControl: false, cleanupTempVddOnDisconnect: false, autoStartWithWindows: false, allowUacControl: true,
+    toolbarClickOnly: false, fileReceiveDir: null, peerAliases: {}, magneticSnap: true, autoCreateVddOnHeadless: false, allowRemoteVddControl: false, cleanupTempVddOnDisconnect: false, autoStartWithWindows: false, allowUacControl: false,
     // v1.1.0: 호스트 화면 가리기는 opt-in
     allowHostCurtain: false,
     // v1.2 Plan A: 호스트 HEVC 광고 런타임 스위치 (기본 OFF)
@@ -371,8 +371,8 @@
       language: ['system', 'ko', 'en', 'zh', 'ja'].includes(o.language) ? o.language : 'system',
       toolbarDefaultsV2: true,
       hiddenToolbarItems: Array.from(new Set(TD.toolbarHidden(p).filter((x) => TOOLBAR_IDS.includes(x)))),
-      clipboardAutoSync: o.clipboardAutoSync !== false,
-      shareClipboardToViewer: o.shareClipboardToViewer !== false,
+      clipboardAutoSync: o.clipboardAutoSync === true,
+      shareClipboardToViewer: o.shareClipboardToViewer === true,
       autoCopySentFilePath: o.autoCopySentFilePath === true,
       peerConnectPresets: presets,
       toolbarClickOnly: o.toolbarClickOnly === true,
@@ -385,7 +385,7 @@
       autoStartWithWindows: !!o.autoStartWithWindows,
       allowRemoteVddControl: !!o.allowRemoteVddControl,
       cleanupTempVddOnDisconnect: !!o.cleanupTempVddOnDisconnect,
-      allowUacControl: o.allowUacControl !== false,
+      allowUacControl: o.allowUacControl === true,
       allowHostCurtain: o.allowHostCurtain === true,
       allowHevc: o.allowHevc === true,
       hiddenPeerIds: normHidden(o.hiddenPeerIds),
@@ -462,7 +462,8 @@
     uacParam === '0' ? false
       : uacParam === '1' ? true
         : storedUac !== null ? storedUac
-          : initPrefs.allowUacControl !== false
+          : initialPreLogin ? true
+            : initPrefs.allowUacControl === true
   );
   if (serviceSystem) initPrefs.allowUacControl = initialAllowUac;
   const initialDisarm = P.has('disarm') && Number(P.get('disarm')) > 0 ? nowSeconds() + Number(P.get('disarm')) : null;
@@ -579,7 +580,7 @@
         hostUnix: nowSeconds(),
       },
     },
-    service: { runningAsSystem: serviceSystem, serviceRuns: serviceSystem, activeSessionId: 1, activeDesktop: 'default', sasPolicyEnabled: false, pipeName: '\\\\.\\pipe\\TailnetDeskSvcV1', version: '1.4.3' },
+    service: { runningAsSystem: serviceSystem, serviceRuns: serviceSystem, activeSessionId: 1, activeDesktop: 'default', sasPolicyEnabled: false, pipeName: '\\\\.\\pipe\\TailnetDeskSvcV1', version: '1.4.4' },
     virtualDisplay: vddStatus(),
     hardwareEncoder: {
       mfH264Available: true, preferredVendor: 'NVIDIA', fallbackReason: null,
@@ -1258,7 +1259,7 @@
         deviceAccess.remembered = deviceAccess.remembered.filter(item => visible.has(item.peerId));
       }
       deviceAccess.host = supportsRemember && !tailnet.peerTagPolicyUnavailable ? accessDto(deviceAccess.host) : null;
-      return { appVersion: '1.4.3', deviceAccess, tailnet, host: hostDto(), service: state.service, virtualDisplay: JSON.parse(JSON.stringify(state.virtualDisplay)), hardwareEncoder: state.hardwareEncoder, activeSession: live[0] || hostSess, hostSession: hostSess, viewerSessions: live, pendingApprovals: state.approvals.slice(), uiPreferences: state.prefs };
+      return { appVersion: '1.4.4', deviceAccess, tailnet, host: hostDto(), service: state.service, virtualDisplay: JSON.parse(JSON.stringify(state.virtualDisplay)), hardwareEncoder: state.hardwareEncoder, activeSession: live[0] || hostSess, hostSession: hostSess, viewerSessions: live, pendingApprovals: state.approvals.slice(), uiPreferences: state.prefs };
     },
     async refresh_peers() {
       await sleep(250);
@@ -2051,6 +2052,7 @@
     async clipboard_pull({ sessionId }) {
       const info = getSession(sessionId); if (!info || info.state !== 'connected') throw 'Session ended';
       if (info.privacyPaused) throw '[td:privacy.paused] Host paused screen sharing';
+      if (info.viewOnly) throw '[td:clipboard.viewOnly] view only';
       await sleep(220);
       emitTransfer({ sessionId, direction: 'receive', kind: 'image', bytes: 182344, width: 1280, height: 720 });
       return true;
@@ -2256,8 +2258,8 @@
         };
         const base = {
           status: 'updateAvailable',
-          currentVersion: '1.4.3',
-          latestVersion: '1.4.4',
+          currentVersion: '1.4.4',
+          latestVersion: '1.4.5',
           date: '2026-12-21',
           notes: sampleNotes[normLang],
           downloadUrl,
@@ -2266,8 +2268,8 @@
       }
       const base = {
         status: 'upToDate',
-        currentVersion: '1.4.3',
-        latestVersion: '1.4.3',
+        currentVersion: '1.4.4',
+        latestVersion: '1.4.4',
         date: '2026-12-21',
         notes: [],
         downloadUrl,
@@ -2460,7 +2462,7 @@
     },
     async get_diag_summary() {
       const exportLines = [
-        '# TailnetDesk 진단 요약 (v1.4.3)',
+        '# TailnetDesk 진단 요약 (v1.4.4)',
         '# 제외됨: 개인정보, 경로, IP, PIN, 클립보드',
         '',
         ...diagEntries.map((d) => `[${new Date(d.tsUnix * 1000).toISOString().slice(11, 16)}] ${d.rawCode}`),

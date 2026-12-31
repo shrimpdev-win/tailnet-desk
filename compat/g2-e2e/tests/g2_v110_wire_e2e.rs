@@ -49,6 +49,18 @@ fn annexb_payload(nal_header: &[u8], len: usize, seed: u8) -> Vec<u8> {
 
 fn new_frame(seq: u64, codec: new::VideoCodec, key: bool, payload: Vec<u8>) -> new::EncodedFrame {
     let data_len = payload.len() as u32;
+    let rects = if codec.is_annex_b() {
+        Vec::new()
+    } else {
+        vec![new::DirtyRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            data_offset: 0,
+            data_len,
+        }]
+    };
     new::EncodedFrame {
         sequence: seq,
         monitor_id: 0,
@@ -57,20 +69,12 @@ fn new_frame(seq: u64, codec: new::VideoCodec, key: bool, payload: Vec<u8>) -> n
         timestamp_ms: seq * 16,
         codec,
         is_keyframe: key,
-        rects: vec![new::DirtyRect {
-            x: 0,
-            y: 0,
-            width: 1920,
-            height: 1080,
-            data_offset: 0,
-            data_len,
-        }],
+        rects,
         payload,
     }
 }
 
 fn old_frame(seq: u64, key: bool, payload: Vec<u8>) -> old::EncodedFrame {
-    let data_len = payload.len() as u32;
     old::EncodedFrame {
         sequence: seq,
         monitor_id: 0,
@@ -79,14 +83,7 @@ fn old_frame(seq: u64, key: bool, payload: Vec<u8>) -> old::EncodedFrame {
         timestamp_ms: seq * 16,
         codec: old::VideoCodec::H264AnnexB,
         is_keyframe: key,
-        rects: vec![old::DirtyRect {
-            x: 0,
-            y: 0,
-            width: 1920,
-            height: 1080,
-            data_offset: 0,
-            data_len,
-        }],
+        rects: Vec::new(),
         payload,
     }
 }

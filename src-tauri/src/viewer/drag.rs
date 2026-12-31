@@ -189,6 +189,20 @@ mod tests {
     }
 
     #[test]
+    fn motion_keeps_mixed_scale_pixels_when_scrolling_to_the_bottom() {
+        let m = monitor(3, 8);
+        let clip = [0, 0, 4, 3];
+        let r = region([-1, -1, 4, 4], clip);
+        // The five columns show 0, 0, 1, 2, 2; the five rows show 0, 2, 4, 5, 7.
+        assert_eq!(r.motion(1, 1, &m), moved((1, 2), (4, 7)));
+        assert_eq!(r.motion(2, 2, &m), moved((2, 2), (5, 7)));
+        assert_eq!(r.motion(3, 3, &m), None);
+
+        let scrolled = region([-1, -2, 4, 3], clip);
+        assert_eq!(scrolled.motion(3, 2, &m), moved((2, 2), (7, 7)));
+    }
+
+    #[test]
     fn motion_counts_from_a_picture_scrolled_to_a_negative_origin() {
         let r = region([-500, -300, 1420, 780], [0, 0, 800, 600]);
         let m = monitor(1920, 1080);

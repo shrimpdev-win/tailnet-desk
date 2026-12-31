@@ -130,11 +130,28 @@ if (!$txIdInit.Contains('GetCurrentProcessId') -or
     !$txIdInit.Contains('StrCpy $TndTxId "tx$0$1"')) {
     throw 'TND_TX_ID_INIT must synthesize a per-attempt alphanumeric $TndTxId'
 }
-if (!$txLock.Contains('Global\TailnetDeskSetupTx') -or !$txLock.Contains('WaitForSingleObject') -or !$txLock.Contains('SetErrorLevel 42') -or !$txLock.Contains('Quit')) {
-    throw 'TND_TX_LOCK must acquire Global\TailnetDeskSetupTx and Quit with exit 42 on contention'
+if ($txLock.Contains('Global\TailnetDeskSetupTx') -or
+    $txLock.Contains('CreateMutexW(p 0,') -or
+    !$txLock.Contains('ConvertStringSidToSidW') -or
+    !$txLock.Contains('S-1-5-32-544') -or
+    !$txLock.Contains('CreateBoundaryDescriptorW') -or
+    !$txLock.Contains('TailnetDeskSetupBoundary') -or
+    !$txLock.Contains('AddSIDToBoundaryDescriptor') -or
+    !$txLock.Contains('D:P(A;;GA;;;SY)(A;;GA;;;BA)') -or
+    !$txLock.Contains('CreatePrivateNamespaceW') -or
+    !$txLock.Contains('OpenPrivateNamespaceW') -or
+    !$txLock.Contains('TailnetDeskSetupNs\TailnetDeskSetupTx') -or
+    !$txLock.Contains('DeleteBoundaryDescriptor') -or
+    !$txLock.Contains('WaitForSingleObject') -or
+    !$txLock.Contains('SetErrorLevel 42') -or
+    !$txLock.Contains('Quit')) {
+    throw 'TND_TX_LOCK must acquire an Admin-bound private-namespace mutex (TailnetDeskSetupBoundary / TailnetDeskSetupNs\TailnetDeskSetupTx) with protected DACL and Quit with exit 42 on contention'
 }
-if (!$txUnlock.Contains('ReleaseMutex') -or !$txUnlock.Contains('CloseHandle')) {
-    throw 'TND_TX_UNLOCK must release and close $TndTxMutex'
+if (!$txUnlock.Contains('ReleaseMutex') -or
+    !$txUnlock.Contains('CloseHandle') -or
+    !$txUnlock.Contains('ClosePrivateNamespace') -or
+    !$txUnlock.Contains('$TndTxNamespace')) {
+    throw 'TND_TX_UNLOCK must release and close $TndTxMutex and close $TndTxNamespace'
 }
 if ($resumeMacro -imatch 'powershell|cmd\.exe|nsExec::|System::|\bAbort\b|\bSetErrorLevel\b' -or
     !$resumeMacro.Contains('GetTempFileName $TndStage "$PROGRAMFILES64"') -or
@@ -558,7 +575,7 @@ $OutputEncoding = [Text.UTF8Encoding]::new($false)
 $source = @'
 Unicode true
 Name "Syntax check"
-OutFile "NUL"
+OutFile "@RELEASE@\compile probe.exe"
 RequestExecutionLevel admin
 !include "MUI2.nsh"
 !include "WordFunc.nsh"
@@ -682,14 +699,34 @@ $source = $source.Replace('@TAURI@',$tauri).Replace('@PLUGINS@',$Plugins).Replac
 $target = Join-Path ([IO.Path]::GetTempPath()) ("tnd $([char]0xD55C)$([char]0xAE00) " + [guid]::NewGuid().ToString('N'))
 $release = Join-Path $target 'release'
 $service = Join-Path $release 'tailnet-desk-svc.exe'
+$app = Join-Path $release 'tailnet-desk.exe'
+$previousBuildId = $env:TND_NSIS_BUILD_ID
 New-Item -Path $release -ItemType Directory | Out-Null
 try {
-    Set-Content -LiteralPath (Join-Path $release 'tailnet-desk.exe') -Value 'GUI' -Encoding ASCII
+    Set-Content -LiteralPath $app -Value 'GUI in NSIS' -Encoding ASCII
     Set-Content -LiteralPath $service -Value 'service' -Encoding ASCII
-    $source = $source.Replace('@RELEASE@',$release).Replace('@SERVICE_HASH@',(Get-FileHash -LiteralPath $service -Algorithm SHA256).Hash)
+    $serviceHash = (Get-FileHash -LiteralPath $service).Hash
+    $appHash = (Get-FileHash -LiteralPath $app).Hash
+    $source = $source.Replace('@RELEASE@',$release).Replace('@SERVICE_HASH@',$serviceHash)
+    $env:TND_NSIS_BUILD_ID = [guid]::NewGuid().ToString('D')
+    $receipt = "$app.$env:TND_NSIS_BUILD_ID.sha256"
+    [IO.File]::Open($receipt, [IO.FileMode]::CreateNew).Dispose()
     $source | & $Compiler /WX /V3 /NOCD /INPUTCHARSET UTF8 -
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    Set-Content -LiteralPath $app -Value 'Restored GUI' -Encoding ASCII
+    $raw = Join-Path $release 'compile probe.exe'
+    $rawHash = (Get-FileHash -LiteralPath $raw).Hash.ToLowerInvariant()
+    $bundled = & node "$repo\scripts\verify\release.cjs" payload $env:TND_NSIS_BUILD_ID $receipt $service $rawHash
+    if ($LASTEXITCODE -ne 0) { throw 'Missing or invalid NSIS receipt' }
+    $images = $bundled | ConvertFrom-Json
+    if ($images.appSha256 -ne $appHash -or $images.serviceSha256 -ne $serviceHash) {
+        throw 'The build receipt does not match the binaries in the installer'
+    }
 
+    # A direct Tauri invocation has no build reservation and must still compile.
+    Remove-Item -LiteralPath Env:TND_NSIS_BUILD_ID
+    $source | & $Compiler /WX /V3 /NOCD /INPUTCHARSET UTF8 -
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     Remove-Item -LiteralPath $service
     $ErrorActionPreference = 'Continue'
     try {
@@ -701,6 +738,7 @@ try {
         throw "Expected NSIS to reject a missing sibling service. $diagnostics"
     }
 } finally {
+    $env:TND_NSIS_BUILD_ID = $previousBuildId
     Remove-Item -LiteralPath $target -Recurse -Force
 }
 Write-Output "NSIS $version /WX passed for $($languages -join ', ') ($($expected.Count) strings per language, template.nsi + reinstall.nsh verified)"

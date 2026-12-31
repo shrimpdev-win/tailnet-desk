@@ -17,10 +17,60 @@ fn strip_webview2_env() {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VddInstallMode {
+    Normal,
+    InstallVdd,
+    InvalidArgs,
+}
+
+fn classify_vdd_install_args<I, S>(args: I) -> VddInstallMode
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let args: Vec<_> = args
+        .into_iter()
+        .skip(1)
+        .map(|s| s.as_ref().to_os_string())
+        .collect();
+    let flag = std::ffi::OsStr::new(tailnet_desk_capture::vdd_control::VDD_INSTALL_ARG);
+    if !args.iter().any(|a| a.as_os_str() == flag) {
+        return VddInstallMode::Normal;
+    }
+    if args.len() == 1 {
+        VddInstallMode::InstallVdd
+    } else {
+        VddInstallMode::InvalidArgs
+    }
+}
+
+fn run_elevated_vdd_install() -> i32 {
+    use tailnet_desk_capture::{vdd_control, CaptureError};
+    if tailnet_desk_service::secure_dll_search().is_err() {
+        return vdd_control::VDD_EXIT_FAILED;
+    }
+    if !vdd_control::is_process_elevated() {
+        return vdd_control::VDD_EXIT_NOT_ELEVATED;
+    }
+    match vdd_control::install_mtt_vdd_elevated() {
+        Ok(_) => vdd_control::VDD_EXIT_OK,
+        Err(CaptureError::VddInstallTimeout) => vdd_control::VDD_EXIT_TIMEOUT,
+        Err(_) => vdd_control::VDD_EXIT_FAILED,
+    }
+}
+
 fn main() {
     #[cfg(not(debug_assertions))]
     strip_webview2_env();
-    tailnet_desk::run();
+    match classify_vdd_install_args(std::env::args_os()) {
+        VddInstallMode::Normal => tailnet_desk::run(),
+        // Runs before tailnet_desk::run() so single-instance checks and WebView2 never start.
+        VddInstallMode::InstallVdd => std::process::exit(run_elevated_vdd_install()),
+        VddInstallMode::InvalidArgs => {
+            std::process::exit(tailnet_desk_capture::vdd_control::VDD_EXIT_FAILED)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -58,5 +108,29 @@ mod tests {
                 "{key} must be removed before WebView2 initialization"
             );
         }
+    }
+
+    #[test]
+    fn classify_vdd_install_args_accepts_only_exact_flag() {
+        assert_eq!(
+            classify_vdd_install_args(["tailnet-desk.exe"]),
+            VddInstallMode::Normal
+        );
+        assert_eq!(
+            classify_vdd_install_args(["tailnet-desk.exe", "--minimized"]),
+            VddInstallMode::Normal
+        );
+        assert_eq!(
+            classify_vdd_install_args(["tailnet-desk.exe", "--install-vdd"]),
+            VddInstallMode::InstallVdd
+        );
+        assert_eq!(
+            classify_vdd_install_args(["tailnet-desk.exe", "--install-vdd", "--minimized"]),
+            VddInstallMode::InvalidArgs
+        );
+        assert_eq!(
+            classify_vdd_install_args(["tailnet-desk.exe", "--other", "--install-vdd"]),
+            VddInstallMode::InvalidArgs
+        );
     }
 }

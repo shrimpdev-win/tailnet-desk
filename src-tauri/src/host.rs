@@ -7,7 +7,7 @@ use crate::{
     transport::*,
 };
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     convert::Infallible,
     future::Future,
     sync::{
@@ -21,6 +21,7 @@ use tailnet_desk_input::{
     clipboard_sequence, ClipboardImageData, ClipboardPayload, InputError, InputInjector,
     PendingReleaseQueue, VirtualDesktopBounds, Win32InputInjector,
 };
+use tailnet_desk_protocol::recovery::{CONNECTION_CLOSED, HEARTBEAT_LOST};
 use tailnet_desk_protocol::*;
 use tailnet_desk_service::{
     clipboard_commit::{may_paste, PasteKeys, PendingCommit, PendingCommits, COMMIT_WAIT},
@@ -32,13 +33,14 @@ use tailnet_desk_service::{
     RememberOffer,
 };
 use tailnet_desk_tailnet::{
-    build_tls13_server_config, CliTailscaleClient, TailnetError, TailnetTlsListener,
-    TailnetTlsStream, TailscaleClient, TlsIdentity, VerifiedPeer, BACKGROUND_CLI_TIMEOUT,
+    build_tls13_server_config, CliTailscaleClient, PreAuthLimiter, PreAuthPermit, TailnetError,
+    TailnetTlsListener, TailnetTlsStream, TailscaleClient, TlsIdentity, VerifiedPeer,
+    BACKGROUND_CLI_TIMEOUT,
 };
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
-    sync::{mpsc, oneshot, watch, Semaphore},
+    sync::{mpsc, oneshot, watch},
     task::JoinSet,
     time::{timeout, timeout_at, Instant},
 };
@@ -221,7 +223,8 @@ pub async fn enable(
     let (config, listener) = open(&state, shown.as_deref(), host, listener)?;
     tokio::spawn(async move {
         let mut listening = Listening::new(listener);
-        let preauth = Arc::new(Semaphore::new(4));
+        let preauth = Arc::new(PreAuthLimiter::default());
+        let approvals = Arc::new(ApprovalGate::default());
         let mut clients = JoinSet::new();
         let mut moved = false;
         let show = |reason| {
@@ -284,25 +287,53 @@ pub async fn enable(
                         tokio::time::sleep(Duration::from_millis(80)).await;
                         continue;
                     };
-                    // Never queue unlimited handshakes behind a stalled client.
-                    let Ok(permit) = preauth.clone().try_acquire_owned() else { continue };
+                    // Never queue unlimited handshakes behind a stalled client or let one IP starve others.
+                    let Some(permit) = preauth.try_acquire(remote.ip()) else { continue };
                     let network = scope.network.clone();
                     let app = app.clone();
                     let fingerprint = fingerprint.clone();
+                    let approvals = approvals.clone();
                     clients.spawn(async move {
-                        let (mut stream, peer) = listener.finish_accept(socket, local, remote).await
+                        let (mut stream, peer) = listener
+                            .finish_accept_if(socket, local, remote, |peer| {
+                                let Ok(now) = now_unix() else {
+                                    return false;
+                                };
+                                if peer.tailnet_name != network || peer.is_expired(now) {
+                                    return false;
+                                }
+                                if admit_inbound(&app, peer).is_none() {
+                                    security::record_peer(
+                                        &app,
+                                        SecurityLogBucket::Alert,
+                                        "blockedPeer",
+                                        peer,
+                                        "",
+                                    );
+                                    return false;
+                                }
+                                true
+                            })
+                            .await
                             .map_err(|_| "TLS handshake failed")?;
                         drop(listener);
-                        if peer.tailnet_name != network || peer.is_expired(now_unix()?) {
-                            return Err("Invalid peer".into());
-                        }
                         let first = timeout(Duration::from_secs(5), auth_read(&mut stream))
                             .await.map_err(|_| "Hello timeout")??;
                         if matches!(first, WireMessage::FileStreamAttach { .. }) {
                             // Keep the pre-auth bound through the post-hello peer lookup.
                             return crate::files::attach(&app, stream, peer, first).await;
                         }
-                        incoming(&app, host_generation, stream, peer, &fingerprint, first, permit).await
+                        incoming(
+                            &app,
+                            host_generation,
+                            stream,
+                            peer,
+                            &fingerprint,
+                            first,
+                            permit,
+                            &approvals,
+                        )
+                        .await
                     });
                 }
             }
@@ -612,7 +643,7 @@ fn too_early(
     if restored || follows_layout {
         None
     } else if tries_again(resumes, client_name) {
-        Some("Connection closed")
+        Some(CONNECTION_CLOSED)
     } else {
         // Asks the user to connect again a little later.
         Some("Interactive desktop unavailable")
@@ -628,7 +659,7 @@ fn tries_again(resumes: bool, client_name: &str) -> bool {
 /// What to say if there is no monitor at all. One may be back the next time.
 fn no_monitor(resumes: bool, client_name: &str) -> &'static str {
     if tries_again(resumes, client_name) {
-        "Connection closed"
+        CONNECTION_CLOSED
     } else {
         "No monitor"
     }
@@ -637,7 +668,7 @@ fn no_monitor(resumes: bool, client_name: &str) -> &'static str {
 /// What to say if the screens cannot be read. They may well be ready the next time.
 fn no_capture(locked: bool, resumes: bool, client_name: &str) -> &'static str {
     if tries_again(resumes, client_name) {
-        "Connection closed"
+        CONNECTION_CLOSED
     } else if locked {
         DESKTOP_UNAVAILABLE
     } else {
@@ -672,7 +703,7 @@ async fn approval_reply(
     let mut byte = [0];
     tokio::select! {
         biased;
-        _=reader.read(&mut byte)=>Err("Connection closed".into()),
+        _=reader.read(&mut byte)=>Err(CONNECTION_CLOSED.into()),
         result=reply=>Ok(result.unwrap_or_default())
     }
 }
@@ -687,10 +718,6 @@ struct AuthSecrets {
     /// Whether the requested `AuthMode` was advertised in `HelloAck`.
     advertised: bool,
 }
-
-/// The `reason` of a rejected `AuthResponse` when nobody answered the approval prompt.
-/// A viewer that does not know it still sees a rejection.
-pub(crate) const APPROVAL_TIMED_OUT: &str = "approvalTimedOut";
 
 const DESKTOP_UNAVAILABLE: &str = "Interactive desktop unavailable";
 /// The service sends the same text.
@@ -874,6 +901,225 @@ fn merge_credential_limit(info: &mut SessionInfoDto, view_only: bool) {
     info.view_only |= view_only;
 }
 
+const APPROVAL_COOLDOWN_BASE_SECS: u64 = 30;
+const APPROVAL_COOLDOWN_MAX_SECS: u64 = 3600;
+const APPROVAL_STRIKE_RESET: Duration = Duration::from_secs(3600);
+const MAX_APPROVAL_COOLDOWN_ENTRIES: usize = 1024;
+
+struct ApprovalCooldownEntry {
+    strikes: u32,
+    cooldown_until: Instant,
+    last_strike: Instant,
+}
+
+#[derive(Default)]
+struct ApprovalGateInner {
+    in_flight: HashMap<String, Instant>,
+    cooldowns: HashMap<String, ApprovalCooldownEntry>,
+    superseded: HashSet<String>,
+}
+
+/// Per-peer concurrency guard and escalating cooldown for in-app approval prompts,
+/// plus clean superseding when another authenticated session activates.
+#[derive(Default)]
+struct ApprovalGate {
+    inner: Mutex<ApprovalGateInner>,
+}
+
+struct ApprovalInFlightGuard<'a> {
+    gate: &'a ApprovalGate,
+    peer_id: String,
+    active: bool,
+}
+
+impl Drop for ApprovalInFlightGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let mut inner = self.gate.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.in_flight.remove(&self.peer_id);
+        }
+    }
+}
+
+impl ApprovalGate {
+    fn prune_locked(inner: &mut ApprovalGateInner, now: Instant) {
+        inner
+            .cooldowns
+            .retain(|_, e| now < e.cooldown_until + APPROVAL_STRIKE_RESET);
+        if inner.superseded.len() > MAX_APPROVAL_COOLDOWN_ENTRIES {
+            inner.superseded.clear();
+        }
+    }
+
+    fn begin<'a>(
+        &'a self,
+        peer_id: &str,
+        window: Duration,
+        now: Instant,
+    ) -> Result<ApprovalInFlightGuard<'a>, u64> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Self::prune_locked(&mut inner, now);
+        if let Some(&deadline) = inner.in_flight.get(peer_id) {
+            let rem = deadline.saturating_duration_since(now);
+            let secs = rem.as_secs() + u64::from(rem.subsec_nanos() > 0);
+            return Err(secs.max(1));
+        }
+        if let Some(entry) = inner.cooldowns.get(peer_id) {
+            if entry.cooldown_until > now {
+                let rem = entry.cooldown_until.saturating_duration_since(now);
+                let secs = rem.as_secs() + u64::from(rem.subsec_nanos() > 0);
+                return Err(secs.max(1));
+            }
+        }
+        inner.in_flight.insert(peer_id.to_owned(), now + window);
+        Ok(ApprovalInFlightGuard {
+            gate: self,
+            peer_id: peer_id.to_owned(),
+            active: true,
+        })
+    }
+
+    fn record_strike(&self, peer_id: &str, now: Instant) -> u64 {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Self::prune_locked(&mut inner, now);
+        if !inner.cooldowns.contains_key(peer_id)
+            && inner.cooldowns.len() >= MAX_APPROVAL_COOLDOWN_ENTRIES
+        {
+            if let Some(victim) = inner
+                .cooldowns
+                .iter()
+                .min_by_key(|(_, e)| (e.cooldown_until > now, e.cooldown_until, e.last_strike))
+                .map(|(k, _)| k.clone())
+            {
+                inner.cooldowns.remove(&victim);
+            }
+        }
+        let entry = inner
+            .cooldowns
+            .entry(peer_id.to_owned())
+            .or_insert(ApprovalCooldownEntry {
+                strikes: 0,
+                cooldown_until: now,
+                last_strike: now,
+            });
+        let secs = APPROVAL_COOLDOWN_BASE_SECS
+            .saturating_mul(1u64 << entry.strikes.min(10))
+            .min(APPROVAL_COOLDOWN_MAX_SECS);
+        entry.strikes = entry.strikes.saturating_add(1);
+        entry.cooldown_until = now + Duration::from_secs(secs);
+        entry.last_strike = now;
+        secs
+    }
+
+    fn clear_cooldown(&self, peer_id: &str) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.cooldowns.remove(peer_id);
+    }
+
+    fn take_superseded(&self, request_id: &str) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.superseded.remove(request_id)
+    }
+
+    /// Cancels all pending approval popups after another authenticated session
+    /// takes ownership of the host, marking them superseded so waiting peers
+    /// receive `"Host already connected"` instead of an operator-denial strike.
+    fn supersede_pending(&self, state: &AppState) {
+        let pending = state.pending_approvals().unwrap_or_default();
+        if pending.is_empty() {
+            return;
+        }
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            for dto in &pending {
+                inner.superseded.insert(dto.request_id.clone());
+            }
+        }
+        for dto in pending {
+            let _ = state.respond_approval(&dto.request_id, false, false);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn request_approval_with_gate<S, E>(
+    state: &AppState,
+    approvals: &ApprovalGate,
+    peer: &VerifiedPeer,
+    host_generation: u64,
+    has_offer: bool,
+    auth: &mut DeviceAuth,
+    stream: &mut S,
+    outcome: &mut AuthOutcome,
+    admit: impl FnOnce(&VerifiedPeer) -> Option<EffectiveInboundPolicy>,
+    notify: E,
+) -> R<AuthStatus>
+where
+    S: AsyncRead + Unpin,
+    E: FnOnce(&PendingApprovalDto) -> R<()>,
+{
+    let Some(policy) = admit(peer) else {
+        return Err("Connection declined".into());
+    };
+    if !has_offer && state.lock()?.host_session().is_some() {
+        return Err("Host already connected".into());
+    }
+    let limit = peer
+        .approval_window(now_unix()?)
+        .ok_or("Peer verification expired")?;
+    let _slot = match approvals.begin(&peer.peer_id, limit, Instant::now()) {
+        Ok(slot) => slot,
+        Err(retry_after) => {
+            outcome.retry_after_secs = Some(u32::try_from(retry_after).unwrap_or(u32::MAX));
+            return Ok(AuthStatus::RateLimited);
+        }
+    };
+    let (dto, reply) = state.approval_checked(
+        peer.clone(),
+        host_generation,
+        auth.can_remember(),
+        auth.view_only,
+        |_| Some(policy),
+    )?;
+    // Recheck after publication so a session that activated concurrently never
+    // leaves an orphaned popup behind.
+    if !has_offer && state.lock()?.host_session().is_some() {
+        let _ = state.respond_approval(&dto.request_id, false, false);
+        return Err("Host already connected".into());
+    }
+    let result = match notify(&dto) {
+        Ok(()) => approval_reply(stream, reply).await,
+        Err(err) => Err(err),
+    };
+    if approvals.take_superseded(&dto.request_id) {
+        return Err("Host already connected".into());
+    }
+    match result {
+        Err(err) => {
+            let _ = state.respond_approval(&dto.request_id, false, false);
+            if err == CONNECTION_CLOSED {
+                approvals.record_strike(&peer.peer_id, Instant::now());
+            }
+            Err(err)
+        }
+        Ok(ApprovalReply::TimedOut) => {
+            approvals.record_strike(&peer.peer_id, Instant::now());
+            Ok(outcome.approval(auth, ApprovalReply::TimedOut))
+        }
+        Ok(ApprovalReply::Decided(decision)) => {
+            if matches!(
+                decision,
+                ApprovalDecision::Once | ApprovalDecision::AllowRemember
+            ) {
+                approvals.clear_cooldown(&peer.peer_id);
+            } else {
+                approvals.record_strike(&peer.peer_id, Instant::now());
+            }
+            Ok(outcome.approval(auth, ApprovalReply::Decided(decision)))
+        }
+    }
+}
+
 /// `pin_generation` is the sign-in policy that the offered modes were read under.
 #[allow(clippy::too_many_arguments)]
 async fn authorize(
@@ -885,6 +1131,8 @@ async fn authorize(
     secrets: AuthSecrets,
     stream: &mut TailnetTlsStream,
     outcome: &mut AuthOutcome,
+    approvals: &ApprovalGate,
+    has_offer: bool,
 ) -> R<AuthStatus> {
     let state = app.state::<AppState>();
     let mode = auth.mode;
@@ -905,26 +1153,27 @@ async fn authorize(
         if !advertised {
             return Ok(AuthStatus::Rejected);
         }
-        let (dto, reply) = state.approval_checked(
-            peer.clone(),
+        return request_approval_with_gate(
+            &state,
+            approvals,
+            peer,
             host_generation,
-            auth.can_remember(),
-            auth.view_only,
+            has_offer,
+            auth,
+            stream,
+            outcome,
             |peer| admit_inbound(app, peer),
-        )?;
-        if let Some(w) = app.get_webview_window("main") {
-            let _ = w.show();
-            let _ = w.unminimize();
-            let _ = w.set_focus();
-        }
-        let result = match app.emit_to("main", "tailnet://approval-requested", &dto) {
-            Ok(()) => approval_reply(stream, reply).await,
-            Err(_) => Err("Approval unavailable".into()),
-        };
-        if result.is_err() {
-            let _ = state.respond_approval(&dto.request_id, false, false);
-        }
-        return Ok(outcome.approval(auth, result?));
+            |dto| {
+                if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.show();
+                    let _ = w.unminimize();
+                    let _ = w.set_focus();
+                }
+                app.emit_to("main", "tailnet://approval-requested", dto)
+                    .map_err(|_| "Approval unavailable".into())
+            },
+        )
+        .await;
     }
     if !matches!(
         mode,
@@ -1040,6 +1289,50 @@ pub(crate) fn sign_in_settings_hold(
     Ok((hosting, unchanged))
 }
 
+/// Post-authentication admission decision evaluated once after refreshed peer
+/// policy, desktop availability, expiry, and hosting checks complete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PostAuthAction {
+    Proceed,
+    DesktopUnavailable,
+    Reject,
+}
+
+fn post_auth_action(
+    status: AuthStatus,
+    policy_still_ok: bool,
+    desktop_default: bool,
+    restricted: bool,
+    expired: bool,
+    hosting: bool,
+) -> PostAuthAction {
+    if status == AuthStatus::Accepted && policy_still_ok && !desktop_default {
+        return PostAuthAction::DesktopUnavailable;
+    }
+    if status == AuthStatus::Accepted
+        && policy_still_ok
+        && !restricted
+        && desktop_default
+        && !expired
+        && hosting
+    {
+        PostAuthAction::Proceed
+    } else {
+        PostAuthAction::Reject
+    }
+}
+
+/// Acquires the sole host reservation slot for an authenticated non-resume
+/// sign-in. Fails closed with `DESKTOP_UNAVAILABLE` if the desktop is not
+/// `Default`, ensuring normal sign-ins never enter `open_session` with
+/// `reservation == None`.
+pub(crate) fn reserve_post_auth(state: &AppState, desktop_default: bool) -> R<Reservation> {
+    if !desktop_default {
+        return Err(DESKTOP_UNAVAILABLE.into());
+    }
+    state.reserve()
+}
+
 /// Opens the session unless the settings of its sign-in have changed. Returns the policy
 /// that its ticket has to be bound to.
 pub(crate) fn open_session(
@@ -1132,6 +1425,7 @@ impl IncomingSession<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn incoming(
     app: &AppHandle,
     host_generation: u64,
@@ -1139,7 +1433,8 @@ async fn incoming(
     peer: VerifiedPeer,
     fp: &str,
     first: WireMessage,
-    permit: tokio::sync::OwnedSemaphorePermit,
+    permit: PreAuthPermit,
+    approvals: &ApprovalGate,
 ) -> R<()> {
     let state = app.state::<AppState>();
     let WireMessage::Hello {
@@ -1348,61 +1643,12 @@ async fn incoming(
         peer: peer.clone(),
         owes_lock: false,
     };
-    let mut reservation = None;
+    let mut offer = offer;
     let mut outcome = AuthOutcome::default();
-    let status = if let Some(slot) = offer {
+    let resumes = mode == AuthMode::SessionResume;
+    let status = if resumes {
         drop(permit);
-        if mode != AuthMode::SessionResume {
-            let status = authorize(
-                app,
-                &peer,
-                host_generation,
-                pin_generation,
-                &mut auth,
-                secrets,
-                &mut stream,
-                &mut outcome,
-            )
-            .await;
-            let status = explained(&mut stream, status).await?;
-            if status == AuthStatus::Accepted
-                && query_active_input_desktop().ok() == Some(DesktopKind::Default)
-                && !peer.is_expired(now_unix()?)
-            {
-                let now = now_unix()?;
-                let taken = state.take_over_waiting(&slot, &peer, host_generation, || {
-                    store
-                        .as_ref()
-                        .is_some_and(|s| s.permits_reconnect(&client_name, now))
-                });
-                let (retired, initial) = explained(&mut stream, taken).await?;
-                if let Some(retired) = retired {
-                    owner.owes_lock = true;
-                    session_changed(app, &retired);
-                    // The same person goes on in a new session, so the PC is not locked yet.
-                    let ending = crate::state::Ending::Operator;
-                    security::waiting_session_ended(app, &peer, &retired, ending);
-                }
-                if !follows {
-                    let announced = info.monitors.clone();
-                    let (kept, same) = blocking(move || {
-                        let restored = || privacy::sizes_are_final(Duration::from_secs(3));
-                        let same =
-                            still_announced(&announced, restored, || source.list_monitors().ok());
-                        Ok((source, same))
-                    })
-                    .await?;
-                    source = kept;
-                    if let Some(answer) = too_early(same, follows, false, &client_name) {
-                        tracing::info!("connection put off, because the screens have changed");
-                        return explained(&mut stream, Err(answer.into())).await;
-                    }
-                }
-                info.session_id = initial.id.clone();
-                reservation = Some(initial);
-            }
-            status
-        } else {
+        if let Some(slot) = offer.take() {
             info.session_id = slot.id.clone();
             let accepted = crate::state::resume::retry_busy_devices(|| {
                 // A ticket without a device lease still needs this socket's
@@ -1427,12 +1673,24 @@ async fn incoming(
             } else {
                 AuthStatus::Rejected
             }
+        } else {
+            let status = authorize(
+                app,
+                &peer,
+                host_generation,
+                pin_generation,
+                &mut auth,
+                secrets,
+                &mut stream,
+                &mut outcome,
+                approvals,
+                false,
+            )
+            .await;
+            explained(&mut stream, status).await?
         }
     } else {
-        let initial = explained(&mut stream, state.reserve()).await?;
         drop(permit);
-        info.session_id = initial.id.clone();
-        reservation = Some(initial);
         let status = authorize(
             app,
             &peer,
@@ -1442,14 +1700,15 @@ async fn incoming(
             secrets,
             &mut stream,
             &mut outcome,
+            approvals,
+            offer.is_some(),
         )
         .await;
         explained(&mut stream, status).await?
     };
     merge_credential_limit(&mut info, outcome.view_only);
     // Nothing the viewer sends later can lift a limit that the credential set.
-    let view_only_cap =
-        outcome.view_only || (mode == AuthMode::SessionResume && resumes_view_only_cap);
+    let view_only_cap = outcome.view_only || (resumes && resumes_view_only_cap);
     // Approval may have taken almost the full prompt lifetime. Do not open a
     // session (including a resume) on the tags seen before authentication.
     let mut peer = peer;
@@ -1475,13 +1734,7 @@ async fn incoming(
     };
     let post_policy = admission();
     let policy_still_ok = permits(post_policy);
-    if status == AuthStatus::Accepted
-        && policy_still_ok
-        && query_active_input_desktop().ok() != Some(DesktopKind::Default)
-    {
-        // The credential was right. Do not let the viewer look for a mistake in it.
-        return explained(&mut stream, Err(DESKTOP_UNAVAILABLE.into())).await;
-    }
+    let desktop_default = query_active_input_desktop().ok() == Some(DesktopKind::Default);
     let hosting = {
         let s = state.lock()?;
         !s.disarming()
@@ -1492,22 +1745,73 @@ async fn incoming(
     let expired = peer.is_expired(now_unix()?);
     // The owner may have restricted this peer while it was authenticating.
     let restricted = !info.view_only && crate::device_access::peer_view_only(app, &peer);
-    let resumes = mode == AuthMode::SessionResume;
-    let valid = status == AuthStatus::Accepted
-        && policy_still_ok
-        && !restricted
-        && query_active_input_desktop().ok() == Some(DesktopKind::Default)
-        && !expired
-        && hosting;
-    if !valid {
-        if let Some((event, detail)) = refusal_record(policy_still_ok, status, mode) {
-            security::record_peer(app, SecurityLogBucket::Alert, event, &peer, detail);
+    match post_auth_action(
+        status,
+        policy_still_ok,
+        desktop_default,
+        restricted,
+        expired,
+        hosting,
+    ) {
+        PostAuthAction::DesktopUnavailable => {
+            // The credential was right. Do not let the viewer look for a mistake in it.
+            return explained(&mut stream, Err(DESKTOP_UNAVAILABLE.into())).await;
         }
-        let rejection =
-            outcome.rejection(status, mode, hosting, policy_still_ok, expired, restricted);
-        let answer = explained(&mut stream, rejection).await?;
-        return write(&mut stream, answer).await;
+        PostAuthAction::Reject => {
+            if let Some((event, detail)) = refusal_record(policy_still_ok, status, mode) {
+                security::record_peer(app, SecurityLogBucket::Alert, event, &peer, detail);
+            }
+            let rejection =
+                outcome.rejection(status, mode, hosting, policy_still_ok, expired, restricted);
+            let answer = explained(&mut stream, rejection).await?;
+            return write(&mut stream, answer).await;
+        }
+        PostAuthAction::Proceed => {}
     }
+    // Acquire the host reservation only after auth, refreshed policy, desktop,
+    // expiry, and hosting checks all succeed. Non-resume sign-ins always hold a
+    // `Reservation`; `None` is strictly for `SessionResume`.
+    let reservation = if resumes {
+        None
+    } else if let Some(slot) = offer {
+        let now = now_unix()?;
+        let taken = state.take_over_waiting(&slot, &peer, host_generation, || {
+            store
+                .as_ref()
+                .is_some_and(|s| s.permits_reconnect(&client_name, now))
+        });
+        let (retired, initial) = explained(&mut stream, taken).await?;
+        if let Some(retired) = retired {
+            owner.owes_lock = true;
+            session_changed(app, &retired);
+            // The same person goes on in a new session, so the PC is not locked yet.
+            let ending = crate::state::Ending::Operator;
+            security::waiting_session_ended(app, &peer, &retired, ending);
+        }
+        if !follows {
+            let announced = info.monitors.clone();
+            let (kept, same) = blocking(move || {
+                let restored = || privacy::sizes_are_final(Duration::from_secs(3));
+                let same = still_announced(&announced, restored, || source.list_monitors().ok());
+                Ok((source, same))
+            })
+            .await?;
+            source = kept;
+            if let Some(answer) = too_early(same, follows, false, &client_name) {
+                tracing::info!("connection put off, because the screens have changed");
+                return explained(&mut stream, Err(answer.into())).await;
+            }
+        }
+        if query_active_input_desktop().ok() != Some(DesktopKind::Default) {
+            return explained(&mut stream, Err(DESKTOP_UNAVAILABLE.into())).await;
+        }
+        info.session_id = initial.id.clone();
+        Some(initial)
+    } else {
+        let initial = explained(&mut stream, reserve_post_auth(&state, desktop_default)).await?;
+        info.session_id = initial.id.clone();
+        Some(initial)
+    };
     let queue = PendingReleaseQueue::for_process();
     queue.retry_pending().map_err(|e| e.to_string())?;
     queue.set_desktop_epoch(0);
@@ -1569,6 +1873,8 @@ async fn incoming(
     if opened.is_ok() {
         owner.id = Some(id.clone());
         owner.owes_lock = false;
+        approvals.clear_cooldown(&peer.peer_id);
+        approvals.supersede_pending(&state);
     }
     let policy = match opened {
         Ok(policy) => policy,
@@ -2108,7 +2414,7 @@ impl<'a> PendingControls<'a> {
             Ok(())
         })
         .await
-        .map_err(|_| "Heartbeat lost")?
+        .map_err(|_| HEARTBEAT_LOST)?
     }
 }
 
@@ -2153,11 +2459,11 @@ impl<'a> ControlIo<'a> {
         }
         let hard = self.last + HOST_IDLE;
         if Instant::now() >= hard {
-            return Err("Heartbeat lost".into());
+            return Err(HEARTBEAT_LOST.into());
         }
         timeout_at(hard, operation)
             .await
-            .map_err(|_| "Heartbeat lost")?
+            .map_err(|_| HEARTBEAT_LOST)?
     }
 
     async fn read(
@@ -4348,16 +4654,30 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn fresh_approval_during_recovery_uses_its_own_deadline() {
-        for (ttl, allow, expected) in [
-            (180, true, Some((AuthStatus::Accepted, None))),
-            (180, false, Some((AuthStatus::Rejected, None))),
-            (
-                22,
-                true,
-                Some((AuthStatus::Rejected, Some(APPROVAL_TIMED_OUT))),
-            ),
-            (180, true, None), // The viewer closes as the operator clicks.
+        #[derive(Clone, Copy, Debug)]
+        enum Action {
+            Allow,
+            Deny,
+            CloseAndClick,
+            CancelFirst,
+        }
+        use Action::*;
+
+        // Milliseconds since disconnect. The new 30 s prompt starts at +20 s.
+        let accepted = Some((AuthStatus::Accepted, None));
+        let expired = Some((AuthStatus::Rejected, Some("approvalTimedOut")));
+        for (at_ms, ttl, action, expected) in [
+            (42_000, 180, Allow, accepted),
+            (42_000, 180, Deny, Some((AuthStatus::Rejected, None))),
+            (42_000, 22, Allow, expired),
+            (42_000, 180, CloseAndClick, None),
+            (42_000, 180, CancelFirst, None),
+            (49_999, 180, Allow, accepted),
+            (50_000, 180, Allow, expired),
+            (50_001, 180, Allow, expired),
         ] {
+            let case = format!("S1 app {action:?} ttl={ttl}s at +{at_ms}ms");
+            let start = tokio::time::Instant::now();
             let state = AppState::default();
             turn_on(&state);
             let verified_peer = |ttl_secs| VerifiedPeer {
@@ -4382,6 +4702,11 @@ mod tests {
                 let _ticket = host.issue_ticket(&old, 1, None, &[]).unwrap();
                 host.wait_for_resume(&old, 1).unwrap().0
             };
+            assert_eq!(
+                lost.deadline - start,
+                Duration::from_secs(30),
+                "{case}: grace"
+            );
             tokio::time::advance(Duration::from_secs(20)).await;
             let peer = verified_peer(ttl);
             let offer = state
@@ -4392,62 +4717,122 @@ mod tests {
                 .unwrap();
             let (request, reply) = state.approval(peer.clone(), 1, false, false).unwrap();
             let (viewer, mut stream) = tokio::io::duplex(32);
-            tokio::time::advance(Duration::from_secs(10)).await;
-            let retired = state.lock().unwrap().expire_slot(&lost).unwrap();
-            assert_eq!(retired.session_id, old);
-            tokio::time::advance(Duration::from_secs(12)).await;
-            if expected.is_none() {
+            tokio::time::advance(Duration::from_millis(9_999)).await;
+            assert!(
+                state.lock().unwrap().expire_slot(&lost).is_none(),
+                "{case}: +29999ms early retirement"
+            );
+            tokio::time::advance(Duration::from_millis(1)).await;
+            let retired = state
+                .lock()
+                .unwrap()
+                .expire_slot(&lost)
+                .unwrap_or_else(|| panic!("{case}: +30s missing retirement"));
+            assert!(retired.session_id == old, "{case}: +30s wrong session");
+            let pending = state.pending_approvals().unwrap();
+            assert!(
+                matches!(pending.as_slice(), [p] if p.request_id == request.request_id),
+                "{case}: +30s prompt lost or replaced"
+            );
+            tokio::time::advance(Duration::from_millis(at_ms - 30_000)).await;
+            assert_eq!(
+                start.elapsed(),
+                Duration::from_millis(at_ms),
+                "{case}: clock"
+            );
+            let respond = |allow| {
+                state
+                    .respond_approval(&request.request_id, allow, false)
+                    .unwrap()
+            };
+            if matches!(action, CloseAndClick | CancelFirst) {
                 drop(viewer);
             }
-            let answered = state
-                .respond_approval(&request.request_id, allow, false)
-                .unwrap();
-            let result = approval_reply(&mut stream, reply).await;
-            assert!(state.pending_approvals().unwrap().is_empty());
-            assert!(!state
-                .respond_approval(&request.request_id, true, false)
-                .unwrap());
+            if !matches!(action, CancelFirst) {
+                let answered = respond(!matches!(action, Deny));
+                assert_eq!(answered, expected != expired, "{case}: click");
+            }
+            // A click or EOF must resolve on this poll, without auto-advancing time.
+            let result = tokio::select! {
+                biased;
+                result = approval_reply(&mut stream, reply) => result,
+                () = std::future::ready(()) => panic!("{case}: stalled decision"),
+            };
+            if result.is_err() {
+                // Mirror the host's EOF cleanup before the late operator click.
+                assert!(!respond(false), "{case}: cancellation");
+            }
+            assert!(
+                state.pending_approvals().unwrap().is_empty(),
+                "{case}: cleanup"
+            );
+            assert!(!respond(true), "{case}: late approval accepted");
             let Some((expected_status, reason)) = expected else {
-                assert_eq!(result.unwrap_err(), "Connection closed");
-                assert!(state.lock().unwrap().host_session().is_none());
+                assert_eq!(
+                    result.err().as_deref(),
+                    Some("Connection closed"),
+                    "{case}: EOF"
+                );
+                assert!(
+                    state.lock().unwrap().host_session().is_none(),
+                    "{case}: unexpected session"
+                );
                 continue;
             };
-            assert_eq!(answered, reason.is_none());
             let mut auth = DeviceAuth::new(AuthMode::HostApprovalPopup, false, None);
             let mut outcome = AuthOutcome::default();
-            let status = outcome.approval(&mut auth, result.unwrap());
-            assert_eq!(status, expected_status);
+            let reply = result.unwrap_or_else(|_| panic!("{case}: missing reply"));
+            let status = outcome.approval(&mut auth, reply);
+            assert_eq!(status, expected_status, "{case}: verdict");
+            assert_eq!(
+                outcome.approval_timed_out,
+                reason.is_some(),
+                "{case}: timeout"
+            );
             if status == AuthStatus::Accepted {
-                let (retired, reservation) =
-                    state.take_over_waiting(&offer, &peer, 1, || true).unwrap();
-                assert!(retired.is_none());
+                let (retired, reservation) = state
+                    .take_over_waiting(&offer, &peer, 1, || true)
+                    .unwrap_or_else(|_| panic!("{case}: takeover failed"));
+                assert!(retired.is_none(), "{case}: duplicate retirement");
                 let id = reservation.id.clone();
                 let next = session(&id, &peer);
-                open_session(&state, Some(reservation), next, 1, 0, || true).unwrap();
-                assert_ne!(id, old);
-                assert_eq!(state.lock().unwrap().host_session().unwrap().session_id, id);
+                open_session(&state, Some(reservation), next, 1, 0, || true)
+                    .unwrap_or_else(|_| panic!("{case}: activation failed"));
+                assert!(id != old, "{case}: reused session");
+                let host = state.lock().unwrap();
+                assert!(
+                    host.host_session().is_some_and(|s| s.session_id == id),
+                    "{case}: new session"
+                );
             } else {
-                let expired = peer.is_expired(peer.verified_at_unix + 22);
+                let expired = peer.is_expired(peer.verified_at_unix + (at_ms - 20_000) / 1_000);
                 let answer = outcome
                     .rejection(status, auth.mode, true, true, expired, false)
                     .unwrap();
-                assert!(matches!(
-                    answer,
-                    WireMessage::AuthResponse {
-                        status: AuthStatus::Rejected,
-                        reason: actual,
-                        session_id: None,
-                        resume_token: None,
-                        ..
-                    } if actual.as_deref() == reason
-                ));
+                assert!(
+                    matches!(
+                        answer,
+                        WireMessage::AuthResponse {
+                            status: AuthStatus::Rejected,
+                            reason: actual,
+                            session_id: None,
+                            resume_token: None,
+                            ..
+                        } if actual.as_deref() == reason
+                    ),
+                    "{case}: rejection response"
+                );
                 assert_eq!(
                     outcome
                         .rejection(status, auth.mode, true, false, expired, false)
                         .unwrap_err(),
-                    "Connection declined"
+                    "Connection declined",
+                    "{case}: policy recheck"
                 );
-                assert!(state.lock().unwrap().host_session().is_none());
+                assert!(
+                    state.lock().unwrap().host_session().is_none(),
+                    "{case}: unexpected session"
+                );
             }
         }
     }
@@ -4556,26 +4941,26 @@ mod tests {
         assert_eq!(releases.load(Ordering::SeqCst), 3);
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn view_only_during_a_desktop_switch_releases_keys_before_capture_unblocks() {
-        use tailnet_desk_input::MockInputInjector;
+    use tailnet_desk_input::MockInputInjector;
 
-        struct Keyboard(Arc<Mutex<MockInputInjector>>);
-        impl InputInjector for Keyboard {
-            fn inject(
-                &mut self,
-                event: &InputEvent,
-                monitors: &[MonitorInfo],
-                bounds: &VirtualDesktopBounds,
-            ) -> Result<(), InputError> {
-                self.0.lock().unwrap().inject(event, monitors, bounds)
-            }
-
-            fn release_all_stuck_keys(&mut self) -> Result<usize, InputError> {
-                self.0.lock().unwrap().release_all_stuck_keys()
-            }
+    struct Keyboard(Arc<Mutex<MockInputInjector>>);
+    impl InputInjector for Keyboard {
+        fn inject(
+            &mut self,
+            event: &InputEvent,
+            monitors: &[MonitorInfo],
+            bounds: &VirtualDesktopBounds,
+        ) -> Result<(), InputError> {
+            self.0.lock().unwrap().inject(event, monitors, bounds)
         }
 
+        fn release_all_stuck_keys(&mut self) -> Result<usize, InputError> {
+            self.0.lock().unwrap().release_all_stuck_keys()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn view_only_during_a_desktop_switch_releases_keys_before_capture_unblocks() {
         let key = |scancode, pressed| InputEvent::Key {
             scancode,
             extended: false,
@@ -4621,6 +5006,108 @@ mod tests {
         read.await.unwrap();
         assert_eq!(commands.try_recv().unwrap(), restrict);
         assert_eq!(keyboard.lock().unwrap().events, released);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_paste_cannot_cross_a_pause_and_view_only_downgrade() {
+        let key = |scancode, pressed| InputEvent::Key {
+            scancode,
+            extended: false,
+            pressed,
+            virtual_key: None,
+        };
+        let mut info = sample_info();
+        info.capabilities.push(EXT_DESKTOP_STATE.into());
+        let keyboard = Arc::new(Mutex::new(MockInputInjector::new()));
+        let gate = open_gate();
+        let commits = PendingCommits::default();
+        let refresh = AtomicBool::new(false);
+        let (mut tx, mut rx) = tokio::io::duplex(4096);
+        let (ctl, mut commands) = mpsc::channel(2);
+        let (responses, mut replies) = mpsc::channel(2);
+        let read = read_session_controls(
+            &mut rx,
+            &info,
+            ctl,
+            HostSessionGuard::new(Keyboard(keyboard.clone())),
+            || true,
+            gate.clone(),
+            None,
+            &refresh,
+            &commits,
+            Some(&responses),
+        );
+        tokio::pin!(read);
+        let tick = Duration::from_millis(1);
+        write(&mut tx, WireMessage::Input(key(0x1d, true)))
+            .await
+            .unwrap();
+        assert!(timeout(tick, &mut read).await.is_err());
+        assert_eq!(keyboard.lock().unwrap().events, [key(0x1d, true)]);
+
+        let mut commit = commits.begin();
+        let restrict = ControlCommand::SetViewOnly { view_only: true };
+        for message in [
+            WireMessage::Input(key(0x2f, true)),
+            WireMessage::SessionControl(restrict.clone()),
+            WireMessage::AckState { epoch: 1 },
+            WireMessage::Input(key(0x1e, true)),
+            WireMessage::Ping { timestamp_ms: 5 },
+        ] {
+            write(&mut tx, message).await.unwrap();
+        }
+        assert!(timeout(tick, &mut read).await.is_err());
+        assert!(commands.is_empty());
+        assert_eq!(keyboard.lock().unwrap().events, [key(0x1d, true)]);
+
+        // Reopen before the successful write completes. Only the old generation is barred.
+        gate.set(true);
+        gate.set(false);
+        commit.written();
+        drop(commit);
+        assert!(timeout(tick, &mut read).await.is_err());
+        assert_eq!(commands.try_recv().unwrap(), restrict);
+        assert_eq!(
+            replies.try_recv().unwrap(),
+            WireMessage::Pong { timestamp_ms: 5 }
+        );
+        // Check before disconnect or guard teardown can release Ctrl.
+        assert_eq!(
+            keyboard.lock().unwrap().events,
+            [key(0x1d, true), key(0x1d, false)]
+        );
+    }
+
+    #[tokio::test]
+    async fn pre_downgrade_ticket_can_resume_only_as_viewer() {
+        for view_only in [false, true] {
+            let state = AppState::default();
+            turn_on(&state);
+            let peer = VerifiedPeer {
+                tailnet_name: "net".into(),
+                ..crate::transport::test_peer()
+            };
+            let reservation = state.reserve().unwrap();
+            let id = reservation.id.clone();
+            let mut session = crate::transport::test_session();
+            session.info.session_id.clone_from(&id);
+            session.peer = Some(peer.clone());
+            session.host_auth_mode = Some(AuthMode::HostApprovalPopup);
+            reservation.activate_host(session, 1, None).unwrap();
+            let mut host = state.lock().unwrap();
+            let token = host.issue_ticket(&id, 1, None, &[]).unwrap();
+            host.update_host_view_only(&id, true, || false)
+                .unwrap()
+                .unwrap();
+            let (slot, mut info) = host.wait_for_resume(&id, 1).unwrap();
+            assert_eq!(slot.restored_view(), (true, false));
+            info.view_only = view_only;
+            assert_eq!(
+                host.consume_ticket(&slot, &peer, 1, &info, &[], Some(&token))
+                    .unwrap(),
+                view_only
+            );
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -7547,5 +8034,422 @@ mod tests {
         assert!(!state.pending_device_reset.load(Ordering::Acquire));
         assert_eq!(logged(), 1);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn approval_popup_wait_does_not_block_owner_signin_and_is_superseded() {
+        let state = AppState::default();
+        turn_on(&state);
+        let pin_gen = state.begin_pin(true).unwrap();
+        let scope = state.lock().unwrap().host.as_ref().unwrap().scope.clone();
+        state
+            .lock()
+            .unwrap()
+            .commit_pin(
+                pin_gen,
+                scope,
+                tailnet_desk_tailnet::PinCredential::from_pin("849271").unwrap(),
+            )
+            .unwrap();
+        let pin_gen = state.lock().unwrap().pin_generation;
+        let approvals = ApprovalGate::default();
+        let attacker = VerifiedPeer {
+            peer_id: "peer-attacker".into(),
+            tailnet_name: "net".into(),
+            ..crate::transport::test_peer()
+        };
+        let owner = VerifiedPeer {
+            peer_id: "peer-owner".into(),
+            tailnet_name: "net".into(),
+            tailscale_ip: std::net::Ipv4Addr::new(100, 64, 0, 50),
+            ..crate::transport::test_peer()
+        };
+
+        let (_attacker_tx, mut attacker_rx) = tokio::io::duplex(32);
+        let mut attacker_auth = DeviceAuth::new(AuthMode::HostApprovalPopup, false, None);
+        let mut attacker_outcome = AuthOutcome::default();
+        let waiting = request_approval_with_gate(
+            &state,
+            &approvals,
+            &attacker,
+            1,
+            false,
+            &mut attacker_auth,
+            &mut attacker_rx,
+            &mut attacker_outcome,
+            |_| Some(EffectiveInboundPolicy::Normal),
+            |_| Ok(()),
+        );
+        tokio::pin!(waiting);
+        tokio::select! {
+            biased;
+            _ = &mut waiting => panic!("attacker approval should stay pending"),
+            () = std::future::ready(()) => {}
+        }
+        assert_eq!(state.pending_approvals().unwrap().len(), 1);
+
+        // Owner signing in with PIN/unattended credentials must NOT be blocked
+        // by "Session busy" / "Host already connected" while attacker sits in popup.
+        let reservation = state
+            .reserve()
+            .expect("unapproved popup wait must not occupy reservation slot");
+        let mut owner_session = crate::transport::test_session();
+        owner_session.info.session_id = reservation.id.clone();
+        owner_session.peer = Some(owner.clone());
+        owner_session.host_auth_mode = Some(AuthMode::UnattendedPin);
+        open_session(&state, Some(reservation), owner_session, 1, pin_gen, || {
+            true
+        })
+        .expect("owner session activation must succeed");
+        approvals.supersede_pending(&state);
+
+        assert!(state.pending_approvals().unwrap().is_empty());
+        let err = waiting.await.unwrap_err();
+        assert_eq!(err, "Host already connected");
+        assert!(state.lock().unwrap().host_session().is_some());
+
+        // Superseding must not penalize the peer with a denial cooldown once host is free.
+        state.disconnect_host().unwrap();
+        assert!(approvals
+            .begin(&attacker.peer_id, Duration::from_secs(30), Instant::now())
+            .is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn approval_requests_enforce_dedup_and_escalating_cooldown_on_deny_timeout_cancel() {
+        let state = AppState::default();
+        turn_on(&state);
+        let approvals = ApprovalGate::default();
+        let attacker = VerifiedPeer {
+            peer_id: "peer-spammer".into(),
+            tailnet_name: "net".into(),
+            ..crate::transport::test_peer()
+        };
+        let friend = VerifiedPeer {
+            peer_id: "peer-friend".into(),
+            tailnet_name: "net".into(),
+            tailscale_ip: std::net::Ipv4Addr::new(100, 64, 0, 77),
+            ..crate::transport::test_peer()
+        };
+
+        // 1) Concurrent duplicate request from same peer is rate-limited without adding a second prompt.
+        let (_a1_tx, mut a1_rx) = tokio::io::duplex(32);
+        let mut auth1 = DeviceAuth::new(AuthMode::HostApprovalPopup, false, None);
+        let mut out1 = AuthOutcome::default();
+        let req1 = request_approval_with_gate(
+            &state,
+            &approvals,
+            &attacker,
+            1,
+            false,
+            &mut auth1,
+            &mut a1_rx,
+            &mut out1,
+            |_| Some(EffectiveInboundPolicy::Normal),
+            |_| Ok(()),
+        );
+        tokio::pin!(req1);
+        tokio::select! {
+            biased;
+            _ = &mut req1 => panic!("first request should stay pending"),
+            () = std::future::ready(()) => {}
+        }
+
+        let (_a2_tx, mut a2_rx) = tokio::io::duplex(32);
+        let mut auth2 = DeviceAuth::new(AuthMode::HostApprovalPopup, false, None);
+        let mut out2 = AuthOutcome::default();
+        let dup_status = request_approval_with_gate(
+            &state,
+            &approvals,
+            &attacker,
+            1,
+            false,
+            &mut auth2,
+            &mut a2_rx,
+            &mut out2,
+            |_| Some(EffectiveInboundPolicy::Normal),
+            |_| Ok(()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(dup_status, AuthStatus::RateLimited);
+        assert!(out2.retry_after_secs.is_some_and(|s| s >= 1));
+        assert_eq!(state.pending_approvals().unwrap().len(), 1);
+
+        // 2) Operator denies -> 30s cooldown.
+        let req_id = state.pending_approvals().unwrap()[0].request_id.clone();
+        assert!(state.respond_approval(&req_id, false, false).unwrap());
+        assert_eq!(req1.await.unwrap(), AuthStatus::Rejected);
+
+        let (_tx, mut rx) = tokio::io::duplex(32);
+        let mut auth = DeviceAuth::new(AuthMode::HostApprovalPopup, false, None);
+        let mut out = AuthOutcome::default();
+        assert_eq!(
+            request_approval_with_gate(
+                &state,
+                &approvals,
+                &attacker,
+                1,
+                false,
+                &mut auth,
+                &mut rx,
+                &mut out,
+                |_| Some(EffectiveInboundPolicy::Normal),
+                |_| Ok(()),
+            )
+            .await
+            .unwrap(),
+            AuthStatus::RateLimited
+        );
+        assert_eq!(out.retry_after_secs, Some(30));
+
+        // Unrelated peer is not affected by attacker's cooldown.
+        let (_f_tx, mut f_rx) = tokio::io::duplex(32);
+        let mut f_auth = DeviceAuth::new(AuthMode::HostApprovalPopup, false, None);
+        let mut f_out = AuthOutcome::default();
+        let friend_req = request_approval_with_gate(
+            &state,
+            &approvals,
+            &friend,
+            1,
+            false,
+            &mut f_auth,
+            &mut f_rx,
+            &mut f_out,
+            |_| Some(EffectiveInboundPolicy::Normal),
+            |_| Ok(()),
+        );
+        tokio::pin!(friend_req);
+        tokio::select! {
+            biased;
+            _ = &mut friend_req => panic!("friend request should be pending"),
+            () = std::future::ready(()) => {}
+        }
+        let friend_id = state.pending_approvals().unwrap()[0].request_id.clone();
+        assert!(state.respond_approval(&friend_id, true, false).unwrap());
+        assert_eq!(friend_req.await.unwrap(), AuthStatus::Accepted);
+
+        // 3) Advance 30s -> attacker allowed again; timeout escalates cooldown to 60s.
+        tokio::time::advance(Duration::from_secs(30)).await;
+        let (_t_tx, mut t_rx) = tokio::io::duplex(32);
+        let mut t_auth = DeviceAuth::new(AuthMode::HostApprovalPopup, false, None);
+        let mut t_out = AuthOutcome::default();
+        {
+            let timed_out = request_approval_with_gate(
+                &state,
+                &approvals,
+                &attacker,
+                1,
+                false,
+                &mut t_auth,
+                &mut t_rx,
+                &mut t_out,
+                |_| Some(EffectiveInboundPolicy::Normal),
+                |_| Ok(()),
+            );
+            tokio::pin!(timed_out);
+            tokio::select! {
+                biased;
+                _ = &mut timed_out => panic!("timeout request should stay pending initially"),
+                () = std::future::ready(()) => {}
+            }
+            tokio::time::advance(Duration::from_secs(31)).await;
+            assert_eq!(timed_out.await.unwrap(), AuthStatus::Rejected);
+        }
+        assert!(t_out.approval_timed_out);
+
+        let (_tx2, mut rx2) = tokio::io::duplex(32);
+        let mut auth_r2 = DeviceAuth::new(AuthMode::HostApprovalPopup, false, None);
+        let mut out_r2 = AuthOutcome::default();
+        assert_eq!(
+            request_approval_with_gate(
+                &state,
+                &approvals,
+                &attacker,
+                1,
+                false,
+                &mut auth_r2,
+                &mut rx2,
+                &mut out_r2,
+                |_| Some(EffectiveInboundPolicy::Normal),
+                |_| Ok(()),
+            )
+            .await
+            .unwrap(),
+            AuthStatus::RateLimited
+        );
+        assert_eq!(out_r2.retry_after_secs, Some(60));
+
+        // 4) Advance 60s -> client cancel (EOF) escalates cooldown to 120s.
+        tokio::time::advance(Duration::from_secs(60)).await;
+        let (c_tx, mut c_rx) = tokio::io::duplex(32);
+        drop(c_tx);
+        let mut c_auth = DeviceAuth::new(AuthMode::HostApprovalPopup, false, None);
+        let mut c_out = AuthOutcome::default();
+        assert_eq!(
+            request_approval_with_gate(
+                &state,
+                &approvals,
+                &attacker,
+                1,
+                false,
+                &mut c_auth,
+                &mut c_rx,
+                &mut c_out,
+                |_| Some(EffectiveInboundPolicy::Normal),
+                |_| Ok(()),
+            )
+            .await
+            .unwrap_err(),
+            CONNECTION_CLOSED
+        );
+
+        let (_tx3, mut rx3) = tokio::io::duplex(32);
+        let mut auth_r3 = DeviceAuth::new(AuthMode::HostApprovalPopup, false, None);
+        let mut out_r3 = AuthOutcome::default();
+        assert_eq!(
+            request_approval_with_gate(
+                &state,
+                &approvals,
+                &attacker,
+                1,
+                false,
+                &mut auth_r3,
+                &mut rx3,
+                &mut out_r3,
+                |_| Some(EffectiveInboundPolicy::Normal),
+                |_| Ok(()),
+            )
+            .await
+            .unwrap(),
+            AuthStatus::RateLimited
+        );
+        assert_eq!(out_r3.retry_after_secs, Some(120));
+
+        // 5) Advance 120s -> Allow clears strikes so a subsequent deny starts back at 30s.
+        tokio::time::advance(Duration::from_secs(120)).await;
+        let (_ok_tx, mut ok_rx) = tokio::io::duplex(32);
+        let mut ok_auth = DeviceAuth::new(AuthMode::HostApprovalPopup, false, None);
+        let mut ok_out = AuthOutcome::default();
+        let allow_req = request_approval_with_gate(
+            &state,
+            &approvals,
+            &attacker,
+            1,
+            false,
+            &mut ok_auth,
+            &mut ok_rx,
+            &mut ok_out,
+            |_| Some(EffectiveInboundPolicy::Normal),
+            |_| Ok(()),
+        );
+        tokio::pin!(allow_req);
+        tokio::select! {
+            biased;
+            _ = &mut allow_req => panic!("allow request should wait for operator"),
+            () = std::future::ready(()) => {}
+        }
+        let allow_id = state.pending_approvals().unwrap()[0].request_id.clone();
+        assert!(state.respond_approval(&allow_id, true, false).unwrap());
+        assert_eq!(allow_req.await.unwrap(), AuthStatus::Accepted);
+
+        // Next strike resets to 30s base.
+        assert_eq!(
+            approvals.record_strike(&attacker.peer_id, Instant::now()),
+            30
+        );
+    }
+
+    #[test]
+    fn inapp_preauth_limiter_and_early_tag_policy_block_do_not_starve_other_peers() {
+        use std::net::{IpAddr, Ipv4Addr};
+        let preauth = PreAuthLimiter::default();
+        let attacker_ip = IpAddr::V4(Ipv4Addr::new(100, 64, 0, 88));
+        let owner_ip = IpAddr::V4(Ipv4Addr::new(100, 64, 0, 12));
+
+        let mut held = Vec::new();
+        for _ in 0..4 {
+            if let Some(permit) = preauth.try_acquire(attacker_ip) {
+                held.push(permit);
+            }
+        }
+        assert_eq!(
+            held.len(),
+            tailnet_desk_tailnet::DEFAULT_PREAUTH_PER_IP_LIMIT
+        );
+        let owner_permit = preauth
+            .try_acquire(owner_ip)
+            .expect("owner must not be starved by attacker idle sockets");
+        drop(owner_permit);
+        drop(held);
+        assert_eq!(
+            preauth.available_global(),
+            tailnet_desk_tailnet::DEFAULT_PREAUTH_GLOBAL_LIMIT
+        );
+    }
+
+    #[test]
+    fn post_auth_reservation_handles_transient_and_persistent_non_default_desktop() {
+        let state = AppState::default();
+        turn_on(&state);
+        let pin_gen = state.begin_pin(true).unwrap();
+        let scope = state.lock().unwrap().host.as_ref().unwrap().scope.clone();
+        state
+            .lock()
+            .unwrap()
+            .commit_pin(
+                pin_gen,
+                scope,
+                tailnet_desk_tailnet::PinCredential::from_pin("849271").unwrap(),
+            )
+            .unwrap();
+        let pin_gen = state.lock().unwrap().pin_generation;
+
+        // 1) Persistent non-Default desktop with valid auth + policy fails closed
+        // with DESKTOP_UNAVAILABLE and never occupies the reservation slot.
+        assert_eq!(
+            post_auth_action(AuthStatus::Accepted, true, false, false, false, true),
+            PostAuthAction::DesktopUnavailable
+        );
+        assert_eq!(
+            reserve_post_auth(&state, false).err().as_deref(),
+            Some(DESKTOP_UNAVAILABLE)
+        );
+        // The host slot must remain free for a subsequent valid sign-in.
+        assert!(state.reserve().is_ok());
+
+        // 2) Blocked policy or failed auth on non-Default desktop rejects without
+        // leaking desktop state or acting as a credential oracle.
+        assert_eq!(
+            post_auth_action(AuthStatus::Accepted, false, false, false, false, true),
+            PostAuthAction::Reject
+        );
+        assert_eq!(
+            post_auth_action(AuthStatus::Rejected, true, false, false, false, true),
+            PostAuthAction::Reject
+        );
+
+        // 3) Transient non-Default desktop right after auth that returns to Default
+        // before post-auth commit proceeds and acquires a real Reservation instead
+        // of falling into `open_session(..., None, ...)` with an empty session_id.
+        let mut stale_session = crate::transport::test_session();
+        stale_session.info.session_id.clear();
+        stale_session.host_auth_mode = Some(AuthMode::UnattendedPin);
+        assert_eq!(
+            open_session(&state, None, stale_session, 1, pin_gen, || true).unwrap_err(),
+            "Session cancelled"
+        );
+
+        assert_eq!(
+            post_auth_action(AuthStatus::Accepted, true, true, false, false, true),
+            PostAuthAction::Proceed
+        );
+        let reservation = reserve_post_auth(&state, true).unwrap();
+        assert!(!reservation.id.is_empty());
+        let mut session = crate::transport::test_session();
+        session.info.session_id = reservation.id.clone();
+        session.host_auth_mode = Some(AuthMode::UnattendedPin);
+        open_session(&state, Some(reservation), session, 1, pin_gen, || true).unwrap();
+        assert!(state.lock().unwrap().host_session().is_some());
     }
 }

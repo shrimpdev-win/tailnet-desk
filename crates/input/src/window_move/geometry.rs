@@ -990,6 +990,31 @@ mod tests {
     }
 
     #[test]
+    fn minimum_height_after_dpi_change_respects_the_workspace_bottom() {
+        let source = screen(rect(0, 0, 1920, 1040), 120);
+        let destination = Screen {
+            origin: POINT { x: -1920, y: -1080 },
+            ..screen(rect(-1864, -1024, 0, 0), 168)
+        };
+        // The top taskbar puts the workspace bottom at -56, not screen y = 0.
+        let restore = rect(-756, -476, -56, -56);
+        let landing = rect(-1920, -1080, -1420, -780);
+        assert_eq!(destination.maximized_landing(source, restore), Ok(landing));
+
+        // At 175% the 500x300 landing grows to 700x420. Only the minimum
+        // height changes further; 14px can be a DWM border, 15px cannot.
+        let actual = |height| rect(-1864, -1024, -1164, -1024 + height);
+        assert_eq!(
+            destination.maximize_restore(restore, landing, actual(434)),
+            restore
+        );
+        assert_eq!(
+            destination.maximize_restore(restore, landing, actual(435)),
+            landing
+        );
+    }
+
+    #[test]
     fn maximized_landing_guards_same_dpi_foreign_and_mixed_dpi_bounds() {
         let monitor = Screen {
             origin: POINT { x: -1920, y: 0 },

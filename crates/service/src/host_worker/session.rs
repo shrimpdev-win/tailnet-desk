@@ -34,6 +34,7 @@ use tailnet_desk_input::{
     clipboard_sequence, ClipboardImageData, ClipboardPayload, InputInjector, PendingReleaseQueue,
     VirtualDesktopBounds, Win32InputInjector,
 };
+use tailnet_desk_protocol::recovery::*;
 use tailnet_desk_protocol::{
     clipboard_answer, decode_frame_header_with_flags, decode_pre_auth_wire_message,
     decode_wire_message, encode_wire_message, is_clipboard_image_frame, is_forbidden_key_chord,
@@ -58,23 +59,8 @@ use zeroize::{Zeroize, Zeroizing};
 pub(super) const HOST_SOFT_IDLE: Duration = Duration::from_secs(3);
 pub(super) const HOST_IDLE: Duration = Duration::from_secs(30);
 const MAX_CONTROL_READ_BYTES: usize = 2_500_000;
-const PEER_UNAVAILABLE: &str = "Peer verification unavailable";
 
 pub(super) use crate::now_unix;
-
-pub(super) fn is_transient_error(error: &str) -> bool {
-    matches!(
-        error,
-        "Connection closed"
-            | "Truncated frame"
-            | "Send failed"
-            | "Send timeout"
-            | "Heartbeat lost"
-            | PEER_UNAVAILABLE
-            | "Frame timeout"
-            | "Frame send failed"
-    )
-}
 
 pub(crate) fn is_desktop_controllable(desktop: DesktopKind, allow_uac: bool) -> bool {
     match desktop {
@@ -108,7 +94,7 @@ async fn read_raw_header(
     reader
         .read_exact(&mut raw)
         .await
-        .map_err(|_| "Connection closed".to_owned())?;
+        .map_err(|_| CONNECTION_CLOSED.to_owned())?;
     Ok(raw)
 }
 
@@ -173,7 +159,7 @@ async fn read_body(
     reader
         .read_exact(&mut data[FRAME_HEADER_LEN..])
         .await
-        .map_err(|_| "Truncated frame".to_owned())?;
+        .map_err(|_| TRUNCATED_FRAME.to_owned())?;
     Ok(packet)
 }
 
@@ -218,7 +204,7 @@ async fn discard_body(
         reader
             .read_exact(&mut scratch[..n])
             .await
-            .map_err(|_| "Truncated frame".to_owned())?;
+            .map_err(|_| TRUNCATED_FRAME.to_owned())?;
         size -= n;
     }
     Ok(())
@@ -306,8 +292,8 @@ pub(super) async fn write_raw_frame(
         writer.flush().await
     })
     .await
-    .map_err(|_| "Send timeout".to_owned())?
-    .map_err(|_| "Send failed".to_owned())
+    .map_err(|_| SEND_TIMEOUT.to_owned())?
+    .map_err(|_| SEND_FAILED.to_owned())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -930,6 +916,13 @@ impl SessionShared {
     }
 
     #[cfg(test)]
+    pub(super) fn set_share_clipboard(&self, share: bool) {
+        let mut opts = self.worker_state.options();
+        opts.share_clipboard_to_viewer = share;
+        self.worker_state.set_options(opts);
+    }
+
+    #[cfg(test)]
     pub(super) fn set_view_only(&self, view_only: bool) -> bool {
         self.apply_view(
             view_only,
@@ -966,6 +959,7 @@ impl SessionShared {
                     if view_only {
                         self.privacy.invalidate_vdd();
                     }
+                    inner.clipboard_baseline = None;
                     self.privacy.invalidate_clipboard();
                 }
                 inner.view_only = view_only;
@@ -1127,7 +1121,11 @@ impl SessionShared {
             && is_desktop_controllable(desktop, allow_uac)
         {
             let resume = inner.desktop_held;
-            let initial = resume && !inner.layout_pause && initial_share;
+            let initial = resume
+                && !inner.layout_pause
+                && initial_share
+                && !inner.view_only
+                && !self.view_only_capped();
             inner.desktop_held = false;
             inner.layout_pause = false;
             if initial && self.clipboard_grant_current(grant) {
@@ -1249,6 +1247,8 @@ impl SessionShared {
         let enabled = self.shares_clipboard();
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let eligible = enabled
+            && !inner.view_only
+            && !self.view_only_capped()
             && !self.privacy.paused()
             && inner.active_desktop == DesktopKind::Default
             && self.clipboard_epoch() == epoch;
@@ -1260,7 +1260,10 @@ impl SessionShared {
     }
 
     fn shares_clipboard(&self) -> bool {
-        self.options().share_clipboard_to_viewer && self.has_ext(EXT_CLIPBOARD_SYNC)
+        !self.is_view_only()
+            && !self.view_only_capped()
+            && self.options().share_clipboard_to_viewer
+            && self.has_ext(EXT_CLIPBOARD_SYNC)
     }
 
     pub(super) fn allows_clipboard_send(&self, expected_epoch: u64) -> bool {
@@ -1270,6 +1273,7 @@ impl SessionShared {
     pub(super) fn allows_clipboard_receive(&self, expected_epoch: u64) -> bool {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         !inner.view_only
+            && !self.view_only_capped()
             && !self.scope_held()
             && !inner.desktop_held
             && inner.active_desktop == DesktopKind::Default
@@ -2439,7 +2443,7 @@ impl ControlIo<'_> {
     async fn release(&mut self) -> Result<(), String> {
         let _ = timeout_at(self.last + HOST_IDLE, self.input.release_all())
             .await
-            .map_err(|_| "Heartbeat lost")?;
+            .map_err(|_| HEARTBEAT_LOST)?;
         self.released = true;
         Ok(())
     }
@@ -2461,11 +2465,11 @@ impl ControlIo<'_> {
         }
         let hard = self.last + HOST_IDLE;
         if Instant::now() >= hard {
-            return Err("Heartbeat lost".into());
+            return Err(HEARTBEAT_LOST.into());
         }
         timeout_at(hard, operation)
             .await
-            .map_err(|_| "Heartbeat lost")?
+            .map_err(|_| HEARTBEAT_LOST)?
     }
 
     async fn reply(&mut self, message: WireMessage) -> Result<(), String> {
@@ -2948,8 +2952,10 @@ async fn control_loop(
                 }
                 let admitted = if held || current.desktop != DesktopKind::Default {
                     Err(QueueError::Closed)
+                } else if let Some(clip_epoch) = shared.clipboard_watch_epoch() {
+                    clipboard.serve_pull(clip_epoch, asked, allow_clip_img)
                 } else {
-                    clipboard.serve_pull(shared.clipboard_epoch(), asked, allow_clip_img)
+                    Err(QueueError::Closed)
                 };
                 if let Some(answer) = clipboard_refusal(admitted) {
                     shared.refusals.pull(asked, answer);
@@ -3645,7 +3651,7 @@ async fn verify_with_retry<F: Future<Output = Result<VerifiedPeer, TailnetError>
             }
             Err(_) if !allow_grace() => return Err("Connection declined".into()),
             Err(TailnetError::TailscaleTimeout) => slow = true,
-            Err(e) if e.is_offline_peer(peer) => return Err("Connection closed".into()),
+            Err(e) if e.is_offline_peer(peer) => return Err(CONNECTION_CLOSED.into()),
             Err(e) if !is_transient_error(verification_error(&e)) => {
                 return Err("Peer identity changed".into())
             }
@@ -4079,10 +4085,10 @@ pub(super) fn clipboard_fixture_with_desktop_state(
     let mut extensions = vec![EXT_CLIPBOARD_SYNC.into(), EXT_CLIPBOARD_IMAGE.into()];
     if desktop_state {
         extensions.push(EXT_DESKTOP_STATE.into());
-        let mut options = worker_state.options();
-        options.share_clipboard_to_viewer = share;
-        worker_state.set_options(options);
     }
+    let mut options = worker_state.options();
+    options.share_clipboard_to_viewer = share;
+    worker_state.set_options(options);
     let shared = SessionShared::new(
         "sess-1".into(),
         peer,
@@ -5009,6 +5015,34 @@ mod tests {
     }
 
     #[test]
+    fn service_recovery_rejects_viewer_only_failures_and_host_denials() {
+        for failure in [
+            "Connection closed",
+            "Truncated frame",
+            "Send failed",
+            "Send timeout",
+            "Heartbeat lost",
+            "Peer verification unavailable",
+            "Frame timeout",
+            "Frame send failed",
+        ] {
+            assert!(is_transient_error(failure), "{failure}");
+        }
+        for terminal in [
+            "Host restarting",
+            "Monitor subscription timed out",
+            "Connection declined",
+            "approvalTimedOut",
+            "Control withdrawn",
+            "Peer expired",
+            "Peer verification unavailable: identity changed",
+            "",
+        ] {
+            assert!(!is_transient_error(terminal), "{terminal}");
+        }
+    }
+
+    #[test]
     fn input_start_failure_ends_session_without_resume_grace() {
         let (shared, dir) = clipboard_fixture();
         let epoch = shared.clipboard_epoch();
@@ -5922,6 +5956,168 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_paste_cannot_cross_a_pause_and_view_only_downgrade() {
+        let (mut session, dir, _console) = control_fixture();
+        session.extensions.push(EXT_DESKTOP_STATE.into());
+        let shared = Arc::new(session);
+        let (worker, _jobs) = super::super::clipboard::HeldJobs::worker(&shared);
+        let commits = worker.commits().clone();
+        let (layout, snapshot) =
+            watch::channel(Arc::new(SessionSnapshot::initial(sample_monitors(), false)));
+        let (tx, mut jobs) = mpsc::channel(4);
+        let (ctl, mut commands) = mpsc::channel(2);
+        let (responses, mut replies) = mpsc::channel(2);
+        let (mut viewer, mut reader) = tokio::io::duplex(4096);
+        let keys = PasteKeys::default();
+        let read = read_session_controls(
+            &mut reader,
+            shared.clone(),
+            ctl,
+            InputActor {
+                tx,
+                allow_uac: Arc::default(),
+                paste_keys: keys.clone(),
+            },
+            responses,
+            snapshot,
+            Arc::new(worker),
+            mpsc::channel(1).0,
+            super::super::video::CaptureRefresh::for_test(),
+        );
+        tokio::pin!(read);
+        let mut send = async |message| {
+            let frame = encode_wire_message(&message).unwrap();
+            viewer.write_all(&frame).await.unwrap();
+        };
+        let key = |scancode, pressed| InputEvent::Key {
+            scancode,
+            extended: false,
+            pressed,
+            virtual_key: None,
+        };
+        let tick = Duration::from_millis(1);
+        send(WireMessage::Input(key(0x1d, true))).await;
+        assert!(timeout(tick, &mut read).await.is_err());
+        let InputJob::Inject {
+            event,
+            snapshot,
+            bounds,
+            reply,
+        } = jobs.try_recv().unwrap()
+        else {
+            panic!("expected Ctrl down");
+        };
+        assert_eq!(event, key(0x1d, true));
+        let mut keyboard = tailnet_desk_input::MockInputInjector::new();
+        keyboard
+            .inject(&event, &snapshot.monitors, &bounds)
+            .unwrap();
+        keys.tried(&event, true);
+        reply.send(Ok(())).unwrap();
+
+        let mut commit = commits.begin();
+        let restrict = ControlCommand::SetViewOnly { view_only: true };
+        send(WireMessage::Input(key(0x2f, true))).await;
+        send(WireMessage::SessionControl(restrict.clone())).await;
+        send(WireMessage::Input(key(0x1e, true))).await;
+        assert!(timeout(tick, &mut read).await.is_err());
+        assert!(jobs.is_empty() && commands.is_empty());
+        shared.privacy.set(true);
+        shared.privacy.set(false);
+        commit.written();
+        drop(commit);
+        assert!(timeout(tick, &mut read).await.is_err());
+        let InputJob::ReleaseAll { reply } = jobs.try_recv().unwrap() else {
+            panic!("pending input reached the actor before release");
+        };
+        assert!(commands.is_empty());
+        let released = keyboard.release_all_stuck_keys().unwrap();
+        assert_eq!(keyboard.events, [key(0x1d, true), key(0x1d, false)]);
+        keys.released();
+        reply.send(Ok(released)).unwrap();
+        assert!(timeout(tick, &mut read).await.is_err());
+        assert_eq!(commands.try_recv().unwrap().command, restrict);
+        assert!(shared.is_view_only() && jobs.is_empty());
+
+        // Only the current ACK may reopen the layout. Neither may restore control.
+        shared.apply_transition(
+            1,
+            DesktopKind::Default,
+            false,
+            false,
+            true,
+            VddPermissions::default(),
+        );
+        let mut next = SessionSnapshot::initial(sample_monitors(), false);
+        next.epoch = 1;
+        layout.send_replace(Arc::new(next));
+        for epoch in [0, 1] {
+            send(WireMessage::AckState { epoch }).await;
+            send(WireMessage::Input(key(0x1e, true))).await;
+            send(WireMessage::Ping {
+                timestamp_ms: epoch,
+            })
+            .await;
+            assert!(timeout(tick, &mut read).await.is_err());
+            assert_eq!(
+                replies.try_recv().unwrap(),
+                WireMessage::Pong {
+                    timestamp_ms: epoch
+                }
+            );
+            assert_eq!(shared.is_held(), epoch == 0);
+            assert!(shared.is_view_only() && jobs.is_empty());
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn pre_downgrade_ticket_can_resume_only_as_viewer() {
+        for view_only in [false, true] {
+            let (shared, dir, _console) = control_fixture();
+            let state = &shared.worker_state;
+            let token = state
+                .issue_resume_ticket(
+                    &shared.session_id,
+                    &shared.peer,
+                    0,
+                    false,
+                    shared.extensions.clone(),
+                    vec![],
+                    shared.codec.resume_handle(),
+                    &[],
+                    shared.temporary_vdd.clone(),
+                    Default::default(),
+                )
+                .unwrap();
+            assert!(shared.set_view_only(true));
+            let slot = state
+                .enter_resume_grace_with_desktop(
+                    &shared.session_id,
+                    DesktopKind::Default,
+                    Instant::now(),
+                )
+                .unwrap();
+            assert_eq!(state.resume_view(&slot), (true, false));
+            let (accepted, ..) = state
+                .consume_resume_ticket(
+                    &slot,
+                    &shared.peer,
+                    view_only,
+                    &shared.extensions,
+                    &[],
+                    &[],
+                    (DesktopKind::Default, None),
+                    Some(&token),
+                    false,
+                )
+                .unwrap();
+            assert_eq!(accepted, view_only);
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     #[tokio::test]
@@ -6913,11 +7109,8 @@ mod tests {
     /// still, so nothing may be typed or clicked there until it moves again.
     #[tokio::test]
     async fn no_input_reaches_a_monitor_that_is_not_captured() {
-        if query_active_input_desktop().ok() != Some(DesktopKind::Default) {
-            eprintln!("skipped: the interactive desktop is locked or unavailable");
-            return;
-        }
-        let (mut session, dir) = clipboard_fixture();
+        // The reader runs on this test thread and the actor never injects native input.
+        let (mut session, dir, _console) = control_fixture();
         session.extensions.push(EXT_QUICK_ACTION_CHORD.into());
         let shared = Arc::new(session);
         let mut monitors = sample_monitors();
@@ -7659,11 +7852,16 @@ mod tests {
     #[test]
     fn session_uac_control_honors_live_option_toggle_and_blocks_view_only() {
         let (shared, dir) = clipboard_fixture();
-        // Default ON for non-view-only sessions.
+        // Default OFF for fresh host configurations.
+        assert!(!shared.allows_uac_control());
+
+        // Explicit opt-in enables UAC control for non-view-only sessions.
+        let mut opts = shared.options();
+        opts.allow_uac_control = true;
+        shared.worker_state.set_options(opts.clone());
         assert!(shared.allows_uac_control());
 
         // Mid-session toggle OFF immediately disables UAC control.
-        let mut opts = shared.options();
         opts.allow_uac_control = false;
         shared.worker_state.set_options(opts.clone());
         assert!(!shared.allows_uac_control());
@@ -8626,6 +8824,99 @@ mod tests {
             })
         ));
         assert!(replies.try_recv().is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn view_only_session_cannot_share_or_pull_host_clipboard_even_when_enabled() {
+        // Fresh default has share_clipboard_to_viewer == false.
+        let (fresh, fresh_dir) = clipboard_fixture_with_desktop_state(false, false);
+        assert!(!fresh.options().share_clipboard_to_viewer);
+        assert_eq!(fresh.clipboard_watch_epoch(), None);
+        assert!(!fresh.allows_clipboard_send(fresh.clipboard_epoch()));
+        let _ = std::fs::remove_dir_all(fresh_dir);
+
+        // Even when share_clipboard_to_viewer == true, a view-only peer cannot read clipboard.
+        let (shared, dir) = clipboard_fixture();
+        assert!(shared.options().share_clipboard_to_viewer);
+        let ep0 = shared.clipboard_epoch();
+        assert_eq!(shared.clipboard_watch_epoch(), Some(ep0));
+        assert!(shared.allows_clipboard_send(ep0));
+
+        // Seed a baseline, then downgrade mid-session to view_only.
+        shared.inner.lock().unwrap().clipboard_baseline = Some((ep0, 77));
+        assert!(shared.set_view_only(true));
+        let ep1 = shared.clipboard_epoch();
+        assert!(ep1 > ep0, "view-only downgrade must revoke clipboard epoch");
+        assert_eq!(shared.take_clipboard_baseline(ep0), None);
+        assert_eq!(shared.take_clipboard_baseline(ep1), None);
+        assert_eq!(shared.clipboard_watch_epoch(), None);
+        assert!(!shared.allows_clipboard_send(ep0));
+        assert!(!shared.allows_clipboard_send(ep1));
+        assert!(!shared.allows_clipboard_receive(ep1));
+
+        // RequestClipboard from a view-only peer is immediately refused without queuing a read.
+        let shared = Arc::new(shared);
+        let input =
+            InputActor::spawn(false, shared.scope_held.clone(), shared.privacy.clone()).unwrap();
+        let layout = SessionSnapshot::initial(sample_monitors(), false);
+        let mut stream = Vec::new();
+        for command in [
+            ControlCommand::RequestClipboard,
+            ControlCommand::Disconnect {
+                reason: "done".into(),
+            },
+        ] {
+            stream.extend(encode_wire_message(&WireMessage::SessionControl(command)).unwrap());
+        }
+        let (_snapshot, snapshot) = watch::channel(Arc::new(layout));
+        let (tx, _replies) = mpsc::channel(4);
+        let (worker, _jobs) = super::super::clipboard::HeldJobs::worker(&shared);
+        read_session_controls(
+            &mut stream.as_slice(),
+            shared.clone(),
+            mpsc::channel(4).0,
+            input,
+            tx,
+            snapshot,
+            Arc::new(worker),
+            mpsc::channel(2).0,
+            super::super::video::CaptureRefresh::for_test(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            shared.refusals.take(),
+            Some(clipboard_answer::message(clipboard_answer::REFUSED))
+        );
+
+        // View-only session constructed from scratch also never receives clipboard.
+        let view_only_initial = SessionShared::new(
+            "sess-vo-clip".into(),
+            shared.peer.clone(),
+            vec![EXT_CLIPBOARD_SYNC.into(), EXT_CLIPBOARD_IMAGE.into()],
+            true,
+            shared.worker_state.clone(),
+            Arc::default(),
+        );
+        assert_eq!(view_only_initial.clipboard_watch_epoch(), None);
+        assert!(!view_only_initial.allows_clipboard_send(view_only_initial.clipboard_epoch()));
+        assert!(!view_only_initial.allows_clipboard_receive(view_only_initial.clipboard_epoch()));
+
+        // A view_only_capped session is also hard-blocked even with share_clipboard_to_viewer == true.
+        let capped = SessionShared::new(
+            "sess-vo-cap".into(),
+            shared.peer.clone(),
+            vec![EXT_CLIPBOARD_SYNC.into(), EXT_CLIPBOARD_IMAGE.into()],
+            false,
+            shared.worker_state.clone(),
+            Arc::default(),
+        )
+        .with_access_limits(false, true);
+        assert_eq!(capped.clipboard_watch_epoch(), None);
+        assert!(!capped.allows_clipboard_send(capped.clipboard_epoch()));
+        assert!(!capped.allows_clipboard_receive(capped.clipboard_epoch()));
+
         let _ = std::fs::remove_dir_all(dir);
     }
 }

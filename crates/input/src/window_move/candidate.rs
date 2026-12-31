@@ -98,6 +98,7 @@ fn unprotected(hwnd: HWND) -> Result<()> {
         .map_err(|_| Failed)?;
     }
     if affinity != WDA_NONE.0 {
+        tracing::info!("Window move blocked: capture restriction");
         Err(Protected)
     } else if cloaked != 0 {
         Err(NoWindow)
@@ -106,10 +107,13 @@ fn unprotected(hwnd: HWND) -> Result<()> {
     }
 }
 
-// A chat or profile window can be an independent top-level popup owned by
-// the main frame. The owner is an eligibility check, never the move target.
+// A modal dialog can disable its owner. Snapshot each link's state so a
+// modality change invalidates the selection without ever targeting the owner.
 #[derive(Default, PartialEq, Eq)]
-struct FrameOwners([HWND; 8]);
+struct FrameOwners {
+    handles: [HWND; 8],
+    disabled_mask: u8,
+}
 
 fn frame_owners(hwnd: HWND, pid: u32) -> Result<FrameOwners> {
     // SAFETY: Read-only queries. GA_ROOT excludes child controls, whereas
@@ -128,18 +132,20 @@ fn frame_owners(hwnd: HWND, pid: u32) -> Result<FrameOwners> {
         }
         let mut parent = hwnd;
         // Reject cycles and deep transient chains without allocating on each poll.
-        for index in 0..owners.0.len() {
+        for index in 0..owners.handles.len() {
             let owner = GetWindow(parent, GW_OWNER).map_err(|_| Changed)?;
             if owner == hwnd
-                || owners.0[..index].contains(&owner)
+                || owners.handles[..index].contains(&owner)
                 || Identity::read(owner)?.pid != pid
-                || !IsWindowEnabled(owner).as_bool()
             {
                 return Err(NoWindow);
             }
             application_frame(owner)?;
             unprotected(owner)?;
-            owners.0[index] = owner;
+            owners.handles[index] = owner;
+            if !IsWindowEnabled(owner).as_bool() {
+                owners.disabled_mask |= 1 << index;
+            }
             if owner == root {
                 return Ok(owners);
             }
@@ -243,7 +249,7 @@ impl Candidate {
             .poll(|| moving || in_place(self.settled.get(), || Placement::read(self.hwnd)))?;
         if Identity::read(self.hwnd)? != self.identity
             || frame_owners(self.hwnd, self.identity.pid)? != self.owners
-            || (require_foreground && !self.is_foreground())
+            || ((require_foreground || self.owners.disabled_mask != 0) && !self.is_foreground())
         {
             return Err(Changed);
         }
@@ -321,7 +327,7 @@ impl Candidate {
             }
             // Visible helper popups can be just a pixel. A separate app
             // window needs room for at least one small system icon.
-            if !self.owners.0[0].is_invalid() {
+            if !self.owners.handles[0].is_invalid() {
                 let mut client = RECT::default();
                 GetClientRect(hwnd, &mut client).map_err(|_| Changed)?;
                 if client.right < GetSystemMetrics(SM_CXSMICON)

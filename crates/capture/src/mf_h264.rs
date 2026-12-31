@@ -85,6 +85,40 @@ impl Format {
     }
 }
 
+/// Some hardware MFTs budget bits by negotiated FPS, ignoring sample timestamps.
+#[derive(Default)]
+struct OutputCadence {
+    target: u32,
+    fps: u32,
+    recent: [Duration; 2],
+}
+
+impl OutputCadence {
+    fn picture(&mut self, mut format: Format, passed: Duration) -> Format {
+        if self.target != format.fps || passed.is_zero() {
+            *self = Self {
+                target: format.fps,
+                fps: format.fps,
+                recent: [Duration::ZERO; 2],
+            };
+        }
+        let [older, previous] = self.recent;
+        self.recent = [previous, passed];
+        let shortest = passed.min(previous).min(older);
+        // Recover on the first faster frame, allowing 25% jitter around a slow rate.
+        if passed * self.fps < Duration::from_millis(750) {
+            self.fps = self.target;
+        }
+        // Only re-budget after three consecutive intervals at least twice as long.
+        // Round up to keep the requested bits per second, not a larger bitrate.
+        if shortest * self.fps >= Duration::from_secs(2) {
+            self.fps = 1_000_000_000_u128.div_ceil(shortest.as_nanos()) as u32;
+        }
+        format.fps = self.fps;
+        format
+    }
+}
+
 struct Retry {
     size: (u32, u32),
     after: Instant,
@@ -342,6 +376,7 @@ fn run(rx: Receiver<Request>, ready: Sender<Result<HardwareEncoderInfo>>, mode: 
         return;
     }
     let mut active: Option<(usize, u64, Transform)> = None;
+    let mut cadence = OutputCadence::default();
     let mut started = 0;
     for mut job in rx {
         let mut result: Option<Result<Picture>> = None;
@@ -374,7 +409,12 @@ fn run(rx: Receiver<Request>, ready: Sender<Result<HardwareEncoderInfo>>, mode: 
             }
             if let Some((active_index, _, encoder)) = &mut active {
                 if *active_index == index {
-                    if let Err(error) = encoder.update_rates(job.format) {
+                    let format = if candidate.hardware {
+                        cadence.picture(job.format, job.passed)
+                    } else {
+                        job.format
+                    };
+                    if let Err(error) = encoder.update_rates(format) {
                         result = Some(Err(error));
                         active = None;
                         break;
@@ -408,6 +448,7 @@ fn run(rx: Receiver<Request>, ready: Sender<Result<HardwareEncoderInfo>>, mode: 
                         #[cfg(test)]
                         live_stage(format_args!("candidate={index} encoding first picture"));
                         started += 1;
+                        cadence = OutputCadence::default();
                         previous = active.replace((index, started, t));
                     }
                     Err(e) => {
@@ -1270,6 +1311,28 @@ impl VideoEncoder for AdaptiveEncoder {
 mod tests {
     use super::*;
     use crate::{FrameSource, MockFrameSource};
+
+    #[test]
+    fn sustained_slow_pictures_share_the_same_bitrate_and_recover_without_a_burst() {
+        let format = Format {
+            width: 1280,
+            height: 720,
+            fps: 60,
+            bitrate: 5_529_600,
+        };
+        let mut cadence = OutputCadence::default();
+        let mut fps = |ms| {
+            let output = cadence.picture(format, Duration::from_millis(ms));
+            assert_eq!(output.bitrate, format.bitrate);
+            output.fps
+        };
+        assert_eq!([16, 500, 500, 16].map(&mut fps), [60; 4]);
+        assert_eq!([500, 500, 500, 490].map(&mut fps), [60, 60, 2, 2]);
+        assert_eq!([16, 200, 200, 200].map(&mut fps), [60, 60, 60, 5]);
+        assert_eq!([0, 500, 500].map(&mut fps), [60; 3]);
+        let changed = Format { fps: 30, ..format };
+        assert_eq!(cadence.picture(changed, LONGEST_STEP).fps, 30);
+    }
 
     #[test]
     fn picture_idle_cpu_timing() {

@@ -1,6 +1,8 @@
 //! Establish the same interactive-user boundary in the GUI and service hosts.
 use super::{Result, WindowMoveError::*};
-use crate::scope::{active_default, process_token, token_elevated, OwnedHandle};
+use crate::scope::{
+    active_default, process_token, token_integrity_rid, OwnedHandle, SECURITY_MANDATORY_MEDIUM_RID,
+};
 use windows::{
     core::PWSTR,
     Win32::{
@@ -78,7 +80,31 @@ impl User {
     }
 }
 
-fn same_user(session: u32, token: HANDLE) -> Result<()> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlacementHost {
+    App,
+    ConsoleService,
+}
+
+impl PlacementHost {
+    fn check_window(self, integrity: Option<u32>, elevated: bool, ui_access: bool) -> Result<()> {
+        const SECURITY_MANDATORY_HIGH_RID: u32 = 0x3000;
+        let level = integrity.ok_or(Forbidden)?;
+        // Only the active-console service already controls high-integrity apps.
+        // Never treat UIAccess, SYSTEM integrity or an unknown label as a user app.
+        if ui_access || level > SECURITY_MANDATORY_HIGH_RID {
+            tracing::info!("Window move blocked: privileged UI or system integrity");
+            return Err(Protected);
+        }
+        if self == Self::App && (elevated || level > SECURITY_MANDATORY_MEDIUM_RID) {
+            tracing::info!("Window move blocked: elevated app without console service");
+            return Err(Protected);
+        }
+        Ok(())
+    }
+}
+
+fn same_user(session: u32, token: HANDLE) -> Result<PlacementHost> {
     let mut user = User::default();
     let mut owner = User::default();
     user.read(token)?;
@@ -88,17 +114,31 @@ fn same_user(session: u32, token: HANDLE) -> Result<()> {
     // SAFETY: Both queried SIDs are kept in their original buffers throughout.
     unsafe {
         if IsWellKnownSid(user.header.User.Sid, WinLocalSystemSid).as_bool() {
+            tracing::info!("Window move blocked: system owner");
             return Err(Protected);
         }
-        if IsWellKnownSid(owner.header.User.Sid, WinLocalSystemSid).as_bool() {
+        let host = if IsWellKnownSid(owner.header.User.Sid, WinLocalSystemSid).as_bool() {
             // A LocalSystem worker has a different user SID. Query the active console;
             // never borrow the target's token or impersonate the process being moved.
             let mut token = HANDLE::default();
             WTSQueryUserToken(session, &mut token).map_err(query_error)?;
             let console = OwnedHandle(token);
+            if token_dword(console.0, TokenSessionId)? != session {
+                return Err(Unavailable);
+            }
             owner.read(console.0)?;
-        }
-        EqualSid(owner.header.User.Sid, user.header.User.Sid).map_err(|_| Protected)
+            if !is_interactive_user_sid(owner.header.User.Sid) {
+                return Err(Forbidden);
+            }
+            PlacementHost::ConsoleService
+        } else {
+            PlacementHost::App
+        };
+        EqualSid(owner.header.User.Sid, user.header.User.Sid).map_err(|_| {
+            tracing::info!("Window move blocked: different account");
+            Protected
+        })?;
+        Ok(host)
     }
 }
 
@@ -564,6 +604,7 @@ impl Owner {
             )
             .map_err(query_error)?;
             if info.ProtectionLevel != PROTECTION_LEVEL_NONE {
+                tracing::info!("Window move blocked: protected process");
                 return Err(Protected);
             }
             let mut image = [0u16; 1024];
@@ -576,6 +617,7 @@ impl Owner {
             )
             .map_err(query_error)?;
             if excluded_image(&String::from_utf16_lossy(&image[..len as usize])) {
+                tracing::info!("Window move blocked: system or security window");
                 return Err(Protected);
             }
             Ok(Self { process })
@@ -586,8 +628,6 @@ impl Owner {
         if !active_default() {
             return Err(Unavailable);
         }
-        let mut ui_access = 0u32;
-        let mut len = 0;
         // SAFETY: Process/token handles are live, and each query writes a fixed-size value.
         unsafe {
             if WaitForSingleObject(self.process.0, 0) != WAIT_TIMEOUT {
@@ -598,21 +638,12 @@ impl Owner {
             if session == 0 || session == u32::MAX || session != WTSGetActiveConsoleSessionId() {
                 return Err(Unavailable);
             }
-            GetTokenInformation(
-                token.0,
-                TokenUIAccess,
-                Some((&raw mut ui_access).cast()),
-                size_of_val(&ui_access) as u32,
-                &mut len,
+            let host = same_user(session, token.0)?;
+            host.check_window(
+                token_integrity_rid(token.0).map_err(query_error)?,
+                host == PlacementHost::App && token_dword(token.0, TokenElevation)? != 0,
+                token_dword(token.0, TokenUIAccess)? != 0,
             )
-            .map_err(query_error)?;
-            if len as usize != size_of_val(&ui_access) {
-                return Err(Failed);
-            }
-            if ui_access != 0 || token_elevated(token.0).map_err(query_error)? {
-                return Err(Protected);
-            }
-            same_user(session, token.0)
         }
     }
 }
@@ -631,8 +662,33 @@ mod tests {
         let system = unsafe { IsWellKnownSid(own.header.User.Sid, WinLocalSystemSid) }.as_bool();
         assert_eq!(
             same_user(0, token.0),
-            if system { Err(Protected) } else { Ok(()) }
+            if system {
+                Err(Protected)
+            } else {
+                Ok(PlacementHost::App)
+            }
         );
+    }
+
+    #[test]
+    fn elevated_user_windows_require_the_console_service() {
+        use PlacementHost::{App, ConsoleService};
+        for (level, elevated) in [(0x2100, false), (0x3000, true), (0x2000, true)] {
+            assert_eq!(
+                App.check_window(Some(level), elevated, false),
+                Err(Protected)
+            );
+            assert_eq!(
+                ConsoleService.check_window(Some(level), elevated, false),
+                Ok(())
+            );
+        }
+        for host in [App, ConsoleService] {
+            assert_eq!(host.check_window(Some(0x2000), false, false), Ok(()));
+            assert_eq!(host.check_window(Some(0x2000), false, true), Err(Protected));
+            assert_eq!(host.check_window(Some(0x4000), true, false), Err(Protected));
+            assert_eq!(host.check_window(None, false, false), Err(Forbidden));
+        }
     }
 
     #[test]

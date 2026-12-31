@@ -456,15 +456,18 @@ impl Transform {
                 self.peak_vbr,
             );
         }
+        // CodecAPI updates GOP length, not the nominal frame rate used for rate control.
+        let fps_changed = self.format.fps != format.fps;
         self.format = format;
-        if !applied {
+        if !applied || fps_changed {
             // SAFETY: Negotiate a copy of the current output type on the same stream.
             let result = unsafe { self.mft.GetOutputCurrentType(self.output) }
                 .and_then(|ty| self.set_rates(&ty));
             if let Err(e) = result {
-                tracing::debug!(%e, "MFT retained its previous bitrate until renegotiation");
+                tracing::debug!(%e, "MFT declined the live output type change");
             } else {
                 applied = true;
+                self.require_idr |= fps_changed;
                 self.refresh_headers()?;
             }
         }

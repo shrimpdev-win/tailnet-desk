@@ -5,6 +5,7 @@ mod chunks;
 mod clipboard_image;
 mod codec;
 mod media_gate;
+pub mod recovery;
 mod settings_gate;
 mod transfer;
 mod video_feedback;
@@ -55,6 +56,8 @@ pub const DEVICE_GRANT_TTL_SECS: u64 = 24 * 60 * 60;
 pub const EXT_SESSION_RESUME: &str = "sessionResume";
 /// Only this exact disconnect reason announces a transient host restart.
 pub const HOST_RESTARTING: &str = "Host restarting";
+/// Optional reason for a rejected, unanswered approval. Legacy viewers still see a rejection.
+pub const APPROVAL_TIMED_OUT: &str = "approvalTimedOut";
 pub const EXT_DESKTOP_STATE: &str = "desktopState";
 pub const EXT_VIRTUAL_DISPLAY: &str = "virtualDisplay";
 /// Advertise these capabilities only in extra_extensions.

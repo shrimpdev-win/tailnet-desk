@@ -171,6 +171,7 @@
     ['태그 형식과 중복 여부를 확인하세요.', 'Check the tag format and remove any duplicates.', '请检查标签格式并删除重复项。', 'タグの形式と重複がないかを確認してください。'],
     ['현재 테일넷을 다시 확인하세요.', 'Check the current tailnet again.', '请重新确认当前 tailnet。', '現在の tailnet をもう一度確認してください。'],
     ['클립보드 공유 권한이 철회되었습니다', 'Clipboard sharing permission was revoked', '剪贴板共享权限已被撤销', 'クリップボードの共有権限が取り消されました'],
+    ['보기 전용 연결에서는 가져올 수 없습니다', "Can't pull in a view-only connection", '仅查看连接无法获取', '表示のみの接続では取得できません'],
     ['{name} 연결을 잠갔습니다', 'Connection to {name} locked', '已锁定到 {name} 的连接', '{name} への接続をロックしました'],
     ['{name} 연결 잠금을 해제했습니다', 'Connection to {name} unlocked', '已解除到 {name} 的连接锁定', '{name} への接続ロックを解除しました'],
     ['{name}의 원격 수신을 차단했습니다', 'Incoming connections from {name} are blocked', '已阻止来自 {name} 的接入', '{name} からの接続をブロックしました'],

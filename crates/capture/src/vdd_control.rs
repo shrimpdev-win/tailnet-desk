@@ -26,7 +26,11 @@ use windows::Win32::{
     Foundation::LUID,
 };
 
-pub use crate::vdd_install::install_mtt_vdd;
+pub use crate::vdd_install::{
+    install_mtt_vdd, install_mtt_vdd_elevated, install_mtt_vdd_via_elevated_helper,
+    is_process_elevated, VDD_EXIT_FAILED, VDD_EXIT_NOT_ELEVATED, VDD_EXIT_OK, VDD_EXIT_TIMEOUT,
+    VDD_INSTALL_ARG,
+};
 pub use pending::{recover_interrupted_growth, GrowthRecovery, InterruptedGrowth, IssuedGrowth};
 
 /// Evidence for one session display-count change, in publication order.

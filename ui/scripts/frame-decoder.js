@@ -8,9 +8,30 @@
   const HEADER = 34;
   const RECT = 24;
   const MAX_DIM = 16384;
+  const MAX_PIXELS = 33_554_432;
   const MAX_RECTS = 1 << 16;
   const CODEC = Object.freeze({ RAW: 1, ZLIB: 2, H264: 3, HEVC: 4 });
   const isVideoCodec = (codec) => codec === CODEC.H264 || codec === CODEC.HEVC;
+  const validDims = (w, h) => Number.isSafeInteger(w) && Number.isSafeInteger(h)
+    && w >= 1 && h >= 1 && w <= MAX_DIM && h <= MAX_DIM && w * h <= MAX_PIXELS;
+  // YUV420 hardware encoders may pad odd monitor dimensions to the next even size
+  // when a driver omits the SPS crop rect; even dimensions must match the wire header.
+  const dimMatches = (actual, expected) => actual === expected || ((expected & 1) === 1 && actual === expected + 1);
+  const matchesExpectedDims = (dw, dh, expectedW, expectedH) => validDims(dw, dh)
+    && validDims(expectedW, expectedH)
+    && dimMatches(dw, expectedW)
+    && dimMatches(dh, expectedH);
+  // Bound coded surface dimensions to legitimate H.264 (16px MB) / HEVC (64px CTU) padding
+  // so an Annex-B SPS cannot allocate an 8K coded surface while cropping displayWidth/Height down.
+  const alignUp = (v, align) => Math.ceil(v / align) * align;
+  const matchesCodedDims = (cw, ch, dw, dh, expectedW, expectedH, isHevc) => {
+    if (!Number.isSafeInteger(cw) || !Number.isSafeInteger(ch)
+      || !validDims(dw, dh) || !validDims(expectedW, expectedH)) return false;
+    const align = isHevc ? 64 : 16;
+    const maxW = Math.min(MAX_DIM, alignUp(expectedW, align));
+    const maxH = Math.min(MAX_DIM, alignUp(expectedH, align));
+    return cw >= dw && ch >= dh && cw <= maxW && ch <= maxH;
+  };
 
   function parseFrame(buf) {
     if (!(buf instanceof ArrayBuffer)) throw new Error('frame: not an ArrayBuffer');
@@ -30,7 +51,8 @@
     const rc = dv.getUint32(30);
     if (f.codec < 1 || f.codec > 4) throw new Error('frame: unknown codec ' + f.codec);
     if (dv.getUint8(29) > 1) throw new Error('frame: bad keyframe flag');
-    if (!f.width || !f.height || f.width > MAX_DIM || f.height > MAX_DIM) throw new Error('frame: bad dimensions');
+    if (!validDims(f.width, f.height)) throw new Error('frame: bad dimensions');
+    if (isVideoCodec(f.codec) && rc !== 0) throw new Error('frame: annex-b must not carry rects');
     if (rc > MAX_RECTS) throw new Error('frame: too many rects');
     const payloadStart = HEADER + rc * RECT;
     if (payloadStart > buf.byteLength) throw new Error('frame: truncated rect table');
@@ -152,9 +174,34 @@
   // Repeated decoder failures wait 200ms, 400ms, ... 5s. Sustained output clears the history.
   const BACKOFF_MIN_MS = 200;
   const BACKOFF_MAX_MS = 5000;
+  const RECREATE_MIN_MS = 200;
+  const RECREATE_MAX_MS = 5000;
   const HEALTHY_OUTPUTS = 30;
   const HEALTHY_MS = 5000;
   const clock = () => root.performance.now();
+
+  function createCodecHealth() {
+    return {
+      h264: {
+        accelIndex: 0,
+        consecutiveErrors: 0,
+        errorStreak: 0,
+        backoffLevel: 0,
+        holdUntil: 0,
+        lastErrorAt: 0,
+        goodOutputs: 0,
+      },
+      hevc: {
+        failed: false,
+        decodeErrors: 0,
+        goodOutputs: 0,
+      },
+      lastCodec: null,
+      lastSaturatedRecreateAt: -Infinity,
+      saturatedRecreates: 0,
+      recreateHoldUntil: 0,
+    };
+  }
 
   function h264CodecFor(width, height) {
     const mbs = Math.ceil((width || 0) / 16) * Math.ceil((height || 0) / 16);
@@ -202,69 +249,111 @@
       this.scheduleFrame = typeof options?.scheduleFrame === 'function' ? options.scheduleFrame : null;
       this.cancelFrame = typeof options?.cancelFrame === 'function' ? options.cancelFrame : null;
       this.coalesce = options?.coalesce !== undefined ? !!options.coalesce : true;
+      this.requireDisplayDims = !!options?.requireDisplayDims;
+      this.health = options?.health && options.health.h264 && options.health.hevc
+        ? options.health
+        : createCodecHealth();
       this.decoder = null;
       this.codec = null;
       this.activeCodecString = null;
+      this.expectedWidth = 0;
+      this.expectedHeight = 0;
       this.waitKey = true;
       this.dims = '';
-      this.accelIndex = 0;
       this.activeAccel = null;
-      this.consecutiveErrors = 0;
-      this.errorStreak = 0;
-      this.backoffLevel = 0;
-      this.holdUntil = 0;
-      this.lastErrorAt = 0;
-      this.goodOutputs = 0;
-      this.hevcFailed = false;
-      this.hevcDecodeErrors = 0;
-      this.hevcGoodOutputs = 0;
       this.pendingFrame = null;
       this.rafId = null;
       this.rafScheduled = false;
     }
-    /** True while the backoff after repeated errors is still running. */
-    held() { return clock() < this.holdUntil; }
+    get accelIndex() { return this.health.h264.accelIndex; }
+    set accelIndex(v) { this.health.h264.accelIndex = v; }
+    get consecutiveErrors() { return this.health.h264.consecutiveErrors; }
+    set consecutiveErrors(v) { this.health.h264.consecutiveErrors = v; }
+    get errorStreak() { return this.health.h264.errorStreak; }
+    set errorStreak(v) { this.health.h264.errorStreak = v; }
+    get backoffLevel() { return this.health.h264.backoffLevel; }
+    set backoffLevel(v) { this.health.h264.backoffLevel = v; }
+    get holdUntil() { return this.health.h264.holdUntil; }
+    set holdUntil(v) { this.health.h264.holdUntil = v; }
+    get lastErrorAt() { return this.health.h264.lastErrorAt; }
+    set lastErrorAt(v) { this.health.h264.lastErrorAt = v; }
+    get goodOutputs() { return this.health.h264.goodOutputs; }
+    set goodOutputs(v) { this.health.h264.goodOutputs = v; }
+    get hevcFailed() { return this.health.hevc.failed; }
+    set hevcFailed(v) { this.health.hevc.failed = v; }
+    get hevcDecodeErrors() { return this.health.hevc.decodeErrors; }
+    set hevcDecodeErrors(v) { this.health.hevc.decodeErrors = v; }
+    get hevcGoodOutputs() { return this.health.hevc.goodOutputs; }
+    set hevcGoodOutputs(v) { this.health.hevc.goodOutputs = v; }
+    /** True while the backoff or recreate cooldown for the active/given codec is still running. */
+    held(codec = this.codec ?? this.health.lastCodec) {
+      const now = clock();
+      if (now < this.health.recreateHoldUntil) return true;
+      if (codec === CODEC.HEVC) return false;
+      return now < this.health.h264.holdUntil;
+    }
     /** Keep HEVC off until an explicit user retry. */
     lockHevcFallback() {
-      this.hevcFailed = true;
+      this.health.hevc.failed = true;
       if (this.codec === CODEC.HEVC) this.close();
     }
     unlockHevcFallback() {
-      // A failed H.264 decoder is already closed, so the normal codec-switch
-      // logic in feed() would otherwise miss its outstanding backoff.
-      if (this.hevcFailed && !this.decoder) this.resetCodecState();
-      this.hevcFailed = false;
-      this.hevcDecodeErrors = 0;
+      // Per-codec health keeps H.264 backoff isolated from an explicit HEVC retry
+      // without letting manual retries clear H.264 error history.
+      this.health.hevc.failed = false;
+      this.health.hevc.decodeErrors = 0;
+      this.health.hevc.goodOutputs = 0;
     }
     recoverHevcDecode(reason, error) {
       // close() invalidates late callbacks and requires an IDR on the next decoder.
-      if (++this.hevcDecodeErrors > HEVC_DECODE_RETRIES) {
+      if (++this.health.hevc.decodeErrors > HEVC_DECODE_RETRIES) {
         this.triggerHevcFallback(reason, error);
         return;
       }
       this.close();
       if (this.onError) this.onError(error);
     }
-    resetCodecState() {
-      this.accelIndex = 0;
-      this.consecutiveErrors = 0;
-      this.errorStreak = 0;
-      this.backoffLevel = 0;
-      this.holdUntil = 0;
-      this.lastErrorAt = 0;
-      this.goodOutputs = 0;
-    }
     triggerHevcFallback(reason, error) {
-      const first = !this.hevcFailed;
-      this.hevcFailed = true;
+      const first = !this.health.hevc.failed;
+      this.health.hevc.failed = true;
       this.close();
-      this.resetCodecState();
       if (!first) return;
       if (this.onCodecFallback) {
         this.onCodecFallback({ failedCodec: CODEC.HEVC, reason, error });
       } else if (this.onError) {
         this.onError(error || new Error('HEVC decode failed: ' + reason));
       }
+    }
+    handleDecoderError(isHevc, reason, error) {
+      if (isHevc) {
+        this.recoverHevcDecode(reason, error);
+        return;
+      }
+      const delay = this.penalize();
+      this.close();
+      // The callback asks for a keyframe, so it waits out the same delay.
+      if (!this.onError) return;
+      if (delay) root.setTimeout(() => this.onError(error), delay);
+      else this.onError(error);
+    }
+    /** Retire the active decoder on a codec or tile switch while preserving health
+     *  and penalizing abandoned saturated queues so switches cannot bypass rate limits. */
+    retireForSwitch() {
+      if (this.decoder && this.decoder.decodeQueueSize >= MAX_DECODE_QUEUE) {
+        const now = clock();
+        const interval = this.health.saturatedRecreates > 0
+          ? Math.min(RECREATE_MAX_MS, RECREATE_MIN_MS * 2 ** Math.min(this.health.saturatedRecreates - 1, 10))
+          : RECREATE_MIN_MS;
+        if (now - this.health.lastSaturatedRecreateAt < interval) {
+          this.health.recreateHoldUntil = this.health.lastSaturatedRecreateAt + interval;
+        } else {
+          this.health.lastSaturatedRecreateAt = now;
+          this.health.saturatedRecreates += 1;
+          const nextDelay = Math.min(RECREATE_MAX_MS, RECREATE_MIN_MS * 2 ** Math.min(this.health.saturatedRecreates - 1, 10));
+          this.health.recreateHoldUntil = now + nextDelay;
+        }
+      }
+      this.close();
     }
     dropPendingFrame() {
       if (this.rafScheduled) {
@@ -317,20 +406,21 @@
     /** Records one H.264 decoder failure and returns how long recovery has to wait.
      *  The first failure and a switch to the next decoder preference retry at once. */
     penalize() {
+      const h264 = this.health.h264;
       this.waitKey = true;
-      this.errorStreak += 1;
-      this.goodOutputs = 0;
-      this.lastErrorAt = clock();
-      this.consecutiveErrors += 1;
+      h264.errorStreak += 1;
+      h264.goodOutputs = 0;
+      h264.lastErrorAt = clock();
+      h264.consecutiveErrors += 1;
       let switched = false;
-      if (this.consecutiveErrors >= HW_FALLBACK_ERRORS && this.accelIndex < H264_ACCEL.length - 1) {
-        this.accelIndex += 1;
-        this.consecutiveErrors = 0;
+      if (h264.consecutiveErrors >= HW_FALLBACK_ERRORS && h264.accelIndex < H264_ACCEL.length - 1) {
+        h264.accelIndex += 1;
+        h264.consecutiveErrors = 0;
         switched = true;
       }
-      const delay = switched || this.errorStreak === 1 ? 0
-        : Math.min(BACKOFF_MAX_MS, BACKOFF_MIN_MS * 2 ** this.backoffLevel++);
-      this.holdUntil = this.lastErrorAt + delay;
+      const delay = switched || h264.errorStreak === 1 ? 0
+        : Math.min(BACKOFF_MAX_MS, BACKOFF_MIN_MS * 2 ** h264.backoffLevel++);
+      h264.holdUntil = h264.lastErrorAt + delay;
       return delay;
     }
     static supported() { return typeof root.VideoDecoder === 'function'; }
@@ -339,13 +429,15 @@
     }
     static probeHevc(width, height) { return probeHevc(width, height); }
     ensure(width, height, codec = CODEC.H264) {
+      if (!validDims(width, height)) throw new Error('frame: bad dimensions');
       const dims = width + 'x' + height;
       if (this.decoder && this.decoder.state === 'configured' && this.dims === dims && this.codec === codec) return true;
-      this.close();
+      if (this.decoder) this.retireForSwitch();
+      else this.close();
       const isHevc = codec === CODEC.HEVC;
       const candidates = isHevc ? hevcCodecsFor(width, height) : [h264CodecFor(width, height)];
       const accels = isHevc ? HEVC_ACCEL : H264_ACCEL;
-      const startAccel = isHevc ? 0 : this.accelIndex;
+      const startAccel = isHevc ? 0 : this.health.h264.accelIndex;
       let lastErr = null;
       for (let i = startAccel; i < accels.length; i++) {
         const hardwareAcceleration = accels[i];
@@ -355,28 +447,49 @@
             dec = new root.VideoDecoder({
               output: (frame) => {
                 if (this.decoder !== dec) { frame.close(); return; }
-                // Some drivers decode every IDR but fail on the next delta.
-                if (isHevc && this.hevcDecodeErrors && ++this.hevcGoodOutputs >= HEVC_HEALTHY_OUTPUTS) {
-                  this.hevcDecodeErrors = 0;
+                const hasDisplay = frame != null && ('displayWidth' in frame || 'displayHeight' in frame);
+                const hasCoded = frame != null && ('codedWidth' in frame || 'codedHeight' in frame);
+                if (hasDisplay || hasCoded || this.requireDisplayDims) {
+                  const dw = frame?.displayWidth;
+                  const dh = frame?.displayHeight;
+                  const okDisplay = matchesExpectedDims(dw, dh, width, height);
+                  const okCoded = !hasCoded
+                    || matchesCodedDims(frame?.codedWidth, frame?.codedHeight, dw, dh, width, height, isHevc);
+                  if (!okDisplay || !okCoded) {
+                    try { frame?.close(); } catch (_) { /* 무시 */ }
+                    this.handleDecoderError(isHevc, 'invalid_dimensions',
+                      new Error(`frame: decoded dimensions ${dw}x${dh} (coded ${frame?.codedWidth}x${frame?.codedHeight}) mismatch expected ${width}x${height}`));
+                    return;
+                  }
                 }
-                this.consecutiveErrors = 0;
-                if (this.errorStreak && (++this.goodOutputs >= HEALTHY_OUTPUTS || clock() - this.holdUntil >= HEALTHY_MS)) {
-                  this.errorStreak = this.backoffLevel = this.holdUntil = 0;
+                const now = clock();
+                if (isHevc) {
+                  // Some drivers decode every IDR but fail on the next delta.
+                  this.health.hevc.goodOutputs += 1;
+                  if (this.health.hevc.decodeErrors && this.health.hevc.goodOutputs >= HEVC_HEALTHY_OUTPUTS) {
+                    this.health.hevc.decodeErrors = 0;
+                  }
+                  if (this.health.saturatedRecreates && (this.health.hevc.goodOutputs >= HEALTHY_OUTPUTS || now - this.health.lastSaturatedRecreateAt >= HEALTHY_MS)) {
+                    this.health.saturatedRecreates = 0;
+                    this.health.recreateHoldUntil = 0;
+                  }
+                } else {
+                  const h264 = this.health.h264;
+                  h264.consecutiveErrors = 0;
+                  h264.goodOutputs += 1;
+                  if (h264.errorStreak && (h264.goodOutputs >= HEALTHY_OUTPUTS || now - h264.holdUntil >= HEALTHY_MS)) {
+                    h264.errorStreak = h264.backoffLevel = h264.holdUntil = 0;
+                  }
+                  if (this.health.saturatedRecreates && (h264.goodOutputs >= HEALTHY_OUTPUTS || now - this.health.lastSaturatedRecreateAt >= HEALTHY_MS)) {
+                    this.health.saturatedRecreates = 0;
+                    this.health.recreateHoldUntil = 0;
+                  }
                 }
                 this.present(frame);
               },
               error: (e) => {
                 if (this.decoder !== dec) return;
-                if (isHevc) {
-                  this.recoverHevcDecode('decode_error', e);
-                  return;
-                }
-                const delay = this.penalize();
-                this.close();
-                // The callback asks for a keyframe, so it waits out the same delay.
-                if (!this.onError) return;
-                if (delay) root.setTimeout(() => this.onError(e), delay);
-                else this.onError(e);
+                this.handleDecoderError(isHevc, 'decode_error', e);
               },
             });
             // Annex-B streams carry parameter sets inline, so `description` is omitted.
@@ -385,9 +498,11 @@
             this.decoder = dec;
             this.codec = codec;
             this.activeCodecString = codecStr;
+            this.expectedWidth = width;
+            this.expectedHeight = height;
             this.dims = dims;
             this.waitKey = true;
-            if (!isHevc) this.accelIndex = i;
+            if (!isHevc) this.health.h264.accelIndex = i;
             this.activeAccel = hardwareAcceleration;
             return true;
           } catch (e) {
@@ -409,13 +524,19 @@
         this.waitKey = true;
         return false;
       }
-      const codec = f.codec === CODEC.HEVC ? CODEC.HEVC : CODEC.H264;
-      if (codec === CODEC.HEVC && (this.hevcFailed || (this.waitKey && !f.isKeyframe))) return false;
-      if (this.codec !== null && this.codec !== codec) {
-        this.close();
-        this.resetCodecState();
+      if (!validDims(f.width, f.height)) {
+        this.waitKey = true;
+        throw new Error('frame: bad dimensions');
       }
-      if (this.held()) {
+      const codec = f.codec === CODEC.HEVC ? CODEC.HEVC : CODEC.H264;
+      if (codec === CODEC.HEVC && this.health.hevc.failed) return false;
+      const dims = f.width + 'x' + f.height;
+      if (this.decoder && (this.codec !== codec || this.dims !== dims)) {
+        this.retireForSwitch();
+      }
+      if (codec === CODEC.HEVC && this.waitKey && !f.isKeyframe) return false;
+      this.health.lastCodec = codec;
+      if (this.held(codec)) {
         this.waitKey = true;
         return false;
       }
@@ -426,6 +547,18 @@
           this.waitKey = true;
           return false;
         }
+        const now = clock();
+        const interval = this.health.saturatedRecreates > 0
+          ? Math.min(RECREATE_MAX_MS, RECREATE_MIN_MS * 2 ** (this.health.saturatedRecreates - 1))
+          : 0;
+        if (interval > 0 && now - this.health.lastSaturatedRecreateAt < interval) {
+          this.health.recreateHoldUntil = this.health.lastSaturatedRecreateAt + interval;
+          this.waitKey = true;
+          return false;
+        }
+        this.health.lastSaturatedRecreateAt = now;
+        this.health.saturatedRecreates += 1;
+        this.health.recreateHoldUntil = 0;
         // A fresh IDR supersedes the backlog. Keep even keyframe bursts bounded
         // and invalidate callbacks from the saturated decoder.
         this.close();
@@ -451,11 +584,14 @@
     }
     close() {
       this.dropPendingFrame();
-      this.hevcGoodOutputs = 0;
+      this.health.hevc.goodOutputs = 0;
+      this.health.h264.goodOutputs = 0;
       const dec = this.decoder;
       this.decoder = null;
       this.codec = null;
       this.activeCodecString = null;
+      this.expectedWidth = 0;
+      this.expectedHeight = 0;
       this.dims = '';
       this.waitKey = true;
       this.activeAccel = null;
@@ -466,7 +602,9 @@
   }
 
   const api = {
-    HEADER, RECT, CODEC, isVideoCodec, H264_ACCEL, HEVC_ACCEL, MAX_DECODE_QUEUE,
+    HEADER, RECT, MAX_DIM, MAX_PIXELS, CODEC, isVideoCodec, validDims, matchesExpectedDims, matchesCodedDims,
+    H264_ACCEL, HEVC_ACCEL, MAX_DECODE_QUEUE, RECREATE_MIN_MS, RECREATE_MAX_MS,
+    createCodecHealth,
     h264CodecFor, hevcCodecFor, hevcCodecsFor, probeHevc,
     parseFrame, decodeRects, bgraToRgba, bgraToRgbaInPlace, inflate,
     VideoCodecSink,

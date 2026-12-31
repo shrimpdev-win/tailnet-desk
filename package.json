@@ -1,6 +1,6 @@
 {
   "name": "tailnet-desk",
-  "version": "1.4.3",
+  "version": "1.4.4",
   "private": true,
   "license": "GPL-3.0-only",
   "author": "shrimpdev-win <shrimpdev001@gmail.com>",
@@ -12,6 +12,8 @@
   "description": "Remote desktop for Windows PCs on the same Tailscale tailnet",
   "scripts": {
     "dev": "tauri dev",
+    "verify": "node scripts/verify.cjs",
+    "test:verify": "node --test tests/verify-*.cjs",
     "build": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/build-windows-setup.ps1",
     "test:workspace": "node --test --test-concurrency=1 tests/frame-decoder.cjs tests/workspace-layout.cjs tests/workspace-browser.cjs tests/pane-drag.cjs tests/shortcuts.cjs tests/quick-actions.cjs tests/viewer-tools.cjs tests/viewer-controls.cjs tests/device-access.cjs tests/uac-settings.cjs tests/peer-access-policy.cjs tests/settings-protection.cjs tests/prelogin-settings.cjs tests/display-privacy.cjs tests/paste-sync-order.cjs tests/update-check.cjs tests/v13-integration-wiring.cjs tests/v13-loupe-filters.cjs tests/v13-settings-auth.cjs tests/mock-sessions.cjs",
     "tauri": "tauri"

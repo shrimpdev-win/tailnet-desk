@@ -733,6 +733,11 @@ pub(super) fn put_video_metadata(
     out: &mut Vec<u8>,
     frame: &EncodedFrame,
 ) -> Result<(), ProtocolError> {
+    if frame.codec.is_annex_b() && !frame.rects.is_empty() {
+        return Err(ProtocolError::Serialization(
+            "annex-b video frame must not carry rectangles".into(),
+        ));
+    }
     out.put_u64(frame.sequence);
     out.put_u32(frame.monitor_id);
     out.put_u32(frame.width);
@@ -915,18 +920,21 @@ impl VideoDecoder {
                     data_offset: field.get_u32(),
                     data_len: field.get_u32(),
                 };
-                check_rect(&r, frame.width, frame.height, self.bytes_left)?;
-                if !frame.codec.is_annex_b() {
-                    self.decoded_bytes = self
-                        .decoded_bytes
-                        .checked_add(bgra_bytes(r.width, r.height)?)
-                        .filter(|&bytes| bytes <= self.canvas_budget)
-                        .ok_or_else(|| {
-                            ProtocolError::Serialization(
-                                "decoded rectangles exceed canvas budget".into(),
-                            )
-                        })?;
+                if frame.codec.is_annex_b() {
+                    return Err(ProtocolError::Serialization(
+                        "annex-b video frame must not carry rectangles".into(),
+                    ));
                 }
+                check_rect(&r, frame.width, frame.height, self.bytes_left)?;
+                self.decoded_bytes = self
+                    .decoded_bytes
+                    .checked_add(bgra_bytes(r.width, r.height)?)
+                    .filter(|&bytes| bytes <= self.canvas_budget)
+                    .ok_or_else(|| {
+                        ProtocolError::Serialization(
+                            "decoded rectangles exceed canvas budget".into(),
+                        )
+                    })?;
                 if !self.discarded {
                     let result = append_received(&mut frame.rects, &[r], self.rects_left);
                     self.settle_append(result);
@@ -987,6 +995,11 @@ fn parse_header(
         _ => return Err(ProtocolError::Serialization("invalid keyframe flag".into())),
     };
     let count = input.get_u32() as usize;
+    if codec.is_annex_b() && count != 0 {
+        return Err(ProtocolError::Serialization(
+            "annex-b video frame must not carry rectangles".into(),
+        ));
+    }
     if count > (total - VIDEO_HEADER) / RECT_SIZE {
         return Err(ProtocolError::TruncatedFrame);
     }
@@ -1125,6 +1138,34 @@ mod video_tests {
             let mut bad = bytes.clone();
             bad[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
             assert!(decode_video_payload(&bad).is_err());
+        }
+    }
+
+    #[test]
+    fn annex_b_frames_reject_rectangles_without_allocating() {
+        for (codec, allow_hevc) in [
+            (VideoCodec::H264AnnexB, false),
+            (VideoCodec::HevcAnnexB, true),
+        ] {
+            let mut frame = pixel();
+            frame.codec = codec;
+            assert!(encode_video_payload(&frame).is_err());
+
+            // Wire payload carrying a valid-looking rect table with Annex-B codec must fail
+            // in parse_header before any rectangle buffer is allocated.
+            let mut raw = pixel();
+            raw.codec = VideoCodec::DirtyRectBgraRaw;
+            let mut wire = encode_video_payload(&raw).unwrap();
+            wire[28] = codec.wire_code();
+            let mut decoder = VideoDecoder::new(wire.len(), allow_hevc).unwrap();
+            assert!(decoder.append(&wire[..VIDEO_HEADER]).is_err());
+            assert!(decoder.header().is_none());
+            assert!(decode_video_payload_negotiated(&wire, allow_hevc).is_err());
+
+            // Even a huge rect_count claim must fail immediately at header parse.
+            let mut huge = wire.clone();
+            huge[30..34].copy_from_slice(&(MAX_VIDEO_RECTS as u32).to_be_bytes());
+            assert!(decode_video_payload_negotiated(&huge, allow_hevc).is_err());
         }
     }
 }

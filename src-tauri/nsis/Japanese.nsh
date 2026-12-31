@@ -39,7 +39,7 @@ LangString choowHowToInstall ${LANG_JAPANESE} "インストール方法を選択
 LangString tndWelcome ${LANG_JAPANESE} "TailnetDesk では、同じ Tailscale ネットワーク上の Windows PC の画面を表示し、遠隔操作できます。$\r$\n$\r$\nこの PC へのリモート接続は初期設定では無効です。インストール後にアプリで有効にできます。"
 LangString tndConsentTitle ${LANG_JAPANESE} "サービスの権限設定"
 LangString tndConsentCaption ${LANG_JAPANESE} "この設定を変更しなくてもインストールできます。"
-LangString tndConsentInfo ${LANG_JAPANESE} "このオプションを選択すると、Windows のシステムポリシーが変更され、他のアプリのサービスを含め、この PC のすべてのサービスが Ctrl+Alt+Delete を要求できるようになります。$\r$\n$\r$\nTailnetDesk による UAC 画面の遠隔操作は、この選択に関係なく既定で有効です。インストール後に設定でオフにできます。"
+LangString tndConsentInfo ${LANG_JAPANESE} "このオプションを選択すると、Windows のシステムポリシーが変更され、他のアプリのサービスを含め、この PC のすべてのサービスが Ctrl+Alt+Delete を要求できるようになります。$\r$\n$\r$\nTailnetDesk による UAC 画面の遠隔操作は、この選択に関係なく既定でオフです。インストール後に設定でオンにできます。"
 LangString tndConsentCheck ${LANG_JAPANESE} "サービスによる Ctrl+Alt+Delete の要求を許可する"
 LangString tndServiceRestart ${LANG_JAPANESE} "TailnetDeskSvc の削除が保留中です（エラー 3010）。タスク マネージャーやサービス（services.msc）などの管理ツールを閉じてから再試行してください。繰り返す場合のみ Windows を再起動してください。"
 LangString tndServiceInstallError ${LANG_JAPANESE} "TailnetDeskSvc をインストールできませんでした（エラー $TndManageExit）。インストールの詳細を確認してください。"

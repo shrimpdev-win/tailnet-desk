@@ -65,8 +65,7 @@ pub(crate) struct QueuedFrame {
     wire: Frame,
     // Set on the final frame of a paste upload. Dropped if the frame is discarded.
     flushed: Option<oneshot::Sender<()>>,
-    // Set on the final frame of every upload.
-    sent: Option<SentKey>,
+    // Identifies this upload even if its retry has the same sequence and bytes.
     delivered: Option<Delivered>,
 }
 
@@ -77,7 +76,6 @@ impl QueuedFrame {
             link: link.clone(),
             wire,
             flushed: None,
-            sent: None,
             delivered: None,
         }
     }
@@ -111,8 +109,8 @@ impl QueuedFrame {
             desktop.and_then(|()| self.link.check_with_sequence(&inner, current).map(drop));
         if let Err(error) = allowed {
             // The peer never got this item, so a later paste must be able to send it.
-            if let (Some(sent), Ok(session)) = (self.sent, inner.session(&self.link.id)) {
-                session.clipboard_sent.forget(sent);
+            if let (Some(receipt), Ok(session)) = (self.delivered, inner.session(&self.link.id)) {
+                session.clipboard_sent.cancel_upload(&receipt);
                 // Whoever asked for it is still waiting.
                 if matches!(self.link.op, Operation::ServePull(_)) {
                     let _ = session.send(pull_answer(&error));
@@ -471,6 +469,17 @@ impl Sent {
         self.last_auto_sent_digest.take_if(|sent| *sent != digest);
     }
 
+    // The writer and the paste waiter can notice cancellation at different times.
+    // Neither owns a replacement upload, even if the user pasted the same image.
+    fn cancel_upload(&mut self, receipt: &Delivered) {
+        if let Some((key, _)) = self
+            .upload
+            .take_if(|(_, current)| Arc::ptr_eq(current, receipt))
+        {
+            self.forget(key);
+        }
+    }
+
     /// That PC never got the item, so the same content has to be able to go again.
     fn forget(&mut self, sent: SentKey) {
         if self.last_sent_sequence == Some(sent) {
@@ -535,6 +544,11 @@ impl Sent {
 
     fn take_due(&mut self, item: (u64, u32)) -> bool {
         self.due.take_if(|due| *due == item).is_some()
+    }
+
+    pub(crate) fn clear_pending_due(&mut self) {
+        self.skipped = None;
+        self.due = None;
     }
 
     fn suppress_sequence(&mut self, seq: u32) {
@@ -756,6 +770,7 @@ struct Link {
     tx: Outbound,
     gate: Arc<AsyncMutex<()>>,
     epoch: u64,
+    focus_epoch: u64,
     display_epoch: u64,
     paste_source: Option<(usize, u32)>,
 }
@@ -779,6 +794,7 @@ impl Link {
             tx,
             gate: session.clipboard_gate.clone(),
             epoch: session.clipboard_epoch,
+            focus_epoch: session.clipboard_focus_epoch,
             display_epoch: session.display_epoch,
             paste_source: None,
         };
@@ -863,7 +879,7 @@ impl Link {
                 Operation::Push | Operation::Auto | Operation::PasteSync
             )
         };
-        if (to_host && session.info.view_only)
+        if session.info.view_only
             || (self.host && !to_host && !inner.prefs.share_clipboard_to_viewer)
             || (!self.host
                 && matches!(
@@ -873,6 +889,9 @@ impl Link {
                 && !session
                     .clipboard_auto_sync
                     .unwrap_or(inner.prefs.clipboard_auto_sync))
+            || (!self.host
+                && matches!(self.op, Operation::Auto | Operation::Receive)
+                && (!session.is_foreground() || session.clipboard_focus_epoch != self.focus_epoch))
         {
             return Err(DENIED.into());
         }
@@ -1051,17 +1070,38 @@ fn admit_upload(
     allowed
 }
 
-// Queue a whole upload. The receiver resolves once its last byte is on the socket, and
-// fails if any check at dequeue, or the connection itself, dropped the final frame.
+#[derive(Debug)]
+struct PasteWait {
+    flushed: oneshot::Receiver<()>,
+    receipt: Delivered,
+}
+
+impl PasteWait {
+    async fn confirm(self, state: &AppState, link: &Link, seq: u32) -> R<()> {
+        match timeout(FLUSH_TIMEOUT, self.flushed).await {
+            Ok(Ok(())) => check_paste_upload(state, link, seq),
+            Ok(Err(_)) => {
+                // The writer can drop the signal without a dequeue rejection.
+                if let Ok(session) = state.lock()?.session(&link.id) {
+                    session.clipboard_sent.cancel_upload(&self.receipt);
+                }
+                Err(DENIED.into())
+            }
+            // A slow upload is still live. The next paste waits behind its fence.
+            Err(_) => Err(BUSY.into()),
+        }
+    }
+}
+
+// Only a paste waits for its last byte to reach the socket.
 async fn enqueue(
     state: &AppState,
     link: &Link,
     frames: Vec<Frame>,
     sent: SentKey,
     desktop: impl Fn() -> R<()>,
-) -> R<oneshot::Receiver<()>> {
-    let (signal, flushed) = oneshot::channel();
-    let mut signal = (link.op == Operation::PasteSync).then_some(signal);
+) -> R<Option<PasteWait>> {
+    let mut wait = None;
     let mut frames = frames.into_iter();
     while let Some(wire) = frames.next() {
         let permit = link.reserve(state).await?;
@@ -1071,8 +1111,14 @@ async fn enqueue(
         let mut frame = QueuedFrame::new(state, link, wire);
         if frames.len() == 0 {
             let delivered = Delivered::default();
-            frame.sent = Some(sent);
-            frame.flushed = signal.take();
+            if link.op == Operation::PasteSync {
+                let (signal, flushed) = oneshot::channel();
+                frame.flushed = Some(signal);
+                wait = Some(PasteWait {
+                    flushed,
+                    receipt: delivered.clone(),
+                });
+            }
             frame.delivered = Some(delivered.clone());
             let record = &mut inner.session(&link.id)?.clipboard_sent;
             record.record_with_seq(link.op, sent.0, sent.1);
@@ -1080,7 +1126,7 @@ async fn enqueue(
         }
         permit.send(frame);
     }
-    Ok(flushed)
+    Ok(wait)
 }
 
 // A fence orders writes, but a queued upload can be discarded under an older grant
@@ -1128,7 +1174,7 @@ async fn send(app: &AppHandle, link: Link, seq: u32) -> R<bool> {
     } = prepared;
     let state = app.state::<AppState>();
     // Keep the entire batch inside the receiver's ten-second assembly window.
-    let flushed = timeout(
+    let wait = timeout(
         Duration::from_secs(8),
         enqueue(&state, &link, frames, (seq, digest), desktop),
     )
@@ -1136,18 +1182,8 @@ async fn send(app: &AppHandle, link: Link, seq: u32) -> R<bool> {
     .map_err(|_| BUSY)??;
     drop(guard);
     event.emit(app, link.host);
-    if link.op == Operation::PasteSync {
-        match timeout(FLUSH_TIMEOUT, flushed).await {
-            Ok(Ok(())) => check_paste_upload(&state, &link, seq)?,
-            Ok(Err(_)) => {
-                if let Ok(session) = state.lock()?.session(&link.id) {
-                    session.clipboard_sent.forget((seq, digest));
-                }
-                return Err(DENIED.into());
-            }
-            // Still uploading. Another paste waits for the rest through the fence.
-            Err(_) => return Err(BUSY.into()),
-        }
+    if let Some(wait) = wait {
+        wait.confirm(&state, &link, seq).await?;
     }
     Ok(true)
 }
@@ -1230,6 +1266,7 @@ fn tell_unsent(app: &AppHandle, host: bool, seq: u32, message: &str) {
 #[derive(Default)]
 struct Watcher {
     previous: Option<(u64, u32)>,
+    last_focus_epoch: Option<u64>,
     last_relay_attempted: Option<(u64, u32)>,
     unsent: Unsent,
 }
@@ -1243,6 +1280,10 @@ impl Watcher {
 
     /// Whether to send what is on the clipboard. Call it once per poll.
     fn wants(&mut self, state: &AppState, link: &Link, seq: u32) -> bool {
+        if !link.host && self.last_focus_epoch != Some(link.focus_epoch) {
+            self.interrupted();
+            self.last_focus_epoch = Some(link.focus_epoch);
+        }
         let item = (link.epoch, seq);
         let due = state.lock().is_ok_and(|mut inner| {
             let Ok(session) = inner.session(&link.id) else {
@@ -1710,6 +1751,9 @@ pub(crate) async fn clipboard_sync_for_paste(
         };
         if !crate::focus::hwnd_is_foreground(hwnd) {
             return Ok(false);
+        }
+        if let Ok(session) = inner.session(&session_id) {
+            session.set_window_hwnd(window.label(), hwnd);
         }
         inner.activate_viewer(&session_id);
         let Ok(link) = Link::bind(&inner, &session_id, false, Operation::PasteSync) else {

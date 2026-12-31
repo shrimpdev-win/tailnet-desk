@@ -237,24 +237,31 @@ fn binary_video_round_trip_and_bounds() {
         VideoCodec::DirtyRectBgraZlib,
         VideoCodec::H264AnnexB,
     ] {
-        frame.codec = codec;
+        let mut current = frame.clone();
+        current.codec = codec;
+        if codec.is_annex_b() {
+            current.rects.clear();
+            // Keep the wire frame at 74 bytes so every tagged chunk limit [33..73] splits it.
+            current.payload = (0..28u8).collect();
+        }
         let mut assembler = FrameChunkAssembler::new(MAX_ASSEMBLED_BYTES);
-        let chunks = split_encoded_frame_chunks(&frame, FRAME_HEADER_LEN + 16 + 1).unwrap();
+        let chunks = split_encoded_frame_chunks(&current, FRAME_HEADER_LEN + 16 + 1).unwrap();
         for (index, chunk) in chunks.iter().enumerate() {
             let result = assembler.push_wire_frame(chunk).unwrap();
             assert_eq!(
                 result.as_ref(),
-                (index + 1 == chunks.len()).then_some(&frame)
+                (index + 1 == chunks.len()).then_some(&current)
             );
         }
-        let mut buf = encode_encoded_frame(&frame).unwrap();
+        let mut buf = encode_encoded_frame(&current).unwrap();
         assert_eq!(buf[6], 2);
         assert_eq!(&buf[12..20], &42u64.to_be_bytes());
-        assert_eq!(&buf[70..], &frame.payload);
-        let payload = encode_video_payload(&frame).unwrap();
+        let payload_offset = if codec.is_annex_b() { 46 } else { 70 };
+        assert_eq!(&buf[payload_offset..], &current.payload);
+        let payload = encode_video_payload(&current).unwrap();
         assert_eq!(payload, buf[FRAME_HEADER_LEN..]);
         for limit in [33, 47, 61, 73] {
-            let packets = split_encoded_frame_chunks_tagged(&frame, limit).unwrap();
+            let packets = split_encoded_frame_chunks_tagged(&current, limit).unwrap();
             let mut joined = Vec::new();
             for packet in packets {
                 let h = decode_frame_header_with_flags(&packet, true).unwrap();
@@ -267,7 +274,7 @@ fn binary_video_round_trip_and_bounds() {
         }
         assert_eq!(
             decode_encoded_frame(&buf).unwrap(),
-            (frame.clone(), buf.len())
+            (current.clone(), buf.len())
         );
         for i in 0..buf.len() {
             assert!(matches!(
@@ -275,12 +282,31 @@ fn binary_video_round_trip_and_bounds() {
                 Err(ProtocolError::TruncatedFrame)
             ));
         }
-        for idx in [40, 41, 42, 46, 62] {
+        let bad_indices: &[usize] = if codec.is_annex_b() {
+            &[40, 41, 42, 45]
+        } else {
+            &[40, 41, 42, 46, 62]
+        };
+        for &idx in bad_indices {
             let old = buf[idx];
-            buf[idx] = 255;
+            buf[idx] = if idx == 45 { 1 } else { 255 };
             assert!(decode_encoded_frame(&buf).is_err());
             buf[idx] = old;
         }
+    }
+    for (codec, allow_hevc) in [
+        (VideoCodec::H264AnnexB, false),
+        (VideoCodec::HevcAnnexB, true),
+    ] {
+        let mut invalid = frame.clone();
+        invalid.codec = codec;
+        assert!(encode_video_frame(&invalid, allow_hevc).is_err());
+        assert!(encode_video_payload(&invalid).is_err());
+        let mut wire = encode_encoded_frame(&frame).unwrap();
+        wire[40] = codec.wire_code();
+        assert!(decode_video_frame(&wire, allow_hevc).is_err());
+        let mut assembler = FrameChunkAssembler::new(MAX_ASSEMBLED_BYTES).with_hevc(allow_hevc);
+        assert!(assembler.push_wire_frame(&wire).is_err());
     }
     frame.rects[0].data_offset = u32::MAX;
     assert!(encode_encoded_frame(&frame).is_err());

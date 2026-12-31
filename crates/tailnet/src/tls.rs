@@ -7,9 +7,15 @@ use rustls::{
     ClientConfig, DigitallySignedStruct, Error, ServerConfig, SignatureScheme,
 };
 use sha2::{Digest, Sha256};
-use std::{borrow::Borrow, sync::Arc, time::Duration};
+use std::{
+    borrow::Borrow,
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio::{
     net::{TcpListener, TcpStream},
+    sync::{OwnedSemaphorePermit, Semaphore},
     time::timeout,
 };
 use tokio_rustls::{TlsAcceptor, TlsConnector, TlsStream};
@@ -18,6 +24,90 @@ pub type TailnetTlsStream = TlsStream<TcpStream>;
 const HANDSHAKE: Duration = Duration::from_secs(10);
 // Leaves the rest of HANDSHAKE for TLS itself.
 const HANDSHAKE_CLI_TIMEOUT: Duration = Duration::from_secs(8);
+/// Strict per-socket TLS handshake bound once peer verification succeeds.
+pub const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Default total concurrent pre-auth sockets across all remote IPs.
+pub const DEFAULT_PREAUTH_GLOBAL_LIMIT: usize = 32;
+/// Default concurrent pre-auth sockets permitted from a single remote IP.
+pub const DEFAULT_PREAUTH_PER_IP_LIMIT: usize = 2;
+
+/// Bounds pre-auth sockets globally and per canonical remote IP so one peer
+/// opening idle TCP connections cannot starve unrelated peers.
+#[derive(Debug)]
+pub struct PreAuthLimiter {
+    global: Arc<Semaphore>,
+    per_ip: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    max_per_ip: usize,
+}
+
+#[derive(Debug)]
+pub struct PreAuthPermit {
+    _global: OwnedSemaphorePermit,
+    per_ip: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    ip: IpAddr,
+}
+
+impl Default for PreAuthLimiter {
+    fn default() -> Self {
+        Self::new(DEFAULT_PREAUTH_GLOBAL_LIMIT, DEFAULT_PREAUTH_PER_IP_LIMIT)
+    }
+}
+
+impl PreAuthLimiter {
+    pub fn new(global_limit: usize, max_per_ip: usize) -> Self {
+        Self {
+            global: Arc::new(Semaphore::new(global_limit.max(1))),
+            per_ip: Arc::new(Mutex::new(HashMap::new())),
+            max_per_ip: max_per_ip.max(1),
+        }
+    }
+
+    /// Acquires both the per-IP and global pre-auth slots non-blockingly.
+    /// Rejects immediately if `ip` is already at its per-IP cap without touching
+    /// global permits.
+    pub fn try_acquire(&self, ip: IpAddr) -> Option<PreAuthPermit> {
+        let ip = ip.to_canonical();
+        let mut counts = self.per_ip.lock().unwrap_or_else(|e| e.into_inner());
+        let active = counts.get(&ip).copied().unwrap_or(0);
+        if active >= self.max_per_ip {
+            return None;
+        }
+        let global = self.global.clone().try_acquire_owned().ok()?;
+        counts.insert(ip, active + 1);
+        drop(counts);
+        Some(PreAuthPermit {
+            _global: global,
+            per_ip: self.per_ip.clone(),
+            ip,
+        })
+    }
+
+    pub fn available_global(&self) -> usize {
+        self.global.available_permits()
+    }
+
+    pub fn active_for_ip(&self, ip: IpAddr) -> usize {
+        let ip = ip.to_canonical();
+        self.per_ip
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&ip)
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+impl Drop for PreAuthPermit {
+    fn drop(&mut self) {
+        let mut counts = self.per_ip.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(active) = counts.get_mut(&self.ip) {
+            *active = active.saturating_sub(1);
+            if *active == 0 {
+                counts.remove(&self.ip);
+            }
+        }
+    }
+}
 
 fn tls(e: impl std::fmt::Display) -> TailnetError {
     TailnetError::Tls(e.to_string())
@@ -154,8 +244,11 @@ async fn verify_endpoint(
 pub struct TailnetTlsListener {
     listener: TcpListener,
     acceptor: TlsAcceptor,
+    tls_timeout: Duration,
     #[cfg(test)]
     loopback: bool,
+    #[cfg(test)]
+    test_peer: Option<VerifiedPeer>,
 }
 
 impl TailnetTlsListener {
@@ -175,8 +268,11 @@ impl TailnetTlsListener {
         Ok(Self {
             listener,
             acceptor: TlsAcceptor::from(config),
+            tls_timeout: TLS_HANDSHAKE_TIMEOUT,
             #[cfg(test)]
             loopback: false,
+            #[cfg(test)]
+            test_peer: None,
         })
     }
 
@@ -189,7 +285,9 @@ impl TailnetTlsListener {
         Self {
             listener: TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap(),
             acceptor: TlsAcceptor::from(config),
+            tls_timeout: TLS_HANDSHAKE_TIMEOUT,
             loopback: true,
+            test_peer: None,
         }
     }
 
@@ -220,6 +318,18 @@ impl TailnetTlsListener {
         local: SocketAddr,
         remote: SocketAddr,
     ) -> Result<(TailnetTlsStream, VerifiedPeer), TailnetError> {
+        self.finish_accept_if(socket, local, remote, |_| true).await
+    }
+
+    /// Recheck the endpoints, verify the peer in the local tailnet, run `admit`
+    /// BEFORE completing the TLS handshake, and bound TLS 1.3 handshake duration.
+    pub async fn finish_accept_if(
+        &self,
+        socket: TcpStream,
+        local: SocketAddr,
+        remote: SocketAddr,
+        admit: impl FnOnce(&VerifiedPeer) -> bool,
+    ) -> Result<(TailnetTlsStream, VerifiedPeer), TailnetError> {
         let failed = |e: std::io::Error| TailnetError::PeerNotVerified(e.to_string());
         if local != self.local_addr()?
             || local != socket.local_addr().map_err(failed)?
@@ -235,7 +345,7 @@ impl TailnetTlsListener {
             #[cfg(test)]
             let verify = async {
                 if self.loopback {
-                    Ok(VerifiedPeer {
+                    Ok(self.test_peer.clone().unwrap_or_else(|| VerifiedPeer {
                         peer_id: "loopback".into(),
                         tailnet_name: "test".into(),
                         tags: Vec::new(),
@@ -245,13 +355,19 @@ impl TailnetTlsListener {
                         dns_name: "test".into(),
                         verified_at_unix: 0,
                         ttl_secs: u64::MAX,
-                    })
+                    }))
                 } else {
                     verify.await
                 }
             };
             let peer = verify.await?;
-            let session = self.acceptor.accept(socket).await.map_err(tls)?;
+            if !admit(&peer) {
+                return Err(TailnetError::PolicyBlocked(peer.peer_id));
+            }
+            let session = timeout(self.tls_timeout, self.acceptor.accept(socket))
+                .await
+                .map_err(|_| tls("TLS handshake timed out"))?
+                .map_err(tls)?;
             Ok((TlsStream::Server(session), peer))
         })
         .await
@@ -502,5 +618,102 @@ mod tests {
         let client = build_tls13_client_config(Some(id.fingerprint_sha256.clone())).unwrap();
         let err = handshake(server, client).await.unwrap_err().to_string();
         assert!(err.to_lowercase().contains("signature"), "{err}");
+    }
+
+    #[test]
+    fn preauth_limiter_caps_per_ip_without_starving_other_ips() {
+        let limiter = PreAuthLimiter::default();
+        assert_eq!(limiter.available_global(), DEFAULT_PREAUTH_GLOBAL_LIMIT);
+        let attacker = IpAddr::V4(Ipv4Addr::new(100, 64, 0, 99));
+        let attacker_v6_mapped = IpAddr::V6(Ipv4Addr::new(100, 64, 0, 99).to_ipv6_mapped());
+        let owner = IpAddr::V4(Ipv4Addr::new(100, 64, 0, 10));
+
+        // Attacker opening 6 concurrent idle sockets can claim at most 2 slots.
+        let mut held = Vec::new();
+        for _ in 0..DEFAULT_PREAUTH_PER_IP_LIMIT {
+            held.push(limiter.try_acquire(attacker).unwrap());
+        }
+        for _ in 0..4 {
+            assert!(limiter.try_acquire(attacker).is_none());
+        }
+        // IPv4-mapped IPv6 address canonicalizes to the same per-IP bucket.
+        assert!(limiter.try_acquire(attacker_v6_mapped).is_none());
+        assert_eq!(
+            limiter.active_for_ip(attacker),
+            DEFAULT_PREAUTH_PER_IP_LIMIT
+        );
+        assert_eq!(
+            limiter.available_global(),
+            DEFAULT_PREAUTH_GLOBAL_LIMIT - DEFAULT_PREAUTH_PER_IP_LIMIT
+        );
+
+        // Unrelated peer still acquires immediately.
+        let owner_permit = limiter.try_acquire(owner).unwrap();
+        assert_eq!(limiter.active_for_ip(owner), 1);
+
+        // Dropping permits frees both per-IP and global capacity.
+        drop(held);
+        assert_eq!(limiter.active_for_ip(attacker), 0);
+        drop(owner_permit);
+        assert_eq!(limiter.active_for_ip(owner), 0);
+        assert_eq!(limiter.available_global(), DEFAULT_PREAUTH_GLOBAL_LIMIT);
+    }
+
+    #[tokio::test]
+    async fn finish_accept_if_rejects_tag_blocked_peer_before_tls_or_hello_wait() {
+        let id = identity();
+        let server = build_tls13_server_config(&id).unwrap();
+        let mut listener = TailnetTlsListener::bind_loopback_for_test(server).await;
+        listener.test_peer = Some(VerifiedPeer {
+            peer_id: "blocked-peer".into(),
+            tailnet_name: "office".into(),
+            tags: vec!["tag:guest".into()],
+            tags_verified: true,
+            tailscale_ip: Ipv4Addr::new(100, 64, 0, 55),
+            host_name: "guest".into(),
+            dns_name: "guest.office.ts.net".into(),
+            verified_at_unix: 100,
+            ttl_secs: 300,
+        });
+        let addr = listener.local_addr().unwrap();
+        // Idle TCP connection that sends zero TLS bytes and zero Hello bytes.
+        let _idle = TcpStream::connect(addr).await.unwrap();
+        let (socket, local, remote) = listener.accept_tcp().await.unwrap();
+        let started = tokio::time::Instant::now();
+        let err = listener
+            .finish_accept_if(socket, local, remote, |peer| {
+                !peer.tags.iter().any(|t| t == "tag:guest")
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, TailnetError::PolicyBlocked(ref id) if id == "blocked-peer"));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "tag-blocked peer must be dropped immediately before TLS handshake"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_socket_during_tls_handshake_times_out_promptly() {
+        let id = identity();
+        let server = build_tls13_server_config(&id).unwrap();
+        let listener = TailnetTlsListener::bind_loopback_for_test(server).await;
+        let addr = listener.local_addr().unwrap();
+        let _idle = TcpStream::connect(addr).await.unwrap();
+        let (socket, local, remote) = listener.accept_tcp().await.unwrap();
+        let started = tokio::time::Instant::now();
+        let err = listener
+            .finish_accept(socket, local, remote)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, TailnetError::Tls(ref msg) if msg.contains("timed out")),
+            "{err}"
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= TLS_HANDSHAKE_TIMEOUT && elapsed < HANDSHAKE,
+            "expected prompt TLS timeout near {TLS_HANDSHAKE_TIMEOUT:?}, got {elapsed:?}"
+        );
     }
 }

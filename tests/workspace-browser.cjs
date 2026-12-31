@@ -1285,12 +1285,12 @@ async function moveFeedback(ctx) {
 
   await p.evaluate(() => {
     const invoke = TD.mock.invoke;
-    const replies = { inspect: ['unknown'], move: ['busy', 'protected', 'unknown'], undo: ['lost'] };
+    const replies = { inspect: ['unknown', 'protected', 'forbidden'], move: ['busy', 'protected', 'unknown'], undo: ['lost'] };
     TD.mock.invoke = async (cmd, args) => {
       if (cmd !== 'window_move') return invoke(cmd, args);
       const code = replies[args.operation.kind].shift();
       if (!code) return invoke(cmd, args);
-      if (code === 'busy' || code === 'protected') return { code };
+      if (code === 'busy' || code === 'protected' || code === 'forbidden') return { code };
       // The host did the work, but the viewer only gets an uncertain receipt or loses the IPC reply.
       await invoke(cmd, args);
       if (code === 'lost') throw new Error('Lost reply');
@@ -1298,11 +1298,14 @@ async function moveFeedback(ctx) {
     };
   });
   const notice = (tone, text) => p.locator('.toast.' + tone).filter({ hasText: text });
-  await p.keyboard.press(hotkey);
-  await notice('warn', '활성 창을 확인할 수 없습니다').waitFor();
-  assert.equal(await p.locator('.move-panel, .toast.info').count(), 0);
-  await p.locator('.toast.warn .ib').click();
-  for (const reason of ['창 작업을 시작하지 못했습니다', '현재 권한으로 이 창을 옮길 수 없습니다']) {
+  for (const reason of ['활성 창을 확인할 수 없습니다', '보호된 창은 원격으로 옮길 수 없습니다', '원격 제어 상태를 확인하세요']) {
+    await p.keyboard.press(hotkey);
+    await notice('warn', reason).waitFor();
+    assert.equal(await p.locator('.move-panel, .toast.info, .toast.ok').count(), 0);
+    assert.deepEqual(await moves(p), []);
+    await p.locator('.toast.warn .ib').click();
+  }
+  for (const reason of ['창 작업을 시작하지 못했습니다', '보호된 창은 원격으로 옮길 수 없습니다']) {
     await select(p);
     await p.click(target(2));
     await notice('warn', reason).waitFor();
@@ -2588,7 +2591,7 @@ async function frontendPerfRegressions(ctx) {
   assert.equal(prefResult.sent[2].defaultQuality, 'auto', '3rd save must NOT include failed 2nd patch');
   assert.equal(prefResult.themeDark, 'true', 'committed theme=dark must not be rolled back by quality failure');
   assert.equal(prefResult.qualityAuto, 'true', 'only failed quality field must roll back');
-  assert.equal(prefResult.clipAuto, 'false', '3rd patch clipAuto=false must commit cleanly');
+  assert.equal(prefResult.clipAuto, 'true', '3rd patch clipAuto=true must commit cleanly');
   assert.equal(prefResult.themeErr, false);
   assert.equal(prefResult.qualityErr, true);
 
@@ -2611,7 +2614,7 @@ async function frontendPerfRegressions(ctx) {
   const afterReload = await lp.evaluate(() => window.__sentPayloads.find((p) => p.peerAliases && p.peerAliases['peer-saved']));
   assert.ok(afterReload, 'a queued save must not replace the reloaded settings with defaults');
   assert.equal(afterReload.theme, 'system');
-  assert.equal(afterReload.clipboardAutoSync, true);
+  assert.equal(afterReload.clipboardAutoSync, false);
   await lp.evaluate(() => { window.__prefQueue.shift().ok(); TD.ipc.getUiPreferences = window.__origGetPrefs; TD.ipc.updateUiPreferences = window.__held; });
   await lp.waitForFunction(() => window.__inFlight === 0);
 
@@ -2766,7 +2769,8 @@ async function scripted(ctx, params = '') {
     const q = window.q = { mode: 'empty', polls: 0, keys: 0, pings: 0, disconnects: 0, closes: 0, frames: [], hung: null };
     q.frame = ({ codec = 1, key = true } = {}) => {
       const buf = new ArrayBuffer(62), view = new DataView(buf);
-      for (const k of [8, 12, 16, 30, 42, 46]) view.setUint32(k, 1);
+      for (const k of [8, 12, 16, 42, 46]) view.setUint32(k, 1);
+      view.setUint32(30, codec >= 3 ? 0 : 1);
       view.setUint8(28, codec); view.setUint8(29, key ? 1 : 0); view.setUint32(54, 4);
       return buf;
     };

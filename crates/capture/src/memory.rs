@@ -133,7 +133,14 @@ impl Monitor {
             if let Some(status) = sample {
                 self.hold(now, classify(&status));
             }
-            self.next_sample.store(now + SAMPLE_MS, Release);
+            // Recheck headroom before large allocations resume, even if the
+            // last sample just before recovery looked healthy or was unavailable.
+            let critical_until = self.critical_until.load(Relaxed);
+            let mut next = now + SAMPLE_MS;
+            if now < critical_until {
+                next = next.min(critical_until);
+            }
+            self.next_sample.store(next, Release);
         }
         self.level(now)
     }
@@ -336,6 +343,38 @@ mod tests {
         m.hold(4300, Pressure::Critical);
         assert_eq!(m.poll(4600, healthy), Pressure::Critical);
         assert_eq!(m.poll(7500, healthy), Pressure::Normal);
+    }
+
+    #[test]
+    fn repeated_failures_require_fresh_headroom_when_large_allocations_resume() {
+        for transient in [Some(status(2048, 4096)), None] {
+            let m = Monitor::new();
+            m.hold(0, Pressure::Critical);
+            m.hold(1000, Pressure::Critical);
+            let resume = 1000 + CRITICAL_HOLD_MS;
+            let healthy = || Some(status(2048, 4096));
+            assert_eq!(m.poll(CRITICAL_HOLD_MS, healthy), Pressure::Critical);
+            assert_eq!(m.poll(resume - 1, || transient), Pressure::Critical);
+            assert_eq!(m.poll(resume, || Some(status(2048, 300))), Pressure::Low);
+            assert!(!m.can_grow(256 * MIB));
+            assert!(m.can_grow(204 * MIB));
+            assert_eq!(m.poll(resume + 1, healthy), Pressure::Low);
+            assert!(!m.can_grow(256 * MIB));
+            assert_eq!(m.poll(resume + SAMPLE_MS, healthy), Pressure::Low);
+            assert!(m.can_grow(256 * MIB));
+        }
+    }
+
+    #[test]
+    fn fresh_headroom_at_recovery_allows_capture_without_an_extra_delay() {
+        let m = Monitor::new();
+        m.hold(0, Pressure::Critical);
+        let tight = || Some(status(2048, 300));
+        assert_eq!(m.poll(CRITICAL_HOLD_MS - 1, tight), Pressure::Critical);
+        assert!(!m.can_grow(256 * MIB));
+        let healthy = || Some(status(2048, 4096));
+        assert_eq!(m.poll(CRITICAL_HOLD_MS, healthy), Pressure::Low);
+        assert!(m.can_grow(256 * MIB));
     }
 
     #[test]

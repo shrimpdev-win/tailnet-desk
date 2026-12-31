@@ -77,15 +77,65 @@ pub(crate) fn query_foreground(viewer: isize) -> ForegroundHandles {
     }
 }
 
+#[cfg(test)]
+mod test_focus {
+    use std::cell::Cell;
+
+    thread_local! {
+        static SIMULATED_FOREGROUND: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    /// Thread-local foreground HWND override for deterministic unit tests.
+    pub(crate) struct SimulatedForeground {
+        previous: Option<usize>,
+    }
+
+    impl SimulatedForeground {
+        pub(crate) fn set(hwnd: usize) -> Self {
+            let previous = SIMULATED_FOREGROUND.replace(Some(hwnd));
+            Self { previous }
+        }
+
+        pub(crate) fn update(&self, hwnd: usize) {
+            SIMULATED_FOREGROUND.set(Some(hwnd));
+        }
+    }
+
+    impl Drop for SimulatedForeground {
+        fn drop(&mut self) {
+            SIMULATED_FOREGROUND.set(self.previous);
+        }
+    }
+
+    pub(crate) fn current() -> Option<usize> {
+        SIMULATED_FOREGROUND.get()
+    }
+}
+
+#[cfg(test)]
+pub(crate) use test_focus::SimulatedForeground;
+
 /// Pure Win32 syscall check on an already-fetched HWND. Safe to call while
 /// holding `AppState` because it never round-trips to Tauri's main UI thread.
 #[cfg(windows)]
 pub(crate) fn hwnd_is_foreground(viewer: usize) -> bool {
-    viewer != 0 && foreground_hwnd_matches_window(query_foreground(viewer as isize))
+    if viewer == 0 {
+        return false;
+    }
+    #[cfg(test)]
+    if let Some(fg) = test_focus::current() {
+        return fg != 0 && fg == viewer;
+    }
+    foreground_hwnd_matches_window(query_foreground(viewer as isize))
 }
 
 #[cfg(not(windows))]
-pub(crate) fn hwnd_is_foreground(_viewer: usize) -> bool {
+pub(crate) fn hwnd_is_foreground(viewer: usize) -> bool {
+    #[cfg(test)]
+    if let Some(fg) = test_focus::current() {
+        return viewer != 0 && fg != 0 && fg == viewer;
+    }
+    let _ = viewer;
     true
 }
 

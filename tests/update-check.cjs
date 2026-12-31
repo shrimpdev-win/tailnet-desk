@@ -156,7 +156,7 @@ async function testZeroAutoCallsAndTransitions(browser) {
       TD.mock.updateMode = 'available';
       TD.mock.updateDelay = 0;
       TD.mock.updatePayload = {
-        latestVersion: '1.4.4',
+        latestVersion: '1.4.5',
         date: '2026-12-21',
         notes: [
           '<img src=x onerror=alert(1)> 안전 텍스트 렌더링 검증',
@@ -170,7 +170,7 @@ async function testZeroAutoCallsAndTransitions(browser) {
     });
     await page.locator('#btn-check-update').click();
     await row.locator('.bdg.t-info').waitFor();
-    assert.equal(await row.locator('.bdg-t').innerText(), 'v1.4.4 사용 가능');
+    assert.equal(await row.locator('.bdg-t').innerText(), 'v1.4.5 사용 가능');
     const dlBtn = page.locator('#btn-open-update-download');
     assert.equal(await dlBtn.innerText(), '다운로드 열기');
     assert.equal(await dlBtn.evaluate(el => el.classList.contains('primary')), true);
@@ -178,7 +178,7 @@ async function testZeroAutoCallsAndTransitions(browser) {
 
     const notesBox = page.locator('#settings-panel .set-group:first-child .set-card .update-notes');
     await notesBox.waitFor();
-    assert.equal(await notesBox.locator('strong').innerText(), 'v1.4.4');
+    assert.equal(await notesBox.locator('strong').innerText(), 'v1.4.5');
     assert.equal(await notesBox.locator('.update-notes-date').innerText(), '2026-12-21');
     assert.equal(await notesBox.locator('li').count(), 4);
     assert.equal(await notesBox.locator('img, script').count(), 0, 'notes must never inject HTML');
@@ -188,7 +188,7 @@ async function testZeroAutoCallsAndTransitions(browser) {
     await page.evaluate(() => { TD.mock.updateMode = 'cooldown'; });
     await page.locator('#btn-check-update').click();
     await page.waitForFunction(() => document.querySelector('[data-row="update"] .lbl-sub')?.textContent === '잠시 후 다시 시도해 주세요.');
-    assert.equal(await row.locator('.bdg.t-info .bdg-t').innerText(), 'v1.4.4 사용 가능');
+    assert.equal(await row.locator('.bdg.t-info .bdg-t').innerText(), 'v1.4.5 사용 가능');
     assert.equal(await row.locator('.bdg.t-warn').count(), 0, 'updateAvailable -> cooldown must not show error badge');
     assert.equal(await dlBtn.isVisible(), true);
     assert.equal(await notesBox.locator('li').count(), 4);
@@ -252,10 +252,10 @@ async function testZeroAutoCallsAndTransitions(browser) {
 
 async function testAllLocalesAndThemes(browser) {
   const expected = {
-    ko: { avail: 'v1.4.4 사용 가능', dl: '다운로드 열기', ok: '최신 버전', err: '확인 실패' },
-    en: { avail: 'v1.4.4 available', dl: 'Open download', ok: 'Up to date', err: 'Check failed' },
-    zh: { avail: 'v1.4.4 可用', dl: '打开下载页', ok: '已是最新版本', err: '检查失败' },
-    ja: { avail: 'v1.4.4 が利用可能', dl: 'ダウンロードを開く', ok: '最新バージョン', err: '確認に失敗' },
+    ko: { avail: 'v1.4.5 사용 가능', dl: '다운로드 열기', ok: '최신 버전', err: '확인 실패' },
+    en: { avail: 'v1.4.5 available', dl: 'Open download', ok: 'Up to date', err: 'Check failed' },
+    zh: { avail: 'v1.4.5 可用', dl: '打开下载页', ok: '已是最新版本', err: '检查失败' },
+    ja: { avail: 'v1.4.5 が利用可能', dl: 'ダウンロードを開く', ok: '最新バージョン', err: '確認に失敗' },
   };
 
   for (const lang of ['ko', 'en', 'zh', 'ja']) {

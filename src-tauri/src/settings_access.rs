@@ -77,6 +77,13 @@ fn peer_of(info: &crate::state::SessionInfoDto) -> (&str, &str, &str) {
     (&info.peer_id, &info.peer_name, &info.peer_ip)
 }
 
+/// True while an incoming remote session is live OR within its reconnect grace
+/// window (during which the viewer holds a `SessionResume` ticket and may return
+/// without re-authenticating).
+pub(crate) fn is_active_remote_state(state: &str) -> bool {
+    matches!(state, "connected" | "reconnecting")
+}
+
 /// Log that the connected peer was refused a setting. Whoever is at this PC while sharing is
 /// paused is not that peer. Call without the state lock.
 pub(crate) fn record_remote_refusal(app: &AppHandle) {
@@ -88,7 +95,7 @@ pub(crate) fn record_remote_refusal(app: &AppHandle) {
 fn remote_refusal(state: &AppState, audit: Audit) {
     let info = state.lock().ok().and_then(|inner| {
         let session = inner.incoming.as_ref()?;
-        (session.info.state == "connected" && !session.info.privacy_paused)
+        (is_active_remote_state(&session.info.state) && !session.info.privacy_paused)
             .then(|| session.info.clone())
     });
     if let Some(info) = info {
@@ -125,6 +132,13 @@ struct InAppRemoteLease {
     /// When the oldest of `factors` was proven.
     verified: Instant,
     last_used: Instant,
+}
+
+struct EvaluatedContext {
+    policy: SettingsProtectionPolicy,
+    ctx: SettingsGateContext,
+    lease_active: bool,
+    secret_gen: u64,
 }
 
 /// Factors of a lease that still belongs to exactly this session state.
@@ -217,22 +231,24 @@ impl InAppSettingsAccess {
         state: &AppState,
         store: Option<&HostStore>,
         touch: bool,
-    ) -> (SettingsProtectionPolicy, SettingsGateContext, bool) {
+    ) -> EvaluatedContext {
         let Some(store) = store else {
-            return (
-                SettingsProtectionPolicy::default(),
-                unreadable_context(None),
-                false,
-            );
+            return EvaluatedContext {
+                policy: SettingsProtectionPolicy::default(),
+                ctx: unreadable_context(None),
+                lease_active: false,
+                secret_gen: 0,
+            };
         };
         let current = match store.settings_enforcement() {
             Ok(v) => v,
             Err(err) => {
-                return (
-                    SettingsProtectionPolicy::default(),
-                    unreadable_context(Some(&err)),
-                    false,
-                );
+                return EvaluatedContext {
+                    policy: SettingsProtectionPolicy::default(),
+                    ctx: unreadable_context(Some(&err)),
+                    lease_active: false,
+                    secret_gen: 0,
+                };
             }
         };
         let policy = current.policy;
@@ -240,7 +256,7 @@ impl InAppSettingsAccess {
         let (has_pin, pin_gen, incoming) = match state.lock() {
             Ok(inner) => {
                 let inc = inner.incoming.as_ref().and_then(|s| {
-                    (s.info.state == "connected").then(|| {
+                    is_active_remote_state(&s.info.state).then(|| {
                         (
                             s.info.session_id.clone(),
                             s.info.peer_id.clone(),
@@ -255,14 +271,15 @@ impl InAppSettingsAccess {
                 (inner.credential.is_some(), inner.pin_generation, inc)
             }
             Err(_) => {
-                return (
+                return EvaluatedContext {
                     policy,
-                    SettingsGateContext {
+                    ctx: SettingsGateContext {
                         support: SettingsProtectionSupport::Unavailable,
                         ..Default::default()
                     },
-                    false,
-                );
+                    lease_active: false,
+                    secret_gen: current.secret_gen,
+                };
             }
         };
 
@@ -335,7 +352,12 @@ impl InAppSettingsAccess {
             },
             lease_factors: proven_factors,
         };
-        (effective_policy, ctx, lease_active)
+        EvaluatedContext {
+            policy: effective_policy,
+            ctx,
+            lease_active,
+            secret_gen: current.secret_gen,
+        }
     }
 
     pub(crate) fn snapshot(&self, app: &AppHandle) -> SettingsAccessSnapshot {
@@ -343,7 +365,12 @@ impl InAppSettingsAccess {
     }
 
     fn snapshot_of(&self, state: &AppState, store: Option<&HostStore>) -> SettingsAccessSnapshot {
-        let (policy, ctx, lease_active) = self.evaluate_context(state, store, false);
+        let EvaluatedContext {
+            policy,
+            ctx,
+            lease_active,
+            ..
+        } = self.evaluate_context(state, store, false);
         let gate = evaluate_settings_gate(&policy, &ctx, SettingsOperation::SensitiveRead);
         SettingsAccessSnapshot {
             support: ctx.support,
@@ -372,7 +399,7 @@ impl InAppSettingsAccess {
     }
 
     fn check(&self, state: &AppState, store: Option<&HostStore>, op: SettingsOperation) -> R<()> {
-        let (policy, ctx, _) = self.evaluate_context(state, store, true);
+        let EvaluatedContext { policy, ctx, .. } = self.evaluate_context(state, store, true);
         map_gate_to_result(evaluate_settings_gate(&policy, &ctx, op))
     }
 
@@ -395,8 +422,20 @@ impl InAppSettingsAccess {
         state: &AppState,
         store: Option<&HostStore>,
         now: u64,
+        entered: Entered<'_>,
+        audit: Audit,
+    ) -> R<SettingsAccessSnapshot> {
+        self.unlock_with(state, store, now, entered, audit, || Ok(()))
+    }
+
+    fn unlock_with(
+        &self,
+        state: &AppState,
+        store: Option<&HostStore>,
+        now: u64,
         Entered { pause, pin, otp }: Entered<'_>,
         audit: Audit,
+        after_verify: impl FnOnce() -> R<()>,
     ) -> R<SettingsAccessSnapshot> {
         // Read before anything waits: what was asked for in a pause must not go to the viewer.
         let withdrawn = self.withdrawn.load(Ordering::Acquire);
@@ -409,7 +448,13 @@ impl InAppSettingsAccess {
         {
             return Err(host::bridge::STATE_CHANGED.into());
         }
-        let (policy, ctx, _) = self.evaluate_context(state, store, false);
+        let EvaluatedContext {
+            policy,
+            ctx,
+            secret_gen: initial_secret_gen,
+            ..
+        } = self.evaluate_context(state, store, false);
+        let initial_policy_rev = policy.revision;
         map_gate_to_result(evaluate_settings_gate(
             &policy,
             &ctx,
@@ -433,7 +478,7 @@ impl InAppSettingsAccess {
             let inc = inner
                 .incoming
                 .as_ref()
-                .filter(|s| s.info.state == "connected");
+                .filter(|s| is_active_remote_state(&s.info.state));
             (
                 inc.map(|s| s.info.clone()),
                 inc.map(|s| (s.info.session_id.clone(), s.info.privacy_paused)),
@@ -442,6 +487,9 @@ impl InAppSettingsAccess {
                 inner.credential.as_ref().map(|(_, c)| c.clone()),
             )
         };
+        if !matches!(ctx.session, SettingsSessionMode::Local) && session.is_none() {
+            return Err(host::bridge::STATE_CHANGED.into());
+        }
 
         // Sharing may have been paused or resumed since the gate was read. The attempt
         // is the peer's if the peer could have made it at either moment.
@@ -483,28 +531,56 @@ impl InAppSettingsAccess {
         }
 
         if req_totp {
+            // When both PIN and TOTP are required, return the same unified error as
+            // a wrong PIN so callers cannot distinguish PIN success from OTP failure.
+            let invalid_otp_err = if req_pin {
+                SETTINGS_INVALID_CREDENTIALS
+            } else {
+                SETTINGS_INVALID_OTP
+            };
             let Some(digits) = host::security::otp_digits(otp) else {
                 fail();
-                return Err(SETTINGS_INVALID_OTP.into());
+                return Err(invalid_otp_err.into());
             };
             match store.try_verify_totp(&digits, now) {
                 Ok(true) => {}
                 Ok(false) => {
                     fail();
-                    return Err(SETTINGS_INVALID_OTP.into());
+                    return Err(invalid_otp_err.into());
                 }
                 Err(err) => return Err(store_failure(err).into()),
             }
         }
 
+        after_verify()?;
+
+        // Re-verify invalidation generation, pause/session state, and credential/policy
+        // generations before clearing rate-limit failures or minting any lease
+        // (for both `session.is_some()` and `session.is_none()`).
+        if self.withdrawn.load(Ordering::Acquire) != withdrawn
+            || !host::privacy::shows(state, pause)?
         {
-            let mut guard = limiter.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(lim) = guard.as_mut() {
-                lim.record_success(bucket);
-            }
+            return Err(host::bridge::STATE_CHANGED.into());
         }
+        let (current_pin_gen, current_session) = {
+            let inner = state.lock()?;
+            let inc = inner
+                .incoming
+                .as_ref()
+                .filter(|s| is_active_remote_state(&s.info.state))
+                .map(|s| (s.info.session_id.clone(), s.info.privacy_paused));
+            (inner.pin_generation, inc)
+        };
+        let current = store.settings_enforcement().map_err(store_failure)?;
+        if current_pin_gen != pin_gen
+            || current_session != session
+            || current.secret_gen != initial_secret_gen
+            || current.policy.revision != initial_policy_rev
+        {
+            return Err(host::bridge::STATE_CHANGED.into());
+        }
+
         if let Some((session_id, paused)) = session {
-            let current = store.settings_enforcement().map_err(store_failure)?;
             let binding = LeaseBinding {
                 session_id,
                 peer_id: peer_key.to_owned(),
@@ -536,6 +612,12 @@ impl InAppSettingsAccess {
                     totp: req_totp,
                 }),
             });
+        }
+        {
+            let mut guard = limiter.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(lim) = guard.as_mut() {
+                lim.record_success(bucket);
+            }
         }
         audit(SecurityLogBucket::Access, "settingsUnlockOk", peer, by);
         Ok(self.snapshot_of(state, Some(store)))
@@ -1484,6 +1566,11 @@ mod tests {
             .share_mode(FILE_SHARE_READ.0)
             .open(dir.join("totp-otc.bin"))
             .unwrap();
+        // A stale write fails before replacement, even with the same handle held.
+        assert_eq!(
+            save(&second, b, trusted).unwrap_err(),
+            SETTINGS_REVISION_CONFLICT
+        );
         assert_eq!(
             save(&second, refreshed, trusted).unwrap_err(),
             host::bridge::FILE_IN_USE
@@ -1630,7 +1717,11 @@ mod tests {
         assert_eq!(unlock(second), checked);
         assert_eq!(unlock(None), checked);
         edit(&state, |s| s.state = "reconnecting".into());
-        assert_ne!(unlock(second), void, "the pause goes on without the viewer");
+        assert_eq!(
+            unlock(second),
+            checked,
+            "the pause goes on without the viewer"
+        );
         assert_eq!(unlock(first), void);
         state.lock().unwrap().incoming = None;
         assert_eq!(unlock(second), void, "the viewer has left");
@@ -1858,5 +1949,375 @@ mod tests {
             detail: String::new(),
         };
         assert!(service_gate_result(Ok(Some(other)), op).is_err());
+    }
+
+    #[test]
+    fn reconnecting_session_remains_gated_in_app_while_safety_stays_allowed() {
+        let (dir, store, state) = otp_protected("reconnecting-in-app");
+        let access = &state.settings_access;
+        // Put the incoming session into the 30s reconnect grace window (unpaused).
+        edit(&state, |s| {
+            s.state = "reconnecting".into();
+            s.privacy_paused = false;
+        });
+
+        // Under TrustedWithOtp (no login OTP), sensitive reads/mutations/weaken
+        // require OTP and cannot fall back to Local / Allowed.
+        assert_eq!(
+            access
+                .check(&state, Some(&store), SettingsOperation::SensitiveRead)
+                .unwrap_err(),
+            SETTINGS_AUTH_REQUIRED
+        );
+        assert_eq!(
+            access
+                .check(&state, Some(&store), SettingsOperation::Weaken)
+                .unwrap_err(),
+            SETTINGS_AUTH_REQUIRED
+        );
+        // Safety operations (Disconnect / Pause) remain immediately allowed.
+        assert!(access
+            .check(&state, Some(&store), SettingsOperation::Safety)
+            .is_ok());
+
+        // Refusals during "reconnecting" are logged against the active peer.
+        let logged = std::cell::Cell::new(false);
+        remote_refusal(&state, &|_, event, peer, _| {
+            if event == "settingsBlockedRemote" && peer.is_some() {
+                logged.set(true);
+            }
+        });
+        assert!(logged.get());
+
+        // Under PausedOrLocalOnly, even unlock is blocked while reconnecting unpaused.
+        let rev = store.settings_enforcement().unwrap().policy.revision;
+        store
+            .save_settings_protection(
+                rev,
+                RemoteSettingsAccess::PausedOrLocalOnly,
+                LocalSettingsAuth::Off,
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            access
+                .check(&state, Some(&store), SettingsOperation::Mutate)
+                .unwrap_err(),
+            SETTINGS_LOCKED
+        );
+        assert_eq!(
+            access
+                .unlock_at(
+                    &state,
+                    Some(&store),
+                    RFC_TIME,
+                    only_otp(RFC_CODE),
+                    &|_, _, _, _| ()
+                )
+                .unwrap_err(),
+            SETTINGS_LOCKED
+        );
+        assert!(access
+            .check(&state, Some(&store), SettingsOperation::Safety)
+            .is_ok());
+
+        // Pausing immediately allows the local user to make non-weakening changes.
+        edit(&state, |s| s.privacy_paused = true);
+        assert!(access
+            .check(&state, Some(&store), SettingsOperation::Mutate)
+            .is_ok());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unlock_pin_and_totp_unifies_error_without_consuming_otp_on_wrong_pin() {
+        let (dir, store, state) = otp_protected("in-app-unified-cred");
+        {
+            let mut inner = state.lock().unwrap();
+            inner.credential = Some((
+                crate::state::Scope {
+                    ip: std::net::Ipv4Addr::new(100, 65, 2, 1),
+                    network: "tailnet-1".into(),
+                    self_peer_id: None,
+                    name: "host".into(),
+                },
+                std::sync::Arc::new(
+                    tailnet_desk_tailnet::PinCredential::from_pin("849271").unwrap(),
+                ),
+            ));
+        }
+        // Paused untrusted session with both PIN + TOTP configured requires BOTH factors.
+        edit(&state, |s| {
+            s.view_only = true;
+            s.privacy_paused = true;
+        });
+        let access = &state.settings_access;
+        let attempt = |pin: Option<&str>, otp: Option<&str>| {
+            access.unlock_at(
+                &state,
+                Some(&store),
+                RFC_TIME,
+                Entered {
+                    pause: None,
+                    pin,
+                    otp,
+                },
+                &|_, _, _, _| (),
+            )
+        };
+
+        // Wrong PIN + valid OTP returns unified error AND does not burn the OTP slot.
+        let wrong_pin = attempt(Some("000000"), Some(RFC_CODE)).unwrap_err();
+        let wrong_otp = attempt(Some("849271"), Some("000000")).unwrap_err();
+        let bad_otp_fmt = attempt(Some("849271"), Some("abc")).unwrap_err();
+        assert_eq!(wrong_pin, SETTINGS_INVALID_CREDENTIALS);
+        assert_eq!(wrong_otp, wrong_pin);
+        assert_eq!(bad_otp_fmt, wrong_pin);
+
+        // The valid OTP from the first attempt is still accepted with the right PIN.
+        assert!(
+            attempt(Some("849271"), Some(RFC_CODE))
+                .unwrap()
+                .lease_active
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stale_withdrawn_during_unlock_aborts_without_resetting_rate_limiter_or_minting_lease() {
+        let (dir, store, state) = otp_protected("stale-withdrawn");
+        let access = &state.settings_access;
+        let ok_logged = std::cell::Cell::new(false);
+        let audit: Audit = &|_, event, _, _| {
+            if event == "settingsUnlockOk" {
+                ok_logged.set(true);
+            }
+        };
+
+        // Accumulate 4 failures (one short of the 5-attempt lockout threshold).
+        for _ in 0..4 {
+            assert_eq!(
+                access
+                    .unlock_at(&state, Some(&store), RFC_TIME, only_otp("000000"), audit)
+                    .unwrap_err(),
+                SETTINGS_INVALID_OTP
+            );
+        }
+
+        // Valid OTP, but leases are withdrawn during verification.
+        let err = access
+            .unlock_with(
+                &state,
+                Some(&store),
+                RFC_TIME,
+                only_otp(RFC_CODE),
+                audit,
+                || {
+                    access.invalidate_leases();
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err, host::bridge::STATE_CHANGED);
+        assert!(!access.has_lease());
+        assert!(!ok_logged.get());
+
+        // Rate limiter must NOT have been reset: one more wrong attempt reaches 5 and locks out.
+        assert_eq!(
+            access
+                .unlock_at(&state, Some(&store), RFC_TIME, only_otp("000000"), audit)
+                .unwrap_err(),
+            SETTINGS_INVALID_OTP
+        );
+        assert_eq!(
+            access
+                .unlock_at(&state, Some(&store), RFC_TIME, only_otp("000000"), audit)
+                .unwrap_err(),
+            SETTINGS_RATE_LIMITED
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+
+        // Also verify when the active session disappears mid-unlock (withdrawn + session cleared).
+        let (dir, store, state) = otp_protected("stale-withdrawn-session-gone");
+        let access = &state.settings_access;
+        let ok_logged = std::cell::Cell::new(false);
+        let audit: Audit = &|_, event, _, _| {
+            if event == "settingsUnlockOk" {
+                ok_logged.set(true);
+            }
+        };
+        for _ in 0..4 {
+            assert_eq!(
+                access
+                    .unlock_at(&state, Some(&store), RFC_TIME, only_otp("000000"), audit)
+                    .unwrap_err(),
+                SETTINGS_INVALID_OTP
+            );
+        }
+        let saved_session = state
+            .lock()
+            .unwrap()
+            .incoming
+            .as_ref()
+            .unwrap()
+            .info
+            .clone();
+        let err = access
+            .unlock_with(
+                &state,
+                Some(&store),
+                RFC_TIME,
+                only_otp(RFC_CODE),
+                audit,
+                || {
+                    access.invalidate_leases();
+                    state.lock().unwrap().incoming = None;
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err, host::bridge::STATE_CHANGED);
+        assert!(!access.has_lease());
+        assert!(!ok_logged.get());
+        // Restore a session for the same peer and verify the rate limiter was not reset.
+        let mut restored = crate::transport::test_session();
+        restored.info = saved_session;
+        restored.host_auth_mode = Some(tailnet_desk_protocol::AuthMode::UnattendedPin);
+        restored.peer = Some(crate::transport::test_peer());
+        state.lock().unwrap().incoming = Some(restored);
+        assert_eq!(
+            access
+                .unlock_at(&state, Some(&store), RFC_TIME, only_otp("000000"), audit)
+                .unwrap_err(),
+            SETTINGS_INVALID_OTP
+        );
+        assert_eq!(
+            access
+                .unlock_at(&state, Some(&store), RFC_TIME, only_otp("000000"), audit)
+                .unwrap_err(),
+            SETTINGS_RATE_LIMITED
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stale_secret_gen_or_policy_revision_during_unlock_aborts_without_resetting_rate_limiter() {
+        // Case 1: TOTP secret rotates (`secret_gen` bumps) during unlock verification.
+        {
+            let (dir, store, state) = otp_protected("stale-secret-gen");
+            let access = &state.settings_access;
+            let ok_logged = std::cell::Cell::new(false);
+            let audit: Audit = &|_, event, _, _| {
+                if event == "settingsUnlockOk" {
+                    ok_logged.set(true);
+                }
+            };
+            for _ in 0..4 {
+                assert_eq!(
+                    access
+                        .unlock_at(&state, Some(&store), RFC_TIME, only_otp("000000"), audit)
+                        .unwrap_err(),
+                    SETTINGS_INVALID_OTP
+                );
+            }
+            let err = access
+                .unlock_with(
+                    &state,
+                    Some(&store),
+                    RFC_TIME,
+                    only_otp(RFC_CODE),
+                    audit,
+                    || {
+                        let before = store.settings_enforcement().unwrap().secret_gen;
+                        store.generate_secret().unwrap();
+                        assert!(store.settings_enforcement().unwrap().secret_gen > before);
+                        Ok(())
+                    },
+                )
+                .unwrap_err();
+            assert_eq!(err, host::bridge::STATE_CHANGED);
+            assert!(!access.has_lease());
+            assert!(!ok_logged.get());
+            assert_eq!(
+                access
+                    .unlock_at(&state, Some(&store), RFC_TIME, only_otp("000000"), audit)
+                    .unwrap_err(),
+                SETTINGS_INVALID_OTP
+            );
+            assert_eq!(
+                access
+                    .unlock_at(&state, Some(&store), RFC_TIME, only_otp("000000"), audit)
+                    .unwrap_err(),
+                SETTINGS_RATE_LIMITED
+            );
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+
+        // Case 2: Settings protection policy revision bumps during unlock verification.
+        {
+            let (dir, store, state) = otp_protected("stale-policy-rev");
+            let access = &state.settings_access;
+            let ok_logged = std::cell::Cell::new(false);
+            let audit: Audit = &|_, event, _, _| {
+                if event == "settingsUnlockOk" {
+                    ok_logged.set(true);
+                }
+            };
+            for _ in 0..4 {
+                assert_eq!(
+                    access
+                        .unlock_at(&state, Some(&store), RFC_TIME, only_otp("000000"), audit)
+                        .unwrap_err(),
+                    SETTINGS_INVALID_OTP
+                );
+            }
+            let rev = store.settings_enforcement().unwrap().policy.revision;
+            let err = access
+                .unlock_with(
+                    &state,
+                    Some(&store),
+                    RFC_TIME,
+                    only_otp(RFC_CODE),
+                    audit,
+                    || {
+                        store
+                            .save_settings_protection(
+                                rev,
+                                RemoteSettingsAccess::TrustedOnly,
+                                LocalSettingsAuth::Off,
+                                false,
+                            )
+                            .unwrap();
+                        Ok(())
+                    },
+                )
+                .unwrap_err();
+            assert_eq!(err, host::bridge::STATE_CHANGED);
+            assert!(!access.has_lease());
+            assert!(!ok_logged.get());
+            // Switch policy back to TrustedWithOtp so the next attempts hit the remote limiter.
+            let rev2 = store.settings_enforcement().unwrap().policy.revision;
+            store
+                .save_settings_protection(
+                    rev2,
+                    RemoteSettingsAccess::TrustedWithOtp,
+                    LocalSettingsAuth::Off,
+                    false,
+                )
+                .unwrap();
+            assert_eq!(
+                access
+                    .unlock_at(&state, Some(&store), RFC_TIME, only_otp("000000"), audit)
+                    .unwrap_err(),
+                SETTINGS_INVALID_OTP
+            );
+            assert_eq!(
+                access
+                    .unlock_at(&state, Some(&store), RFC_TIME, only_otp("000000"), audit)
+                    .unwrap_err(),
+                SETTINGS_RATE_LIMITED
+            );
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 }

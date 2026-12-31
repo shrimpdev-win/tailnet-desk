@@ -63,10 +63,20 @@ fn build(app: &AppHandle, id: &str, label: &str) -> R<()> {
         .maximizable(true)
         .build()
         .map_err(|e| e.to_string())?;
-    let registered = app
-        .state::<AppState>()
-        .lock()?
-        .check_viewer(window.label(), id);
+    #[cfg(windows)]
+    let hwnd = window.hwnd().ok().map(|h| h.0 as usize).unwrap_or(0);
+    let registered = {
+        let state = app.state::<AppState>();
+        let mut inner = state.lock()?;
+        let check = inner.check_viewer(window.label(), id);
+        #[cfg(windows)]
+        if check.is_ok() && hwnd != 0 {
+            if let Ok(s) = inner.session(id) {
+                s.set_window_hwnd(window.label(), hwnd);
+            }
+        }
+        check
+    };
     if registered.is_err() {
         let _ = window.destroy();
         return Err("Viewer closed during creation".into());
@@ -1084,8 +1094,20 @@ pub(crate) fn focused(app: &AppHandle, label: &str) {
     let Some((id, _)) = binding(label) else {
         return;
     };
+    #[cfg(windows)]
+    let hwnd = app
+        .get_webview_window(label)
+        .and_then(|w| w.hwnd().ok())
+        .map(|h| h.0 as usize)
+        .unwrap_or(0);
     if let Ok(mut s) = app.state::<AppState>().lock() {
         if s.check_viewer(label, id).is_ok() {
+            #[cfg(windows)]
+            if hwnd != 0 {
+                if let Ok(session) = s.session(id) {
+                    session.set_window_hwnd(label, hwnd);
+                }
+            }
             s.activate_viewer(id);
         }
     }
@@ -1097,8 +1119,10 @@ pub(crate) fn blur(app: &AppHandle, label: &str) {
     };
     let state = app.state::<AppState>();
     let failed = state.lock().is_ok_and(|mut s| {
-        s.session(id)
-            .is_ok_and(|v| v.release_owner(label).is_err() && v.info.state != "reconnecting")
+        s.session(id).is_ok_and(|v| {
+            v.note_focus_lost();
+            v.release_owner(label).is_err() && v.info.state != "reconnecting"
+        })
     });
     if failed {
         finish(app, id);
@@ -1155,6 +1179,7 @@ pub(crate) fn removed(app: &AppHandle, id: &str, mid: u32) {
         }
         if empty && !waiting {
             s.window_monitors.remove(&label);
+            s.window_hwnds.remove(&label);
             s.windows_changed();
         }
         s.info.open_monitor_ids.retain(|&m| m != mid);

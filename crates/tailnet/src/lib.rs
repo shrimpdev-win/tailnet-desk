@@ -207,6 +207,16 @@ impl VerifiedPeer {
             .checked_sub(self.verified_at_unix)
             .is_none_or(|age| age >= self.ttl_secs)
     }
+
+    /// Bound a new approval at admission. The caller starts a monotonic timer
+    /// once; neither a subsequent wall-clock change nor resume grace extends it.
+    pub fn approval_window(&self, now_unix: u64) -> Option<std::time::Duration> {
+        if self.is_expired(now_unix) {
+            return None;
+        }
+        let remaining = self.ttl_secs - (now_unix - self.verified_at_unix);
+        Some(std::time::Duration::from_secs(remaining.min(30)))
+    }
 }
 
 /// Per live connection, never serialized. The identity's original TTL may

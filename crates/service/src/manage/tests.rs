@@ -7,16 +7,17 @@ use super::{
     host_dir::secure_host_directory,
     install_transaction_with, parse_manage_args,
     policy::{
-        enable_service_policy, restore_service_policy, test_legacy_consent, PolicyStore,
-        RegKeyKind, RegValue, ALLOW_UAC_VALUE_NAME, PRESENT_VALUE_NAME, PRIOR_VALUE_NAME,
-        SAS_VALUE_NAME,
+        enable_service_policy, keep_legacy_consent, restore_service_policy, test_legacy_consent,
+        PolicyStore, RegKeyKind, RegValue, ALLOW_UAC_VALUE_NAME, PRESENT_VALUE_NAME,
+        PRIOR_VALUE_NAME, SAS_VALUE_NAME,
     },
     prepare::{
-        acquire_named_lock, classify_lock_holders, encode_install_diag, encode_install_diag_string,
-        normalize_win32_path, prepare_transaction_with, prepare_transaction_with_resume_wait,
-        probe_file_delete_locked, query_rm_holders_readonly, resume_service_with,
-        resume_service_with_wait, verify_gui_binary_with, DiagHolder, DiagStore, InstallDiag,
-        InstallTxRecord, InstallTxStore, RmQueryResult, INSTALL_MUTEX_NAME, MAX_INSTALL_DIAG_BYTES,
+        acquire_install_lock, acquire_private_lock, classify_lock_holders, encode_install_diag,
+        encode_install_diag_string, normalize_win32_path, prepare_transaction_with,
+        prepare_transaction_with_resume_wait, probe_file_delete_locked, query_rm_holders_readonly,
+        resume_service_with, resume_service_with_wait, verify_gui_binary_with, DiagHolder,
+        DiagStore, InstallDiag, InstallTxRecord, InstallTxStore, RmQueryResult,
+        INSTALL_LOCK_BOUNDARY_NAME, INSTALL_MUTEX_NAME, MAX_INSTALL_DIAG_BYTES,
     },
     remove_service_transaction,
     scm::{
@@ -47,6 +48,7 @@ use windows::Win32::{
         NET_FW_ACTION_ALLOW, NET_FW_ACTION_BLOCK, NET_FW_IP_PROTOCOL_TCP, NET_FW_IP_PROTOCOL_UDP,
         NET_FW_RULE_DIR_IN, NET_FW_RULE_DIR_OUT,
     },
+    Security::{CreateWellKnownSid, GetLengthSid, WinAuthenticatedUserSid, PSID},
     Storage::FileSystem::FILE_SHARE_READ,
 };
 
@@ -633,10 +635,13 @@ fn policy_opt_in_roundtrip_idempotency_and_validation() {
         enable_service_policy(&mut store, false).unwrap();
         // Second call must be idempotent.
         enable_service_policy(&mut store, false).unwrap();
+        // Fresh SAS opt-in enables Ctrl+Alt+Del without silently turning on UAC control,
+        // and prevents future upgrades from treating it as a legacy UAC consent.
         assert_eq!(
             store.state.get(ALLOW_UAC_VALUE_NAME),
-            Some(&RegValue::Dword(1))
+            Some(&RegValue::Dword(0))
         );
+        assert!(!test_legacy_consent(&store).unwrap());
         assert_eq!(
             store.policy.get(SAS_VALUE_NAME),
             Some(&RegValue::Dword(prior.unwrap_or(0) | 1))
@@ -786,7 +791,7 @@ fn policy_legacy_consent_uac_preservation_rollback_and_tamper_detection() {
         .state
         .insert(PRIOR_VALUE_NAME.into(), RegValue::Dword(0));
     assert!(test_legacy_consent(&store).unwrap());
-    enable_service_policy(&mut store, false).unwrap();
+    keep_legacy_consent(&mut store, false).unwrap();
     assert_eq!(
         store.state.get(ALLOW_UAC_VALUE_NAME),
         Some(&RegValue::Dword(1))
@@ -1488,7 +1493,7 @@ fn fresh_install_success_and_failure_rollback_and_prechecks() {
     assert_eq!(policy.policy.get(SAS_VALUE_NAME), Some(&RegValue::Dword(1)));
     assert_eq!(
         policy.state.get(ALLOW_UAC_VALUE_NAME),
-        Some(&RegValue::Dword(1))
+        Some(&RegValue::Dword(0))
     );
 
     // Fresh install failure rolls back created service and binary.
@@ -2911,7 +2916,7 @@ fn a_consent_never_overrules_a_choice_that_only_the_settings_hold() {
         )
         .unwrap();
         let row = format!("{update} {asked} {has_file}");
-        let choice = (!has_file).then_some(RegValue::Dword(1));
+        let choice = (!has_file).then_some(RegValue::Dword(u32::from(update)));
         assert_eq!(
             policy.state.get(ALLOW_UAC_VALUE_NAME),
             choice.as_ref(),
@@ -3483,8 +3488,11 @@ fn tx_id_isolates_concurrent_or_stale_resume_service_attempts() {
 
 #[test]
 fn win32_install_lock_and_readonly_rm_query_work_live() {
-    // CLI mutex is intentionally distinct from parent NSIS transaction mutex `Global\TailnetDeskSetupTx`.
-    assert_eq!(INSTALL_MUTEX_NAME, r"Global\TailnetDeskManageCli");
+    // CLI lock uses an Admin-bound private namespace distinct from parent NSIS
+    // (`TailnetDeskSetupBoundary` / `TailnetDeskSetupTx`) and never uses `Global\`.
+    assert_eq!(INSTALL_LOCK_BOUNDARY_NAME, "TailnetDeskManageBoundary");
+    assert_eq!(INSTALL_MUTEX_NAME, "TailnetDeskManageCli");
+    assert!(!INSTALL_MUTEX_NAME.starts_with(r"Global\"));
 
     // Path normalization strips extended prefix and lowercases.
     assert_eq!(
@@ -3494,19 +3502,82 @@ fn win32_install_lock_and_readonly_rm_query_work_live() {
         normalize_win32_path(Path::new(r"c:/program files/TailnetDesk/tailnet-desk.exe"))
     );
 
-    // Real Win32 mutex contention returns EXIT_SERVICE_STOP_TIMEOUT (42).
-    let lock_name = format!(r"Local\TailnetDeskTestLock-{:016x}", rand::random::<u64>());
-    let guard = acquire_named_lock(&lock_name, 500, false).unwrap();
-    let lock_name_child = lock_name.clone();
-    let err = std::thread::spawn(move || acquire_named_lock(&lock_name_child, 50, false))
-        .join()
-        .unwrap()
+    // Non-admin processes cannot pre-create or squat the Admin-bound private namespace.
+    if !crate::desktop::is_elevated_admin_or_system() {
+        let err = acquire_install_lock()
+            .err()
+            .expect("non-admin must be denied access to Admin-bound install lock namespace");
+        assert_eq!(err.exit_code(), EXIT_ACCESS_OR_POLICY);
+    }
+
+    // Clone the current user's SID bytes (4-byte aligned via Vec<u32>) so we can exercise
+    // the exact Win32 Private Namespace lock path live without elevation.
+    let user_sid_words: Vec<u32> = crate::desktop::with_token_user(|user| {
+        // SAFETY: `user.User.Sid` is valid for the duration of `with_token_user`.
+        unsafe {
+            let len = GetLengthSid(user.User.Sid) as usize;
+            let mut words = vec![0u32; len.div_ceil(size_of::<u32>())];
+            std::ptr::copy_nonoverlapping(
+                user.User.Sid.0.cast::<u8>(),
+                words.as_mut_ptr().cast::<u8>(),
+                len,
+            );
+            words
+        }
+    })
+    .unwrap();
+    let user_psid = |words: &[u32]| PSID(words.as_ptr().cast_mut().cast());
+
+    let boundary = format!("TailnetDeskTestBoundary-{:016x}", rand::random::<u64>());
+    let guard = acquire_private_lock(
+        &boundary,
+        INSTALL_MUTEX_NAME,
+        user_psid(&user_sid_words),
+        500,
+        false,
+    )
+    .unwrap();
+
+    // Contention within the SAME boundary + SID returns EXIT_SERVICE_STOP_TIMEOUT (42).
+    let boundary_child = boundary.clone();
+    let sid_child = user_sid_words.clone();
+    let err = std::thread::spawn(move || {
+        acquire_private_lock(
+            &boundary_child,
+            INSTALL_MUTEX_NAME,
+            PSID(sid_child.as_ptr().cast_mut().cast()),
+            50,
+            false,
+        )
         .err()
-        .expect("second holder must time out while first lock is held");
+    })
+    .join()
+    .unwrap()
+    .expect("second holder must time out while first lock is held");
     assert_eq!(err.exit_code(), EXIT_SERVICE_STOP_TIMEOUT);
+
+    // A private namespace with the SAME boundary name and SAME mutex name but a DIFFERENT
+    // SID (`WinAuthenticatedUserSid`) lives in an isolated kernel namespace and never collides.
+    let mut auth_sid_buf = [0u32; 17];
+    let mut auth_sid_size = size_of_val(&auth_sid_buf) as u32;
+    let auth_sid = PSID(auth_sid_buf.as_mut_ptr().cast());
+    unsafe {
+        CreateWellKnownSid(WinAuthenticatedUserSid, None, auth_sid, &mut auth_sid_size).unwrap();
+    }
+    let isolated_guard =
+        acquire_private_lock(&boundary, INSTALL_MUTEX_NAME, auth_sid, 100, false).unwrap();
+    drop(isolated_guard);
+
     drop(guard);
     // Re-acquiring succeeds once released.
-    let _guard2 = acquire_named_lock(&lock_name, 500, false).unwrap();
+    let _guard2 = acquire_private_lock(
+        &boundary,
+        INSTALL_MUTEX_NAME,
+        user_psid(&user_sid_words),
+        500,
+        false,
+    )
+    .unwrap();
 
     // Real read-only Restart Manager query and fallback DELETE probe work live.
     let ws = TempWorkspace::new("rm-live");

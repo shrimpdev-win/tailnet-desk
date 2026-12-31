@@ -4,7 +4,8 @@ const assert = require('node:assert/strict');
 const { deflateSync } = require('node:zlib');
 const {
   decodeRects, parseFrame, bgraToRgba, bgraToRgbaInPlace,
-  CODEC, VideoCodecSink, MAX_DECODE_QUEUE, HEVC_ACCEL, hevcCodecsFor, probeHevc,
+  CODEC, VideoCodecSink, MAX_DECODE_QUEUE, MAX_DIM, MAX_PIXELS, RECREATE_MIN_MS,
+  HEVC_ACCEL, hevcCodecsFor, probeHevc, createCodecHealth, matchesCodedDims,
 } = require('../ui/scripts/frame-decoder.js');
 
 const pixel = (x, dataOffset, dataLen) => ({ x, y: 0, width: 1, height: 1, dataOffset, dataLen });
@@ -462,5 +463,371 @@ test('VideoCodecSink enforces MAX_DECODE_QUEUE = 3 and coalesces latest VideoFra
   sink.close();
   assert.equal(f5.closed, 1, 'pending frame must close on sink.close()');
   assert.equal(rafQueue.size, 0, 'scheduled rAF must be cancelled on sink.close()');
+});
+
+test('parseFrame rejects Annex-B rect_count > 0 and oversized pixel budgets', () => {
+  for (const codec of [CODEC.H264, CODEC.HEVC]) {
+    const buf = new ArrayBuffer(34 + 24 + 4);
+    const dv = new DataView(buf);
+    dv.setUint32(12, 1280);
+    dv.setUint32(16, 720);
+    dv.setUint8(28, codec);
+    dv.setUint8(29, 1);
+    dv.setUint32(30, 1);
+    assert.throws(() => parseFrame(buf), /annex-b must not carry rects/);
+
+    const huge = new ArrayBuffer(34 + 4);
+    const hdv = new DataView(huge);
+    hdv.setUint32(12, 1280);
+    hdv.setUint32(16, 720);
+    hdv.setUint8(28, codec);
+    hdv.setUint8(29, 1);
+    hdv.setUint32(30, 65536);
+    assert.throws(() => parseFrame(huge), /annex-b must not carry rects/);
+  }
+  assert.equal(MAX_DIM, 16384);
+  assert.equal(MAX_PIXELS, 33_554_432);
+  assert.throws(() => parseFrame(videoFrameBuf(CODEC.H264, 16384, 16384, true, Uint8Array.of(1))), /bad dimensions/);
+  assert.throws(() => parseFrame(videoFrameBuf(CODEC.H264, 16384, 2049, true, Uint8Array.of(1))), /bad dimensions/);
+  assert.equal(parseFrame(videoFrameBuf(CODEC.H264, 7680, 4320, true, Uint8Array.of(1))).width, 7680);
+});
+
+test('VideoCodecSink rejects oversized/mismatched decoded VideoFrame dims, allows legitimate updates and odd YUV420 padding', (t) => {
+  let now = 1000;
+  const decoders = [];
+  const saved = { VideoDecoder: globalThis.VideoDecoder, EncodedVideoChunk: globalThis.EncodedVideoChunk };
+  t.mock.method(globalThis.performance, 'now', () => now);
+  globalThis.VideoDecoder = class {
+    constructor(init) { this.init = init; this.state = 'unconfigured'; this.decodeQueueSize = 0; decoders.push(this); }
+    configure(cfg) { this.cfg = cfg; this.state = 'configured'; }
+    decode() {}
+    close() { this.state = 'closed'; }
+  };
+  globalThis.EncodedVideoChunk = class {};
+  t.after(() => Object.assign(globalThis, saved));
+
+  const drawn = [], errors = [];
+  const sink = new VideoCodecSink(f => drawn.push([f.displayWidth, f.displayHeight]), e => errors.push(e), {
+    coalesce: false,
+    requireDisplayDims: true,
+  });
+  t.after(() => sink.close());
+
+  const h264 = (w, h) => ({ codec: CODEC.H264, width: w, height: h, isKeyframe: true, payload: Uint8Array.of(0, 0, 0, 1, 0x65) });
+  assert.throws(() => sink.feed(h264(16384, 16384)), /bad dimensions/);
+
+  // Matching 1280x720 passes.
+  assert.equal(sink.feed(h264(1280, 720)), true);
+  let closed = 0;
+  decoders.at(-1).init.output({ displayWidth: 1280, displayHeight: 720, close() { closed++; } });
+  assert.deepEqual(drawn, [[1280, 720]]);
+  assert.equal(closed, 1);
+
+  // Oversized / mismatched / non-integer / missing dims (including SPS-cropped oversized codedWidth/codedHeight)
+  // close immediately and penalize without drawing.
+  for (const bad of [
+    { displayWidth: 16384, displayHeight: 16384 },
+    { displayWidth: 7680, displayHeight: 4320 },
+    { displayWidth: 1920, displayHeight: 1080 },
+    { displayWidth: 1281, displayHeight: 720 },
+    { displayWidth: 1280, displayHeight: 720, codedWidth: 8192, codedHeight: 4320 },
+    { displayWidth: 1280, displayHeight: 720, codedWidth: 1296, codedHeight: 720 },
+    { displayWidth: 1280, displayHeight: 720, codedWidth: 640, codedHeight: 720 },
+    { displayWidth: 1280, displayHeight: 720, codedWidth: NaN, codedHeight: 720 },
+    { displayWidth: NaN, displayHeight: 720 },
+    { displayWidth: 0, displayHeight: 720 },
+    {},
+  ]) {
+    now += 6000;
+    assert.equal(sink.feed(h264(1280, 720)), true);
+    let badClosed = 0;
+    decoders.at(-1).init.output({ ...bad, close() { badClosed++; } });
+    assert.equal(badClosed, 1, 'bad output frame must close immediately: ' + JSON.stringify(bad));
+    assert.equal(decoders.at(-1).state, 'closed', 'decoder must close on dimension mismatch');
+  }
+  assert.equal(drawn.length, 1, 'no mismatched frame may reach draw()');
+  assert.equal(errors.length >= 1, true);
+
+  // Legitimate resolution update (wire header + SPS both move to 1920x1080 with 16px H.264 MB padding) succeeds,
+  // while exceeding H.264 16px MB alignment (1152 > 1088) is rejected.
+  now += 6000;
+  assert.equal(sink.feed(h264(1920, 1080)), true);
+  decoders.at(-1).init.output({ displayWidth: 1920, displayHeight: 1080, codedWidth: 1920, codedHeight: 1088, close() {} });
+  assert.equal(drawn.length, 2);
+  assert.deepEqual(drawn.at(-1), [1920, 1080]);
+  let badH264Coded = 0;
+  decoders.at(-1).init.output({ displayWidth: 1920, displayHeight: 1080, codedWidth: 1920, codedHeight: 1152, close() { badH264Coded++; } });
+  assert.equal(badH264Coded, 1);
+
+  // HEVC allows up to 64px CTU padding (720 -> 768, whereas H.264 rejects >720) and rejects cropped 8K coded surfaces.
+  now += 6000;
+  const hevc = (w, h) => ({ codec: CODEC.HEVC, width: w, height: h, isKeyframe: true, payload: Uint8Array.of(0, 0, 0, 1, 0x26) });
+  assert.equal(sink.feed(hevc(1280, 720)), true);
+  decoders.at(-1).init.output({ displayWidth: 1280, displayHeight: 720, codedWidth: 1280, codedHeight: 768, close() {} });
+  assert.equal(drawn.length, 3);
+  assert.deepEqual(drawn.at(-1), [1280, 720]);
+  let badHevcCoded = 0;
+  decoders.at(-1).init.output({ displayWidth: 1280, displayHeight: 720, codedWidth: 8192, codedHeight: 4320, close() { badHevcCoded++; } });
+  assert.equal(badHevcCoded, 1);
+  assert.equal(sink.hevcDecodeErrors, 1);
+  assert.equal(drawn.length, 3);
+
+  // Odd monitor resolution allows exact visible size or +1 YUV420 coded size, but rejects +2.
+  now += 6000;
+  assert.equal(sink.feed(h264(1919, 1079)), true);
+  decoders.at(-1).init.output({ displayWidth: 1919, displayHeight: 1079, codedWidth: 1920, codedHeight: 1088, close() {} });
+  decoders.at(-1).init.output({ displayWidth: 1920, displayHeight: 1080, codedWidth: 1920, codedHeight: 1088, close() {} });
+  assert.equal(drawn.length, 5);
+  assert.deepEqual(drawn.slice(-2), [[1919, 1079], [1920, 1080]]);
+  let plus2Closed = 0;
+  decoders.at(-1).init.output({ displayWidth: 1921, displayHeight: 1080, close() { plus2Closed++; } });
+  assert.equal(plus2Closed, 1);
+  assert.equal(drawn.length, 5);
+});
+
+test('CodecHealth preserves H.264 backoff/accel and HEVC errors across Raw rebuilds and H.264<->HEVC switches', (t) => {
+  let now = 1000;
+  const decoders = [];
+  const saved = { VideoDecoder: globalThis.VideoDecoder, EncodedVideoChunk: globalThis.EncodedVideoChunk };
+  t.mock.method(globalThis.performance, 'now', () => now);
+  globalThis.VideoDecoder = class {
+    constructor(init) { this.init = init; this.state = 'unconfigured'; this.decodeQueueSize = 0; decoders.push(this); }
+    configure(cfg) { this.cfg = cfg; this.state = 'configured'; }
+    decode() {}
+    close() { this.state = 'closed'; }
+  };
+  globalThis.EncodedVideoChunk = class {};
+  t.after(() => Object.assign(globalThis, saved));
+
+  const health = createCodecHealth();
+  const fallbacks = [];
+  const makeSink = () => new VideoCodecSink(() => {}, () => {}, {
+    coalesce: false,
+    health,
+    onCodecFallback: (info) => fallbacks.push(info),
+  });
+  const h264Key = { codec: CODEC.H264, width: 1280, height: 720, isKeyframe: true, payload: Uint8Array.of(0, 0, 0, 1, 0x65) };
+  const hevcKey = { codec: CODEC.HEVC, width: 1280, height: 720, isKeyframe: true, payload: Uint8Array.of(0, 0, 0, 1, 0x26) };
+
+  // Alternating H.264 errors with HEVC and Raw sink teardown must NOT reset H.264 accelIndex or backoff.
+  let sink = makeSink();
+  assert.equal(sink.feed(h264Key), true);
+  assert.equal(sink.activeAccel, 'prefer-hardware');
+  decoders.at(-1).init.error(new Error('h264-1'));
+  // Switch to HEVC and back, then simulate Raw teardown (close + new sink with shared health).
+  assert.equal(sink.feed(hevcKey), true);
+  decoders.at(-1).init.error(new Error('hevc-1'));
+  sink.close();
+  sink = makeSink();
+  assert.equal(sink.hevcDecodeErrors, 1);
+
+  assert.equal(sink.feed(h264Key), true);
+  decoders.at(-1).init.error(new Error('h264-2'));
+  assert.equal(sink.accelIndex, 1, '2nd H.264 error across HEVC+Raw must advance to prefer-software');
+
+  sink.close();
+  sink = makeSink();
+  assert.equal(sink.feed(h264Key), true);
+  assert.equal(sink.activeAccel, 'prefer-software');
+  decoders.at(-1).init.error(new Error('h264-3'));
+  assert.equal(sink.held(CODEC.H264), true, '3rd H.264 error must engage 200ms backoff');
+
+  // Rebuilding sink after Raw frame OR switching to HEVC must NOT clear H.264 holdUntil.
+  sink.close();
+  sink = makeSink();
+  const beforeHeld = decoders.length;
+  assert.equal(sink.feed(h264Key), false);
+  assert.equal(decoders.length, beforeHeld);
+
+  // HEVC errors 2 and 3 across Raw rebuilds still trigger HEVC->H.264 fallback.
+  assert.equal(sink.feed(hevcKey), true);
+  decoders.at(-1).init.error(new Error('hevc-2'));
+  sink.close();
+  sink = makeSink();
+  assert.equal(sink.feed(hevcKey), true);
+  decoders.at(-1).init.error(new Error('hevc-3'));
+  assert.equal(fallbacks.length, 1);
+  assert.equal(sink.hevcFailed, true);
+  // Triggering HEVC fallback must NOT clear H.264's outstanding backoff!
+  assert.equal(sink.held(CODEC.H264), true);
+  assert.equal(sink.feed(h264Key), false);
+  sink.close();
+});
+
+test('VideoCodecSink rate-limits queue-saturated keyframe decoder recreation even across Raw/codec switches', (t) => {
+  let now = 5000;
+  const decoders = [];
+  const saved = { VideoDecoder: globalThis.VideoDecoder, EncodedVideoChunk: globalThis.EncodedVideoChunk };
+  t.mock.method(globalThis.performance, 'now', () => now);
+  globalThis.VideoDecoder = class {
+    constructor(init) { this.init = init; this.state = 'unconfigured'; this.decodeQueueSize = 0; decoders.push(this); }
+    configure() { this.state = 'configured'; }
+    decode() { this.decodeQueueSize += 1; }
+    close() { this.state = 'closed'; }
+  };
+  globalThis.EncodedVideoChunk = class {};
+  t.after(() => Object.assign(globalThis, saved));
+
+  const health = createCodecHealth();
+  const makeSink = () => new VideoCodecSink(() => {}, () => {}, { coalesce: false, health });
+  const key = (codec = CODEC.H264) => ({ codec, width: 1280, height: 720, isKeyframe: true, payload: Uint8Array.of(0, 0, 0, 1, 0x65) });
+  let sink = makeSink();
+
+  // Fill queue to MAX_DECODE_QUEUE = 3.
+  for (let i = 0; i < MAX_DECODE_QUEUE; i++) assert.equal(sink.feed(key()), true);
+  assert.equal(decoders.length, 1);
+
+  // 1st saturated keyframe supersedes immediately.
+  assert.equal(sink.feed(key()), true);
+  assert.equal(decoders.length, 2);
+
+  // Fill new decoder to saturation and send burst of keyframes immediately: must NOT recreate!
+  for (let i = 1; i < MAX_DECODE_QUEUE; i++) assert.equal(sink.feed(key()), true);
+  assert.equal(decoders.at(-1).decodeQueueSize, MAX_DECODE_QUEUE);
+  for (let i = 0; i < 10; i++) {
+    assert.equal(sink.feed(key()), false);
+  }
+  assert.equal(decoders.length, 2, 'keyframe burst within cooldown must not recreate VideoDecoder');
+  assert.equal(sink.held(CODEC.H264), true);
+
+  // Advancing past RECREATE_MIN_MS allows 2nd recreate, which doubles next cooldown to 400ms.
+  now += RECREATE_MIN_MS;
+  assert.equal(sink.feed(key()), true);
+  assert.equal(decoders.length, 3);
+  for (let i = 1; i < MAX_DECODE_QUEUE; i++) assert.equal(sink.feed(key()), true);
+  now += RECREATE_MIN_MS; // Only 200ms elapsed, need 400ms now!
+  assert.equal(sink.feed(key()), false);
+  assert.equal(decoders.length, 3);
+
+  // Abandoning a saturated decoder via Raw switch (retireForSwitch) must also hold recreation.
+  now += RECREATE_MIN_MS;
+  assert.equal(sink.feed(key()), true);
+  assert.equal(decoders.length, 4);
+  for (let i = 1; i < MAX_DECODE_QUEUE; i++) assert.equal(sink.feed(key()), true);
+  sink.retireForSwitch();
+  sink = makeSink();
+  assert.equal(sink.feed(key()), false);
+  assert.equal(decoders.length, 4);
+
+  // Alternating dimensions (1280x720 <-> 1280x722) on a saturated decoder must NOT bypass recreate cooldown!
+  now += 5000;
+  const sizedKey = (w, h) => ({ codec: CODEC.H264, width: w, height: h, isKeyframe: true, payload: Uint8Array.of(0, 0, 0, 1, 0x65) });
+  for (let i = 0; i < MAX_DECODE_QUEUE; i++) assert.equal(sink.feed(sizedKey(1280, 720)), true);
+  const countBeforeResizeStorm = decoders.length;
+  assert.equal(sink.feed(sizedKey(1280, 722)), false, 'saturated resize must engage recreate cooldown');
+  assert.equal(sink.feed(sizedKey(1280, 720)), false);
+  assert.equal(decoders.length, countBeforeResizeStorm, 'saturated resize alternation must not spawn decoders');
+  now += 5000;
+  assert.equal(sink.feed(sizedKey(1280, 722)), true, 'resize succeeds once cooldown expires');
+  assert.equal(decoders.length, countBeforeResizeStorm + 1);
+  sink.close();
+});
+
+test('Normal unsaturated resize/codec switch decodes immediately while saturated retireForSwitch always engages exponential cooldown', (t) => {
+  let now = 10000;
+  const decoders = [];
+  const saved = { VideoDecoder: globalThis.VideoDecoder, EncodedVideoChunk: globalThis.EncodedVideoChunk };
+  t.mock.method(globalThis.performance, 'now', () => now);
+  globalThis.VideoDecoder = class {
+    constructor(init) { this.init = init; this.state = 'unconfigured'; this.decodeQueueSize = 0; decoders.push(this); }
+    configure() { this.state = 'configured'; }
+    decode() { this.decodeQueueSize += 1; }
+    close() { this.state = 'closed'; }
+  };
+  globalThis.EncodedVideoChunk = class {};
+  t.after(() => Object.assign(globalThis, saved));
+
+  const health = createCodecHealth();
+  const sink = new VideoCodecSink(() => {}, () => {}, { coalesce: false, health });
+  t.after(() => sink.close());
+  const key = (w, h, codec = CODEC.H264) => ({
+    codec, width: w, height: h, isKeyframe: true,
+    payload: Uint8Array.of(0, 0, 0, 1, codec === CODEC.HEVC ? 0x26 : 0x65),
+  });
+
+  // Unsaturated normal resize and codec switch decode immediately with zero cooldown.
+  assert.equal(sink.feed(key(1280, 720)), true);
+  assert.equal(decoders.length, 1);
+  assert.equal(sink.feed(key(1920, 1080)), true, 'unsaturated resize must decode immediately');
+  assert.equal(decoders.length, 2);
+  assert.equal(sink.feed(key(1920, 1080, CODEC.HEVC)), true, 'unsaturated codec switch must decode immediately');
+  assert.equal(decoders.length, 3);
+  assert.equal(health.saturatedRecreates, 0);
+  assert.equal(sink.held(CODEC.H264), false);
+
+  // Saturate the decoder and trigger retireForSwitch via resize: must engage immediate cooldown
+  // even from saturatedRecreates === 0 (protects against epoch-bump / resize-storm bypasses).
+  for (let i = 1; i < MAX_DECODE_QUEUE; i++) assert.equal(sink.feed(key(1920, 1080, CODEC.HEVC)), true);
+  assert.equal(sink.feed(key(1280, 720, CODEC.H264)), false, 'saturated switch must engage recreate cooldown immediately');
+  assert.equal(decoders.length, 3);
+  assert.equal(sink.held(CODEC.H264), true);
+  assert.equal(health.saturatedRecreates, 1);
+  assert.equal(health.recreateHoldUntil, now + RECREATE_MIN_MS);
+
+  // Once the 200ms hold expires, decode resumes and sustained outputs reset saturatedRecreates to 0.
+  now += RECREATE_MIN_MS;
+  assert.equal(sink.feed(key(1280, 720, CODEC.H264)), true);
+  assert.equal(decoders.length, 4);
+  for (let i = 0; i < 30; i++) decoders.at(-1).init.output({ close() {} });
+  assert.equal(health.saturatedRecreates, 0, 'sustained output resets saturatedRecreates to clean state');
+});
+
+test('matchesCodedDims allows legitimate near-MAX_PIXELS MB/CTU padding and rejects over-padded coded dims', (t) => {
+  // HEVC 7680x4360 (33,484,800 <= MAX_PIXELS) padded to 64px CTU -> 7680x4416 (33,914,880 > MAX_PIXELS).
+  assert.equal(matchesCodedDims(7680, 4416, 7680, 4360, 7680, 4360, true), true);
+  assert.equal(matchesCodedDims(7680, 4480, 7680, 4360, 7680, 4360, true), false, 'HEVC over-padded height rejected');
+  assert.equal(matchesCodedDims(7744, 4416, 7680, 4360, 7680, 4360, true), false, 'HEVC over-padded width rejected');
+  assert.equal(matchesCodedDims(7680, 4416, 7680, 4360, 7680, 4360, false), false, 'H.264 rejects >16px padding on 7680x4360');
+
+  // H.264 8193x4095 (33,550,335 <= MAX_PIXELS) padded to 16px MB -> 8208x4096 (33,619,968 > MAX_PIXELS).
+  assert.equal(matchesCodedDims(8208, 4096, 8193, 4095, 8193, 4095, false), true);
+  assert.equal(matchesCodedDims(8224, 4096, 8193, 4095, 8193, 4095, false), false, 'H.264 over-padded width rejected');
+  assert.equal(matchesCodedDims(8208, 4112, 8193, 4095, 8193, 4095, false), false, 'H.264 over-padded height rejected');
+
+  // Non-integer, zero, negative, or > MAX_DIM coded dims remain rejected.
+  assert.equal(matchesCodedDims(NaN, 4096, 8193, 4095, 8193, 4095, false), false);
+  assert.equal(matchesCodedDims(8208.5, 4096, 8193, 4095, 8193, 4095, false), false);
+  assert.equal(matchesCodedDims(0, 4096, 8193, 4095, 8193, 4095, false), false);
+  assert.equal(matchesCodedDims(MAX_DIM + 16, 1080, MAX_DIM, 1080, MAX_DIM, 1080, true), false);
+
+  // Verify VideoCodecSink output path end-to-end for both padded near-MAX_PIXELS formats.
+  let now = 1000;
+  const decoders = [];
+  const saved = { VideoDecoder: globalThis.VideoDecoder, EncodedVideoChunk: globalThis.EncodedVideoChunk };
+  t.mock.method(globalThis.performance, 'now', () => now);
+  globalThis.VideoDecoder = class {
+    constructor(init) { this.init = init; this.state = 'unconfigured'; this.decodeQueueSize = 0; decoders.push(this); }
+    configure() { this.state = 'configured'; }
+    decode() {}
+    close() { this.state = 'closed'; }
+  };
+  globalThis.EncodedVideoChunk = class {};
+  t.after(() => Object.assign(globalThis, saved));
+
+  const drawn = [];
+  const sink = new VideoCodecSink(f => drawn.push([f.displayWidth, f.displayHeight, f.codedWidth, f.codedHeight]), () => {}, {
+    coalesce: false,
+    requireDisplayDims: true,
+  });
+  t.after(() => sink.close());
+
+  assert.equal(sink.feed({ codec: CODEC.HEVC, width: 7680, height: 4360, isKeyframe: true, payload: Uint8Array.of(0, 0, 0, 1, 0x26) }), true);
+  decoders.at(-1).init.output({ displayWidth: 7680, displayHeight: 4360, codedWidth: 7680, codedHeight: 4416, close() {} });
+  assert.deepEqual(drawn.at(-1), [7680, 4360, 7680, 4416]);
+
+  let overHevcClosed = 0;
+  decoders.at(-1).init.output({ displayWidth: 7680, displayHeight: 4360, codedWidth: 7680, codedHeight: 4480, close() { overHevcClosed++; } });
+  assert.equal(overHevcClosed, 1);
+  assert.equal(drawn.length, 1);
+
+  now += 6000;
+  assert.equal(sink.feed({ codec: CODEC.H264, width: 8193, height: 4095, isKeyframe: true, payload: Uint8Array.of(0, 0, 0, 1, 0x65) }), true);
+  decoders.at(-1).init.output({ displayWidth: 8193, displayHeight: 4095, codedWidth: 8208, codedHeight: 4096, close() {} });
+  assert.deepEqual(drawn.at(-1), [8193, 4095, 8208, 4096]);
+
+  let overH264Closed = 0;
+  decoders.at(-1).init.output({ displayWidth: 8193, displayHeight: 4095, codedWidth: 8224, codedHeight: 4096, close() { overH264Closed++; } });
+  assert.equal(overH264Closed, 1);
+  assert.equal(drawn.length, 2);
 });
 

@@ -176,6 +176,20 @@ fn status_and_ttl() {
     assert!(!peer.is_expired(14));
     assert!(peer.is_expired(15));
     assert!(peer.is_expired(9));
+    assert_eq!(peer.approval_window(9), None);
+    assert_eq!(peer.approval_window(15), None);
+    assert_eq!(
+        peer.approval_window(14),
+        Some(std::time::Duration::from_secs(1))
+    );
+    let long = VerifiedPeer {
+        ttl_secs: u64::MAX,
+        ..peer
+    };
+    assert_eq!(
+        long.approval_window(10),
+        Some(std::time::Duration::from_secs(30))
+    );
     assert!(matches!(
         CliTailscaleClient::verify_peer_from_status_json(STATUS, ip, 10, 0),
         Err(TailnetError::VerificationExpired)
@@ -595,18 +609,60 @@ fn certificate_and_pinning() {
     assert!(!store.revoke("n"));
 }
 #[test]
-fn repeated_locks_and_global_window() {
+fn repeated_locks_are_isolated_per_peer() {
     let mut l = AuthRateLimiter::new(1, 60, 900);
     assert_eq!(l.record_failure("a", 10), Some(900));
     assert_eq!(l.record_failure("a", 910), Some(1800));
-    for i in 0..18 {
+    for i in 0..25 {
         l.record_failure(&format!("peer{i}"), 911);
     }
-    assert_eq!(l.check_allowed("fresh", 912), Err(2698));
+    // Failures from other peers must NEVER lock out an unrelated legitimate peer.
+    assert_eq!(l.check_allowed("fresh", 912), Ok(()));
+    assert_eq!(l.check_allowed("a", 912), Err(1798));
+    // Clearing peer "a" unlocks only "a" while attackers remain locked.
     l.record_success("a");
-    assert!(l.check_allowed("a", 913).is_err());
+    assert_eq!(l.check_allowed("a", 913), Ok(()));
+    assert!(l.check_allowed("peer0", 913).is_err());
     l.prune(100_000);
-    assert!(l.check_allowed("a", 100_001).is_ok());
+    assert_eq!(l.check_allowed("peer0", 100_001), Ok(()));
+}
+
+#[test]
+fn slow_drip_failures_lock_out_attacker_hourly_without_blocking_owner() {
+    // Production config: 5 failures / 10 min, 15 min base lockout, 15 / hour per-peer cap.
+    let mut l = AuthRateLimiter::new(5, 600, 900);
+    let mut locked_at = None;
+    for round in 0..4u64 {
+        let base = 1_000 + round * 601;
+        for attempt in 0..4u64 {
+            let t = base + attempt;
+            if let Some(delay) = l.record_failure("attacker", t) {
+                locked_at = Some((t, delay));
+                break;
+            }
+        }
+        if locked_at.is_some() {
+            break;
+        }
+    }
+    let (lock_time, first_delay) =
+        locked_at.expect("slow-drip attacker must hit per-peer hourly cap");
+    assert_eq!(first_delay, 900);
+    assert!(l.check_allowed("attacker", lock_time + 1).is_err());
+    // Legitimate owner remains completely unaffected.
+    assert_eq!(l.check_allowed("owner", lock_time + 1), Ok(()));
+    // Once first hourly lockout expires, one more failure within the hour escalates backoff.
+    assert_eq!(l.record_failure("attacker", lock_time + 900), Some(1800));
+    assert_eq!(l.check_allowed("owner", lock_time + 900), Ok(()));
+}
+
+#[test]
+fn rate_limiter_bounds_memory_without_locking_fresh_peers() {
+    let mut l = AuthRateLimiter::new(5, 600, 900);
+    for i in 0..1_200u64 {
+        assert_eq!(l.record_failure(&format!("noise-{i}"), 1_000 + i), None);
+    }
+    assert_eq!(l.check_allowed("legit-owner", 2_500), Ok(()));
 }
 
 #[test]

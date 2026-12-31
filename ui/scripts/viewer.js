@@ -144,7 +144,7 @@
     ft: new Float64Array(FT_N), fti: 0, lastFrameAt: 0,
     inputGen: 0, pressed: new Set(), buttons: new Map(), staleButtons: false, pop: null,
     move: { last: 0, timer: null, queued: null },
-    hidden: TD.DEFAULT_HIDDEN, clipSync: true, clipBusy: false, clipFilePath: false, clipFilePathBusy: false, clipLast: null, cardSpec: null, keyAsked: new Map(),
+    hidden: TD.DEFAULT_HIDDEN, clipSync: false, clipBusy: false, clipFilePath: false, clipFilePathBusy: false, clipLast: null, cardSpec: null, keyAsked: new Map(),
     clickOnly: false, clickOnlyBusy: false,
     barCollapsed: false, barBusy: false,
     suppressEdgeSnap: false,
@@ -832,8 +832,8 @@
         h('button', { class: 'btn sm', id: 'clip-push', type: 'button', disabled: pushing || viewOnly || S.ended,
           attrs: { 'aria-busy': String(pushing), 'data-tip': viewOnly ? t('보기 전용 연결에서는 보낼 수 없습니다') : t('이 PC에서 복사한 텍스트 · 이미지를 원격 PC로') },
           on: { click: () => clipAct('push') } }, [TD.icon('upload', true), t('내 클립보드 보내기')]),
-        h('button', { class: 'btn sm', id: 'clip-pull', type: 'button', disabled: pulling || S.ended,
-          attrs: { 'aria-busy': String(pulling), 'data-tip': t('원격 PC에서 복사한 내용을 이 PC 클립보드로') },
+        h('button', { class: 'btn sm', id: 'clip-pull', type: 'button', disabled: pulling || viewOnly || S.ended,
+          attrs: { 'aria-busy': String(pulling), 'data-tip': viewOnly ? t('보기 전용 연결에서는 가져올 수 없습니다') : t('원격 PC에서 복사한 내용을 이 PC 클립보드로') },
           on: { click: () => clipAct('pull') } }, [TD.icon('download', true), t('원격 클립보드 가져오기')]),
       ]),
       copiedControls(),
@@ -892,7 +892,7 @@
     S.clipFilePathBusy = false; renderClip();
   }
   async function clipAct(kind) {
-    if (!canTransfer() || S.leaving || (kind === 'push' && S.info.viewOnly) || pendingClip[kind] !== null) return;
+    if (!canTransfer() || S.leaving || S.info.viewOnly || pendingClip[kind] !== null) return;
     const generation = pendingClip[kind] = S.frameGen;
     const current = () => pendingClip[kind] === generation && canTransfer() && !S.leaving;
     const btn = $(kind === 'push' ? '#clip-push' : '#clip-pull');
@@ -1198,7 +1198,7 @@
     el.append(badge);
     el.dataset.mon = String(mid);
     el.classList.add('waiting');
-    const pane = { mid, el, canvas: cv, ctx: cv.getContext('2d', { alpha: false }), tag, zenBtn, more, badge, controls, toggle: null, toggleCue: null, video: null, activeCodec: null, lastGoodSeq: 0, pendingVideoSeq: 0, gotFrame: false, pulling: false, pendingPull: 0, lastRead: 0, lastFrameAt: 0, hostCursorBaked: false, hostCursorBakedAt: 0, hostCursorShape: 'default', failures: 0, failSince: 0, retryAt: 0, needsBaseline: false, raw: null };
+    const pane = { mid, el, canvas: cv, ctx: cv.getContext('2d', { alpha: false }), tag, zenBtn, more, badge, controls, toggle: null, toggleCue: null, video: null, videoHealth: typeof TD.frame?.createCodecHealth === 'function' ? TD.frame.createCodecHealth() : null, activeCodec: null, lastGoodSeq: 0, pendingVideoSeq: 0, gotFrame: false, pulling: false, pendingPull: 0, lastRead: 0, lastFrameAt: 0, hostCursorBaked: false, hostCursorBakedAt: 0, hostCursorShape: 'default', failures: 0, failSince: 0, retryAt: 0, needsBaseline: false, raw: null };
     canvasBounds.observe(cv);
     syncActualSize(pane);
     bindPane(pane);
@@ -2475,8 +2475,16 @@
     for (const pane of panes.values()) {
       if (locked) {
         if (pane.activeCodec === 'HEVC') pane.activeCodec = null;
+        if (pane.videoHealth?.hevc) pane.videoHealth.hevc.failed = true;
         pane.video?.lockHevcFallback?.();
-      } else pane.video?.unlockHevcFallback?.();
+      } else {
+        if (pane.videoHealth?.hevc) {
+          pane.videoHealth.hevc.failed = false;
+          pane.videoHealth.hevc.decodeErrors = 0;
+          pane.videoHealth.hevc.goodOutputs = 0;
+        }
+        pane.video?.unlockHevcFallback?.();
+      }
     }
   }
   function syncCodecState(info) {
@@ -2842,7 +2850,7 @@
     if (mons().length < 2) return t('옮길 다른 모니터가 없습니다');
     if (!hasCap('moveWindow')) return t('상대 PC가 창 옮기기를 지원하지 않습니다. TailnetDesk를 업데이트한 뒤 다시 연결하세요');
     if (S.buttons.size || paneDrag || drag || toolbarTools.dragging() || detaching || pendingWinIds) return t('진행 중인 조작을 먼저 마치세요');
-    if (S.info.activeDesktop !== 'default' || !canInput() || !panes.get(id)?.gotFrame) return t('지금은 창을 옮길 권한이 없습니다');
+    if (S.info.activeDesktop !== 'default' || !canInput() || !panes.get(id)?.gotFrame) return t('지금은 창을 옮길 수 없습니다. 원격 제어 상태를 확인하세요');
     return '';
   }
   const moveVersion = () => JSON.stringify([S.frameGen, S.epoch, S.info?.peerId, mons(), S.info?.viewOnly, S.reconnecting, S.ended]);
@@ -2959,6 +2967,12 @@
   /* ---------- §11.3 원격 화면 상태: ready · waitingDisplay(모니터 0) · desktopHeld(UAC 보안 화면) ---------- */
   const DISPLAY = new Set(['ready', 'waitingDisplay', 'desktopHeld']);
   const PRESETS = [['1080p', 1920, 1080], ['1440p', 2560, 1440], ['4K', 3840, 2160]];
+  function retireVideo(p, drop = true) {
+    if (!p?.video) return;
+    if (typeof p.video.retireForSwitch === 'function') p.video.retireForSwitch();
+    else p.video.close();
+    if (drop) p.video = null;
+  }
   function clearPane(p) {
     clearHostCursor(p);
     if (document.hidden) {
@@ -2973,7 +2987,7 @@
       p.ctx.fillStyle = '#000';
       p.ctx.fillRect(0, 0, p.canvas.width, p.canvas.height);
     }
-    if (p.video) { p.video.close(); p.video = null; }
+    retireVideo(p, true);
     p.activeCodec = null;
     p.lastGoodSeq = 0;
     p.pendingVideoSeq = 0;
@@ -3052,7 +3066,7 @@
       // Keep the last picture visible, but fence in-flight polls, tile decodes and queued video output.
       S.frameGen++;
       for (const p of panes.values()) {
-        p.video?.close();
+        retireVideo(p, false);
         p.needsBaseline = true;
       }
       requestKey(true);
@@ -3873,6 +3887,7 @@
 
   /* ---------- 프레임 수신 & 디코딩 (패널별) ---------- */
   function sizeCanvas(p, w, hgt) {
+    if (typeof TD.frame?.validDims === 'function' && !TD.frame.validDims(w, hgt)) return false;
     if (p.canvas.width !== w || p.canvas.height !== hgt) {
       p.canvas.width = w;
       p.canvas.height = hgt;
@@ -3881,6 +3896,7 @@
       p.paneRect = null;
       scheduleDragRegions();
     }
+    return true;
   }
   // Hiding retires local frame work, not desktop-scoped commands or settings.
   let viewGen = 0;
@@ -3902,14 +3918,27 @@
         const active = () => p.video === video && currentFrame(p, p.videoGen, view);
         const video = new TD.frame.VideoCodecSink((frame) => {
           if (!active()) return;
+          const dw = frame?.displayWidth, dh = frame?.displayHeight;
+          const ew = video.expectedWidth, eh = video.expectedHeight;
+          const isHevc = video.codec === TD.frame.CODEC.HEVC;
+          if (typeof TD.frame.validDims === 'function' && !TD.frame.validDims(dw, dh)) return;
+          if (ew && eh && typeof TD.frame.matchesExpectedDims === 'function'
+            && !TD.frame.matchesExpectedDims(dw, dh, ew, eh)) return;
+          if (frame != null && ('codedWidth' in frame || 'codedHeight' in frame) && ew && eh
+            && typeof TD.frame.matchesCodedDims === 'function'
+            && !TD.frame.matchesCodedDims(frame.codedWidth, frame.codedHeight, dw, dh, ew, eh, isHevc)) return;
           p.activeCodec = video.codec === TD.frame.CODEC.HEVC ? 'HEVC' : 'H.264';
           if (Number.isSafeInteger(p.pendingVideoSeq) && p.pendingVideoSeq >= 0) p.lastGoodSeq = p.pendingVideoSeq;
-          sizeCanvas(p, frame.displayWidth, frame.displayHeight);
+          if (!sizeCanvas(p, dw, dh)) return;
           p.ctx.drawImage(frame, 0, 0, p.canvas.width, p.canvas.height);
           markFrame(p);
         }, () => {
           if (active()) requestKey(true, p.mid);
-        }, { onCodecFallback: (detail) => { if (active()) handleHevcFallback(p, detail); } });
+        }, {
+          health: p.videoHealth,
+          requireDisplayDims: true,
+          onCodecFallback: (detail) => { if (active()) handleHevcFallback(p, detail); },
+        });
         p.video = video;
         if (S.hevcFallbackLocked && typeof video.lockHevcFallback === 'function') video.lockHevcFallback();
       }
@@ -3920,11 +3949,14 @@
       if (vseq != null) p.pendingVideoSeq = vseq;
       // Losing a reference after successful decoding starts a new recovery.
       // Synchronous HEVC failures already requested the next IDR in onError.
-      if (!p.video.feed(f) && (f.codec !== TD.frame.CODEC.HEVC ||
-          (!S.hevcFallbackLocked && errors === p.video.hevcDecodeErrors))) requestKey(!waiting, p.mid);
+      if (!p.video.feed(f)) {
+        if (p.video.held(f.codec)) wakeWatchdogFast();
+        else if (f.codec !== TD.frame.CODEC.HEVC ||
+          (!S.hevcFallbackLocked && errors === p.video.hevcDecodeErrors)) requestKey(!waiting, p.mid);
+      }
       return;
     }
-    if (p.video) { p.video.close(); p.video = null; }
+    retireVideo(p, true);
     // After a lost or broken tile frame the canvas is stale, so deltas wait for a full keyframe.
     if (!p.gotFrame && !f.isKeyframe) { requestKey(false, p.mid); return; }
     try {
@@ -4089,7 +4121,7 @@
       if (e === pollLost) {
         // The lost reply may have carried a frame that later deltas depend on.
         p.needsBaseline = true;
-        if (p.video) { p.video.close(); p.video = null; }
+        retireVideo(p, true);
       }
       p.failures += 1;
       p.failSince ||= now;

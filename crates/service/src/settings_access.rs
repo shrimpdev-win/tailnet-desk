@@ -30,20 +30,38 @@ const LOCAL_LEASE_IDLE_TTL: Duration = Duration::from_secs(5 * 60);
 const LOCAL_LEASE_MAX_TTL: Duration = Duration::from_secs(30 * 60);
 const RECENT_PROOF_TTL: Duration = Duration::from_secs(5 * 60);
 
+/// Pre-wait baseline captured at IPC entry before any worker exchange,
+/// `unlock_or_resume` wait, `unlock_serial` wait, or PBKDF2 verification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct UnlockBaseline {
+    local_invalidation_gen: u64,
+    remote_invalidation_gen: u64,
+    console_session: u32,
+}
+
 /// Private proof token minted ONLY by [`SettingsAccessManager::authorize`].
 /// Any protected write path requiring `&SettingsGrant` cannot be invoked without
 /// passing the central settings gate.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) struct SettingsGrant {
     moment: Option<Moment>,
+    baseline: UnlockBaseline,
 }
 
-/// The session, whether its viewer is there, the number of its latest pause, and whether that
+impl PartialEq for SettingsGrant {
+    fn eq(&self, other: &Self) -> bool {
+        self.moment == other.moment
+    }
+}
+
+impl Eq for SettingsGrant {}
+
+/// The session, its live state, the number of its latest pause, and whether that
 /// one lasts.
 #[derive(Debug, PartialEq, Eq)]
 struct Moment {
     session_id: String,
-    connected: bool,
+    state: String,
     pause: Option<u64>,
     paused: bool,
 }
@@ -52,6 +70,15 @@ impl SettingsGrant {
     /// Whether the viewer can still do just as much as when this was granted.
     pub(crate) fn still_fits(&self, active: Option<&ActiveSessionInfo>) -> bool {
         self.moment == active.map(ActiveSessionInfo::moment)
+    }
+
+    pub(crate) fn with_baseline(mut self, baseline: UnlockBaseline) -> Self {
+        self.baseline = baseline;
+        self
+    }
+
+    pub(crate) fn baseline(&self) -> UnlockBaseline {
+        self.baseline
     }
 }
 
@@ -385,8 +412,11 @@ pub(crate) struct ActiveSessionInfo {
 }
 
 impl ActiveSessionInfo {
+    /// True while a remote session is live OR within its reconnect grace window
+    /// (during which the viewer holds a `SessionResume` ticket and may return
+    /// without re-authenticating).
     pub(crate) fn is_connected(&self) -> bool {
-        self.session.state == "connected"
+        matches!(self.session.state.as_str(), "connected" | "reconnecting")
     }
 
     /// Whether this pause lasts. It does while the viewer is away and may come back.
@@ -397,7 +427,7 @@ impl ActiveSessionInfo {
     fn moment(&self) -> Moment {
         Moment {
             session_id: self.session.session_id.clone(),
-            connected: self.is_connected(),
+            state: self.session.state.clone(),
             pause: self.session.pause,
             paused: self.session.privacy_paused,
         }
@@ -538,6 +568,7 @@ struct StoreState {
 struct GateInput {
     policy: SettingsProtectionPolicy,
     policy_read: bool,
+    gens: Generations,
     ctx: SettingsGateContext,
     lease_active: bool,
     foreign_owner: bool,
@@ -564,6 +595,12 @@ impl GateInput {
 /// Denial used whenever the state needed for a decision cannot be read.
 pub(crate) const UNAVAILABLE_DENIAL: AccessDenial = AccessDenial {
     message: "settings protection unavailable",
+    rate_limited: false,
+};
+
+/// Denial used when leases or live session state changed during an in-flight unlock.
+const STATE_CHANGED_DENIAL: AccessDenial = AccessDenial {
+    message: crate::host_manager::STATE_CHANGED_MSG,
     rate_limited: false,
 };
 
@@ -611,6 +648,16 @@ impl SnapshotPin {
 
 pub(crate) struct SettingsAccessManager {
     pin_gen: AtomicU64,
+    /// Monotonic invalidation generations incremented under the corresponding
+    /// lease mutex(es) whenever leases are cleared or explicitly locked, so an
+    /// in-flight `unlock()` performing slow PBKDF2 cannot resurrect revoked or
+    /// locked leases (or `ConsoleProof`). Separate local/remote generations keep
+    /// routine `build_context` housekeeping from aborting an unrelated unlock,
+    /// while `lock()` and `invalidate_all_leases()` advance both.
+    local_invalidation_gen: AtomicU64,
+    remote_invalidation_gen: AtomicU64,
+    #[cfg(test)]
+    unlock_begun: AtomicU64,
     local_lease: Mutex<Option<LocalLease>>,
     remote_lease: Mutex<Option<RemoteLease>>,
     console_proof: Mutex<Option<ConsoleProof>>,
@@ -646,6 +693,10 @@ impl SettingsAccessManager {
     pub(crate) fn new() -> Self {
         Self {
             pin_gen: AtomicU64::new(1),
+            local_invalidation_gen: AtomicU64::new(0),
+            remote_invalidation_gen: AtomicU64::new(0),
+            #[cfg(test)]
+            unlock_begun: AtomicU64::new(0),
             local_lease: Mutex::new(None),
             remote_lease: Mutex::new(None),
             console_proof: Mutex::new(None),
@@ -662,17 +713,38 @@ impl SettingsAccessManager {
     }
 
     pub(crate) fn invalidate_local_leases(&self) {
-        *self.local_lease.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *self.console_proof.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let mut ll = self.local_lease.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cp = self.console_proof.lock().unwrap_or_else(|e| e.into_inner());
+        self.local_invalidation_gen.fetch_add(1, Ordering::AcqRel);
+        *ll = None;
+        *cp = None;
     }
 
     pub(crate) fn invalidate_remote_leases(&self) {
-        *self.remote_lease.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let mut rl = self.remote_lease.lock().unwrap_or_else(|e| e.into_inner());
+        self.remote_invalidation_gen.fetch_add(1, Ordering::AcqRel);
+        *rl = None;
     }
 
     pub(crate) fn invalidate_all_leases(&self) {
         self.invalidate_local_leases();
         self.invalidate_remote_leases();
+    }
+
+    pub(crate) fn capture_unlock_baseline(&self) -> UnlockBaseline {
+        UnlockBaseline {
+            local_invalidation_gen: self.local_invalidation_gen.load(Ordering::Acquire),
+            remote_invalidation_gen: self.remote_invalidation_gen.load(Ordering::Acquire),
+            console_session: query_active_console_session_id(),
+        }
+    }
+
+    pub(crate) fn current_invalidation_gen(&self, remote: bool) -> u64 {
+        if remote {
+            self.remote_invalidation_gen.load(Ordering::Acquire)
+        } else {
+            self.local_invalidation_gen.load(Ordering::Acquire)
+        }
     }
 
     fn current_pin_gen(&self) -> u64 {
@@ -908,7 +980,7 @@ impl SettingsAccessManager {
             }
             None => {
                 // No live remote session: drop stale remote lease, check local lease.
-                *self.remote_lease.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                self.invalidate_remote_leases();
                 let (factors, active_flag) = self.check_local_lease(
                     console_session,
                     caller_scope,
@@ -923,6 +995,7 @@ impl SettingsAccessManager {
         GateInput {
             policy,
             policy_read: state.policy_read,
+            gens,
             ctx: SettingsGateContext {
                 support: state.support,
                 store_corrupted: state.corrupted,
@@ -1086,9 +1159,10 @@ impl SettingsAccessManager {
         req: &Request,
         current_options: Option<&ServiceHostOptions>,
     ) -> Result<SettingsGrant, AccessDenial> {
+        let baseline = self.capture_unlock_baseline();
         let granted = || {
             let moment = active.map(ActiveSessionInfo::moment);
-            Ok(SettingsGrant { moment })
+            Ok(SettingsGrant { moment, baseline })
         };
         if Self::always_allowed(req) {
             return granted();
@@ -1270,6 +1344,7 @@ impl SettingsAccessManager {
     /// Enforces PIN-before-TOTP (never wastes an OTP slot on a bad PIN),
     /// shares the single `totp_otc` anti-replay ledger, and isolates remote vs
     /// local rate-limit buckets (Invariant I10 & I12).
+    #[cfg(test)]
     pub(crate) fn unlock(
         &self,
         store: &HostStore,
@@ -1278,8 +1353,46 @@ impl SettingsAccessManager {
         pin: Option<&str>,
         otp: Option<&str>,
     ) -> Result<SettingsAccessSnapshot, AccessDenial> {
+        self.unlock_with(store, caller_scope, active, pin, otp, None, || Ok(true))
+    }
+
+    /// Like [`Self::unlock`], accepting a pre-wait [`UnlockBaseline`] captured
+    /// before IPC/mutex waits and a caller-supplied pre-commit live-state check
+    /// (`still_valid`) invoked after credential verification and before writing
+    /// any lease or `ConsoleProof`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn unlock_with(
+        &self,
+        store: &HostStore,
+        caller_scope: SettingsScope,
+        active: Option<&ActiveSessionInfo>,
+        pin: Option<&str>,
+        otp: Option<&str>,
+        baseline: Option<UnlockBaseline>,
+        still_valid: impl FnOnce() -> Result<bool, AccessDenial>,
+    ) -> Result<SettingsAccessSnapshot, AccessDenial> {
+        let baseline = baseline.unwrap_or_else(|| self.capture_unlock_baseline());
+        let active_remote = active.filter(|a| a.is_connected() && !a.session.privacy_paused);
+        let is_remote = active_remote.is_some();
+        // Compare against the pre-wait invalidation generation + console session
+        // so concurrent `lock_settings()`, `invalidate_*_leases()`, or console
+        // switches at any point after request entry cannot be undone.
+        let invalidation_gen = if is_remote {
+            baseline.remote_invalidation_gen
+        } else {
+            baseline.local_invalidation_gen
+        };
+        let console_session = baseline.console_session;
+        let still_current = || {
+            self.current_invalidation_gen(is_remote) == invalidation_gen
+                && (is_remote || query_active_console_session_id() == console_session)
+        };
+        if !still_current() {
+            return Err(STATE_CHANGED_DENIAL);
+        }
+
         let input = self.build_context(store, caller_scope, active, false);
-        let (policy, ctx) = (input.policy, input.ctx);
+        let (policy, ctx, initial_gens) = (input.policy, input.ctx, input.gens);
         let store_failure = |err: ServiceError| {
             if matches!(err, ServiceError::Win32(_) | ServiceError::NotNow(_)) {
                 UNAVAILABLE_DENIAL
@@ -1338,10 +1451,15 @@ impl SettingsAccessManager {
             return Ok(self.access_snapshot(store, caller_scope, active));
         }
 
+        #[cfg(test)]
+        self.unlock_begun.fetch_add(1, Ordering::AcqRel);
         let _serial = self.unlock_serial.lock().unwrap_or_else(|e| e.into_inner());
+        // Already invalidated while waiting for `unlock_serial`: abort before
+        // touching the rate limiter or consuming an OTP replay slot.
+        if !still_current() {
+            return Err(STATE_CHANGED_DENIAL);
+        }
         let now = now_unix();
-        let active_remote = active.filter(|a| a.is_connected() && !a.session.privacy_paused);
-        let console_session = query_active_console_session_id();
         let bucket_key = match active_remote {
             Some(a) => a.session.peer_id.clone(),
             None => local_bucket_key(console_session, caller_scope),
@@ -1400,11 +1518,18 @@ impl SettingsAccessManager {
         }
 
         // Step 4: Verify TOTP via shared anti-replay ledger.
+        // When both PIN and TOTP are required, return the same unified error as a
+        // wrong PIN so callers cannot distinguish PIN success from OTP failure.
         if req_totp {
+            let invalid_otp_message = if req_pin {
+                "invalid settings credentials"
+            } else {
+                "invalid settings otp"
+            };
             let Some(raw_otp) = otp.and_then(normalize_otp_digits) else {
                 record_failure();
                 return Err(AccessDenial {
-                    message: "invalid settings otp",
+                    message: invalid_otp_message,
                     rate_limited: false,
                 });
             };
@@ -1413,12 +1538,27 @@ impl SettingsAccessManager {
                 Ok(false) => {
                     record_failure();
                     return Err(AccessDenial {
-                        message: "invalid settings otp",
+                        message: invalid_otp_message,
                         rate_limited: false,
                     });
                 }
                 Err(e) => return Err(store_failure(e)),
             }
+        }
+
+        // Re-verify invalidation generation, console session, credential/policy
+        // generations, and live session state before clearing failures or minting.
+        if !still_current() || !still_valid()? {
+            return Err(STATE_CHANGED_DENIAL);
+        }
+        let current = store.settings_enforcement().map_err(store_failure)?;
+        let gens = Generations {
+            pin: self.current_pin_gen(),
+            secret: current.secret_gen,
+            policy: current.policy.revision,
+        };
+        if gens != initial_gens {
+            return Err(STATE_CHANGED_DENIAL);
         }
 
         // Step 5: Clear rate-limit failure counter and mint lease + console proof.
@@ -1434,12 +1574,6 @@ impl SettingsAccessManager {
                 .record_success(&bucket_key);
         }
 
-        let current = store.settings_enforcement().map_err(store_failure)?;
-        let gens = Generations {
-            pin: self.current_pin_gen(),
-            secret: current.secret_gen,
-            policy: current.policy.revision,
-        };
         let verified = RequiredFactors {
             pin: req_pin,
             totp: req_totp,
@@ -1449,6 +1583,9 @@ impl SettingsAccessManager {
         if let Some(a) = active_remote {
             let network = a.network.clone().unwrap_or_default();
             let mut rl = self.remote_lease.lock().unwrap_or_else(|e| e.into_inner());
+            if !still_current() {
+                return Err(STATE_CHANGED_DENIAL);
+            }
             let prev = rl
                 .as_ref()
                 .filter(|l| l.matches(a, gens))
@@ -1462,6 +1599,10 @@ impl SettingsAccessManager {
             });
         } else {
             let mut ll = self.local_lease.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cp = self.console_proof.lock().unwrap_or_else(|e| e.into_inner());
+            if !still_current() {
+                return Err(STATE_CHANGED_DENIAL);
+            }
             // Only a lease that is still valid contributes, with its own times.
             let mut times = ll
                 .as_ref()
@@ -1477,7 +1618,6 @@ impl SettingsAccessManager {
                 gens,
                 last_used: instant,
             });
-            let mut cp = self.console_proof.lock().unwrap_or_else(|e| e.into_inner());
             let mut proof = cp
                 .as_ref()
                 .filter(|p| {
@@ -1504,12 +1644,9 @@ impl SettingsAccessManager {
         caller_scope: SettingsScope,
         active: Option<&ActiveSessionInfo>,
     ) -> SettingsAccessSnapshot {
-        if active.is_some_and(|a| a.is_connected() && !a.session.privacy_paused) {
-            self.invalidate_remote_leases();
-        } else {
-            // A paused session would otherwise come back unlocked.
-            self.invalidate_all_leases();
-        }
+        // Invalidate both local and remote leases and advance both generations
+        // unconditionally so any in-flight `unlock()` cannot resurrect a lease.
+        self.invalidate_all_leases();
         self.access_snapshot(store, caller_scope, active)
     }
 
@@ -2118,7 +2255,8 @@ mod tests {
                 },
                 Some(&manager)
             ),
-            Err(ServiceError::AccessDenied(_))
+            Err(ServiceError::AccessDenied(reason))
+                if reason == "settings protection revision conflict"
         ));
         // Recovery resets policy to AllowAll + Off and clears PIN when requested.
         assert!(matches!(
@@ -2132,6 +2270,64 @@ mod tests {
         assert!(!store.has_pin());
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn settings_windows_retry_local_change_without_losing_remote_change() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+        let (dir, first) = temp_store("policy-retry");
+        let second = HostStore::for_dir(dir.clone(), false);
+        let console = SettingsScope::Console([1; 32]);
+        let _service = crate::store::simulated::Service::start(Some(console));
+        SettingsScope::Admin.with_request(|| {
+            first
+                .save_pin(&PinCredential::from_pin("849271").unwrap())
+                .unwrap();
+            let read = |store: &HostStore| store.settings_enforcement().unwrap().policy;
+            let (a, b) = (read(&first), read(&second));
+            assert_eq!(a, b);
+            let remote = RemoteSettingsAccess::PausedOrLocalOnly;
+            let local = LocalSettingsAuth::PinOnly;
+            let save_local = |shown: SettingsProtectionPolicy| {
+                let has_pin = second.has_pin_checked().unwrap();
+                second.save_settings_protection(shown.revision, shown.remote, local, has_pin)
+            };
+            let (saved, changed) = first
+                .save_settings_protection(a.revision, remote, a.local, first.has_pin())
+                .unwrap();
+            assert!(changed);
+            assert_eq!(saved.revision, a.revision + 1);
+            assert_eq!((saved.remote, saved.local), (remote, a.local));
+
+            let held = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ.0)
+                .open(dir.join("totp-otc.bin"))
+                .unwrap();
+            assert!(matches!(
+                save_local(b),
+                Err(ServiceError::AccessDenied(reason))
+                    if reason == "settings protection revision conflict"
+            ));
+            let refreshed = read(&second);
+            assert_eq!(refreshed, saved);
+            assert!(matches!(
+                save_local(refreshed),
+                Err(ServiceError::Win32(reason)) if reason == crate::STORED_FILE_IN_USE
+            ));
+            drop(held);
+
+            let fresh = read(&second);
+            assert_eq!(fresh, saved);
+            let (retried, changed) = save_local(fresh).unwrap();
+            assert!(changed);
+            assert_eq!(retried.revision, saved.revision + 1);
+            assert_eq!((retried.remote, retried.local), (remote, local));
+            assert_eq!(read(&HostStore::for_dir(dir.clone(), false)), retried);
+        });
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     const GENS: Generations = Generations {
@@ -2769,6 +2965,332 @@ mod tests {
             }
         }
         assert_eq!(refused, 2, "the gate, then the check of the PIN");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reconnecting_session_cannot_bypass_remote_settings_gate_or_self_escalate() {
+        let (dir, store) = temp_store("reconnecting-gate");
+        let access = SettingsAccessManager::new();
+        store
+            .save_pin(&PinCredential::from_pin("849271").unwrap())
+            .unwrap();
+        let secret = HostStore::generate_setup_secret().unwrap();
+        store.import_secret(&secret).unwrap();
+        store
+            .save_settings_protection(
+                0,
+                RemoteSettingsAccess::PausedOrLocalOnly,
+                LocalSettingsAuth::Off,
+                true,
+            )
+            .unwrap();
+        let scope = SettingsScope::LocalUser;
+
+        // Establish a local lease and ConsoleProof first; a reconnecting session
+        // must immediately drop both (Invariant S8).
+        assert!(access
+            .unlock(&store, scope, None, Some("849271"), None)
+            .is_ok());
+        assert!(access.has_recent_console_proof(&store, PIN_ONLY));
+
+        let mut reconnecting =
+            remote_session("other-peer", AuthMode::UnattendedPin, false, false, false);
+        reconnecting.session.state = "reconnecting".into();
+
+        // Under PausedOrLocalOnly, every non-safety request is blocked and local
+        // lease + ConsoleProof are cleared.
+        for blocked_req in [
+            Request::GetSecurityLog,
+            Request::SetAutoLockOnDisconnect { enabled: false },
+            Request::SetHostDisarmAt {
+                disarm_at_unix: None,
+            },
+            Request::SetSettingsProtection {
+                expected_revision: 1,
+                remote: RemoteSettingsAccess::AllowAll,
+                local: LocalSettingsAuth::Off,
+            },
+        ] {
+            let err = access
+                .authorize(&store, scope, Some(&reconnecting), &blocked_req, None)
+                .unwrap_err();
+            assert_eq!(err.message, "settings blocked during remote session");
+        }
+        assert!(!access.has_recent_console_proof(&store, PIN_ONLY));
+        assert!(access.local_lease.lock().unwrap().is_none());
+
+        // Unlock is also rejected as remote (must not mint local lease/proof).
+        let unlock_err = access
+            .unlock(&store, scope, Some(&reconnecting), Some("849271"), None)
+            .unwrap_err();
+        assert_eq!(unlock_err.message, "settings blocked during remote session");
+        assert!(!access.has_recent_console_proof(&store, PIN_ONLY));
+
+        // Local user retains immediate escape via Disconnect / Pause / Disable.
+        for safe in [
+            Request::DisconnectHostSession { session_id: None },
+            Request::SetHostPrivacyPaused {
+                paused: true,
+                session_id: None,
+                pause: None,
+            },
+            Request::SetHostEnabled {
+                enabled: false,
+                initial_options: None,
+                state: None,
+            },
+        ] {
+            assert!(access
+                .authorize(&store, scope, Some(&reconnecting), &safe, None)
+                .is_ok());
+        }
+
+        // Under TrustedOnly and TrustedWithOtp, an untrusted reconnecting peer is
+        // blocked, while a trusted reconnecting peer without login OTP still needs OTP.
+        let _ = store
+            .change_peer_inbound_policy(
+                "tailnet-1",
+                "trusted-peer",
+                "Trusted",
+                "100.64.0.9",
+                PeerInboundPolicy::Trusted,
+            )
+            .unwrap();
+        store
+            .save_settings_protection(
+                1,
+                RemoteSettingsAccess::TrustedWithOtp,
+                LocalSettingsAuth::Off,
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            access
+                .authorize(
+                    &store,
+                    scope,
+                    Some(&reconnecting),
+                    &Request::GetSecurityLog,
+                    None
+                )
+                .unwrap_err()
+                .message,
+            "settings blocked during remote session"
+        );
+        let mut trusted_reconnecting = remote_session(
+            "trusted-peer",
+            AuthMode::RememberedDevice,
+            false,
+            false,
+            false,
+        );
+        trusted_reconnecting.session.state = "reconnecting".into();
+        assert_eq!(
+            access
+                .authorize(
+                    &store,
+                    scope,
+                    Some(&trusted_reconnecting),
+                    &Request::GetSecurityLog,
+                    None
+                )
+                .unwrap_err()
+                .message,
+            "settings auth required: otp"
+        );
+
+        // Invariant I11: even under AllowAll, a reconnecting unpaused peer cannot
+        // escalate its own trust, lift its view-only cap, or loosen the default.
+        store
+            .save_settings_protection(
+                2,
+                RemoteSettingsAccess::AllowAll,
+                LocalSettingsAuth::Off,
+                true,
+            )
+            .unwrap();
+        store
+            .change_default_inbound_policy(DefaultInboundPolicy::AllowlistOnly)
+            .unwrap();
+        for req in [
+            Request::SetPeerInboundPolicy {
+                network: "tailnet-1".into(),
+                peer_id: "other-peer".into(),
+                peer_name: "Peer".into(),
+                peer_ip: "100.64.0.9".into(),
+                policy: PeerInboundPolicy::Trusted,
+            },
+            Request::SetPeerViewOnly {
+                network: "tailnet-1".into(),
+                peer_id: "other-peer".into(),
+                peer_name: "Peer".into(),
+                peer_ip: "100.64.0.9".into(),
+                view_only_only: false,
+            },
+            Request::SetDefaultInboundPolicy {
+                policy: DefaultInboundPolicy::AllowAll,
+            },
+        ] {
+            let err = access
+                .authorize(&store, scope, Some(&reconnecting), &req, None)
+                .unwrap_err();
+            assert_eq!(
+                err.message,
+                "settings locked: remote session cannot escalate own trust"
+            );
+        }
+
+        // Pausing the reconnecting session returns control to the local console user.
+        reconnecting.session.privacy_paused = true;
+        assert!(access
+            .authorize(
+                &store,
+                scope,
+                Some(&reconnecting),
+                &Request::SetDefaultInboundPolicy {
+                    policy: DefaultInboundPolicy::AllowAll,
+                },
+                None
+            )
+            .is_ok());
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unlock_cannot_resurrect_leases_or_console_proof_after_concurrent_lock_or_invalidation() {
+        let (dir, store) = temp_store("unlock-toctou");
+        let access = SettingsAccessManager::new();
+        store
+            .save_pin(&PinCredential::from_pin("849271").unwrap())
+            .unwrap();
+        let scope = SettingsScope::LocalUser;
+
+        // 1. `lock()` during PBKDF2 / before commit aborts local unlock without
+        //    minting `LocalLease` or `ConsoleProof`.
+        let err = access
+            .unlock_with(&store, scope, None, Some("849271"), None, None, || {
+                access.lock(&store, scope, None);
+                Ok(true)
+            })
+            .unwrap_err();
+        assert_eq!(err.message, crate::host_manager::STATE_CHANGED_MSG);
+        assert!(access.local_lease.lock().unwrap().is_none());
+        assert!(!access.has_recent_console_proof(&store, PIN_ONLY));
+
+        // 2. `invalidate_local_leases()` (e.g., new remote session or console switch)
+        //    during PBKDF2 also prevents resurrecting `LocalLease` or `ConsoleProof`.
+        let err = access
+            .unlock_with(&store, scope, None, Some("849271"), None, None, || {
+                access.invalidate_local_leases();
+                Ok(true)
+            })
+            .unwrap_err();
+        assert_eq!(err.message, crate::host_manager::STATE_CHANGED_MSG);
+        assert!(access.local_lease.lock().unwrap().is_none());
+        assert!(!access.has_recent_console_proof(&store, PIN_ONLY));
+
+        // 3. `lock()` while waiting on `unlock_serial` aborts before PBKDF2/OTP.
+        let before = access.unlock_begun.load(Ordering::Acquire);
+        let held = access.unlock_serial.lock().unwrap();
+        std::thread::scope(|threads| {
+            let waiter = threads.spawn(|| access.unlock(&store, scope, None, Some("849271"), None));
+            let started = Instant::now();
+            while access.unlock_begun.load(Ordering::Acquire) == before {
+                assert!(started.elapsed() < Duration::from_secs(10));
+                std::thread::yield_now();
+            }
+            access.lock(&store, scope, None);
+            drop(held);
+            let denied = waiter.join().unwrap().unwrap_err();
+            assert_eq!(denied.message, crate::host_manager::STATE_CHANGED_MSG);
+        });
+        assert!(access.local_lease.lock().unwrap().is_none());
+        assert!(!access.has_recent_console_proof(&store, PIN_ONLY));
+
+        // 4. Remote unlock racing with `invalidate_remote_leases()` rejects cleanly,
+        //    while routine `invalidate_local_leases()` (e.g., concurrent status poll)
+        //    does not spuriously abort an unrelated remote unlock.
+        let active = remote_session("other-peer", AuthMode::UnattendedPin, false, false, false);
+        let err = access
+            .unlock_with(
+                &store,
+                scope,
+                Some(&active),
+                Some("849271"),
+                None,
+                None,
+                || {
+                    access.invalidate_remote_leases();
+                    Ok(true)
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err.message, crate::host_manager::STATE_CHANGED_MSG);
+        assert!(access.remote_lease.lock().unwrap().is_none());
+
+        let ok = access
+            .unlock_with(
+                &store,
+                scope,
+                Some(&active),
+                Some("849271"),
+                None,
+                None,
+                || {
+                    access.invalidate_local_leases();
+                    Ok(true)
+                },
+            )
+            .unwrap();
+        assert!(ok.lease_active);
+        assert!(access.remote_lease.lock().unwrap().is_some());
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unlock_pin_and_totp_returns_unified_error_and_preserves_totp_only_error() {
+        let (dir, store) = temp_store("unified-cred-err");
+        let access = SettingsAccessManager::new();
+        let scope = SettingsScope::LocalUser;
+        store
+            .save_pin(&PinCredential::from_pin("849271").unwrap())
+            .unwrap();
+        let secret = HostStore::generate_setup_secret().unwrap();
+        store.import_secret(&secret).unwrap();
+
+        // When both PIN and TOTP are required, wrong PIN + valid OTP and
+        // right PIN + wrong/malformed OTP return the exact same error string so
+        // callers cannot split factors, and wrong PIN must not burn the OTP slot.
+        let live_otp_bytes = crate::store::totp_otc::test_totp_code(&secret, now_unix());
+        let live_otp = std::str::from_utf8(&live_otp_bytes[..]).unwrap().to_owned();
+        let wrong_pin = access
+            .unlock(&store, scope, None, Some("000000"), Some(&live_otp))
+            .unwrap_err();
+        let wrong_otp = access
+            .unlock(&store, scope, None, Some("849271"), Some("000000"))
+            .unwrap_err();
+        let missing_otp = access
+            .unlock(&store, scope, None, Some("849271"), Some("bad"))
+            .unwrap_err();
+        assert_eq!(wrong_pin.message, "invalid settings credentials");
+        assert_eq!(wrong_otp.message, wrong_pin.message);
+        assert_eq!(missing_otp.message, wrong_pin.message);
+
+        // The valid OTP from the wrong-PIN attempt was not consumed and succeeds now.
+        let unlocked = access
+            .unlock(&store, scope, None, Some("849271"), Some(&live_otp))
+            .unwrap();
+        assert!(unlocked.lease_active);
+
+        // TOTP-only unlock keeps its dedicated OTP error message.
+        let totp_only = access
+            .unlock(&store, scope, None, None, Some("000000"))
+            .unwrap_err();
+        assert_eq!(totp_only.message, "invalid settings otp");
+
         let _ = std::fs::remove_dir_all(dir);
     }
 }

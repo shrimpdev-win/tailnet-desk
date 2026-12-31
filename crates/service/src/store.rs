@@ -115,11 +115,11 @@ static DIAG_LOG_LOCK: Mutex<()> = Mutex::new(());
 
 pub fn default_host_options() -> ServiceHostOptions {
     ServiceHostOptions {
-        share_clipboard_to_viewer: true,
+        share_clipboard_to_viewer: false,
         auto_create_vdd_on_headless: false,
         allow_remote_vdd_control: false,
         cleanup_temp_vdd_on_disconnect: false,
-        allow_uac_control: true,
+        allow_uac_control: false,
         allow_host_curtain: false,
         allow_hevc: false,
         auto_lock_on_disconnect: false,
@@ -217,7 +217,7 @@ fn uac_control_value() -> Result<Option<u32>, ()> {
 
 /// For whoever does not know the settings. Everybody else needs `uac_control_in_force`.
 pub fn check_uac_control_policy() -> bool {
-    uac_control_in_force(true)
+    uac_control_in_force(false)
 }
 
 /// `stored` is the choice in the settings.
@@ -2207,11 +2207,11 @@ mod tests {
         let (dir, store) = temp_store("cfg");
         let default_cfg = store.load_config().unwrap();
         assert!(!default_cfg.enabled);
-        assert!(default_cfg.options.share_clipboard_to_viewer);
+        assert!(!default_cfg.options.share_clipboard_to_viewer);
         assert!(!default_cfg.options.auto_create_vdd_on_headless);
         assert!(!default_cfg.options.allow_remote_vdd_control);
         assert!(!default_cfg.options.cleanup_temp_vdd_on_disconnect);
-        assert!(default_cfg.options.allow_uac_control);
+        assert!(!default_cfg.options.allow_uac_control);
         assert!(!default_cfg.options.allow_host_curtain);
         assert!(!default_cfg.options.allow_hevc);
         assert!(!default_cfg.options.auto_lock_on_disconnect);
@@ -2224,11 +2224,11 @@ mod tests {
             pre_login_origin: None,
             pre_login_prev_uac: None,
             options: ServiceHostOptions {
-                share_clipboard_to_viewer: false,
+                share_clipboard_to_viewer: true,
                 auto_create_vdd_on_headless: true,
                 allow_remote_vdd_control: true,
                 cleanup_temp_vdd_on_disconnect: true,
-                allow_uac_control: false,
+                allow_uac_control: true,
                 allow_host_curtain: true,
                 allow_hevc: true,
                 auto_lock_on_disconnect: true,
@@ -2268,6 +2268,38 @@ mod tests {
         store.clear_pin().unwrap();
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uac_control_policy_defaults_off_and_preserves_explicit_opt_in() {
+        // Fresh/unset registry defaults to OFF when settings are unknown or OFF,
+        // while preserving explicit opt-in from stored config.
+        let unset = simulated::UacControl::start(None);
+        assert!(!check_uac_control_policy());
+        assert!(!uac_control_in_force(false));
+        assert!(uac_control_in_force(true));
+        drop(unset);
+
+        // Explicit HKLM AllowUacControl = 1 stays enabled.
+        let enabled = simulated::UacControl::start(Some(1));
+        assert!(check_uac_control_policy());
+        assert!(uac_control_in_force(false));
+        assert!(uac_control_in_force(true));
+        drop(enabled);
+
+        // Explicit HKLM AllowUacControl = 0 stays disabled.
+        let disabled = simulated::UacControl::start(Some(0));
+        assert!(!check_uac_control_policy());
+        assert!(!uac_control_in_force(false));
+        assert!(!uac_control_in_force(true));
+        drop(disabled);
+
+        // Unreadable registry fails closed.
+        let unreadable = simulated::UacControl::start(None);
+        unreadable.unreadable(true);
+        assert!(!check_uac_control_policy());
+        assert!(!uac_control_in_force(true));
+        drop(unreadable);
     }
 
     #[test]

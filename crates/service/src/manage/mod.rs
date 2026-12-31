@@ -431,8 +431,9 @@ where
     }
 
     let pre_tx_res = (|| -> Result<(), ManageError> {
-        // The policy itself is only for a choice made in this very setup.
-        if prior.is_some() && !opt_in {
+        // Preserve genuine legacy consent on upgrades (whether or not `--opt-in` is
+        // passed), while fresh SAS opt-in installs never implicitly enable UAC control.
+        if prior.is_some() {
             policy::keep_legacy_consent(policy_store, paths.has_settings())?;
         }
         secure_host_dir(&paths.host_dir)
@@ -543,8 +544,9 @@ fn run_manage_cli_inner(args: &[OsString]) -> Result<(), ManageError> {
 
     stage::check_service_paths_not_reparse(&paths)?;
 
-    // Serialize all manage CLI actions on `Global\TailnetDeskManageCli` (distinct from
-    // parent NSIS `Global\TailnetDeskSetupTx` so parent-child ExecWait never deadlocks).
+    // Serialize all manage CLI actions inside the Admin-bound private namespace
+    // `TailnetDeskManageBoundary\TailnetDeskManageCli` (distinct from parent NSIS
+    // `TailnetDeskSetupBoundary\TailnetDeskSetupTx` so parent-child ExecWait never deadlocks).
     let _lock = match prepare::acquire_install_lock() {
         Ok(guard) => guard,
         Err(err) if cmd.action == ManageAction::ResumeService => {

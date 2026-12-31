@@ -31,8 +31,9 @@ use windows::{
                 GWLP_HWNDPARENT, MINMAXINFO, MSG, PM_REMOVE, SHOW_WINDOW_CMD, SIZE_MAXIMIZED,
                 SW_MINIMIZE, SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWNA, SW_SHOWNOACTIVATE,
                 SW_SHOWNORMAL, WDA_MONITOR, WDA_NONE, WINDOWPLACEMENT, WINDOW_EX_STYLE,
-                WINDOW_STYLE, WM_GETMINMAXINFO, WM_SIZE, WNDCLASSW, WS_DISABLED, WS_EX_NOACTIVATE,
-                WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW, WS_POPUP,
+                WINDOW_STYLE, WM_GETMINMAXINFO, WM_SIZE, WNDCLASSW, WS_CAPTION, WS_DISABLED,
+                WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW,
+                WS_POPUP, WS_SYSMENU,
             },
         },
     },
@@ -187,6 +188,7 @@ enum FrameCommand {
     Show(SHOW_WINDOW_CMD),
     PausePump(mpsc::Sender<()>),
     OpenPopup(WINDOW_EX_STYLE, WINDOW_STYLE, (i32, i32)),
+    OpenDialog,
     EnableOwner(bool),
     DetachPopup,
 }
@@ -347,13 +349,11 @@ fn check_placement(id: usize, scenario: Scenario) {
                     }
                 }
                 ready.send(main.0 as usize).unwrap();
-                // No caption or resize frame: the popup owns its entire client
-                // surface, as a custom-drawn chat window would.
-                let open_popup = |extended, style, (width, height)| {
+                let open_popup = |extended, style, (width, height), dialog: bool| {
                     let popup = CreateWindowExW(
                         extended,
-                        w!("STATIC"),
-                        w!("TailnetDesk chat test"),
+                        if dialog { w!("#32770") } else { w!("STATIC") },
+                        w!("TailnetDesk popup test"),
                         WS_POPUP | style,
                         source.origin_x + 110,
                         source.origin_y + 110,
@@ -365,7 +365,12 @@ fn check_placement(id: usize, scenario: Scenario) {
                         None,
                     )
                     .unwrap();
-                    let _ = ShowWindow(popup, SW_SHOWNOACTIVATE);
+                    let cmd = if dialog {
+                        SW_SHOWNORMAL
+                    } else {
+                        SW_SHOWNOACTIVATE
+                    };
+                    let _ = ShowWindow(popup, cmd);
                     ready.send(popup.0 as usize).unwrap();
                     popup
                 };
@@ -374,6 +379,7 @@ fn check_placement(id: usize, scenario: Scenario) {
                         WINDOW_EX_STYLE::default(),
                         WINDOW_STYLE::default(),
                         CHAT_SIZE,
+                        false,
                     )
                 } else {
                     main
@@ -398,7 +404,15 @@ fn check_placement(id: usize, scenario: Scenario) {
                             }
                         }
                         Ok(FrameCommand::OpenPopup(extended, style, size)) => {
-                            open_popup(extended, style, size);
+                            open_popup(extended, style, size, false);
+                        }
+                        Ok(FrameCommand::OpenDialog) => {
+                            open_popup(
+                                WINDOW_EX_STYLE::default(),
+                                WS_CAPTION | WS_SYSMENU,
+                                CHAT_SIZE,
+                                true,
+                            );
                         }
                         Ok(FrameCommand::EnableOwner(enabled)) => {
                             let _ = EnableWindow(main, enabled);
@@ -448,14 +462,16 @@ fn check_placement(id: usize, scenario: Scenario) {
             }
             Location::capture(&monitors, main).unwrap()
         });
-        let check_owner = || {
+        let check_owner = |enabled| {
             if let Some(original) = &original_owner {
+                // SAFETY: Query the private GUI thread's original owner.
+                assert_eq!(unsafe { IsWindowEnabled(main) }.as_bool(), enabled);
                 let current = Location::capture(&monitors, main).unwrap();
                 assert_eq!(current.display.id, source.id);
                 assert_eq!(current.placement, original.placement);
             }
         };
-        let bind = || {
+        let bind = |hwnd| {
             assert_eq!(Identity::read(hwnd).unwrap().pid, std::process::id());
             let mut window = Candidate::bind(hwnd).unwrap();
             window.private_desktop = true;
@@ -463,7 +479,7 @@ fn check_placement(id: usize, scenario: Scenario) {
             window.check(false).unwrap();
             window
         };
-        let mut window = bind();
+        let mut window = bind(hwnd);
         let start = Location::capture(&monitors, hwnd).unwrap();
         assert_eq!(start.display.id, source.id);
         start.verify(&window, false).unwrap();
@@ -530,7 +546,7 @@ fn check_placement(id: usize, scenario: Scenario) {
             );
         };
         check_hit(moved.placement.rect);
-        check_owner();
+        check_owner(true);
         if moved.placement.restore.is_some() {
             // The test frame is not the interactive foreground. A normal
             // selection must reject Undo before restoring or activating it.
@@ -550,7 +566,7 @@ fn check_placement(id: usize, scenario: Scenario) {
         assert_eq!(undone.placement, start.placement);
         assert_eq!(undone.display.id, source.id);
         check_hit(undone.placement.rect);
-        check_owner();
+        check_owner(true);
         if owned {
             let enable_owner = |enabled| {
                 show.send(FrameCommand::EnableOwner(enabled)).unwrap();
@@ -560,7 +576,7 @@ fn check_placement(id: usize, scenario: Scenario) {
             enable_owner(false);
             assert_eq!(
                 window.before_write(true, false),
-                Err(WindowMoveError::NoWindow)
+                Err(WindowMoveError::Changed)
             );
             drop(window);
             let rejected = |popup| {
@@ -569,8 +585,44 @@ fn check_placement(id: usize, scenario: Scenario) {
                     Err(WindowMoveError::NoWindow)
                 );
             };
-            rejected(hwnd);
+            rejected(main);
+            show.send(FrameCommand::OpenDialog).unwrap();
+            let dialog = receive();
+            // The old chat popup is still enabled but is not the active dialog.
+            let mut inactive = Candidate::bind(hwnd).unwrap();
+            inactive.private_desktop = true;
+            assert_eq!(inactive.check(false), Err(WindowMoveError::Changed));
+            drop(inactive);
+
+            let modal = bind(dialog);
+            // SAFETY: Verify that the active dialog is an independent owned frame.
+            unsafe {
+                assert_eq!(GetAncestor(dialog, GA_ROOT), dialog);
+                assert_eq!(GetAncestor(dialog, GA_ROOTOWNER), main);
+                assert!(IsWindowEnabled(dialog).as_bool());
+                assert!(IsWindowVisible(dialog).as_bool());
+            }
+            let original = Location::capture(&monitors, dialog).unwrap();
+            assert_eq!(original.display.id, source.id);
+            let moved = original
+                .move_to(&modal, destination.clone(), &permit())
+                .unwrap();
+            assert!(dest.contains(dialog));
+            check_owner(false);
+            moved.undo(&modal, &original, &permit()).unwrap();
+            let restored = Location::capture(&monitors, dialog).unwrap();
+            assert_eq!(restored.display.id, source.id);
+            assert_eq!(restored.placement, original.placement);
+            check_owner(false);
+
+            // Re-enabling the owner invalidates the dialog even if it stays active.
             enable_owner(true);
+            assert!(modal.is_foreground());
+            assert_eq!(
+                modal.before_write(false, false),
+                Err(WindowMoveError::Changed)
+            );
+            drop(modal);
             for (extended, style, size) in [
                 (WS_EX_TOOLWINDOW, WINDOW_STYLE::default(), CHAT_SIZE),
                 (WS_EX_NOACTIVATE, WINDOW_STYLE::default(), CHAT_SIZE),
@@ -592,7 +644,7 @@ fn check_placement(id: usize, scenario: Scenario) {
                 assert_eq!((client.right, client.bottom), size);
                 rejected(other);
             }
-            let selected = bind();
+            let selected = bind(hwnd);
             // SAFETY: This is our own top-level frame on the private desktop.
             // Display affinity is only available with compositor support.
             match unsafe { SetWindowDisplayAffinity(main, WDA_MONITOR) } {
@@ -611,7 +663,7 @@ fn check_placement(id: usize, scenario: Scenario) {
                 selected.before_write(true, false),
                 Err(WindowMoveError::Changed | WindowMoveError::NoWindow)
             ));
-            check_owner();
+            check_owner(true);
             return;
         }
         if delayed {
@@ -659,7 +711,7 @@ fn check_placement(id: usize, scenario: Scenario) {
         // Simulate revocation after the initial restore onto the source monitor
         // but before the second Win32 write (SW_SHOWMAXIMIZED). The window must
         // not be re-maximized after permission is denied.
-        let window = bind();
+        let window = bind(hwnd);
         let restored = Location::capture(&monitors, hwnd).unwrap();
         restored.verify(&window, false).unwrap();
         let calls = Arc::new(AtomicUsize::new(0));

@@ -66,20 +66,20 @@ async function checkLayout(page, label) {
 async function defaultAndPersistence(browser) {
   const page = await open(browser, '', 'ko', 'dark');
   try {
-    // 1. Default ON when SYSTEM service is active
+    // 1. Default OFF even when SYSTEM service is active
     await openSettings(page, 'host');
     const row = page.locator('[data-row="allowUacControl"]');
     await row.waitFor();
     const sw = page.locator('#sw-allowUacControl');
     assert.equal(await sw.getAttribute('role'), 'switch');
-    assert.equal(await sw.getAttribute('aria-checked'), 'true');
+    assert.equal(await sw.getAttribute('aria-checked'), 'false');
     assert.equal(await sw.isDisabled(), false);
     assert.equal(await row.locator('.lbl-sub').innerText(), '켜면 연결한 사람이 관리자 권한 확인(UAC) 창도 보고 승인할 수 있습니다');
     const tip = await row.locator('.lbl-t').getAttribute('data-tip');
     assert.match(tip, /관리자 권한 확인\(UAC\)/);
     assert.match(tip, /보기 전용/);
     assert.equal(await row.locator('.lbl-t').getAttribute('tabindex'), '0');
-    const rowHeightOn = Math.round(await row.evaluate(el => el.getBoundingClientRect().height));
+    const rowHeightOff = Math.round(await row.evaluate(el => el.getBoundingClientRect().height));
 
     // What a connected person may do has its own section, below the sign-in rows
     const orderOk = await page.evaluate(() => {
@@ -90,78 +90,78 @@ async function defaultAndPersistence(browser) {
     });
     assert.equal(orderOk, true, 'allowUacControl row must come after 무인 PIN');
 
-    // System tab shows 활성 badge
+    // System tab shows 꺼짐 badge by default
     await openSettings(page, 'system');
     const sysRow = page.locator('[data-row="uacControl"]');
-    assert.equal(await sysRow.locator('.bdg-t').innerText(), '활성');
-    assert.equal(await sysRow.locator('.bdg.t-ok').count(), 1);
-    assert.equal(await sysRow.locator('.lbl-sub').count(), 0);
-
-    // 2. Toggle OFF + verify System tab + verify general preference save does not clobber + reload persistence
-    await openSettings(page, 'host');
-    await sw.click();
-    await page.locator('#sw-allowUacControl[aria-checked="false"]:not([aria-busy])').waitFor();
-    assert.equal(await row.locator('.lbl-sub').innerText(), '켜면 연결한 사람이 관리자 권한 확인(UAC) 창도 보고 승인할 수 있습니다');
-    const rowHeightOff = Math.round(await row.evaluate(el => el.getBoundingClientRect().height));
-    assert.equal(rowHeightOff, rowHeightOn, 'allowUacControl row height must stay invariant when toggling ON/OFF');
-    assert.match(await page.locator('.toast.ok').last().innerText(), /UAC 보안 화면 원격 제어 꺼짐/);
-    let snap = await page.evaluate(() => TD.ipc.getAppState());
-    assert.equal(snap.host.allowUacControl, false);
-    assert.equal(snap.host.uacControlReady, false);
-    assert.equal(snap.uiPreferences.allowUacControl, false);
-
-    await openSettings(page, 'system');
     assert.equal(await sysRow.locator('.bdg-t').innerText(), '꺼짐');
     assert.equal(await sysRow.locator('.bdg.t-ok, .bdg.t-warn').count(), 0);
     assert.equal(await sysRow.locator('.lbl-sub').innerText(), '설정 › 원격 수신 보안에서 켤 수 있습니다');
+
+    // 2. Toggle ON + verify System tab + verify general preference save does not clobber + reload persistence
+    await openSettings(page, 'host');
+    await sw.click();
+    await page.locator('#sw-allowUacControl[aria-checked="true"]:not([aria-busy])').waitFor();
+    assert.equal(await row.locator('.lbl-sub').innerText(), '켜면 연결한 사람이 관리자 권한 확인(UAC) 창도 보고 승인할 수 있습니다');
+    const rowHeightOn = Math.round(await row.evaluate(el => el.getBoundingClientRect().height));
+    assert.equal(rowHeightOn, rowHeightOff, 'allowUacControl row height must stay invariant when toggling ON/OFF');
+    assert.match(await page.locator('.toast.ok').last().innerText(), /UAC 보안 화면 원격 제어 켜짐/);
+    let snap = await page.evaluate(() => TD.ipc.getAppState());
+    assert.equal(snap.host.allowUacControl, true);
+    assert.equal(snap.host.uacControlReady, true);
+    assert.equal(snap.uiPreferences.allowUacControl, true);
+
+    await openSettings(page, 'system');
+    assert.equal(await sysRow.locator('.bdg-t').innerText(), '활성');
+    assert.equal(await sysRow.locator('.bdg.t-ok').count(), 1);
+    assert.equal(await sysRow.locator('.lbl-sub').count(), 0);
 
     // Changing another preference must NOT clobber allowUacControl
     await openSettings(page, 'display');
     await page.locator('[data-row="theme"] [data-v="light"]').click();
     await page.locator('[data-row="theme"] [data-v="light"][aria-pressed="true"]').waitFor();
     snap = await page.evaluate(() => TD.ipc.getAppState());
-    assert.equal(snap.host.allowUacControl, false);
-    assert.equal(snap.uiPreferences.allowUacControl, false);
-
-    // Reload persistence (OFF)
-    await page.reload();
-    await page.waitForFunction(() => window.TD?.mock && !document.body.classList.contains('is-loading'));
-    await openSettings(page, 'host');
-    assert.equal(await page.locator('#sw-allowUacControl').getAttribute('aria-checked'), 'false');
-    await openSettings(page, 'system');
-    assert.equal(await page.locator('[data-row="uacControl"] .bdg-t').innerText(), '꺼짐');
-
-    // 3. Toggle ON via keyboard Space + reload persistence + System tab 활성 badge
-    await openSettings(page, 'host');
-    await page.locator('#sw-allowUacControl').focus();
-    await page.keyboard.press('Space');
-    await page.locator('#sw-allowUacControl[aria-checked="true"]:not([aria-busy])').waitFor();
-    assert.match(await page.locator('.toast.ok').last().innerText(), /UAC 보안 화면 원격 제어 켜짐/);
-    snap = await page.evaluate(() => TD.ipc.getAppState());
     assert.equal(snap.host.allowUacControl, true);
-    assert.equal(snap.host.uacControlReady, true);
     assert.equal(snap.uiPreferences.allowUacControl, true);
 
-    await openSettings(page, 'system');
-    assert.equal(await page.locator('[data-row="uacControl"] .bdg-t').innerText(), '활성');
-    assert.equal(await page.locator('[data-row="uacControl"] .bdg.t-ok').count(), 1);
-
+    // Reload persistence (ON)
     await page.reload();
     await page.waitForFunction(() => window.TD?.mock && !document.body.classList.contains('is-loading'));
     await openSettings(page, 'host');
     assert.equal(await page.locator('#sw-allowUacControl').getAttribute('aria-checked'), 'true');
+    await openSettings(page, 'system');
+    assert.equal(await page.locator('[data-row="uacControl"] .bdg-t').innerText(), '활성');
+
+    // 3. Toggle OFF via keyboard Space + reload persistence + System tab 꺼짐 badge
+    await openSettings(page, 'host');
+    await page.locator('#sw-allowUacControl').focus();
+    await page.keyboard.press('Space');
+    await page.locator('#sw-allowUacControl[aria-checked="false"]:not([aria-busy])').waitFor();
+    assert.match(await page.locator('.toast.ok').last().innerText(), /UAC 보안 화면 원격 제어 꺼짐/);
+    snap = await page.evaluate(() => TD.ipc.getAppState());
+    assert.equal(snap.host.allowUacControl, false);
+    assert.equal(snap.host.uacControlReady, false);
+    assert.equal(snap.uiPreferences.allowUacControl, false);
+
+    await openSettings(page, 'system');
+    assert.equal(await page.locator('[data-row="uacControl"] .bdg-t').innerText(), '꺼짐');
+    assert.equal(await page.locator('[data-row="uacControl"] .bdg.t-ok, [data-row="uacControl"] .bdg.t-warn').count(), 0);
+
+    await page.reload();
+    await page.waitForFunction(() => window.TD?.mock && !document.body.classList.contains('is-loading'));
+    await openSettings(page, 'host');
+    assert.equal(await page.locator('#sw-allowUacControl').getAttribute('aria-checked'), 'false');
   } finally {
     await page.context().close();
   }
 
-  // Also verify ?uac=0 forces OFF initially
-  const offPage = await open(browser, '&uac=0', 'ko', 'dark');
+  // Also verify ?uac=1 enables ON initially (explicit opt-in)
+  const onPage = await open(browser, '&uac=1', 'ko', 'dark');
   try {
-    await openSettings(offPage, 'host');
-    assert.equal(await offPage.locator('#sw-allowUacControl').getAttribute('aria-checked'), 'false');
-    assert.equal(await offPage.locator('#sw-allowUacControl').isDisabled(), false);
+    await openSettings(onPage, 'host');
+    assert.equal(await onPage.locator('#sw-allowUacControl').getAttribute('aria-checked'), 'true');
+    assert.equal(await onPage.locator('#sw-allowUacControl').isDisabled(), false);
   } finally {
-    await offPage.context().close();
+    await onPage.context().close();
   }
 }
 
@@ -199,7 +199,7 @@ async function adminErrorRollback(browser) {
   try {
     await openSettings(page, 'host');
     const sw = page.locator('#sw-allowUacControl');
-    assert.equal(await sw.getAttribute('aria-checked'), 'true');
+    assert.equal(await sw.getAttribute('aria-checked'), 'false');
     await sw.click();
     const err = page.locator('[data-row="allowUacControl"] + .kv-err[role="alert"]');
     await err.waitFor();
@@ -207,8 +207,8 @@ async function adminErrorRollback(browser) {
     assert.match(msg, /Windows 관리자 확인\(UAC\)/);
     assert.doesNotMatch(msg, /다시 실행|재실행|An administrator/);
     // Rolled back cleanly
-    assert.equal(await sw.getAttribute('aria-checked'), 'true');
-    assert.equal(await page.evaluate(async () => (await TD.ipc.getAppState()).host.allowUacControl), true);
+    assert.equal(await sw.getAttribute('aria-checked'), 'false');
+    assert.equal(await page.evaluate(async () => (await TD.ipc.getAppState()).host.allowUacControl), false);
     // Retry button is focused and can succeed once admin succeeds
     const retryFocused = await err.locator('button').evaluate(el => document.activeElement === el);
     assert.equal(retryFocused, true);
@@ -224,7 +224,7 @@ async function adminErrorRollback(browser) {
       };
     });
     await err.locator('button').click();
-    await page.locator('#sw-allowUacControl[aria-checked="false"]:not([aria-busy])').waitFor();
+    await page.locator('#sw-allowUacControl[aria-checked="true"]:not([aria-busy])').waitFor();
     assert.equal(await page.locator('[data-row="allowUacControl"] + .kv-err').count(), 0);
   } finally {
     await page.context().close();
@@ -242,24 +242,24 @@ async function localesAndThemes(browser) {
         await page.locator('.guide-sheet').waitFor();
         await page.keyboard.press('Escape');
 
-        // Host tab (ON)
+        // Host tab (OFF by default)
         await openSettings(page, 'host');
-        await checkLayout(page, `host-on-${lang}-${theme}`);
-        assert.equal(await page.locator('#sw-allowUacControl').getAttribute('aria-checked'), 'true');
-
-        // Toggle OFF -> check Host tab (OFF) + System tab (OFF)
-        await page.locator('#sw-allowUacControl').click();
-        await page.locator('#sw-allowUacControl[aria-checked="false"]:not([aria-busy])').waitFor();
         await checkLayout(page, `host-off-${lang}-${theme}`);
-        await openSettings(page, 'system');
-        await checkLayout(page, `system-off-${lang}-${theme}`);
+        assert.equal(await page.locator('#sw-allowUacControl').getAttribute('aria-checked'), 'false');
 
-        // Toggle back ON -> check System tab (ON)
-        await openSettings(page, 'host');
+        // Toggle ON -> check Host tab (ON) + System tab (ON)
         await page.locator('#sw-allowUacControl').click();
         await page.locator('#sw-allowUacControl[aria-checked="true"]:not([aria-busy])').waitFor();
+        await checkLayout(page, `host-on-${lang}-${theme}`);
         await openSettings(page, 'system');
         await checkLayout(page, `system-on-${lang}-${theme}`);
+
+        // Toggle back OFF -> check System tab (OFF)
+        await openSettings(page, 'host');
+        await page.locator('#sw-allowUacControl').click();
+        await page.locator('#sw-allowUacControl[aria-checked="false"]:not([aria-busy])').waitFor();
+        await openSettings(page, 'system');
+        await checkLayout(page, `system-off-${lang}-${theme}`);
 
         assert.deepEqual(await page.evaluate(() => TD.i18n.missing), [], `Missing i18n keys for ${lang}/${theme}`);
       } finally {
@@ -848,7 +848,7 @@ async function gateFeedback(browser) {
     const runs = [defaultAndPersistence, nonServiceDisabled, adminErrorRollback, localesAndThemes, visibleExplanations, hostSections, exportSavesPreview, driverNeedsRestart, driverNotFound, driverUnconfirmed, onlyRemovable, driverBusy, displaysNotRead, gpuState, zeroWrap, layoutStability, titlebarFits, gateFeedback];
     for (const run of chosen(runs)) await run(browser);
     assert.deepEqual(errors, []);
-    console.log('UAC settings passed: default ON, OFF/ON reload persistence, keyboard toggle, non-service disabled state, admin rollback+retry, help sheet, 4-locale x light/dark i18n & layout, zero-wrap, layout stability at 720x440 / 840x540, titlebar fit for long IPs, and settings gate feedback.');
+    console.log('UAC settings passed: default OFF, OFF/ON reload persistence, keyboard toggle, non-service disabled state, admin rollback+retry, help sheet, 4-locale x light/dark i18n & layout, zero-wrap, layout stability at 720x440 / 840x540, titlebar fit for long IPs, and settings gate feedback.');
   } finally {
     if (errors.length) console.error(errors);
     await browser.close();

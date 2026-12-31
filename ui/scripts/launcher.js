@@ -2528,13 +2528,15 @@
     }
     list.forEach(queueApproval);
   }
-  let resyncAt = 0;
+  let resyncAt = 0, readingApprovals = false;
   async function resyncApprovals() {
     const now = performance.now();
-    if (now - resyncAt < 400 || !S.loaded) return;
+    if (!S.loaded || unloaded || readingApprovals || now - resyncAt < 400) return;
     resyncAt = now;
+    readingApprovals = true;
     const since = approvalSeq;
     try { syncApprovals(await ipc.getPendingApprovals(), since); } catch (e) { /* 구버전 백엔드: 이벤트에만 의존 */ }
+    finally { readingApprovals = false; }
   }
   /* 요청은 30초면 사라지므로 최근에 답한 것만 기억하면 됨 */
   const ANSWERED_MAX = 64;
@@ -2664,6 +2666,8 @@
     const timer = setInterval(() => {
       const l = left();
       cd.textContent = mmss(l);
+      // Cancellation has no push event. Reconcile only while a prompt is awaiting an answer.
+      if (!req.busy && l > 0 && performance.now() - resyncAt >= 1000) resyncApprovals();
       const lost = req.busy && performance.now() > req.endsAt + 10000; // the reply does not come any more, and the window must not stay
       if (lost) req.unsure = true;
       if (l <= 0 && (!req.busy || lost)) { clearInterval(timer); answered = true; d.close('timeout'); if (req.unsure) approvalUnsure(); else TD.toast(t('응답 시간 초과 · 자동 거부'), 'warn'); }

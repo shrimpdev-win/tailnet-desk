@@ -10,7 +10,7 @@ exclusively by the G2 protocol wire-compatibility gate:
   - `.gitattributes` pins `compat/v110-protocol/** -text` so Windows `autocrlf`
     cannot introduce CRLF drift against the v1.1.0 baseline.
 - `compat/g2-e2e` (`tailnet-desk-g2-e2e`):
-  Bidirectional TCP loopback E2E tests verifying that the production v1.2+/v1.3
+  Bidirectional TCP loopback E2E tests verifying that the production v1.2+
   protocol & service host negotiation remain wire-compatible with frozen v1.1.0
   viewers and hosts, and that the runtime `allow_hevc` kill switch enforces
   default-OFF / opt-in-ON / `SessionResume` shrink semantics.

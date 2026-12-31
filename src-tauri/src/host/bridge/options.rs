@@ -859,11 +859,11 @@ mod tests {
     }
 
     const ALL: [HostOption; 10] = [
-        ShareClipboard(false),
+        ShareClipboard(true),
         AutoCreateDisplay(true),
         RemoteDisplayControl(true),
         CleanUpDisplays(true),
-        UacControl(false),
+        UacControl(true),
         Curtain(true),
         Hevc(true),
         AutoLock(true),
@@ -875,7 +875,7 @@ mod tests {
     fn a_press_changes_one_option_in_the_service_and_in_the_files() {
         for option in ALL {
             // The app and the service differ in others.
-            let others = [ShareClipboard(false), RemoteDisplayControl(true)];
+            let others = [ShareClipboard(true), RemoteDisplayControl(true)];
             let mut pc = Pc::with(&others.map(|o| if o == option { Curtain(true) } else { o }));
             let (mut service, mut files) = (pc.look().options(), pc.saved());
             assert_ne!(service, files);
@@ -891,20 +891,27 @@ mod tests {
     // Case a.
     #[test]
     fn a_service_that_has_stored_nothing_shows_and_uses_its_own_defaults() {
-        let mut pc = Pc::with(&[ShareClipboard(false), RemoteDisplayControl(true)]);
+        let mut pc = Pc::with(&[ShareClipboard(true), RemoteDisplayControl(true)]);
         let pin = Some("739154".into());
         let set_pin = Request::SetUnattendedPin { enabled: true, pin };
         pc.link(|link| change(link.pipe, set_pin)).unwrap();
         let shown = pc.look();
-        assert!(shown.share_clipboard_to_viewer && !shown.allow_remote_vdd_control);
+        assert!(!shown.share_clipboard_to_viewer && !shown.allow_remote_vdd_control);
         let on = Request::SetPreLoginAccess {
             enabled: true,
             state: shown.service_state(),
         };
         pc.link(|link| change(link.pipe, on)).unwrap();
         let now = pc.look();
-        assert!(now.enabled && now.options() == shown.options());
-        assert!(!pc.saved().share_clipboard_to_viewer);
+        assert!(
+            now.enabled
+                && now.options()
+                    == ServiceHostOptions {
+                        allow_uac_control: true,
+                        ..shown.options()
+                    }
+        );
+        assert!(pc.saved().share_clipboard_to_viewer);
     }
 
     // Case c.
@@ -1555,7 +1562,7 @@ mod tests {
 
     #[test]
     fn an_older_service_never_gets_the_defaults_of_an_unread_file() {
-        let mut pc = Pc::with(&[ShareClipboard(false), RemoteDisplayControl(true)]);
+        let mut pc = Pc::with(&[ShareClipboard(true), RemoteDisplayControl(true)]);
         pc.old = true;
         let held = hold(&pc.dir.join("preferences.json"));
         pc.state = AppState::default();
@@ -1574,9 +1581,9 @@ mod tests {
         let Some(Request::SetHostOptions { options, .. }) = pc.sent.last() else {
             panic!("not sent");
         };
-        assert!(!options.share_clipboard_to_viewer && options.allow_remote_vdd_control);
+        assert!(options.share_clipboard_to_viewer && options.allow_remote_vdd_control);
         // A new service gets only the difference, so it needs no file.
-        let mut pc = Pc::with(&[ShareClipboard(false)]);
+        let mut pc = Pc::with(&[ShareClipboard(true)]);
         let _held = hold(&pc.dir.join("preferences.json"));
         pc.state = AppState::default();
         let _ = crate::storage::preferences(&pc.dir);

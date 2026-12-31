@@ -29,8 +29,15 @@ Var TndNoShortcuts
 Var TndCheckbox
 Var TndAutoUpgrade
 Var TndTxMutex
+Var TndTxNamespace
 Var TndTxId
 Var TndDeleteData
+
+!if ${NSIS_PTR_SIZE} == 8
+  !define TND_SA_SIZE 24
+!else
+  !define TND_SA_SIZE 12
+!endif
 
 ; Two protected CI passes. The uninstaller must be signed before it is embedded.
 !if "$%TND_SIGN_STAGE%" == "extract"
@@ -93,6 +100,13 @@ FunctionEnd
 !system `powershell.exe -NoProfile -NonInteractive -Command "Set-Content -LiteralPath '${TND_GUI_HASH_FILE}' -Encoding ASCII -NoNewline -Value (Get-FileHash -Algorithm SHA256 -LiteralPath '${TND_GUI_SOURCE}').Hash"` = 0
 !define /file TND_GUI_SHA256 "${TND_GUI_HASH_FILE}"
 !delfile "${TND_GUI_HASH_FILE}"
+
+; Tauri restores the unbundled GUI after makensis. Only the build that
+; reserved this receipt gets the exact hashes checked by the installer.
+!define TND_RECEIPT "${TND_GUI_PATH}.$%TND_NSIS_BUILD_ID%.sha256"
+!if /FileExists "${TND_RECEIPT}"
+  !finalize 'node "${TAURIDIR}\..\scripts\verify\release.cjs" stamp "$%TND_NSIS_BUILD_ID%" "${TND_RECEIPT}" "%1" "${TND_GUI_SHA256}" "${TND_SERVICE_SHA256}"' = 0
+!endif
 
 Var TndStage
 Var TndManageExit
@@ -252,18 +266,98 @@ Var TndManageExit
   Pop $0
 !macroend
 
-; Full-transaction NSIS mutex (`Global\TailnetDeskSetupTx`) owned exclusively by
-; the main UI thread (`.onInit`/`un.onInit` and `PageLeaveReinstall`) so NSIS's
-; Section worker thread exit never turns the mutex into WAIT_ABANDONED (128)
-; before `.onInstFailed`/`un.onUninstFailed` completes. Distinct from the child
-; CLI mutex (`Global\TailnetDeskManageCli`) so ExecWait never deadlocks.
+; Full-transaction NSIS mutex inside an Admin-bound Win32 Private Namespace
+; (`TailnetDeskSetupBoundary` -> `TailnetDeskSetupNs\TailnetDeskSetupTx`) owned
+; exclusively by the main UI thread (`.onInit`/`un.onInit` and `PageLeaveReinstall`)
+; so NSIS's Section worker thread exit never turns the mutex into WAIT_ABANDONED (128)
+; before `.onInstFailed`/`un.onUninstFailed` completes. Bound to `S-1-5-32-544`
+; (`BUILTIN\Administrators`, enabled for both elevated Admins and LocalSystem) with
+; protected Admin/SYSTEM-only DACL so a non-admin user can never pre-create or squat
+; the lock, and distinct from the child CLI lock (`TailnetDeskManageBoundary` /
+; `TailnetDeskManageCli`) so ExecWait never deadlocks.
 !macro TND_TX_LOCK
   ${If} $TndTxMutex == ""
   ${OrIf} $TndTxMutex == 0
     Push $0
     Push $1
-    System::Call 'kernel32::CreateMutexW(p 0, i 0, w "Global\TailnetDeskSetupTx") p .r0'
+    Push $2
+    Push $3
+    Push $4
+    Push $5
+    Push $6
+    Push $7
+    StrCpy $0 0
+    StrCpy $2 0
+    StrCpy $3 0
+    StrCpy $5 0
+    StrCpy $6 0
+    StrCpy $7 0
+    ; 1. Build boundary descriptor restricted to BUILTIN\Administrators (S-1-5-32-544).
+    System::Call 'advapi32::ConvertStringSidToSidW(w "S-1-5-32-544", *p .r2) i .r4'
+    ${If} $4 != 0
+    ${AndIf} $2 != 0
+      System::Call 'kernel32::CreateBoundaryDescriptorW(w "TailnetDeskSetupBoundary", i 0) p .r3'
+      ${If} $3 != 0
+        System::Call 'kernel32::AddSIDToBoundaryDescriptor(*p r3r3, p r2) i .r4'
+        ${If} $4 != 0
+        ${AndIf} $3 != 0
+          ; 2. Build protected SYSTEM + Administrators-only security descriptor.
+          System::Call 'advapi32::ConvertStringSecurityDescriptorToSecurityDescriptorW(w "D:P(A;;GA;;;SY)(A;;GA;;;BA)", i 1, *p .r5, p 0) i .r4'
+          ${If} $4 != 0
+          ${AndIf} $5 != 0
+            System::Call '*(p ${TND_SA_SIZE}, p r5, p 0) p .r6'
+            ${If} $6 != 0
+              ; 3. Create or open the private namespace, retrying transient close races.
+              StrCpy $1 0
+              ${DoWhile} $1 < 5
+                System::Call 'kernel32::CreatePrivateNamespaceW(p r6, p r3, w "TailnetDeskSetupNs") p .r7 ?e'
+                Pop $4
+                ${If} $7 != 0
+                  ${ExitDo}
+                ${EndIf}
+                ${If} $4 == 183
+                  System::Call 'kernel32::OpenPrivateNamespaceW(p r3, w "TailnetDeskSetupNs") p .r7 ?e'
+                  Pop $4
+                  ${If} $7 != 0
+                    ${ExitDo}
+                  ${EndIf}
+                ${Else}
+                  ${ExitDo}
+                ${EndIf}
+                IntOp $1 $1 + 1
+                Sleep 20
+              ${Loop}
+              ${If} $7 != 0
+                System::Call 'kernel32::CreateMutexW(p r6, i 0, w "TailnetDeskSetupNs\TailnetDeskSetupTx") p .r0'
+              ${EndIf}
+            ${EndIf}
+          ${EndIf}
+        ${EndIf}
+      ${EndIf}
+    ${EndIf}
+    ; Release all temporary descriptor/attribute buffers on every path.
+    ${If} $6 != 0
+      System::Free $6
+    ${EndIf}
+    ${If} $5 != 0
+      System::Call 'kernel32::LocalFree(p r5)'
+    ${EndIf}
+    ${If} $3 != 0
+      System::Call 'kernel32::DeleteBoundaryDescriptor(p r3)'
+    ${EndIf}
+    ${If} $2 != 0
+      System::Call 'kernel32::LocalFree(p r2)'
+    ${EndIf}
     ${If} $0 == 0
+      ${If} $7 != 0
+        System::Call 'kernel32::ClosePrivateNamespace(p r7, i 0)'
+      ${EndIf}
+      Pop $7
+      Pop $6
+      Pop $5
+      Pop $4
+      Pop $3
+      Pop $2
       Pop $1
       Pop $0
       ${IfNot} ${Silent}
@@ -276,6 +370,13 @@ Var TndManageExit
     ${If} $1 != 0
     ${AndIf} $1 != 128
       System::Call 'kernel32::CloseHandle(p r0)'
+      System::Call 'kernel32::ClosePrivateNamespace(p r7, i 0)'
+      Pop $7
+      Pop $6
+      Pop $5
+      Pop $4
+      Pop $3
+      Pop $2
       Pop $1
       Pop $0
       ${IfNot} ${Silent}
@@ -285,6 +386,13 @@ Var TndManageExit
       Quit
     ${EndIf}
     StrCpy $TndTxMutex $0
+    StrCpy $TndTxNamespace $7
+    Pop $7
+    Pop $6
+    Pop $5
+    Pop $4
+    Pop $3
+    Pop $2
     Pop $1
     Pop $0
   ${EndIf}
@@ -296,6 +404,11 @@ Var TndManageExit
     System::Call 'kernel32::ReleaseMutex(p $TndTxMutex)'
     System::Call 'kernel32::CloseHandle(p $TndTxMutex)'
     StrCpy $TndTxMutex 0
+  ${EndIf}
+  ${If} $TndTxNamespace != ""
+  ${AndIf} $TndTxNamespace != 0
+    System::Call 'kernel32::ClosePrivateNamespace(p $TndTxNamespace, i 0)'
+    StrCpy $TndTxNamespace 0
   ${EndIf}
 !macroend
 

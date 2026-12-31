@@ -301,7 +301,15 @@ pub async fn install_virtual_display(
         if !interactive() {
             return Err("Interactive desktop unavailable".into());
         }
-        installed(vdd_control::install_mtt_vdd().map_err(|e| e.to_string())?)
+        let status = if vdd_control::is_process_elevated() {
+            vdd_control::install_mtt_vdd_elevated()
+        } else {
+            let exe =
+                std::env::current_exe().map_err(|_| "VDD setup: current executable unavailable")?;
+            vdd_control::install_mtt_vdd_via_elevated_helper(&exe)
+        }
+        .map_err(|e| e.to_string())?;
+        installed(status)
     })
     .await
 }

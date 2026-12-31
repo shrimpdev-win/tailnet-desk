@@ -1408,9 +1408,93 @@ test('two settings windows keep the winning policy until the other user reopens 
     await second.locator('#tab-host').waitFor({ state: 'detached' });
     await settingsTab(second, 'host');
     await selected(second, 'pausedOrLocalOnly');
+    // Commit the retry now, but keep its successful reply in the closed sheet's request.
+    await holdReplies(second);
+    await second.evaluate(() => { hold.set_settings_protection = true; });
+    await option(second, 'trustedOnly').click();
+    await second.waitForFunction(() => waiting.set_settings_protection?.length === 1);
+    await selected(first, 'trustedOnly');
+    assert.deepEqual(await saved(), [2, 'trustedOnly', 'off']);
+    await second.keyboard.press('Escape');
+    await second.locator('#tab-host').waitFor({ state: 'detached' });
+    await option(first, 'allowAll').click();
+    await selected(first, 'allowAll');
+    await settingsTab(second, 'host');
+    await selected(second, 'allowAll');
+
+    await second.evaluate(async () => {
+      hold.set_settings_protection = false;
+      release('set_settings_protection');
+      await new Promise(requestAnimationFrame);
+    });
+    assert.equal(await second.locator('.toasts .toast.ok', { hasText: '설정 보호를 저장했습니다' }).count(), 0);
+    assert.equal(await option(second, 'allowAll').getAttribute('aria-pressed'), 'true');
+    assert.deepEqual(await saved(), [3, 'allowAll', 'off']);
+    // A fresh click must use revision 3, even if the displayed choice survived.
     await option(second, 'trustedOnly').click();
     await selected(second, 'trustedOnly');
-    assert.deepEqual(await saved(), [2, 'trustedOnly', 'off']);
+    assert.deepEqual(await saved(), [4, 'trustedOnly', 'off']);
+  });
+});
+
+test('a conflict delivered to a closed sheet cannot reopen a stale unrestricted policy', async () => {
+  await withLauncher('&pin=1', async (page) => {
+    await settingsTab(page, 'host');
+    await page.evaluate(() => {
+      const invoke = TD.mock.invoke;
+      TD.mock.invoke = async (cmd, args) => {
+        if (cmd === 'set_settings_protection') {
+          await new Promise(resolve => { window.finishConflict = resolve; });
+          throw '[td:settings.revisionConflict] Settings changed concurrently';
+        }
+        // Only the access endpoint can reach the new policy while the snapshot is unavailable.
+        if (window.lockedElsewhere && cmd === 'get_app_state') {
+          window.refreshAttempted = true;
+          throw 'pipe busy';
+        }
+        const res = await invoke(cmd, args);
+        if (window.lockedElsewhere && cmd === 'get_settings_access') {
+          res.policy = { ...res.policy, local: 'pinOnly', revision: 1 };
+          res.gate = { state: 'authenticationRequired', pin: true, totp: false, remoteSession: false };
+        }
+        return res;
+      };
+    });
+    await page.locator('[data-remote-settings-access=trustedOnly]').click();
+    await page.waitForFunction(() => window.finishConflict);
+    await page.keyboard.press('Escape');
+    await page.locator('#tab-host').waitFor({ state: 'detached' });
+    await page.evaluate(() => { window.lockedElsewhere = true; finishConflict(); });
+    await page.waitForFunction(() => window.refreshAttempted);
+    await page.locator('#settings-btn').click();
+    await page.locator('#sp-pin-input').waitFor();
+    assert.equal(await page.locator('#settings-panel').count(), 0);
+    assert.equal(await page.locator('.toasts .toast.err').count(), 0);
+  });
+});
+
+test('a superseded success on the open sheet does not announce or undo the winning change', async () => {
+  await withLauncher('&pin=1', async (page) => {
+    await settingsTab(page, 'host');
+    await holdReplies(page);
+    await page.evaluate(() => { hold.set_settings_protection = true; });
+    const option = (remote) => page.locator(`[data-remote-settings-access="${remote}"]`);
+    await option('trustedOnly').click();
+    await page.waitForFunction(() => waiting.set_settings_protection?.length === 1);
+    await page.evaluate(async () => {
+      hold.set_settings_protection = false;
+      await TD.mock.invoke('set_settings_protection', {
+        fromService: true, expectedRevision: 1, remote: 'pausedOrLocalOnly', local: 'off',
+      });
+    });
+    await page.locator('[data-remote-settings-access=pausedOrLocalOnly][aria-pressed=true]').waitFor();
+    await page.evaluate(() => release('set_settings_protection'));
+    await page.locator('[data-remote-settings-access=trustedOnly]:enabled').waitFor();
+    assert.equal(await option('pausedOrLocalOnly').getAttribute('aria-pressed'), 'true');
+    assert.equal(await page.locator('.toasts .toast.ok', { hasText: '설정 보호를 저장했습니다' }).count(), 0);
+    await option('trustedOnly').click();
+    await page.locator('.toasts .toast.ok', { hasText: '설정 보호를 저장했습니다' }).waitFor();
+    assert.equal(await page.evaluate(async () => (await TD.ipc.getSettingsAccess()).policy.revision), 3);
   });
 });
 
@@ -5633,7 +5717,7 @@ test('older preferences that arrive late are ignored', async () => {
     // The next change is put on the newest preferences, not on the late ones.
     await page.locator('#sw-clipAuto').click();
     await page.waitForFunction(() => !TD.$('#sw-clipAuto').hasAttribute('aria-busy'));
-    assert.deepEqual(await page.evaluate(async () => { const p = await TD.ipc.getUiPreferences(); return [p.theme, p.closeToTray, p.clipboardAutoSync]; }), ['dark', false, false]);
+    assert.deepEqual(await page.evaluate(async () => { const p = await TD.ipc.getUiPreferences(); return [p.theme, p.closeToTray, p.clipboardAutoSync]; }), ['dark', false, true]);
     await page.keyboard.press('Escape');
     // The same for the answer to a change in the PC list, and for an event that was overtaken.
     const rows = () => page.locator('#list > .prow:not(.is-hidden)').count();

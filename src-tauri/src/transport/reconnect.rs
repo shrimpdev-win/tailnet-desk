@@ -70,7 +70,7 @@ pub(super) fn accepted(
     }
     if status != AuthStatus::Accepted {
         return Err(match reason.as_deref() {
-            Some(crate::host::APPROVAL_TIMED_OUT) => "Approval timed out",
+            Some(APPROVAL_TIMED_OUT) => "Approval timed out",
             _ => "Connection declined",
         }
         .into());
@@ -579,7 +579,7 @@ async fn authenticate(
                 });
                 return Err("[td:tofu.mismatch] TLS fingerprint mismatch".into());
             }
-            Err(TailnetError::Tls(_)) => return Err("Connection closed".into()),
+            Err(TailnetError::Tls(_)) => return Err(CONNECTION_CLOSED.into()),
             Err(error) => return proof.lookup(&prior, Err(verification_error(&prior, error))),
         };
     verify_binding(&prior, &verified)?;
@@ -938,7 +938,7 @@ async fn resume(
         expected,
     } = timeout(AUTH_BUDGET, authenticate(app, &link, recovery))
         .await
-        .map_err(|_| "Connection closed")??;
+        .map_err(|_| CONNECTION_CLOSED)??;
 
     let stream = socket.insert(stream);
     let prior_ids = state.lock()?.viewer(id)?.info.open_monitor_ids.clone();
@@ -972,7 +972,7 @@ async fn resume(
         if !restore_still_valid(&s.info.open_monitor_ids, &prior_ids, &staged, &ids) {
             // The local or remote layout changed. Preserve the freshly rotated
             // credential and retry the remaining layout without Disconnect.
-            return Err("Connection closed".into());
+            return Err(CONNECTION_CLOSED.into());
         }
         s.info.privacy_paused = staged.info.privacy_paused;
         s.info.view_only = staged.info.view_only;
@@ -1048,7 +1048,7 @@ async fn resume(
     // Last, because the windows ignore pointer states until they are connected.
     display::emit_restored_cursors(app, id, staged.restored_cursors)?;
     Ok(ViewerLink {
-        stream: socket.take().ok_or("Connection closed")?,
+        stream: socket.take().ok_or(CONNECTION_CLOSED)?,
         rx,
         motion,
         clip_rx,
@@ -1180,7 +1180,7 @@ async fn await_subscription(
                         let latest = restore_ids(old, &staged.info, prior)?;
                         if latest != ids {
                             if latest.is_empty() || replays >= MAX_REPLAYS {
-                                return Err("Connection closed".into());
+                                return Err(CONNECTION_CLOSED.into());
                             }
                             ids = latest;
                             pending = true;
@@ -1241,7 +1241,7 @@ async fn await_subscription(
             | WireMessage::Error {
                 code: ErrorCode::CaptureUnavailable,
                 ..
-            } => return Err("Connection closed".into()),
+            } => return Err(CONNECTION_CLOSED.into()),
             _ => return Err("Monitor restore rejected".into()),
         }
         // Rejections can precede or follow the barrier.
@@ -1255,7 +1255,7 @@ async fn await_subscription(
                 tokio::time::sleep(Duration::from_millis(100u64 << repeats)).await;
                 repeats += 1;
             } else if replays >= MAX_REPLAYS {
-                return Err("Connection closed".into());
+                return Err(CONNECTION_CLOSED.into());
             } else {
                 replays += 1;
             }
@@ -1292,8 +1292,12 @@ mod tests {
     }
 
     fn layout(monitors: Vec<MonitorInfo>) -> WireMessage {
+        layout_at(1, monitors)
+    }
+
+    fn layout_at(epoch: u64, monitors: Vec<MonitorInfo>) -> WireMessage {
         WireMessage::MonitorLayoutChanged {
-            epoch: 1,
+            epoch,
             active_ids: vec![monitors[0].id],
             monitors,
             availability: DisplayAvailability::Ready,
@@ -1866,14 +1870,21 @@ mod tests {
         // The host enumerates C first; B and C take A and B's old IDs.
         fresh.monitors = named_row(&[(1, "C", 1920), (0, "B", 0)]);
         fresh.active_monitor_id = 0;
+        let stale = layout(session.info.monitors.clone());
+        let remapped = fresh.monitors.clone();
         session.suspend_viewer(1);
         let (display, sent) = restore_exchange(
             &session.info,
             fresh,
             &[0, 1, 2],
             vec![
-                ready(),
-                WireMessage::StateBarrier { epoch: 1 },
+                WireMessage::DesktopStateChanged {
+                    epoch: 2,
+                    desktop: DesktopKind::Default,
+                    controllable: true,
+                    uipi_blocked: false,
+                },
+                WireMessage::StateBarrier { epoch: 2 },
                 applied(&[0, 1]),
             ],
         )
@@ -1882,10 +1893,17 @@ mod tests {
             WireMessage::SessionControl(ControlCommand::SetActiveMonitors { monitor_ids })
                 if monitor_ids == &[0, 1]
         )));
+        session.display_epoch = display.staged.display_epoch;
+        session.display_acked_epoch = display.staged.display_acked_epoch;
         session.info.monitors = display.staged.info.monitors;
         session.reset_display();
         let closed = restore_windows(&mut session, &display.restored, &display.ids);
         assert_eq!(closed, [a.as_str()]);
+        // A delayed layout would put A back at B's ID and drop C's subscription.
+        assert!(display::transition(&mut session, stale).unwrap().is_none());
+        assert_eq!(session.display_epoch, 2);
+        assert_eq!(session.info.monitors, remapped);
+        assert_eq!(session.subscribed, [0, 1]);
         assert_eq!(session.owner(0), Some(b.as_str()));
         assert_eq!(session.owner(1), Some(c.as_str()));
         let (tx, mut rx) = mpsc::channel(4);
@@ -1916,6 +1934,19 @@ mod tests {
             assert_eq!(rx.try_recv().unwrap(), WireMessage::Input(event));
         }
         assert!(rx.try_recv().is_err());
+
+        let mut inner = state.lock().unwrap();
+        let session = inner.session(&id).unwrap();
+        let latest = named_row(&[(0, "B", 0)]);
+        let update = display::transition(session, layout_at(3, latest.clone()))
+            .unwrap()
+            .unwrap();
+        assert!(update.reset);
+        assert_eq!(session.display_epoch, 3);
+        assert_eq!(session.info.monitors, latest);
+        assert_eq!(session.subscribed, [0]);
+        assert_eq!(session.owner(0), Some(b.as_str()));
+        assert_eq!(session.owner(1), None);
     }
 
     #[test]
@@ -2486,7 +2517,7 @@ mod tests {
             )
             .unwrap_err()
         };
-        let unanswered = Some(crate::host::APPROVAL_TIMED_OUT);
+        let unanswered = Some("approvalTimedOut");
         assert_eq!(
             answer(AuthStatus::Rejected, unanswered),
             "Approval timed out"

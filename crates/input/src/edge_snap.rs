@@ -61,7 +61,7 @@ fn verify_write(enabled: bool) -> windows::core::Result<()> {
 #[derive(Debug, Default)]
 pub(super) struct EdgeSnap {
     check_first_motion: bool,
-    restore: bool,
+    restore: Option<bool>,
 }
 
 impl EdgeSnap {
@@ -73,21 +73,21 @@ impl EdgeSnap {
         }
         let mut guard = Self {
             check_first_motion: true,
-            restore: false,
+            restore: None,
         };
-        if let Err(error) = guard.suspend(true) {
+        if let Err(error) = guard.suspend() {
             tracing::warn!(%error, "Cannot suspend window edge docking before press");
         }
         guard
     }
 
-    fn suspend(&mut self, refresh: bool) -> windows::core::Result<()> {
+    fn suspend(&mut self) -> windows::core::Result<()> {
         let enabled = dock_moving()?;
-        // Reassert even an initially disabled value without ever turning it on.
-        if enabled || refresh {
+        // The first successful query may be at motion, not at DOWN. Reassert
+        // even a reported off value once, without adopting a later refresh.
+        if self.restore.is_none() || enabled {
+            self.restore.get_or_insert(enabled);
             set_dock_moving(false)?;
-            // A failed read-back must not lose the obligation to restore.
-            self.restore |= enabled;
             verify_write(false)?;
         }
         Ok(())
@@ -97,7 +97,7 @@ impl EdgeSnap {
         // Catch a settings refresh or a failed initial query before the first
         // injected move. Subsequent samples do not call SystemParametersInfo.
         if std::mem::take(&mut self.check_first_motion) && scope::active_desktop_allowed(false) {
-            if let Err(error) = self.suspend(false) {
+            if let Err(error) = self.suspend() {
                 tracing::warn!(%error, "Cannot suspend window edge docking before motion");
             }
         }
@@ -106,10 +106,14 @@ impl EdgeSnap {
 
 impl Drop for EdgeSnap {
     fn drop(&mut self) {
-        if self.restore {
-            if let Err(error) = set_dock_moving(true).and_then(|()| verify_write(true)) {
-                tracing::warn!(%error, "Cannot restore window edge docking");
-            }
+        let restored = match self.restore {
+            None => return,
+            Some(true) => set_dock_moving(true).and_then(|()| verify_write(true)),
+            // A refresh can also arrive after the last move, or during a click.
+            Some(false) => verify_write(false),
+        };
+        if let Err(error) = restored {
+            tracing::warn!(%error, "Cannot restore window edge docking");
         }
     }
 }

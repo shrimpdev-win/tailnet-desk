@@ -16,10 +16,10 @@
       'Windows のシステムポリシーが変更され、他のアプリを含め、この PC のすべてのサービスに適用されます。'
     ],
     uac: [
-      'UAC 화면 원격 조작은 Ctrl+Alt+Delete 허용 여부와 관계없이 기본으로 켜져 있습니다. 설치한 뒤 설정에서 끌 수 있습니다.',
-      'Remote control of UAC prompts is on by default, whether or not you allow Ctrl+Alt+Delete. You can turn it off in Settings after setup.',
-      '无论是否允许 Ctrl+Alt+Delete，对 UAC 提示的远程控制都默认开启。安装后可在设置中关闭。',
-      'UAC 画面の遠隔操作は、Ctrl+Alt+Delete の許可に関係なく既定で有効です。インストール後に設定でオフにできます。'
+      'UAC 화면 원격 조작은 Ctrl+Alt+Delete 허용 여부와 관계없이 기본으로 꺼져 있습니다. 설치한 뒤 설정에서 켤 수 있습니다.',
+      'Remote control of UAC prompts is off by default, whether or not you allow Ctrl+Alt+Delete. You can turn it on in Settings after setup.',
+      '无论是否允许 Ctrl+Alt+Delete，对 UAC 提示的远程控制都默认关闭。安装后可在设置中开启。',
+      'UAC 画面の遠隔操作は、Ctrl+Alt+Delete の許可に関係なく既定でオフです。インストール後に設定でオンにできます。'
     ],
     shortcut: ['바탕 화면 바로 가기 만들기','Create a desktop shortcut','创建桌面快捷方式','デスクトップにショートカットを作成'],
     autoLaunch: ['설치 완료 후 TailnetDesk 자동 실행','Launch TailnetDesk after setup','安装完成后自动启动 TailnetDesk','インストール後に TailnetDesk を自動起動'],

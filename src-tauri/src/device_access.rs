@@ -689,6 +689,47 @@ fn tag_change_escalates(
     })
 }
 
+/// Invariant I11 (in-app mode): an active unpaused remote peer (including during
+/// its 30s reconnect grace window) can never escalate its own policy, lift its
+/// view-only cap, or loosen the host-wide default unless explicitly trusted.
+fn policy_change_escalates(
+    incoming: Option<&Session>,
+    store: Option<&HostStore>,
+    request: &ServiceIpcRequest,
+) -> bool {
+    let Some(inc) = incoming.filter(|s| {
+        crate::settings_access::is_active_remote_state(&s.info.state) && !s.info.privacy_paused
+    }) else {
+        return false;
+    };
+    match request {
+        ServiceIpcRequest::SetPeerInboundPolicy {
+            network,
+            peer_id,
+            policy,
+            ..
+        } if *peer_id == inc.info.peer_id => loosens_own_policy(
+            store,
+            inc.peer.as_ref().map(|p| p.tailnet_name.as_str()),
+            network,
+            peer_id,
+            *policy,
+        ),
+        ServiceIpcRequest::SetPeerViewOnly {
+            peer_id,
+            view_only_only: false,
+            ..
+        } => *peer_id == inc.info.peer_id,
+        ServiceIpcRequest::SetDefaultInboundPolicy { policy } => loosens_default_policy(
+            store,
+            inc.peer.as_ref().map(|p| p.tailnet_name.as_str()),
+            &inc.info.peer_id,
+            *policy,
+        ),
+        _ => false,
+    }
+}
+
 /// An acknowledgement may have raced another console. Never mirror a grant
 /// or report success unless the fresh snapshot still shows this exact change.
 fn policy_reported(request: &ServiceIpcRequest, access: &DeviceAccess) -> bool {
@@ -792,7 +833,7 @@ fn mutate_policy(app: &AppHandle, request: ServiceIpcRequest) -> R<DeviceAccess>
                     let info = &session.info;
                     (
                         info.session_id.clone(),
-                        info.state == "connected",
+                        info.state.clone(),
                         info.privacy_paused,
                         info.pause,
                     )
@@ -833,36 +874,7 @@ fn mutate_policy(app: &AppHandle, request: ServiceIpcRequest) -> R<DeviceAccess>
     // Invariant I11 (in-app mode): an active unpaused remote peer cannot escalate its own policy.
     let escalates = {
         let inner = state.lock()?;
-        let connected = inner
-            .incoming
-            .as_ref()
-            .filter(|s| s.info.state == "connected" && !s.info.privacy_paused);
-        connected.is_some_and(|inc| match &request {
-            ServiceIpcRequest::SetPeerInboundPolicy {
-                network,
-                peer_id,
-                policy,
-                ..
-            } if *peer_id == inc.info.peer_id => loosens_own_policy(
-                Some(&store),
-                inc.peer.as_ref().map(|p| p.tailnet_name.as_str()),
-                network,
-                peer_id,
-                *policy,
-            ),
-            ServiceIpcRequest::SetPeerViewOnly {
-                peer_id,
-                view_only_only: false,
-                ..
-            } => *peer_id == inc.info.peer_id,
-            ServiceIpcRequest::SetDefaultInboundPolicy { policy } => loosens_default_policy(
-                Some(&store),
-                inc.peer.as_ref().map(|p| p.tailnet_name.as_str()),
-                &inc.info.peer_id,
-                *policy,
-            ),
-            _ => false,
-        })
+        policy_change_escalates(inner.incoming.as_ref(), Some(&store), &request)
     };
     if escalates {
         crate::settings_access::record_remote_refusal(app);
@@ -3808,6 +3820,101 @@ mod tests {
             .unwrap_err()
             .starts_with("[td:peer.policyUnavailable]"));
         assert!(local.default_inbound_policy().is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconnecting_session_cannot_self_escalate_inbound_policy_view_only_or_default() {
+        let dir = std::env::temp_dir().join(format!(
+            "tailnet-desk-reconnecting-i11-{:032x}",
+            rand::random::<u128>()
+        ));
+        let store = HostStore::for_dir(dir.clone(), false);
+        store.ensure_dir().unwrap();
+        store
+            .change_default_inbound_policy(DefaultInboundPolicy::AllowlistOnly)
+            .unwrap();
+
+        let mut session = pin_session(AuthMode::UnattendedPin);
+        let peer_id = session.info.peer_id.clone();
+        let network = session.peer.as_ref().unwrap().tailnet_name.clone();
+
+        let promote_self = ServiceIpcRequest::SetPeerInboundPolicy {
+            network: network.clone(),
+            peer_id: peer_id.clone(),
+            peer_name: "Peer".into(),
+            peer_ip: "100.64.0.9".into(),
+            policy: PeerInboundPolicy::Trusted,
+        };
+        let lift_view_only = ServiceIpcRequest::SetPeerViewOnly {
+            network: network.clone(),
+            peer_id: peer_id.clone(),
+            peer_name: "Peer".into(),
+            peer_ip: "100.64.0.9".into(),
+            view_only_only: false,
+        };
+        let loosen_default = ServiceIpcRequest::SetDefaultInboundPolicy {
+            policy: DefaultInboundPolicy::AllowAll,
+        };
+
+        // Both "connected" and "reconnecting" (unpaused) must block all I11 escalations.
+        for state in ["connected", "reconnecting"] {
+            session.info.state = state.into();
+            session.info.privacy_paused = false;
+            assert!(
+                policy_change_escalates(Some(&session), Some(&store), &promote_self),
+                "{state}: promote_self"
+            );
+            assert!(
+                policy_change_escalates(Some(&session), Some(&store), &lift_view_only),
+                "{state}: lift_view_only"
+            );
+            assert!(
+                policy_change_escalates(Some(&session), Some(&store), &loosen_default),
+                "{state}: loosen_default"
+            );
+        }
+
+        // Blocking self remains allowed; pausing or disconnecting lifts I11 for the local user.
+        session.info.state = "reconnecting".into();
+        let block_self = ServiceIpcRequest::SetPeerInboundPolicy {
+            network,
+            peer_id,
+            peer_name: "Peer".into(),
+            peer_ip: "100.64.0.9".into(),
+            policy: PeerInboundPolicy::Blocked,
+        };
+        assert!(!policy_change_escalates(
+            Some(&session),
+            Some(&store),
+            &block_self
+        ));
+
+        session.info.privacy_paused = true;
+        assert!(!policy_change_escalates(
+            Some(&session),
+            Some(&store),
+            &promote_self
+        ));
+        assert!(!policy_change_escalates(
+            Some(&session),
+            Some(&store),
+            &lift_view_only
+        ));
+        assert!(!policy_change_escalates(
+            Some(&session),
+            Some(&store),
+            &loosen_default
+        ));
+
+        session.info.privacy_paused = false;
+        session.info.state = "disconnected".into();
+        assert!(!policy_change_escalates(
+            Some(&session),
+            Some(&store),
+            &promote_self
+        ));
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

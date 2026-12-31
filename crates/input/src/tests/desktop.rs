@@ -373,6 +373,51 @@ fn edge_snap_recovers_before_the_first_move_and_keeps_the_original_setting() {
 }
 
 #[test]
+fn edge_snap_rechecks_disabled_docking_at_first_motion_and_on_exit() {
+    let screens = [screen(1, (0, 0), (1920, 1080))];
+    let bounds = VirtualDesktopBounds::from_monitors(&screens).unwrap();
+    let _layout = layout(&screens);
+    for phase in ["click", "before", "after", "missed"] {
+        let _desktop = default_desktop();
+        OS.with_borrow_mut(|os| {
+            let os = os.as_mut().unwrap();
+            os.dock_disabled = true;
+            os.fail_dock_read = (phase == "missed").then_some(1);
+        });
+        let mut input = Win32InputInjector::with_release_queue(PendingReleaseQueue::new());
+        input.inject(&FREE_DRAG, &screens, &bounds).unwrap();
+        let refresh = || OS.with_borrow_mut(|os| os.as_mut().unwrap().dock_disabled = false);
+        if phase == "before" {
+            refresh();
+        }
+        if phase != "click" {
+            input.inject(&move_to(1, 1.0), &screens, &bounds).unwrap();
+            assert!(!dock_moving().unwrap(), "{phase}");
+        }
+        if matches!(phase, "click" | "after") {
+            refresh();
+        }
+        match phase {
+            "before" => drop(input),
+            "after" => {
+                input.release_all_stuck_keys().unwrap();
+            }
+            _ => {
+                input.inject(&LEFT_UP, &screens, &bounds).unwrap();
+            }
+        }
+        assert!(!dock_moving().unwrap(), "{phase}");
+        OS.with_borrow(|os| {
+            let writes = &os.as_ref().unwrap().dock_writes;
+            assert!(
+                !writes.is_empty() && writes.iter().all(|&on| !on),
+                "{phase}"
+            );
+        });
+    }
+}
+
+#[test]
 fn edge_snap_preserves_disabled_docking_and_skips_secure_desktops() {
     let screens = [screen(1, (0, 0), (1920, 1080))];
     let bounds = VirtualDesktopBounds::from_monitors(&screens).unwrap();

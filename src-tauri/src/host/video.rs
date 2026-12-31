@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
     state::{SessionInfoDto, R},
-    transport::{blocking, write, PICTURE_STALLED},
+    transport::{blocking, write},
 };
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -24,6 +24,7 @@ use tailnet_desk_capture::{
     AdaptiveEncoder, CaptureError, CaptureSource, MultiMonitorCaptureManager, PictureClock,
     PictureSource, RawFrame, VideoEncoder,
 };
+use tailnet_desk_protocol::recovery::PICTURE_STALLED;
 use tailnet_desk_protocol::*;
 use tailnet_desk_service::{
     picture_log::{PictureLog, SentPicture, Why},

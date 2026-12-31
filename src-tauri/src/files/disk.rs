@@ -1,5 +1,6 @@
 //! Keep directory handles open without delete sharing through publication.
 mod leftovers;
+mod motw;
 mod policy;
 pub(super) use leftovers::start as remove_leftovers;
 pub(super) use policy::{known_folder, Root, UNAVAILABLE};
@@ -389,6 +390,7 @@ impl Partial {
         let base = record.as_mut_ptr().cast::<u8>();
         self.dir.root.check_partial(file)?;
         partial_files::complete(file).map_err(|_| "Cannot write download")?;
+        motw::write_zone_identifier(file)?;
         // Waiting for the lock and searching for a free name remain cancellable.
         begin_commit()?;
         // SAFETY: The buffer includes room for the UTF-16 suffix and terminator.
@@ -812,5 +814,58 @@ pub(super) mod tests {
             }
             Err(e) => panic!("Cannot create link fixture: {e}"),
         }
+    }
+
+    #[test]
+    fn published_files_carry_mark_of_the_web_zone_identifier_atomically() {
+        let home = Profile::new();
+        let cases: &[(&str, &[u8])] = &[
+            ("setup.exe", b"MZ-payload"),
+            ("empty.lnk", b""),
+            ("보고서.docx", b"office-doc"),
+        ];
+        for &(name, payload) in cases {
+            let (mut partial, _) =
+                Partial::create(home.downloads(), name, payload.len() as u64).unwrap();
+            let dir = partial.dir.root.path.clone();
+            if !payload.is_empty() {
+                partial.append(0, payload).unwrap();
+            }
+            partial
+                .verify(&format!("{:x}", Sha256::digest(payload)))
+                .unwrap();
+            let saved = partial.publish(name, || Ok(())).unwrap();
+            let published = dir.join(&saved);
+            assert_eq!(fs::read(&published).unwrap(), payload);
+            assert_eq!(
+                motw::tests::read_zone_identifier(&published).unwrap(),
+                motw::ZONE_IDENTIFIER_DATA
+            );
+        }
+
+        // Collision-numbered and >260-char paths also retain MOTW across rename.
+        let (mut dup, _) = Partial::create(home.downloads(), "setup.exe", 4).unwrap();
+        let dir = dup.dir.root.path.clone();
+        dup.append(0, b"dup!").unwrap();
+        dup.verify(&format!("{:x}", Sha256::digest(b"dup!")))
+            .unwrap();
+        let saved_dup = dup.publish("setup.exe", || Ok(())).unwrap();
+        assert_eq!(saved_dup, "setup (1).exe");
+        assert_eq!(
+            motw::tests::read_zone_identifier(&dir.join(&saved_dup)).unwrap(),
+            motw::ZONE_IDENTIFIER_DATA
+        );
+
+        let long_name = format!("{}.exe", "m".repeat(196));
+        let (mut long_part, _) = Partial::create(home.downloads(), &long_name, 3).unwrap();
+        long_part.append(0, b"lng").unwrap();
+        long_part
+            .verify(&format!("{:x}", Sha256::digest(b"lng")))
+            .unwrap();
+        let saved_long = long_part.publish(&long_name, || Ok(())).unwrap();
+        assert_eq!(
+            motw::tests::read_zone_identifier(&dir.join(&saved_long)).unwrap(),
+            motw::ZONE_IDENTIFIER_DATA
+        );
     }
 }

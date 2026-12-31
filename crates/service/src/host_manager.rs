@@ -815,6 +815,8 @@ pub struct HostManager {
     /// Serialize unlocks, tag policy commits and resumes. A concurrent unlock
     /// must not restore a viewer's lease after it has been invalidated.
     unlock_or_resume: Mutex<()>,
+    #[cfg(test)]
+    unlock_waiting_turn: AtomicU64,
     /// Makes the number of a state from what belongs to it, in another way after each start.
     state_key: RandomState,
     stop_flag: AtomicBool,
@@ -899,6 +901,8 @@ impl HostManager {
             tailscale_unattended: Arc::default(),
             settings_access: SettingsAccessManager::new(),
             unlock_or_resume: Mutex::new(()),
+            #[cfg(test)]
+            unlock_waiting_turn: AtomicU64::new(0),
             state_key: RandomState::new(),
             stop_flag: AtomicBool::new(false),
         }
@@ -1027,11 +1031,17 @@ impl HostManager {
         &self,
         req: &Request,
     ) -> Result<SettingsGrant, AccessDenial> {
+        // Capture invalidation generations and console session BEFORE any wait
+        // (`active_session_and_pending()`, `unlock_or_resume`, `unlock_serial`,
+        // or PBKDF2) so a concurrent `LockSettings` or console switch cannot be
+        // undone by a queued unlock.
+        let baseline = self.settings_access.capture_unlock_baseline();
         let scope = self.caller_scope_or_default();
         if SettingsAccessManager::always_allowed(req) {
             return self
                 .settings_access
-                .authorize(&self.store, scope, None, req, None);
+                .authorize(&self.store, scope, None, req, None)
+                .map(|grant| grant.with_baseline(baseline));
         }
         let (active, _) = self.active_session_and_pending()?;
         // Before the gate: what it says is about another moment than the page showed.
@@ -1069,7 +1079,7 @@ impl HostManager {
             req,
             Some(&current_options),
         ) {
-            Ok(grant) => Ok(grant),
+            Ok(grant) => Ok(grant.with_baseline(baseline)),
             Err(denial) => {
                 if let Some(a) = active.as_ref().filter(|a| a.is_connected()) {
                     self.store.audit(
@@ -1171,6 +1181,8 @@ impl HostManager {
         pin: Option<&str>,
         otp: Option<&str>,
     ) -> Response {
+        #[cfg(test)]
+        self.unlock_waiting_turn.fetch_add(1, Ordering::AcqRel);
         let _turn = (self.unlock_or_resume.lock()).unwrap_or_else(|e| e.into_inner());
         let scope = self.caller_scope_or_default();
         let active = match self.active_session_and_pending() {
@@ -1191,10 +1203,18 @@ impl HostManager {
                     a.session.peer_ip.as_str(),
                 )
             });
-        match self
-            .settings_access
-            .unlock(&self.store, scope, active.as_ref(), pin, otp)
-        {
+        match self.settings_access.unlock_with(
+            &self.store,
+            scope,
+            active.as_ref(),
+            pin,
+            otp,
+            Some(grant.baseline()),
+            || {
+                let (latest, _) = self.active_session_and_pending()?;
+                Ok(grant.still_fits(latest.as_ref()))
+            },
+        ) {
             Ok(access) => {
                 self.store.audit(
                     Access,
@@ -1208,6 +1228,7 @@ impl HostManager {
                 );
                 Response::SettingsAccessResponse { access }
             }
+            Err(denial) if denial.message == STATE_CHANGED_MSG => Self::state_changed(),
             Err(denial) => {
                 self.store.audit(
                     Alert,
@@ -1225,6 +1246,9 @@ impl HostManager {
     }
 
     pub(crate) fn lock_settings(&self) -> Response {
+        // Invalidate leases and bump invalidation generations immediately before
+        // any worker IPC so an in-flight `unlock_settings` PBKDF2 cannot commit.
+        self.settings_access.invalidate_all_leases();
         let scope = self.caller_scope_or_default();
         let access = match self.active_session_and_pending() {
             Ok((active, _)) => self
@@ -4121,7 +4145,20 @@ impl HostManager {
                     | SettingsScope::Console(_)
                     | SettingsScope::LocalUser),
                     stored_cfg,
-                )) => (scope, stored_cfg),
+                )) => {
+                    // On a console-owned host lent to pre-login access (`Admin` scope
+                    // with `pre_login_origin: Console(owner)`), only the owning console
+                    // account or an administrator may change any host permission toggle
+                    // (`Curtain`, `Hevc`, `GhostPointer`, `AutoLock`, `DisarmAt`).
+                    // Shared Admin hosts (`pre_login_origin: None | Some(Admin)`) remain
+                    // operable by any active console user for these scoped toggles.
+                    if let Some(denial) =
+                        shared_edit_conflict(caller, shared_host_owner(scope, &stored_cfg))
+                    {
+                        return denial;
+                    }
+                    (scope, stored_cfg)
+                }
                 _ => {
                     let owner = match Self::initial_option_owner(&self.store, caller) {
                         Ok(owner) => owner,
@@ -5719,9 +5756,10 @@ mod tests {
         let (dir, manager) = temp_manager("defaults-on-show");
         let alice = Console([1; 32]);
         let _console = store::simulated::Service::start(Some(alice));
+        let _registry = store::simulated::UacControl::start(None);
         assert_ok(alice.with_request(|| manager.set_unattended_pin(true, Some("739154"))));
         let (shown, press) = alice.with_request(|| on_show(&manager));
-        assert!(shown.share_clipboard_to_viewer);
+        assert!(!shown.share_clipboard_to_viewer && !shown.allow_uac_control);
         assert_ok(Admin.with_request(|| manager.set_pre_login_access(press)));
         let started = manager.store.load_config().unwrap();
         assert!(started.enabled);
@@ -7230,7 +7268,7 @@ mod tests {
         for (value, stored, after) in [
             (None, Some((false, false, None)), Some(0)),
             (None, Some((true, false, None)), None),
-            (None, None, None),
+            (None, None, Some(0)),
             (None, Some((true, true, Some(false))), None),
             (None, Some((true, true, Some(true))), None),
             // Turned off while pre-login access was on.
@@ -8046,22 +8084,23 @@ mod tests {
             }
         ));
 
-        // Options persist across manager reload.
-        assert!(mgr.allow_uac_control());
+        // Options default to UAC/clipboard sharing OFF and persist explicit opt-in across reload.
+        assert!(!mgr.allow_uac_control());
+        assert!(!mgr.config().options.share_clipboard_to_viewer);
         assert!(matches!(
             mgr.get_host_snapshot(),
             Response::HostSnapshot {
-                allow_uac_control: true,
+                allow_uac_control: false,
                 allow_hevc: false,
                 ..
             }
         ));
         let opts = ServiceHostOptions {
-            share_clipboard_to_viewer: false,
+            share_clipboard_to_viewer: true,
             auto_create_vdd_on_headless: true,
             allow_remote_vdd_control: true,
             cleanup_temp_vdd_on_disconnect: true,
-            allow_uac_control: false,
+            allow_uac_control: true,
             allow_host_curtain: true,
             allow_hevc: true,
             ..ServiceHostOptions::default()
@@ -8070,11 +8109,11 @@ mod tests {
             mgr.set_host_options(opts.clone()),
             Response::Ack { ok: true, .. }
         ));
-        assert!(!mgr.allow_uac_control());
+        assert!(mgr.allow_uac_control());
         assert!(matches!(
             mgr.get_host_snapshot(),
             Response::HostSnapshot {
-                allow_uac_control: false,
+                allow_uac_control: true,
                 allow_host_curtain: true,
                 allow_hevc: true,
                 ..
@@ -8087,7 +8126,7 @@ mod tests {
 
         let reloaded = HostManager::new(HostStore::for_dir(dir.clone(), false));
         assert_eq!(reloaded.store().load_config().unwrap().options, opts);
-        assert!(!reloaded.allow_uac_control());
+        assert!(reloaded.allow_uac_control());
         assert!(reloaded.store().load_config().unwrap().enabled);
 
         assert!(matches!(
@@ -8474,7 +8513,10 @@ mod tests {
             pre_login_access_enabled: false,
             pre_login_origin: None,
             pre_login_prev_uac: None,
-            options: store::default_host_options(),
+            options: ServiceHostOptions {
+                allow_uac_control: true,
+                ..store::default_host_options()
+            },
         };
         assert!(original.options.allow_uac_control);
         mgr.store.save_config(&original).unwrap();
@@ -9639,7 +9681,10 @@ mod tests {
                 pre_login_access_enabled,
                 pre_login_origin: origin,
                 pre_login_prev_uac: pre_login_access_enabled.then_some(false),
-                ..HostConfig::default()
+                options: ServiceHostOptions {
+                    allow_uac_control: true,
+                    ..store::default_host_options()
+                },
             };
             initial
                 .store
@@ -11492,7 +11537,7 @@ mod tests {
         let mut admin = HostConfig {
             enabled: true,
             pre_login_access_enabled: true,
-            pre_login_origin: Some(PreLoginOrigin::Console([7; 32])),
+            pre_login_origin: Some(PreLoginOrigin::Admin),
             pre_login_prev_uac: Some(false),
             options: ServiceHostOptions {
                 allow_uac_control: true,
@@ -12997,7 +13042,10 @@ mod tests {
                 pre_login_access_enabled: true,
                 pre_login_origin: Some(PreLoginOrigin::Admin),
                 pre_login_prev_uac: Some(true),
-                options: store::default_host_options(),
+                options: ServiceHostOptions {
+                    share_clipboard_to_viewer: true,
+                    ..store::default_host_options()
+                },
             };
             manager.store.save_config(&stored).unwrap();
             *manager.config.lock().unwrap() = stored;
@@ -13272,7 +13320,7 @@ mod tests {
         let admin_cfg = HostConfig {
             enabled: true,
             pre_login_access_enabled: true,
-            pre_login_origin: Some(PreLoginOrigin::Console([7; 32])),
+            pre_login_origin: Some(PreLoginOrigin::Admin),
             pre_login_prev_uac: Some(false),
             options: opts.clone(),
         };
@@ -13366,6 +13414,302 @@ mod tests {
             }
         ));
 
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn non_owner_console_cannot_modify_auto_lock_or_disarm_on_pre_login_origin_host() {
+        let (dir, manager) = temp_manager("prelogin-origin-autolock-disarm");
+        let owner = Console([7; 32]);
+        let other = Console([3; 32]);
+        let deadline = now_unix() + 3600;
+        let admin_cfg = HostConfig {
+            enabled: true,
+            pre_login_access_enabled: true,
+            pre_login_origin: Some(PreLoginOrigin::Console([7; 32])),
+            pre_login_prev_uac: Some(false),
+            options: ServiceHostOptions {
+                auto_lock_on_disconnect: true,
+                host_disarm_at_unix: Some(deadline),
+                ..store::default_host_options()
+            },
+        };
+        *manager.config.lock().unwrap() = admin_cfg.clone();
+
+        // Non-owner console user B is blocked from changing AutoLock or DisarmAt.
+        for perm in [
+            HostPermission::AutoLock(false),
+            HostPermission::AutoLock(true),
+            HostPermission::DisarmAt(None),
+            HostPermission::DisarmAt(Some(deadline + 600)),
+        ] {
+            assert_unauthorized(manager.set_permission_with(
+                perm,
+                || Ok(other),
+                || Ok(Some((Admin, admin_cfg.clone()))),
+                |_, _| panic!("non-owner console must not modify auto-lock or disarm settings"),
+            ));
+        }
+
+        // Original console owner A and Admin retain permission, preserving Admin scope.
+        for caller in [owner, Admin] {
+            let mut saved = None;
+            let res = manager.set_permission_with(
+                HostPermission::AutoLock(false),
+                || Ok(caller),
+                || Ok(Some((Admin, admin_cfg.clone()))),
+                |scope, cfg| {
+                    saved = Some((scope, cfg.clone()));
+                    Ok(())
+                },
+            );
+            assert!(matches!(res, Response::Ack { ok: true, .. }));
+            let (scope, cfg) = saved.unwrap();
+            assert!(scope == Admin);
+            assert!(!cfg.options.auto_lock_on_disconnect);
+
+            let mut saved = None;
+            let res = manager.set_permission_with(
+                HostPermission::DisarmAt(None),
+                || Ok(caller),
+                || Ok(Some((Admin, admin_cfg.clone()))),
+                |scope, cfg| {
+                    saved = Some((scope, cfg.clone()));
+                    Ok(())
+                },
+            );
+            assert!(matches!(res, Response::Ack { ok: true, .. }));
+            let (scope, cfg) = saved.unwrap();
+            assert!(scope == Admin);
+            assert_eq!(cfg.options.host_disarm_at_unix, None);
+        }
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn non_owner_console_cannot_modify_curtain_hevc_or_ghost_pointer_on_pre_login_origin_host() {
+        let (dir, manager) = temp_manager("prelogin-origin-display-permissions");
+        let owner = Console([7; 32]);
+        let other = Console([3; 32]);
+        let admin_cfg = HostConfig {
+            enabled: true,
+            pre_login_access_enabled: true,
+            pre_login_origin: Some(PreLoginOrigin::Console([7; 32])),
+            pre_login_prev_uac: Some(false),
+            options: ServiceHostOptions {
+                allow_host_curtain: false,
+                allow_hevc: false,
+                allow_ghost_pointer: false,
+                ..store::default_host_options()
+            },
+        };
+        *manager.config.lock().unwrap() = admin_cfg.clone();
+
+        // Non-owner console user B is rejected with scope_conflict for Curtain, Hevc,
+        // and GhostPointer in both directions.
+        for perm in [
+            HostPermission::Curtain(true),
+            HostPermission::Curtain(false),
+            HostPermission::Hevc(true),
+            HostPermission::Hevc(false),
+            HostPermission::GhostPointer(true),
+            HostPermission::GhostPointer(false),
+        ] {
+            assert_unauthorized_reason(
+                manager.set_permission_with(
+                    perm,
+                    || Ok(other),
+                    || Ok(Some((Admin, admin_cfg.clone()))),
+                    |_, _| panic!("non-owner console must not modify curtain/display permissions"),
+                ),
+                "host configuration belongs to another account",
+            );
+        }
+
+        // Original console owner A and Admin still succeed and preserve Admin scope.
+        for caller in [owner, Admin] {
+            let mut saved = None;
+            let res = manager.set_permission_with(
+                HostPermission::Curtain(true),
+                || Ok(caller),
+                || Ok(Some((Admin, admin_cfg.clone()))),
+                |scope, cfg| {
+                    saved = Some((scope, cfg.clone()));
+                    Ok(())
+                },
+            );
+            assert!(matches!(res, Response::Ack { ok: true, .. }));
+            let (scope, cfg) = saved.unwrap();
+            assert!(scope == Admin);
+            assert!(cfg.options.allow_host_curtain);
+            assert_eq!(cfg.pre_login_origin, admin_cfg.pre_login_origin);
+
+            let mut saved = None;
+            let res = manager.set_permission_with(
+                HostPermission::Hevc(true),
+                || Ok(caller),
+                || Ok(Some((Admin, admin_cfg.clone()))),
+                |scope, cfg| {
+                    saved = Some((scope, cfg.clone()));
+                    Ok(())
+                },
+            );
+            assert!(matches!(res, Response::Ack { ok: true, .. }));
+            let (scope, cfg) = saved.unwrap();
+            assert!(scope == Admin);
+            assert!(cfg.options.allow_hevc);
+            assert_eq!(cfg.pre_login_origin, admin_cfg.pre_login_origin);
+
+            let mut saved = None;
+            let res = manager.set_permission_with(
+                HostPermission::GhostPointer(true),
+                || Ok(caller),
+                || Ok(Some((Admin, admin_cfg.clone()))),
+                |scope, cfg| {
+                    saved = Some((scope, cfg.clone()));
+                    Ok(())
+                },
+            );
+            assert!(matches!(res, Response::Ack { ok: true, .. }));
+            let (scope, cfg) = saved.unwrap();
+            assert!(scope == Admin);
+            assert!(cfg.options.allow_ghost_pointer);
+            assert_eq!(cfg.pre_login_origin, admin_cfg.pre_login_origin);
+        }
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unlock_settings_rejects_when_remote_session_connects_during_pbkdf2() {
+        let user = Console([1; 32]);
+        let _console = store::simulated::Service::start(Some(user));
+        let (dir, manager) = user.with_request(|| locked_manager("unlock-connect-race"));
+        let live = LiveSession(Mutex::new(None));
+        let looks = AtomicU64::new(0);
+        let answer = |command: &WorkerCommand| {
+            // Look 0: authorize_settings_request -> None (local).
+            // Look 1: unlock_settings entry -> None (local).
+            // Look 2: unlock_settings pre-commit re-check after PBKDF2 -> remote connected!
+            if *command == WorkerCommand::GetSnapshot && looks.fetch_add(1, Ordering::Relaxed) == 2
+            {
+                *live.0.lock().unwrap() = LiveSession::new().0.into_inner().unwrap();
+            }
+            live.answer(command)
+        };
+        capture_commands_from(&manager, answer, || {
+            let reply = user.with_request(|| ask_to_unlock(&manager, None));
+            assert_state_changed(reply);
+        });
+        assert!(!manager.settings_access.has_recent_console_proof(
+            &manager.store,
+            LocalSettingsAuth::PinOnly.required_factors()
+        ));
+        *live.0.lock().unwrap() = None;
+        capture_commands_from(
+            &manager,
+            |command| live.answer(command),
+            || {
+                assert!(!manager.settings_snapshot(user).lease_active);
+            },
+        );
+        drop(manager);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn lock_settings_during_gate_snapshot_voids_inflight_unlock() {
+        let user = Console([1; 32]);
+        let _console = store::simulated::Service::start(Some(user));
+        let (dir, manager) = user.with_request(|| locked_manager("unlock-lock-during-gate"));
+        let live = LiveSession(Mutex::new(None));
+        let looks = AtomicU64::new(0);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        let answer = |command: &WorkerCommand| {
+            // Look 0 is `authorize_settings_request`'s `active_session_and_pending()`.
+            if *command == WorkerCommand::GetSnapshot && looks.fetch_add(1, Ordering::Relaxed) == 0
+            {
+                entered_tx.send(()).unwrap();
+                release_rx.lock().unwrap().recv().unwrap();
+            }
+            live.answer(command)
+        };
+        capture_commands_from(&manager, answer, || {
+            let gen_before = manager.settings_access.current_invalidation_gen(false);
+            std::thread::scope(|scope| {
+                let unlock = scope.spawn(|| {
+                    as_user(|| assert_state_changed(ask_to_unlock(&manager, None)));
+                });
+                entered_rx.recv().unwrap();
+                // Fire real `lock_settings()` while unlock is blocked in GetSnapshot #0.
+                // `lock_settings()` invalidates immediately before touching the worker lock.
+                let locker = scope.spawn(|| {
+                    as_user(|| {
+                        assert!(matches!(
+                            manager.lock_settings(),
+                            Response::SettingsAccessResponse { .. }
+                        ));
+                    });
+                });
+                let started = Instant::now();
+                while manager.settings_access.current_invalidation_gen(false) == gen_before {
+                    assert!(started.elapsed() < Duration::from_secs(10));
+                    std::thread::yield_now();
+                }
+                release_tx.send(()).unwrap();
+                unlock.join().unwrap();
+                locker.join().unwrap();
+            });
+            assert!(!manager.settings_snapshot(user).lease_active);
+        });
+        assert!(!manager.settings_access.has_recent_console_proof(
+            &manager.store,
+            LocalSettingsAuth::PinOnly.required_factors()
+        ));
+        drop(manager);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn lock_settings_while_unlock_waits_on_unlock_or_resume_voids_queued_unlock() {
+        let user = Console([1; 32]);
+        let _console = store::simulated::Service::start(Some(user));
+        let (dir, manager) = user.with_request(|| locked_manager("unlock-lock-while-queued"));
+        let live = LiveSession(Mutex::new(None));
+        capture_commands_from(
+            &manager,
+            |command| live.answer(command),
+            || {
+                let before = manager.unlock_waiting_turn.load(Ordering::Acquire);
+                let held_turn = manager.unlock_or_resume.lock().unwrap();
+                std::thread::scope(|scope| {
+                    let queued_unlock = scope.spawn(|| {
+                        as_user(|| assert_state_changed(ask_to_unlock(&manager, None)));
+                    });
+                    let started = Instant::now();
+                    while manager.unlock_waiting_turn.load(Ordering::Acquire) == before {
+                        assert!(started.elapsed() < Duration::from_secs(10));
+                        std::thread::yield_now();
+                    }
+                    // `lock_settings()` lands while the queued unlock is waiting on `unlock_or_resume`.
+                    assert!(matches!(
+                        user.with_request(|| manager.lock_settings()),
+                        Response::SettingsAccessResponse { .. }
+                    ));
+                    drop(held_turn);
+                    queued_unlock.join().unwrap();
+                });
+                assert!(!manager.settings_snapshot(user).lease_active);
+            },
+        );
+        assert!(!manager.settings_access.has_recent_console_proof(
+            &manager.store,
+            LocalSettingsAuth::PinOnly.required_factors()
+        ));
+        drop(manager);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

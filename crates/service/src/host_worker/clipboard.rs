@@ -1142,6 +1142,11 @@ impl ClipboardWorker {
         if self.privacy.paused() {
             return Err(QueueError::Closed);
         }
+        if let Some(shared) = self.poll_session.upgrade() {
+            if !shared.allows_clipboard_send(clip_epoch) {
+                return Err(QueueError::Closed);
+            }
+        }
         // Explicit pulls are never overwritten. Report pressure at admission.
         let permit = self
             .outbound
@@ -1611,6 +1616,7 @@ mod tests {
     fn split_image_restarts_after_layout_ack_but_never_after_authority_change() {
         use tailnet_desk_protocol::{ClipboardImageAssembler, CLIPBOARD_IMAGE_CHUNK_BYTES};
         let (shared, dir, _console) = super::super::session::control_fixture();
+        shared.set_share_clipboard(true);
         let layout = |epoch| {
             shared.apply_transition(
                 epoch,
@@ -1832,6 +1838,7 @@ mod tests {
     #[test]
     fn layout_ack_preserves_clipboard_sequence_but_not_revoked_data() {
         let (shared, dir, _console) = super::super::session::control_fixture();
+        shared.set_share_clipboard(true);
         let boundary = |epoch, desktop| {
             shared.apply_transition(epoch, desktop, true, false, true, Default::default());
         };
@@ -2803,5 +2810,106 @@ mod tests {
         // Once a later remote clipboard write advances the sequence, old internal sequence clears.
         echo.record_received(Some(79), d_lf, now + Duration::from_secs(61));
         assert!(!echo.should_suppress_pull(77, other, now + Duration::from_secs(62)));
+    }
+
+    #[test]
+    fn view_only_and_mid_session_downgrade_stop_auto_sync_and_pull_immediately() {
+        let (shared, dir) = super::super::session::clipboard_fixture();
+        assert!(shared.options().share_clipboard_to_viewer);
+
+        let ep0 = shared.clipboard_epoch();
+        let mut poll = PollState::default();
+        assert_eq!(poll.active_epoch(&shared, || true), Some(ep0));
+
+        // Queue both an auto-sync batch and a pull reply batch while control is active.
+        let latest = Arc::<LatestClipboard>::default();
+        let asked = AskedAt {
+            layout: 0,
+            pauses: 0,
+        };
+        let mut auto_batch = OutboundClipBatch {
+            clip_epoch: ep0,
+            display_epoch: 0,
+            is_auto: true,
+            frames: vec![Zeroizing::new(vec![1]), Zeroizing::new(vec![2])],
+            next: 0,
+            record: Some(latest.outbox().record(&latest, [9; 32], true)),
+            reply: None,
+        };
+        let mut pull_batch = OutboundClipBatch {
+            clip_epoch: ep0,
+            display_epoch: 0,
+            is_auto: false,
+            frames: vec![Zeroizing::new(vec![3]), Zeroizing::new(vec![4])],
+            next: 0,
+            record: Some(latest.outbox().record(&latest, [8; 32], false)),
+            reply: Some(PullReply {
+                refusals: shared.refusals.clone(),
+                asked,
+                written: false,
+            }),
+        };
+        assert!(auto_batch.next_on_desktop(&shared, true).is_some());
+        assert!(pull_batch.next_on_desktop(&shared, true).is_some());
+
+        // Mid-session downgrade to view-only revokes the epoch and drops remaining frames.
+        assert!(shared.set_view_only(true));
+        assert!(shared.clipboard_epoch() > ep0);
+        assert_eq!(poll.active_epoch(&shared, || true), None);
+        assert!(auto_batch.next_on_desktop(&shared, true).is_none());
+        assert!(!auto_batch.has_more());
+        assert!(pull_batch.next_on_desktop(&shared, true).is_none());
+        assert!(!pull_batch.has_more());
+        drop(pull_batch);
+        assert_eq!(
+            shared.refusals.take(),
+            Some(clipboard_answer::message(clipboard_answer::REFUSED))
+        );
+
+        // Even with the new epoch, handle_send rejects both Auto and Pull immediately.
+        let bridge = Win32ClipboardBridge::new();
+        let (_snap_tx, snap_rx) = watch::channel(Arc::new(SessionSnapshot::initial(vec![], false)));
+        let (out_tx, _out_rx) = mpsc::channel(2);
+        let mut permit = Some(out_tx.try_reserve_owned().unwrap());
+        let ep1 = shared.clipboard_epoch();
+        assert_eq!(
+            handle_send(
+                &bridge,
+                &latest,
+                &shared,
+                &snap_rx,
+                Destination::Auto,
+                ep1,
+                0,
+                true,
+                1,
+            ),
+            Err(PollError::Stopped)
+        );
+        assert_eq!(
+            handle_send(
+                &bridge,
+                &latest,
+                &shared,
+                &snap_rx,
+                Destination::Pull(&mut permit, asked),
+                ep1,
+                0,
+                true,
+                1,
+            ),
+            Err(PollError::Stopped)
+        );
+
+        // A view_only_capped session is also hard-blocked even if inner.view_only were false.
+        let (base, dir2) = super::super::session::clipboard_fixture();
+        let capped = base.with_access_limits(false, true);
+        let mut poll_capped = PollState::default();
+        assert_eq!(poll_capped.active_epoch(&capped, || true), None);
+        assert!(!capped.allows_clipboard_send(capped.clipboard_epoch()));
+        assert!(!capped.allows_clipboard_receive(capped.clipboard_epoch()));
+
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(dir2);
     }
 }

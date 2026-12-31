@@ -1,13 +1,35 @@
 # Changelog
 
+## [1.4.4] - 2026-12-31
+
+- **Safer defaults (security audit).** **UAC secure desktop remote control** and **Auto clipboard sync** (viewer and host sharing) are now **off by default**. Settings you already saved are kept; turn them on only if you need them. Turning on the optional **Ctrl+Alt+Del** policy during installation no longer switches UAC control on by itself.
+- **Clipboard isolation.** View-only connections can no longer pull the host clipboard, and automatic viewer clipboard sync stops as soon as no viewer window of that session is in the foreground. Update both PCs.
+- **Received files are marked as downloaded.** Files received over the connection now carry the Windows Mark of the Web (`Zone.Identifier`), so Windows treats them as coming from outside your PC when you open them.
+- **Safer virtual display setup.** The optional MttVDD driver installer is no longer downloaded into or launched elevated from your user-writable temp folder. It is now downloaded, verified (size, SHA-256 and signature) and run only from an administrator-only folder.
+- **Hardened against local and pre-sign-in abuse.** Sign-in rate limits, approval prompts and pre-authentication connection slots are now tracked per PC, so one peer can no longer lock out or crowd out others. The Windows service pipe and the installer locks can no longer be squatted on by another local process to block the service or an install.
+- **Move window** (F8) can now move an active dialog without moving its parent. Through the Windows service, it can also move apps the signed-in user runs as administrator. Update the PC you control. Secure prompts and capture-restricted windows remain protected.
+- When someone cancels a connection request, the approval window on the receiving PC now closes without waiting for you to switch windows or for the request to time out.
+- Hardware H.264 encoding now keeps its per-frame bit budget when the host screen updates slowly, so the picture stays sharp at low frame rates and recovers cleanly after a pause or a resolution change.
+- Under critical memory pressure, the host now rechecks free memory as soon as its protective hold ends instead of acting on a stale reading, and it releases every queued video frame it drops so the memory is freed immediately.
+- **Block Snap** now restores your previous Windows docking setting even when the first read of that setting failed or when you release after the last move. Pasting an image is no longer cancelled by an earlier transfer that was cancelled.
+- **Settings protection & unlock hardening.** Remote settings access gating and self-trust escalation guards remain enforced throughout the 30-second `"reconnecting"` grace window, settings unlock checks snapshot a pre-wait baseline (invalidation generations and active console session) across lock waits and PBKDF2 verification and unify combined PIN + OTP failure errors, relaxing the default inbound policy holds `peer-policy.lock` across grant revocation and save, and pre-login host ownership is enforced across all host permission toggles (including host privacy curtain, HEVC, ghost pointer, auto-lock, and auto-disarm).
+- **Viewer WebCodecs validation & resilient fallback.** Viewer decoding now enforces Annex-B `rect_count == 0` and bounds both decoded display and coded surface (`codedWidth`/`codedHeight`) dimensions against negotiated frame dimensions, enforces saturated decoder recreate and resize cooldowns across codec switches, and preserves codec backoff and fallback state across interleaved raw/zlib frames or codec switches.
+- Fixed a settings UI regression where enabling local settings lock or hitting a save error after the settings sheet closed could suppress the saved or error toast notification.
+
+[Windows download](https://shrimpdev.win/en/programs/tailnet-desk/) · [한국어 다운로드](https://shrimpdev.win/ko/programs/tailnet-desk/)
+
 ## [1.4.3] - 2026-12-29
 
 - Fixed a timing issue that could let Windows snap a window on the first remote drag even with **Block Snap** turned on. Update the PC you control. TailnetDesk restores its previous docking setting when the gesture or connection ends.
+
+[Windows download](https://shrimpdev.win/en/programs/tailnet-desk/) · [한국어 다운로드](https://shrimpdev.win/ko/programs/tailnet-desk/)
 
 ## [1.4.2] - 2026-12-29
 
 - Fixed an issue where moving a maximized window to another monitor with **Move window** (F8) could leave the app blank or unresponsive. Moving and undoing a move now account for differences in display scaling and minimum window size.
 - Turn on **Block Snap** in **Customize toolbar** to keep remote windows from snapping to screen edges while dragging. The viewer remembers this choice per supported PC without changing the saved Windows setting. Update both PCs to use this option.
+
+[Windows download](https://shrimpdev.win/en/programs/tailnet-desk/) · [한국어 다운로드](https://shrimpdev.win/ko/programs/tailnet-desk/)
 
 ## [1.4.1] - 2026-12-28
 
@@ -15,6 +37,8 @@
 - Windows no longer asks for administrator approval to edit tags, change clipboard sharing or virtual display options, or revoke a one-time code. The settings lock still applies.
 - New tags on a shared host stay shared. On a host set up for access before sign-in by a particular Windows account, other standard accounts cannot change its tags, clipboard sharing or virtual display policies.
 - Clipboard and virtual display changes made in quick succession save in order without overwriting changes made elsewhere.
+
+[Windows download](https://shrimpdev.win/en/programs/tailnet-desk/) · [한국어 다운로드](https://shrimpdev.win/ko/programs/tailnet-desk/)
 
 ## [1.4.0] - 2026-12-27
 
@@ -57,6 +81,8 @@
 - The file received notice shows the saved file’s size without having to hover over the name.
 - Signing out of Windows gives the host time to restore display settings and remove temporary monitors. Direct connections also track monitors still being added.
 - Clipboard sharing through the Windows service picks up a new copy right after the first screen becomes available. It does not automatically send the item already on the clipboard when sharing began.
+
+[Windows download](https://shrimpdev.win/en/programs/tailnet-desk/) · [한국어 다운로드](https://shrimpdev.win/ko/programs/tailnet-desk/)
 
 ## [1.3.9] - 2026-12-26
 

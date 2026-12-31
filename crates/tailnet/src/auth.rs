@@ -10,49 +10,78 @@ use std::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
+const HOURLY_WINDOW_SECS: u64 = 3600;
+const MAX_RATE_LIMIT_ENTRIES: usize = 1024;
+
 #[derive(Default)]
 struct Failures {
     times: VecDeque<u64>,
+    hourly_times: VecDeque<u64>,
     locked_until: u64,
     locks: u32,
+    last_failure_at: u64,
 }
 
 pub struct AuthRateLimiter {
     max_failures: u32,
+    max_hourly_failures: u32,
     window_secs: u64,
     lockout_secs: u64,
-    global: VecDeque<u64>,
     entries: HashMap<String, Failures>,
 }
 
 impl AuthRateLimiter {
     pub fn new(max_failures: u32, window_secs: u64, lockout_secs: u64) -> Self {
+        let max_failures = max_failures.max(1);
+        let max_hourly_failures = max_failures.saturating_mul(3).min(20).max(max_failures);
         Self {
-            max_failures: max_failures.max(1),
+            max_failures,
+            max_hourly_failures,
             window_secs: window_secs.max(1),
             lockout_secs: lockout_secs.max(1),
-            global: VecDeque::new(),
             entries: HashMap::new(),
         }
     }
 
+    fn hourly_window_secs(&self) -> u64 {
+        HOURLY_WINDOW_SECS.max(self.window_secs)
+    }
+
+    fn evict_one(&mut self, now: u64) {
+        if let Some(victim) = self
+            .entries
+            .iter()
+            .min_by_key(|(_, s)| {
+                let locked = s.locked_until > now;
+                (
+                    locked,
+                    s.locked_until,
+                    s.last_failure_at,
+                    s.hourly_times.len(),
+                )
+            })
+            .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&victim);
+        }
+    }
+
     pub fn prune(&mut self, now: u64) {
-        self.global.retain(|t| now.saturating_sub(*t) < 3600);
+        let hourly_window = self.hourly_window_secs();
         self.entries.retain(|_, s| {
             s.times
                 .retain(|t| now.saturating_sub(*t) < self.window_secs);
-            !s.times.is_empty() || (s.locks > 0 && now < s.locked_until.saturating_add(86400))
+            s.hourly_times
+                .retain(|t| now.saturating_sub(*t) < hourly_window);
+            !s.times.is_empty()
+                || !s.hourly_times.is_empty()
+                || (s.locks > 0 && now < s.locked_until.saturating_add(86400))
         });
     }
 
     pub fn check_allowed(&mut self, peer_id: &str, now: u64) -> Result<(), u64> {
         self.prune(now);
-        let global = if self.global.len() >= 20 {
-            self.global[0].saturating_add(3600)
-        } else {
-            0
-        };
-        let until = global.max(self.entries.get(peer_id).map_or(0, |s| s.locked_until));
+        let until = self.entries.get(peer_id).map_or(0, |s| s.locked_until);
         if until > now {
             Err(until - now)
         } else {
@@ -64,10 +93,16 @@ impl AuthRateLimiter {
         if let Err(t) = self.check_allowed(peer_id, now) {
             return Some(t);
         }
-        self.global.push_back(now);
+        if !self.entries.contains_key(peer_id) && self.entries.len() >= MAX_RATE_LIMIT_ENTRIES {
+            self.evict_one(now);
+        }
         let state = self.entries.entry(peer_id.to_owned()).or_default();
         state.times.push_back(now);
-        if state.times.len() >= self.max_failures as usize {
+        state.hourly_times.push_back(now);
+        state.last_failure_at = now;
+        let burst_exceeded = state.times.len() >= self.max_failures as usize;
+        let hourly_exceeded = state.hourly_times.len() >= self.max_hourly_failures as usize;
+        if burst_exceeded || hourly_exceeded {
             state.times.clear();
             let duration = self
                 .lockout_secs

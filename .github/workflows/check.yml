@@ -51,6 +51,8 @@ jobs:
           persist-credentials: false
       - name: Check browser, logging and dependency policies
         run: python3 -B src-tauri/ci/check-policy.py
+      - name: Check verification evidence
+        run: node --test tests/verify-*.cjs
       - run: cargo fmt --all -- --check
       - name: Check advisories, bans and licenses for the Windows target in deny.toml
         shell: bash

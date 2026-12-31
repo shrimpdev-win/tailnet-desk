@@ -6,11 +6,11 @@
   const failures = {
     noWindow: '옮길 창을 클릭한 뒤 다시 시도하세요. 메뉴와 도구 창은 옮길 수 없습니다',
     wrongMonitor: '다른 화면의 창을 가져오려면 원격 PC의 TailnetDesk를 업데이트하세요',
-    protected: '현재 권한으로 이 창을 옮길 수 없습니다',
+    protected: '보호된 창은 원격으로 옮길 수 없습니다',
     changed: '창이나 화면이 변경됐습니다. 다시 선택하세요',
     expired: '시간이 지났습니다. 창을 다시 선택하세요',
     unavailable: '화면을 사용할 수 없습니다. 모니터 연결을 확인하세요',
-    forbidden: '지금은 창을 옮길 권한이 없습니다',
+    forbidden: '지금은 창을 옮길 수 없습니다. 원격 제어 상태를 확인하세요',
     busy: '요청이 밀려 창 작업을 시작하지 못했습니다',
   };
   const tell = (code, kind) => t(failures[code] || (kind === 'inspect' ? '원격 PC의 활성 창을 확인할 수 없습니다' :

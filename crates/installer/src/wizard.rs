@@ -500,6 +500,18 @@ mod tests {
             .next()
             .unwrap();
         assert!(!input.contains("checked"));
+        let js = include_str!("wizard.js");
+        for expected in [
+            "기본으로 꺼져 있습니다",
+            "off by default",
+            "默认关闭",
+            "既定でオフです",
+        ] {
+            assert!(js.contains(expected), "missing opt-in wording: {expected}");
+        }
+        for stale in ["기본으로 켜져", "on by default", "默认开启", "既定で有効"] {
+            assert!(!js.contains(stale), "stale default-on wording: {stale}");
+        }
     }
 
     #[test]

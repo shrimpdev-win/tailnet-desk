@@ -223,14 +223,14 @@ async function magnifierOnly(ctx) {
     TD.mock.listen('tailnet://ui-preferences-changed', prefs => loupeChanges.push(prefs.loupeShape));
   });
   const saved = await a.evaluate(async () => {
-    await call('set_clipboard_sync', { enabled: false });
+    await call('set_clipboard_sync', { enabled: true });
     const prefs = await TD.mock.invoke('get_ui_preferences');
     return TD.mock.invoke('update_ui_preferences', { prefs: { ...prefs, loupeShape: 'circle', theme: 'light' } });
   });
-  assert.equal(saved.clipboardAutoSync, false); // of this window
+  assert.equal(saved.clipboardAutoSync, true); // of this window
   await b.waitForFunction(() => loupeChanges.includes('circle'));
   const other = await b.evaluate(() => TD.mock.invoke('get_ui_preferences'));
-  assert.deepEqual([other.loupeShape, other.clipboardAutoSync, other.theme === 'light'], ['circle', true, false]);
+  assert.deepEqual([other.loupeShape, other.clipboardAutoSync, other.theme === 'light'], ['circle', false, false]);
 }
 
 // 12-12: the other window of the session shows the new quality.

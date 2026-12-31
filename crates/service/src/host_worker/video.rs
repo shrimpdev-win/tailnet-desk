@@ -26,6 +26,7 @@ use tailnet_desk_capture::{
     MultiMonitorCaptureManager, OutputCodec, PictureClock, PictureSource, RawFrame,
     SharedHevcSessionBudget, VideoEncoder,
 };
+use tailnet_desk_protocol::recovery::{FRAME_TIMEOUT, PICTURE_STALLED};
 use tailnet_desk_protocol::{
     encode_video_frame, encode_wire_message, split_encoded_frame_chunks,
     split_encoded_frame_chunks_tagged, validate_codec_transition, validate_video_codec_negotiated,
@@ -418,15 +419,15 @@ struct FrameQueue {
     generation: u64,
     media_epoch: u32,
     epoch: u64,
-    pending: Option<FrameSlot>,
+    pending: Vec<FrameSlot>,
     delivery: Arc<pipeline::FrameDelivery>,
 }
 
 impl Drop for FrameQueue {
     fn drop(&mut self) {
         self.delivery.retired.store(true, Ordering::Release);
-        // A blocked writer may keep the retired slot in the channel.
-        if let Some(slot) = &self.pending {
+        // A blocked channel can hold earlier keyframes as well as the latest picture.
+        for slot in &self.pending {
             slot.lock().unwrap_or_else(|p| p.into_inner()).take();
         }
     }
@@ -435,11 +436,12 @@ impl Drop for FrameQueue {
 impl FrameQueue {
     fn observe_unchanged(&mut self, now: Duration) -> bool {
         // Unencoded work is host delay, even when the desktop stands still.
-        if let Some(slot) = &self.pending {
+        if let Some(slot) = self.pending.last() {
             if !slot.lock().is_ok_and(|frame| frame.is_none()) {
                 return false;
             }
-            self.pending = None;
+            // The single encoder takes slots in channel order.
+            self.pending.clear();
         }
         // A single poll can miss a present even during continuous motion.
         let idle = self.unchanged;
@@ -451,7 +453,7 @@ impl FrameQueue {
     }
 
     fn can_coalesce(&self, id: u32) -> bool {
-        self.pending.as_ref().is_some_and(|slot| {
+        self.pending.last().is_some_and(|slot| {
             slot.lock().is_ok_and(|current| {
                 current
                     .as_ref()
@@ -466,7 +468,7 @@ impl FrameQueue {
         mut frame: PendingFrame,
     ) -> Result<bool, String> {
         self.unchanged = false;
-        if let Some(slot) = &self.pending {
+        if let Some(slot) = self.pending.last() {
             let mut current = slot.lock().map_err(|_| "Frame slot unavailable")?;
             if let Some(old) = current.as_ref().filter(|old| !old.key) {
                 frame.idle_at = old.idle_at;
@@ -491,7 +493,9 @@ impl FrameQueue {
         }) {
             Ok(()) => {
                 self.idle_at = None;
-                self.pending = Some(slot);
+                // Keep only slots still held by the channel or encoder.
+                self.pending.retain(|prior| Arc::strong_count(prior) > 1);
+                self.pending.push(slot);
             }
             // The encoder may take the coalescible slot during capture.
             Err(mpsc::error::TrySendError::Full(_)) => return Ok(false),
@@ -1340,7 +1344,7 @@ impl CaptureLoop {
                 generation,
                 media_epoch,
                 epoch: self.epoch,
-                pending: None,
+                pending: Vec::new(),
                 unchanged: false,
                 idle_at: None,
                 delivery: Arc::default(),
@@ -2317,7 +2321,7 @@ pub async fn write_gated_frame<T: Send + Sync>(
                 return if offset == 0 {
                     Ok(false)
                 } else {
-                    Err("Frame send failed".into())
+                    Err(PICTURE_STALLED.into())
                 };
             }
             let chunk = &bytes[offset..];
@@ -2329,7 +2333,7 @@ pub async fn write_gated_frame<T: Send + Sync>(
                         return if offset == 0 {
                             Ok(false)
                         } else {
-                            Err("Frame send failed".into())
+                            Err(PICTURE_STALLED.into())
                         };
                     }
                 },
@@ -2342,22 +2346,22 @@ pub async fn write_gated_frame<T: Send + Sync>(
                     }
                     std::pin::Pin::new(&mut *writer).poll_write(cx, chunk).map(Some)
                 }) => match result {
-                    Some(result) => result.map_err(|_| "Frame send failed")?,
+                    Some(result) => result.map_err(|_| PICTURE_STALLED)?,
                     None => continue,
                 },
             };
             if len == 0 {
-                return Err("Frame send failed".into());
+                return Err(PICTURE_STALLED.into());
             }
             offset += len;
         }
         if flush {
-            writer.flush().await.map_err(|_| "Frame send failed")?;
+            writer.flush().await.map_err(|_| PICTURE_STALLED)?;
         }
         Ok(true)
     })
     .await
-    .map_err(|_| "Frame timeout".to_owned())?
+    .map_err(|_| FRAME_TIMEOUT.to_owned())?
 }
 
 // A suspended write must recheck authority when the socket becomes writable.
@@ -3239,7 +3243,7 @@ mod tests {
             generation: gate.generation(),
             media_epoch: initial_media_epoch,
             epoch: 0,
-            pending: None,
+            pending: Vec::new(),
             unchanged: false,
             idle_at: None,
             delivery: Arc::default(),
@@ -3268,7 +3272,7 @@ mod tests {
             generation: gate.generation(),
             media_epoch: resumed_media_epoch,
             epoch: 0,
-            pending: None,
+            pending: Vec::new(),
             unchanged: false,
             idle_at: None,
             delivery: Arc::default(),
@@ -3333,7 +3337,7 @@ mod tests {
             generation: gate.generation(),
             media_epoch: ep_before,
             epoch: 0,
-            pending: None,
+            pending: Vec::new(),
             unchanged: false,
             idle_at: None,
             delivery: Arc::default(),
@@ -3355,7 +3359,7 @@ mod tests {
             generation: gate.generation(),
             media_epoch: ep_before,
             epoch: 0,
-            pending: None,
+            pending: Vec::new(),
             unchanged: false,
             idle_at: None,
             delivery: Arc::default(),
@@ -3365,7 +3369,7 @@ mod tests {
             generation: gate.generation(),
             media_epoch: ep_after,
             epoch: 0,
-            pending: None,
+            pending: Vec::new(),
             unchanged: false,
             idle_at: None,
             delivery: Arc::default(),
@@ -3448,7 +3452,7 @@ mod tests {
             generation: gate.generation(),
             media_epoch: gate.media_epoch(),
             epoch: 0,
-            pending: None,
+            pending: Vec::new(),
             unchanged: false,
             idle_at: None,
             delivery: Arc::default(),
@@ -3616,7 +3620,7 @@ mod tests {
     #[tokio::test]
     async fn service_write_private_frame_aborts_transport_on_partial_write_during_epoch_or_privacy_switch(
     ) {
-        use super::super::session::is_transient_error;
+        use tailnet_desk_protocol::recovery::is_transient_error;
         let frame = EncodedFrame {
             sequence: 1,
             monitor_id: 0,
@@ -4015,7 +4019,7 @@ mod tests {
             generation: gate.generation(),
             media_epoch: gate.media_epoch(),
             epoch: 0,
-            pending: None,
+            pending: Vec::new(),
             unchanged: false,
             idle_at: None,
             delivery: Arc::default(),
@@ -4052,7 +4056,7 @@ mod tests {
             generation: gate.generation(),
             media_epoch: gate.media_epoch(),
             epoch: 0,
-            pending: None,
+            pending: Vec::new(),
             unchanged: false,
             idle_at: None,
             delivery: Arc::default(),
@@ -4080,7 +4084,7 @@ mod tests {
             generation: shared.privacy.generation(),
             media_epoch: shared.privacy.media_epoch(),
             epoch: 0,
-            pending: None,
+            pending: Vec::new(),
             unchanged: false,
             idle_at: None,
             delivery: Arc::default(),
@@ -4457,6 +4461,47 @@ mod tests {
         assert_eq!((cap.epoch, cap.media_epoch), epochs);
     }
 
+    #[test]
+    fn pressure_releases_queued_keys_and_deltas_before_the_recovery_picture() {
+        for level in [Pressure::Critical, Pressure::Normal] {
+            let (output, mut input) = video_channel();
+            let (mut cap, _) = closed_loop(vec![0], output);
+            cap.update_pressure(Pressure::Low);
+            let queue = cap.queues.entry(0).or_default();
+            let tx = &cap.output.frames;
+            assert!(queue.push(tx, pending(1, true)).expect("queue key"));
+            assert!(queue.push(tx, pending(2, false)).expect("queue delta"));
+            assert!(queue.push(tx, pending(3, false)).expect("replace delta"));
+
+            cap.update_pressure(level);
+            for _ in 0..2 {
+                let stale = input.frames.try_recv().expect("retired snapshot");
+                assert!(stale.delivery.retired.load(Ordering::Acquire));
+                assert!(stale.slot.lock().expect("retired slot").is_none());
+            }
+            if level == Pressure::Critical {
+                cap.keys.clear();
+                assert!(cap.update_pressure(Pressure::Normal));
+            }
+            let recovery = pending(4, cap.keys.contains(&0));
+            let queue = cap.queues.entry(0).or_default();
+            assert!(queue.push(&cap.output.frames, recovery).expect("resume"));
+            let fresh = input.frames.try_recv().expect("recovery snapshot");
+            assert!(!fresh.delivery.retired.load(Ordering::Acquire));
+            let picture = fresh
+                .slot
+                .lock()
+                .expect("recovery slot")
+                .take()
+                .expect("picture");
+            assert!(picture.key);
+            let CapturedFrame::Raw(raw) = picture.frame else {
+                panic!("expected raw picture");
+            };
+            assert_eq!(raw.sequence, 4);
+        }
+    }
+
     #[tokio::test]
     async fn memory_pressure_skips_a_frame_without_poisoning_the_ladder_or_wire_sequence() {
         for hevc in [false, true] {
@@ -4700,7 +4745,7 @@ mod tests {
                     generation: gate.generation(),
                     media_epoch: gate.media_epoch(),
                     epoch: 0,
-                    pending: None,
+                    pending: Vec::new(),
                     unchanged: false,
                     idle_at: None,
                     delivery: Arc::default(),
@@ -5179,7 +5224,7 @@ mod tests {
                 generation: shared.privacy.generation(),
                 media_epoch: shared.privacy.media_epoch(),
                 epoch: 0,
-                pending: None,
+                pending: Vec::new(),
                 unchanged: false,
                 idle_at: None,
                 delivery: Arc::default(),
@@ -5497,7 +5542,7 @@ mod tests {
             generation: shared.privacy.generation(),
             media_epoch: shared.privacy.media_epoch(),
             epoch: 0,
-            pending: None,
+            pending: Vec::new(),
             unchanged: false,
             idle_at: None,
             delivery: Arc::default(),
@@ -5595,7 +5640,7 @@ mod tests {
             generation: shared.privacy.generation(),
             media_epoch: shared.privacy.media_epoch(),
             epoch: 0,
-            pending: None,
+            pending: Vec::new(),
             unchanged: false,
             idle_at: None,
             delivery: Arc::default(),
@@ -5749,7 +5794,7 @@ mod tests {
             generation: shared.privacy.generation(),
             media_epoch: shared.privacy.media_epoch(),
             epoch: 0,
-            pending: None,
+            pending: Vec::new(),
             unchanged: false,
             idle_at: None,
             delivery: Arc::default(),
@@ -5810,7 +5855,7 @@ mod tests {
                     generation: shared_for_cb.privacy.generation(),
                     media_epoch: shared_for_cb.privacy.media_epoch(),
                     epoch: 1,
-                    pending: None,
+                    pending: Vec::new(),
                     unchanged: false,
                     idle_at: None,
                     delivery: Arc::default(),
@@ -5979,7 +6024,7 @@ mod tests {
             generation: shared.privacy.generation(),
             media_epoch: shared.privacy.media_epoch(),
             epoch: 1,
-            pending: None,
+            pending: Vec::new(),
             unchanged: false,
             idle_at: None,
             delivery: Arc::default(),
@@ -6347,7 +6392,7 @@ mod tests {
                 generation: shared.privacy.generation(),
                 media_epoch: shared.privacy.media_epoch(),
                 epoch: 1,
-                pending: None,
+                pending: Vec::new(),
                 unchanged: false,
                 idle_at: None,
                 delivery: Arc::default(),
@@ -6436,7 +6481,7 @@ mod tests {
                 generation: shared.privacy.generation(),
                 media_epoch: shared.privacy.media_epoch(),
                 epoch: 1,
-                pending: None,
+                pending: Vec::new(),
                 unchanged: false,
                 idle_at: None,
                 delivery: Arc::default(),

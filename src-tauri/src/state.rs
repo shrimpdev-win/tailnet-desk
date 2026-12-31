@@ -368,9 +368,9 @@ pub struct UiPreferencesDto {
     pub hidden_toolbar_items: Vec<String>,
     #[serde(default)]
     pub toolbar_defaults_v2: bool,
-    #[serde(default = "enabled_by_default")]
+    #[serde(default)]
     pub clipboard_auto_sync: bool,
-    #[serde(default = "enabled_by_default")]
+    #[serde(default)]
     pub share_clipboard_to_viewer: bool,
     #[serde(default)]
     pub auto_copy_sent_file_path: bool,
@@ -398,7 +398,7 @@ pub struct UiPreferencesDto {
     pub allow_remote_vdd_control: bool,
     #[serde(default)]
     pub cleanup_temp_vdd_on_disconnect: bool,
-    #[serde(default = "enabled_by_default")]
+    #[serde(default)]
     pub allow_uac_control: bool,
     #[serde(default)]
     pub allow_host_curtain: bool,
@@ -644,8 +644,8 @@ impl Default for UiPreferencesDto {
             .map(str::to_owned)
             .to_vec(),
             toolbar_defaults_v2: true,
-            clipboard_auto_sync: enabled_by_default(),
-            share_clipboard_to_viewer: enabled_by_default(),
+            clipboard_auto_sync: false,
+            share_clipboard_to_viewer: false,
             auto_copy_sent_file_path: false,
             peer_connect_presets: HashMap::new(),
             file_receive_dir: None,
@@ -659,7 +659,7 @@ impl Default for UiPreferencesDto {
             auto_create_vdd_on_headless: false,
             allow_remote_vdd_control: false,
             cleanup_temp_vdd_on_disconnect: false,
-            allow_uac_control: enabled_by_default(),
+            allow_uac_control: false,
             allow_host_curtain: false,
             allow_hevc: false,
             loupe_shape: default_loupe_shape(),
@@ -1128,6 +1128,7 @@ pub(crate) struct Session {
     pub clipboard_auto_sync: Option<bool>,
     pub clipboard_pull: Option<crate::clipboard::PendingPull>,
     pub clipboard_epoch: u64,
+    pub clipboard_focus_epoch: u64,
     pub clipboard_sent: crate::clipboard::Sent,
     pub clipboard_gate: Arc<tokio::sync::Mutex<()>>,
     pub request_reconnect: Option<oneshot::Sender<()>>,
@@ -1157,6 +1158,7 @@ pub(crate) struct Session {
     drag_targets: HashMap<String, viewer_drag::Target>,
     input_denials: InputDenials,
     pub window_monitors: WindowMonitors,
+    pub window_hwnds: HashMap<String, usize>,
     next_window: u32,
     /// Viewer-side outbound codec downgrade reports (never dropped).
     pub(crate) codec_feedback: codec::CodecFeedbackOutbox,
@@ -1270,6 +1272,7 @@ impl Session {
             clipboard_auto_sync: None,
             clipboard_pull: None,
             clipboard_epoch: 0,
+            clipboard_focus_epoch: 0,
             clipboard_sent: Default::default(),
             clipboard_gate: Arc::default(),
             request_reconnect: None,
@@ -1293,6 +1296,7 @@ impl Session {
             drag_targets: HashMap::new(),
             input_denials: InputDenials::default(),
             window_monitors: WindowMonitors::new(),
+            window_hwnds: HashMap::new(),
             next_window: 0,
             codec_feedback: Default::default(),
             host_view_only_cap: false,
@@ -1456,6 +1460,27 @@ impl Session {
             crate::clipboard::Screen::FirstDefault(_)
         ) {
             self.clipboard_screen = crate::clipboard::Screen::Announced;
+        }
+    }
+
+    pub(crate) fn set_window_hwnd(&mut self, label: &str, hwnd: usize) {
+        if hwnd != 0 && self.window_monitors.contains_key(label) {
+            self.window_hwnds.insert(label.to_owned(), hwnd);
+        }
+    }
+
+    pub(crate) fn is_foreground(&self) -> bool {
+        self.window_hwnds.iter().any(|(label, &hwnd)| {
+            self.window_monitors.contains_key(label) && crate::focus::hwnd_is_foreground(hwnd)
+        })
+    }
+
+    /// Invalidates automatic viewer clipboard sync when focus leaves all viewer
+    /// windows of this session (for example, to a local browser or password manager).
+    pub(crate) fn note_focus_lost(&mut self) {
+        if !self.is_foreground() {
+            self.clipboard_focus_epoch = self.clipboard_focus_epoch.wrapping_add(1);
+            self.clipboard_sent.clear_pending_due();
         }
     }
     pub fn send(&self, msg: WireMessage) -> R<()> {
@@ -1806,6 +1831,8 @@ impl Session {
         }
         self.retain_drag_targets(&windows);
         self.window_monitors = windows;
+        self.window_hwnds
+            .retain(|label, _| self.window_monitors.contains_key(label));
         self.info.open_monitor_ids = ids;
         if let Some(&first) = self.info.open_monitor_ids.first() {
             self.info.active_monitor_id = first;
@@ -2243,6 +2270,7 @@ impl Inner {
     pub fn detach(&mut self, id: &str, label: &str) -> Option<SessionInfoDto> {
         let s = self.viewers.get_mut(id)?;
         let removed = s.window_monitors.remove(label)?;
+        s.window_hwnds.remove(label);
         s.forget_drag_target(label);
         s.windows_changed();
         s.info.open_monitor_ids.retain(|mid| !removed.contains(mid));
@@ -2811,8 +2839,8 @@ impl AppState {
         s.expire();
         let now = now_unix()?;
         let host = s.host.as_ref().ok_or("Host disabled")?;
-        if peer.is_expired(now)
-            || peer.peer_id.is_empty()
+        let limit = peer.approval_window(now).ok_or("Invalid approval")?;
+        if peer.peer_id.is_empty()
             || host.generation != generation
             || peer.tailnet_name != host.scope.network
             || s.pending.len() >= 8
@@ -2830,18 +2858,14 @@ impl AppState {
             }
         };
         validate_bind_addr((peer.tailscale_ip, DEFAULT_PORT).into()).map_err(|e| e.to_string())?;
-        let ttl = peer
-            .ttl_secs
-            .saturating_sub(now.saturating_sub(peer.verified_at_unix))
-            .min(30);
-        let deadline = Instant::now() + Duration::from_secs(ttl);
+        let deadline = Instant::now() + limit;
         let dto = PendingApprovalDto {
             request_id: s.id(),
             peer_id: peer.peer_id.clone(),
             peer_name: peer.host_name.clone(),
             peer_ip: peer.tailscale_ip.to_string(),
             requested_at_unix: now,
-            expires_at_tick: Some(crate::host::ticks().wrapping_add(ttl as u32 * 1_000)),
+            expires_at_tick: Some(crate::host::ticks().wrapping_add(limit.as_millis() as u32)),
             can_remember,
             view_only,
         };

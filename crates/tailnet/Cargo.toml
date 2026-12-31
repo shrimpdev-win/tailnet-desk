@@ -15,7 +15,6 @@ hmac.workspace = true
 rand.workspace = true
 rcgen.workspace = true
 rustls.workspace = true
-tracing.workspace = true
 tokio.workspace = true
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 time = { version = "0.3", features = ["parsing"] }

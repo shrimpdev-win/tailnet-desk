@@ -698,6 +698,38 @@ async fn approval_expires_at_earlier_of_thirty_seconds_and_ttl() {
     assert_eq!(reply.await.unwrap(), ApprovalReply::TimedOut);
 }
 
+#[tokio::test(start_paused = true)]
+async fn approval_uses_remaining_peer_ttl_and_rejects_late_replies_after_retry() {
+    let state = enabled();
+    let mut aged = peer();
+    aged.verified_at_unix -= 160;
+    let expires = aged.verified_at_unix + aged.ttl_secs;
+    let (old, mut old_reply) = state.approval(aged, 1, true, false).unwrap();
+
+    // Use the app's wall-clock sample even if admission crossed a second boundary.
+    let remaining = Duration::from_secs(expires - old.requested_at_unix);
+    let step = Duration::from_millis(1);
+    tokio::time::advance(remaining - step).await;
+    assert_eq!(
+        state.pending_approvals().unwrap()[0].request_id,
+        old.request_id
+    );
+    tokio::time::advance(step).await;
+    assert!(state.pending_approvals().unwrap().is_empty());
+    assert_eq!(old_reply.try_recv().unwrap(), ApprovalReply::TimedOut);
+
+    let (fresh, reply) = state.approval(peer(), 1, false, false).unwrap();
+    assert!(!state.respond_approval(&old.request_id, true, true).unwrap());
+    tokio::time::advance(Duration::from_secs(30) - step).await;
+    assert!(state
+        .respond_approval(&fresh.request_id, true, false)
+        .unwrap());
+    assert_eq!(
+        reply.await.unwrap(),
+        ApprovalReply::Decided(ApprovalDecision::Once)
+    );
+}
+
 #[tokio::test]
 async fn peer_tag_policy_live_approval_rule_limits_both_prompt_and_reply() {
     let state = enabled();
@@ -1179,8 +1211,8 @@ fn legacy_prefs_preserve_user_choices_and_validate_v03_values() {
     assert_eq!(prefs.theme, "dark");
     assert!(!prefs.close_to_tray && !prefs.show_remote_banner);
     assert_eq!(prefs.language, "system");
-    assert!(prefs.clipboard_auto_sync && prefs.share_clipboard_to_viewer);
-    assert!(prefs.allow_uac_control);
+    assert!(!prefs.clipboard_auto_sync && !prefs.share_clipboard_to_viewer);
+    assert!(!prefs.allow_uac_control);
     assert!(prefs.hidden_toolbar_items.is_empty() && prefs.peer_connect_presets.is_empty());
     assert!(prefs.hidden_peer_ids.is_empty());
     prefs.hidden_toolbar_items = [
@@ -3021,6 +3053,14 @@ fn monitor_bar_collapsed_is_shared_across_registered_viewers_and_main() {
 #[test]
 fn global_preferences_do_not_broadcast_split_viewer_overrides_or_private_paths() {
     let state = AppState::default();
+    let mut initial = state.lock().unwrap().prefs.clone();
+    assert!(
+        !initial.clipboard_auto_sync
+            && !initial.share_clipboard_to_viewer
+            && !initial.allow_uac_control
+    );
+    initial.clipboard_auto_sync = true;
+    state.lock().unwrap().commit_preferences(&initial);
     let (a, _a_rx) = viewer_with_monitors(&state, "peer-a", &[0, 1]);
     let (b, _b_rx) = viewer_with_monitors(&state, "peer-b", &[0]);
     let mut inner = state.lock().unwrap();
@@ -3059,6 +3099,27 @@ fn global_preferences_do_not_broadcast_split_viewer_overrides_or_private_paths()
             .window_preferences(&viewer_label(&b, 0))
             .clipboard_auto_sync
     );
+}
+
+#[test]
+fn fresh_ui_preferences_default_uac_and_clipboard_sync_off_and_preserve_opt_in() {
+    let defaults = UiPreferencesDto::default();
+    assert!(!defaults.allow_uac_control);
+    assert!(!defaults.share_clipboard_to_viewer);
+    assert!(!defaults.clipboard_auto_sync);
+
+    let mut value = serde_json::to_value(&defaults).unwrap();
+    assert_eq!(value["allowUacControl"], false);
+    assert_eq!(value["shareClipboardToViewer"], false);
+    assert_eq!(value["clipboardAutoSync"], false);
+
+    value["allowUacControl"] = true.into();
+    value["shareClipboardToViewer"] = true.into();
+    value["clipboardAutoSync"] = true.into();
+    let opted_in: UiPreferencesDto = serde_json::from_value(value).unwrap();
+    assert!(opted_in.allow_uac_control);
+    assert!(opted_in.share_clipboard_to_viewer);
+    assert!(opted_in.clipboard_auto_sync);
 }
 
 #[test]

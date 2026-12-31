@@ -19,7 +19,7 @@
     { id: 'display', label: '화면 · 언어', icon: 'globe' },
     { id: 'about', label: '정보', icon: 'info' },
   ];
-  const APP_VERSION = '1.4.3';
+  const APP_VERSION = '1.4.4';
   const SOURCE_URL = 'https://github.com/shrimpdev-win/tailnet-desk';
   const LAST_KEY = 'td.settingsTab';
   const LANGS = ['system', 'ko', 'en', 'zh', 'ja'];
@@ -1296,30 +1296,51 @@
             readFirst();
             if ((app.host?.state?.[0] === 's') !== fromService) throw notRead();
           };
+          const stillEditing = (access) => whose(access) === fromService && access?.policy?.revision === expectedRevision;
+          const forgetOldPolicy = () => {
+            const host = app.host, access = host?.settingsAccess;
+            // An obsolete allowAll would skip the gate on reopen. Keep the lease for close.
+            if (!stillEditing(access)) return;
+            host.settingsAccess = { ...access, policy: null };
+            ctx.onHostMutated?.();
+          };
           const commitProtection = async (isClosed) => {
-            authState.busy = Object.assign({}, authState.busy, { protection: true });
+            const sheet = dlg;
+            setAuthBusy({ protection: true });
             authState.error = '';
             hostAuthCtrl?.update({ busy: authState.busy, error: '' });
             try {
               const res = await withProof(() => { sameHost(); return ipc.setSettingsProtection(expectedRevision, remote, local, fromService); }, isClosed, { check: sameHost });
-              if (app.host && res && res.access) app.host.settingsAccess = res.access;
+              const access = app.host?.settingsAccess;
+              const policy = access?.policy;
+              // Our own host event can arrive first. Never replace its newer lease with the reply.
+              const observed = whose(access) === fromService && policy?.revision === res?.access?.policy?.revision
+                && policy?.remote === remote && policy?.local === local;
+              if ((!dlg || dlg === sheet) && sentAt.get(res) === getHostRev() && stillEditing(access) && whose(res?.access) === fromService) {
+                app.host.settingsAccess = res.access;
+                ctx.onHostMutated?.();
+                ctx.onChange();
+              } else if (!observed || (dlg && dlg !== sheet) || whose(res?.access) !== fromService) {
+                forgetOldPolicy();
+                hostSyncNeeded = true;
+                void ctx.readHost();
+                return;
+              }
               TD.toast(t('설정 보호를 저장했습니다'), 'ok', { key: 'set:protect' });
-              ctx.onHostMutated?.();
-              ctx.onChange();
             } catch (e) {
-              if (TD.i18n.code(ipc.rawErr(e)) === 'settings.revisionConflict') {
-                const host = ctx.getApp()?.host, access = host?.settingsAccess;
-                // An obsolete allowAll policy would skip the access check on reopen.
-                // Keep the lease for close, and never discard a newer host event.
-                if (access?.policy?.revision === expectedRevision && whose(access) === fromService) {
-                  host.settingsAccess = { ...access, policy: null };
-                  ctx.onHostMutated?.();
-                }
+              const conflict = TD.i18n.code(ipc.rawErr(e)) === 'settings.revisionConflict';
+              if (conflict) forgetOldPolicy();
+              if (dlg !== sheet) {
+                hostSyncNeeded = true;
+                void ctx.readHost();
+                if (!conflict) TD.toast(ipc.errText(e), 'err', { key: 'set:protect' });
+                return;
               }
               authState.error = ipc.errText(e);
               TD.toast(authState.error, 'err', { key: 'set:protect' });
             } finally {
-              authState.busy = Object.assign({}, authState.busy, { protection: false });
+              // Shared across sheets: reopening must not start a second write in flight.
+              setAuthBusy({ protection: false });
               render();
             }
           };
@@ -2290,8 +2311,8 @@
 
   /* ---------- 화면 · 언어 ---------- */
   const DEFAULT_PREFS = {
-    theme: 'system', closeToTray: true, defaultQuality: 'auto', showRemoteBanner: false, language: 'system', hiddenToolbarItems: TD.DEFAULT_HIDDEN, toolbarDefaultsV2: true, clipboardAutoSync: true, shareClipboardToViewer: true, autoCopySentFilePath: false, peerConnectPresets: {},
-    toolbarClickOnly: false, monitorBarCollapsed: false, fileReceiveDir: null, peerAliases: {}, magneticSnap: true, autoCreateVddOnHeadless: false, allowRemoteVddControl: false, cleanupTempVddOnDisconnect: false, autoStartWithWindows: false, allowUacControl: true, allowHostCurtain: false, allowHevc: false, lockedPeerIds: [],
+    theme: 'system', closeToTray: true, defaultQuality: 'auto', showRemoteBanner: false, language: 'system', hiddenToolbarItems: TD.DEFAULT_HIDDEN, toolbarDefaultsV2: true, clipboardAutoSync: false, shareClipboardToViewer: false, autoCopySentFilePath: false, peerConnectPresets: {},
+    toolbarClickOnly: false, monitorBarCollapsed: false, fileReceiveDir: null, peerAliases: {}, magneticSnap: true, autoCreateVddOnHeadless: false, allowRemoteVddControl: false, cleanupTempVddOnDisconnect: false, autoStartWithWindows: false, allowUacControl: false, allowHostCurtain: false, allowHevc: false, lockedPeerIds: [],
     minimizePowerSave: true,
     loupeShape: 'square', loupeSize: 'md', loupeZoom: 2.0,
     launcherFilter: { tier: 'all', onlineOnly: false, excludeLocked: false, viewOnlyOnly: false },
@@ -2801,7 +2822,7 @@
     }
     // 값이 없으면(아직 못 받았거나 백엔드가 바뀌어 비움) 열기 전에 다시 확인
     const cachedAccess = ctx.getApp()?.host?.settingsAccess;
-    const free = isGateOpen(cachedAccess) && isUnrestrictedAccess(cachedAccess);
+    const free = !authState.busy.protection && isGateOpen(cachedAccess) && isUnrestrictedAccess(cachedAccess);
     const unread = hostUnread(ctx.getApp()); // then it is the access of the app, and the service may have a lock
     if (free && !unread) {
       openSheet(targetTab);

@@ -368,8 +368,9 @@ pub(super) fn enable_service_policy_then(
         let result = if has_explicit_uac {
             commit()
         } else {
+            // Fresh SAS opt-in enables Ctrl+Alt+Del without silently turning on UAC control.
             store
-                .set_dword(RegKeyKind::InstallState, ALLOW_UAC_VALUE_NAME, 1)
+                .set_dword(RegKeyKind::InstallState, ALLOW_UAC_VALUE_NAME, 0)
                 .and_then(|()| commit())
         };
         if result.is_err() {
@@ -407,7 +408,9 @@ pub(super) fn enable_service_policy_then(
         store.set_dword(RegKeyKind::InstallState, PRIOR_VALUE_NAME, prior)?;
         wrote_prior = true;
         if !has_explicit_uac {
-            store.set_dword(RegKeyKind::InstallState, ALLOW_UAC_VALUE_NAME, 1)?;
+            // Keep UAC control off by default on fresh SAS opt-in installs and prevent
+            // future upgrades from misclassifying this marker as a legacy UAC consent.
+            store.set_dword(RegKeyKind::InstallState, ALLOW_UAC_VALUE_NAME, 0)?;
             wrote_uac = true;
         }
         store.set_dword(RegKeyKind::Policy, SAS_VALUE_NAME, prior | 1)?;

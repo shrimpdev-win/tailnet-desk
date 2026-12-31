@@ -718,14 +718,20 @@ impl HostStore {
         &self,
         policy: DefaultInboundPolicy,
     ) -> Result<(), ServiceError> {
+        // Hold `peer-policy.lock` across the read, pre-relaxation grant revocation
+        // (`peer-policy.lock` -> `remembered-host.lock`), and save, matching
+        // `change_peer_inbound_policy`.
+        let _guard = self.lock_peer_policy()?;
+        let mut book = self.read_peer_policy_book()?;
         if policy == DefaultInboundPolicy::AllowAll
-            && self.default_inbound_policy()? != DefaultInboundPolicy::AllowAll
+            && book.default_policy != DefaultInboundPolicy::AllowAll
         {
             // The strict policy still applies here: drop any grant that outlived
             // a failed revocation before it could become usable again.
             self.revoke_disallowed_remembered_with_retry()?;
         }
-        self.set_default_inbound_policy(policy)
+        book.default_policy = policy;
+        self.save_peer_policy_book(&book)
     }
 
     pub fn peer_inbound_rules(&self) -> Result<Vec<PeerInboundRule>, ServiceError> {
@@ -2081,5 +2087,35 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn change_default_inbound_policy_holds_peer_policy_lock_before_revoking_grants() {
+        use DefaultInboundPolicy::{AllowAll, AllowlistOnly};
+        let now = 1_700_000_000;
+        let (dir, store) = temp_store();
+        let peer = viewer("peer-a", 10, now);
+        store.set_remember_policy(true).unwrap();
+        remember(&store, &peer, now);
+        store.change_default_inbound_policy(AllowlistOnly).unwrap();
+        assert_eq!(store.device_access(now).unwrap().devices.len(), 1);
+
+        // While another writer holds `peer-policy.lock`, relaxing the default must
+        // fail immediately without revoking remembered grants or changing disk state.
+        let other = HostStore::for_dir(dir.clone(), false);
+        let locked = store.lock_peer_policy().unwrap();
+        assert!(other
+            .change_default_inbound_policy(AllowAll)
+            .is_err_and(|e| e.is_not_now()));
+        drop(locked);
+        assert_eq!(store.default_inbound_policy().unwrap(), AllowlistOnly);
+        assert_eq!(store.device_access(now).unwrap().devices.len(), 1);
+
+        // Once the lock is released, relaxing atomically revokes leftover grants
+        // under `peer-policy.lock` -> `remembered-host.lock` and saves `AllowAll`.
+        other.change_default_inbound_policy(AllowAll).unwrap();
+        assert_eq!(store.default_inbound_policy().unwrap(), AllowAll);
+        assert!(store.device_access(now).unwrap().devices.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

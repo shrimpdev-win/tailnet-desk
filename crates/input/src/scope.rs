@@ -5,9 +5,10 @@ use windows::{
     Win32::{
         Foundation::{CloseHandle, ERROR_ACCESS_DENIED, HANDLE},
         Security::{
-            GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, IsValidSid,
-            TokenElevation, TokenIntegrityLevel, TokenStatistics, SECURITY_MAX_SID_SIZE,
-            TOKEN_ELEVATION, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_STATISTICS,
+            GetSidIdentifierAuthority, GetSidSubAuthority, GetSidSubAuthorityCount,
+            GetTokenInformation, IsValidSid, TokenElevation, TokenIntegrityLevel, TokenStatistics,
+            SECURITY_MAX_SID_SIZE, TOKEN_ELEVATION, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+            TOKEN_STATISTICS,
         },
         System::{
             RemoteDesktop::{ProcessIdToSessionId, WTSGetActiveConsoleSessionId},
@@ -566,11 +567,12 @@ fn read_desktop(name: &mut [u16; 256]) -> bool {
     }
 }
 
+pub(super) const SECURITY_MANDATORY_MEDIUM_RID: u32 = 0x2000;
+
 pub(super) fn token_elevated(token: HANDLE) -> Result<bool> {
     let mut elevation = TOKEN_ELEVATION::default();
     let mut len = 0;
-    // SAFETY: Both buffers are aligned and contain only plain Win32 data.
-    // The token remains open and the SID stays within the label query's lifetime.
+    // SAFETY: The token remains open and the output is a fixed-size TOKEN_ELEVATION.
     unsafe {
         GetTokenInformation(
             token,
@@ -582,6 +584,15 @@ pub(super) fn token_elevated(token: HANDLE) -> Result<bool> {
         if len as usize != size_of_val(&elevation) || elevation.TokenIsElevated != 0 {
             return Ok(true);
         }
+    }
+    Ok(token_integrity_rid(token)?.is_none_or(|rid| rid > SECURITY_MANDATORY_MEDIUM_RID))
+}
+
+// An unreadable label must never be mistaken for a low-integrity user process.
+pub(super) fn token_integrity_rid(token: HANDLE) -> Result<Option<u32>> {
+    let mut len = 0;
+    // SAFETY: The aligned buffer holds both the label and its SID for the whole query.
+    unsafe {
         #[repr(C)]
         struct LabelBuffer {
             header: TOKEN_MANDATORY_LABEL,
@@ -599,13 +610,15 @@ pub(super) fn token_elevated(token: HANDLE) -> Result<bool> {
             &mut len,
         )?;
         let sid = label.header.Label.Sid;
-        if sid.0.is_null() || !IsValidSid(sid).as_bool() {
-            return Ok(true);
+        if (len as usize) < size_of::<TOKEN_MANDATORY_LABEL>()
+            || sid.0.is_null()
+            || !IsValidSid(sid).as_bool()
+            || *GetSidSubAuthorityCount(sid) != 1
+            || (*GetSidIdentifierAuthority(sid)).Value != [0, 0, 0, 0, 0, 16]
+        {
+            return Ok(None);
         }
-        let count = *GetSidSubAuthorityCount(sid);
-        const SECURITY_MANDATORY_MEDIUM_RID: u32 = 0x2000;
-        Ok(count == 0
-            || *GetSidSubAuthority(sid, u32::from(count - 1)) > SECURITY_MANDATORY_MEDIUM_RID)
+        Ok(Some(*GetSidSubAuthority(sid, 0)))
     }
 }
 

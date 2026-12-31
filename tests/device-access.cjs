@@ -938,7 +938,21 @@ async function approvalDuringResync(browser) {
     assert.deepEqual(await state(), ids, 'both the open request and the waiting one survive');
     assert.equal(await page.locator('.approval').count(), 1);
     assert(!(await notices(page)).includes('approval-gone'));
-    // Once a newer list no longer has them, they really are gone.
+    // The viewer cancels while the host leaves the window focused. Only the other request survives.
+    await page.evaluate(id => {
+      const invoke = TD.mock.invoke;
+      TD.mock.answers = [];
+      TD.mock.invoke = async (cmd, args) => {
+        if (cmd === 'respond_approval') TD.mock.answers.push(args);
+        const result = await invoke(cmd, args);
+        return cmd === 'get_pending_approvals' ? result.filter(r => r.requestId === id) : result;
+      };
+    }, ids[1]);
+    await page.waitForFunction(id => TD.launcherState().approvalOpen === id, ids[1], { timeout: 5000 });
+    assert.deepEqual(await state(), [ids[1]]);
+    assert.equal(await page.locator('.approval').count(), 1);
+    assert((await notices(page)).includes('approval-gone'));
+    // A focus refresh can still remove the last request. Neither dismissal sends a denial.
     await page.evaluate(() => {
       const invoke = TD.mock.invoke;
       TD.mock.invoke = async (cmd, args) => (cmd === 'get_pending_approvals' ? [] : invoke(cmd, args));
@@ -947,6 +961,7 @@ async function approvalDuringResync(browser) {
     await page.evaluate(() => window.dispatchEvent(new Event('focus')));
     await page.locator('.approval').waitFor({ state: 'detached' });
     assert.deepEqual(await state(), [null]);
+    assert.deepEqual(await page.evaluate(() => TD.mock.answers), []);
     assert((await notices(page)).includes('approval-gone'));
   } finally { await page.context().close(); }
 }

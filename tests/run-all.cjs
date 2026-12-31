@@ -3,6 +3,7 @@
 // All files of `npm run test:workspace`, several at a time. The slow ones run in parts, so that no process waits for one long file.
 // node tests/run-all.cjs [processes, 5 if not given] [--times: the slowest cases] [--shard=1/5] [--list]
 const { spawn } = require('node:child_process');
+const { nodeComplete } = require('../scripts/verify/run.cjs');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -59,16 +60,20 @@ function run(job) {
     const log = path.join(dir, job.name + '-' + (job.part || '1').replace('/', '-'));
     const env = { ...process.env, TND_PART: job.part, TND_RAN: log };
     for (const only of ['TND_CASE', 'TND_CONTROLS', 'NODE_TEST_CONTEXT']) delete env[only];
-    const child = spawn(process.execPath, [path.join('tests', job.name + '.cjs')], { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'] });
+    const file = `tests/${job.name}.cjs`;
+    const args = job.part ? [file] : ['--test', '--test-reporter=tap', file];
+    const child = spawn(process.execPath, args, { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'] });
     let output = '';
     for (const stream of [child.stdout, child.stderr]) stream.setEncoding('utf8').on('data', text => { output += text; });
     const from = Date.now();
     child.on('error', e => { output += e.stack; });
     child.on('close', code => {
       const label = job.name + (job.part && ' ' + job.part);
-      console.log((code === 0 ? 'ok   ' : 'FAIL ') + label + ' ' + ((Date.now() - from) / 1000).toFixed(0) + ' s');
-      if (code !== 0) { failed.push(label); console.log(output); }
-      if (job.part) (reports[job.name] ??= []).push(fs.existsSync(log) ? JSON.parse(fs.readFileSync(log, 'utf8')) : { cases: [], ran: [] });
+      const report = fs.existsSync(log) ? JSON.parse(fs.readFileSync(log, 'utf8')) : { cases: [], ran: [] };
+      const ok = code === 0 && (job.part || nodeComplete(file, output, report));
+      console.log((ok ? 'ok   ' : 'FAIL ') + label + ' ' + ((Date.now() - from) / 1000).toFixed(0) + ' s');
+      if (!ok) { failed.push(label); console.log(output); }
+      if (job.part) (reports[job.name] ??= []).push(report);
       resolve();
     });
   });

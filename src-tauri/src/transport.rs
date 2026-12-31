@@ -21,6 +21,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tailnet_desk_input::ClipboardPayload;
+use tailnet_desk_protocol::recovery::*;
 use tailnet_desk_protocol::*;
 use tailnet_desk_tailnet::{
     CliTailscaleClient, TailnetError, TailnetTlsClient, TailnetTlsStream, TailscaleClient,
@@ -50,19 +51,8 @@ const MOTION_BURST_BEFORE_CLIPBOARD: usize = 8;
 
 // Only locally classified transport failures can enter the resume path.
 pub(crate) fn transient(error: &str) -> bool {
-    matches!(
-        error,
-        "Connection closed"
-            | HOST_RESTARTING
-            | "Truncated frame"
-            | "Send failed"
-            | "Send timeout"
-            | "Heartbeat lost"
-            | "Peer verification unavailable"
-            | crate::viewer::SUBSCRIPTION_TIMEOUT
-            | "Frame timeout"
-            | "Frame send failed"
-    )
+    is_transient_error(error)
+        || matches!(error, HOST_RESTARTING | crate::viewer::SUBSCRIPTION_TIMEOUT)
 }
 
 pub(crate) async fn blocking<T: Send + 'static>(
@@ -81,7 +71,7 @@ async fn read_header(
     reader
         .read_exact(&mut raw)
         .await
-        .map_err(|_| "Connection closed")?;
+        .map_err(|_| CONNECTION_CLOSED)?;
     // Viewer sockets must enforce the negotiated envelope even when paused
     // and dropping video before the assembler sees it.
     let tagged = multi.unwrap_or(raw[7] & FRAME_FLAG_MONITOR_TAGGED != 0);
@@ -177,7 +167,7 @@ async fn read_body(
     reader
         .read_exact(&mut data[FRAME_HEADER_LEN..])
         .await
-        .map_err(|_| "Truncated frame".to_owned())?;
+        .map_err(|_| TRUNCATED_FRAME.to_owned())?;
     Ok(packet)
 }
 
@@ -222,7 +212,7 @@ async fn viewer_packet(
             reader
                 .read_exact(&mut scratch[..n])
                 .await
-                .map_err(|_| "Truncated frame")?;
+                .map_err(|_| TRUNCATED_FRAME)?;
             remaining -= n;
         }
         return Ok(None);
@@ -292,8 +282,8 @@ pub(crate) async fn write_frame(writer: &mut (impl AsyncWrite + Unpin), bytes: &
         writer.flush().await
     })
     .await
-    .map_err(|_| "Send timeout")?
-    .map_err(|_| "Send failed".into())
+    .map_err(|_| SEND_TIMEOUT)?
+    .map_err(|_| SEND_FAILED.into())
 }
 
 pub(crate) async fn shutdown(writer: &mut (impl AsyncWrite + Unpin)) {
@@ -411,10 +401,10 @@ async fn closing_finishes_the_begun_frame_or_adds_nothing_to_it() {
 
 fn verification_error(peer: &VerifiedPeer, error: TailnetError) -> String {
     match error {
-        e if e.is_offline_peer(peer) => "Connection closed",
+        e if e.is_offline_peer(peer) => CONNECTION_CLOSED,
         TailnetError::TailscaleUnavailable(_)
         | TailnetError::TailscaleTimeout
-        | TailnetError::Parse(_) => "Peer verification unavailable",
+        | TailnetError::Parse(_) => PEER_UNAVAILABLE,
         _ => "Peer identity changed",
     }
     .into()
@@ -621,9 +611,7 @@ pub(crate) fn optional_tag_proof(
 ) -> R<Option<VerifiedPeer>> {
     match lookup {
         Ok(peer) => Ok(Some(peer)),
-        Err(e) if e == "Peer verification unavailable" && !prior.is_expired(now_unix()?) => {
-            Ok(None)
-        }
+        Err(e) if e == PEER_UNAVAILABLE && !prior.is_expired(now_unix()?) => Ok(None),
         Err(e) => Err(e),
     }
 }
@@ -774,17 +762,14 @@ async fn verify_with_retry<F: Future<Output = R<VerifiedPeer>>, G: Future<Output
             Err(error) => error,
         };
         allow_grace().await?;
-        if !matches!(
-            error.as_str(),
-            VERIFICATION_SLOW | "Peer verification unavailable"
-        ) {
+        if !matches!(error.as_str(), VERIFICATION_SLOW | PEER_UNAVAILABLE) {
             return Err(error);
         }
         let remaining = lifetime
             .saturating_sub(started.elapsed())
             .min(verification_lifetime(peer, now_unix()?));
         if remaining.is_zero() {
-            return Err("Peer verification unavailable".into());
+            return Err(PEER_UNAVAILABLE.into());
         }
         let Some(delay) = delays.next() else {
             return if error == VERIFICATION_SLOW {
@@ -795,7 +780,7 @@ async fn verify_with_retry<F: Future<Output = R<VerifiedPeer>>, G: Future<Output
         };
         answer = tokio::select! {
             biased;
-            _ = tokio::time::sleep(remaining) => return Err("Peer verification unavailable".into()),
+            _ = tokio::time::sleep(remaining) => return Err(PEER_UNAVAILABLE.into()),
             result = async {
                 tokio::time::sleep(Duration::from_secs(delay)).await;
                 verify().await
@@ -2191,7 +2176,7 @@ async fn read_packets(
         let next = viewer_packet(reader, MAX_FRAME_PAYLOAD_BYTES, Some(multi));
         let Some(bytes) = timeout(VIEWER_IDLE, next)
             .await
-            .map_err(|_| "Heartbeat lost")??
+            .map_err(|_| HEARTBEAT_LOST)??
         else {
             continue;
         };
@@ -2426,9 +2411,6 @@ async fn read_packets(
         }
     }
 }
-
-/// Sent when a screen could not be encoded for a while. The UI knows this text.
-pub(crate) const PICTURE_STALLED: &str = "Frame send failed";
 
 fn active_monitors(
     s: &mut Session,
@@ -3475,6 +3457,34 @@ mod handshake_tests {
         }
     }
 
+    #[test]
+    fn local_recovery_keeps_viewer_failures_separate_from_host_denials() {
+        for failure in [
+            "Connection closed",
+            "Truncated frame",
+            "Send failed",
+            "Send timeout",
+            "Heartbeat lost",
+            "Peer verification unavailable",
+            "Frame timeout",
+            "Frame send failed",
+            "Host restarting",
+            "Monitor subscription timed out",
+        ] {
+            assert!(transient(failure), "{failure}");
+        }
+        for terminal in [
+            "Connection declined",
+            "approvalTimedOut",
+            "Control withdrawn",
+            "Peer expired",
+            "Peer verification unavailable: identity changed",
+            "",
+        ] {
+            assert!(!transient(terminal), "{terminal}");
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn offline_peer_is_retryable_only_for_the_original_binding() {
         let peer = test_peer();
@@ -4393,6 +4403,12 @@ fn split_extensions_uses_static_extra_table_and_never_overflows_base_slots() {
 #[cfg(test)]
 #[tokio::test(start_paused = true)]
 async fn viewer_write_first_image_waits_for_layout_ack_but_not_later_controls() {
+    check_first_image_order(false).await;
+    check_first_image_order(true).await;
+}
+
+#[cfg(test)]
+async fn check_first_image_order(image_first: bool) {
     // A one-byte pipe lets us enqueue both messages during the last mouse move,
     // before the writer takes its fairness shortcut. No timers or real clipboard.
     let (mut socket, mut reader) = tokio::io::duplex(1);
@@ -4431,14 +4447,22 @@ async fn viewer_write_first_image_waits_for_layout_ack_but_not_later_controls() 
         next_move();
         let mut prefix = [0];
         reader.read_exact(&mut prefix).await.unwrap();
-        controls
-            .try_send(WireMessage::AckState { epoch: 1 })
-            .unwrap();
+        let ack = || {
+            controls
+                .try_send(WireMessage::AckState { epoch: 1 })
+                .unwrap()
+        };
+        if !image_first {
+            ack();
+        }
         let png = b"\x89PNG\r\n\x1a\nimage";
         let image = encode_clipboard_image_chunks(7, 1, 1, png)
             .unwrap()
             .remove(0);
         images.try_send(Zeroizing::new(image)).unwrap();
+        if image_first {
+            ack();
+        }
         let mut stream = prefix.as_slice().chain(&mut reader);
         let last_move = packet(&mut stream, 1024).await.unwrap();
         assert!(matches!(
@@ -4453,19 +4477,27 @@ async fn viewer_write_first_image_waits_for_layout_ack_but_not_later_controls() 
             .unwrap();
         let mut stream = prefix.as_slice().chain(stream);
         let ack = packet(&mut stream, 1024).await.unwrap();
-        assert!(matches!(
-            decode_wire_message(&ack).unwrap().0,
-            WireMessage::AckState { epoch: 1 }
-        ));
+        assert!(
+            matches!(
+                decode_wire_message(&ack),
+                Ok((WireMessage::AckState { epoch: 1 }, _))
+            ),
+            "expected layout ACK before first image (image_first={image_first})"
+        );
         let frame = packet(&mut stream, 1024).await.unwrap();
         let mut assembler = ClipboardImageAssembler::new();
-        let image = assembler.push_wire_frame(&frame).unwrap().unwrap();
-        assert_eq!(image.png_bytes, png);
+        assert!(
+            matches!(assembler.push_wire_frame(&frame), Ok(Some(image)) if image.png_bytes == png),
+            "expected first image immediately after ACK (image_first={image_first})"
+        );
         let later = packet(&mut stream, 1024).await.unwrap();
-        assert!(matches!(
-            decode_wire_message(&later).unwrap().0,
-            WireMessage::Input(InputEvent::ReleaseAllKeys)
-        ));
+        assert!(
+            matches!(
+                decode_wire_message(&later),
+                Ok((WireMessage::Input(InputEvent::ReleaseAllKeys), _))
+            ),
+            "expected later control after first image (image_first={image_first})"
+        );
     };
     timeout(Duration::from_secs(1), receive).await.unwrap();
     task.abort();

@@ -30,6 +30,7 @@ use std::{
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -37,16 +38,18 @@ use windows::{
     core::{w, HSTRING, PCWSTR, PWSTR},
     Win32::{
         Foundation::{
-            CloseHandle, LocalFree, BOOL, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND,
-            ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_DATA, ERROR_LOCK_VIOLATION, ERROR_MORE_DATA,
-            ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, ERROR_SUCCESS, FILETIME, HANDLE, HLOCAL,
-            HWND, LPARAM, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
+            CloseHandle, GetLastError, LocalFree, BOOL, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS,
+            ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_DATA,
+            ERROR_LOCK_VIOLATION, ERROR_MORE_DATA, ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION,
+            ERROR_SUCCESS, FILETIME, HANDLE, HLOCAL, HWND, LPARAM, WAIT_ABANDONED, WAIT_OBJECT_0,
+            WAIT_TIMEOUT, WIN32_ERROR, WPARAM,
         },
         Security::{
             Authorization::{
                 ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
             },
-            PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
+            CreateWellKnownSid, WinBuiltinAdministratorsSid, PSECURITY_DESCRIPTOR, PSID,
+            SECURITY_ATTRIBUTES,
         },
         Storage::FileSystem::{
             GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE,
@@ -71,7 +74,9 @@ use windows::{
                 CCH_RM_SESSION_KEY, RM_APP_TYPE, RM_PROCESS_INFO,
             },
             Threading::{
-                CreateMutexW, GetCurrentProcessId, GetProcessTimes, OpenProcess,
+                AddSIDToBoundaryDescriptor, ClosePrivateNamespace, CreateBoundaryDescriptorW,
+                CreateMutexW, CreatePrivateNamespaceW, DeleteBoundaryDescriptor,
+                GetCurrentProcessId, GetProcessTimes, OpenPrivateNamespaceW, OpenProcess,
                 QueryFullProcessImageNameW, ReleaseMutex, TerminateProcess, WaitForSingleObject,
                 PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
                 PROCESS_TERMINATE,
@@ -84,9 +89,14 @@ use windows::{
     },
 };
 
-/// CLI-level serialization mutex (distinct from the parent NSIS transaction mutex
-/// `Global\TailnetDeskSetupTx` so parent-child `ExecWait` never deadlocks).
-pub const INSTALL_MUTEX_NAME: &str = r"Global\TailnetDeskManageCli";
+/// Admin/SYSTEM-only Win32 Private Namespace boundary for CLI-level serialization
+/// (distinct from the parent NSIS boundary `TailnetDeskSetupBoundary` so parent-child
+/// `ExecWait` never deadlocks, and immune to non-admin squatting because the kernel
+/// requires `BUILTIN\Administrators` enabled in the caller's token).
+pub const INSTALL_LOCK_BOUNDARY_NAME: &str = "TailnetDeskManageBoundary";
+/// Leaf mutex name created inside the private namespace (distinct from NSIS's
+/// `TailnetDeskSetupTx`).
+pub const INSTALL_MUTEX_NAME: &str = "TailnetDeskManageCli";
 pub const MAX_INSTALL_DIAG_BYTES: usize = 8 * 1024;
 
 const TAILNET_DESK_REG_SUBKEY: PCWSTR = w!(r"SOFTWARE\TailnetDesk");
@@ -706,18 +716,66 @@ impl DiagStore for Win32DiagStore {
     }
 }
 
-// ---------- CLI Serialization Mutex (Global\TailnetDeskManageCli) ----------
+// ---------- CLI Serialization Mutex (Admin-bound Win32 Private Namespace) ----------
 
-/// CLI serialization guard backed by `Global\TailnetDeskManageCli`.
+static NEXT_LOCK_ALIAS_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct BoundaryGuard(HANDLE);
+
+impl Drop for BoundaryGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: Handle was created by `CreateBoundaryDescriptorW` and is still owned.
+            unsafe {
+                DeleteBoundaryDescriptor(self.0);
+            }
+        }
+    }
+}
+
+struct PrivateNamespaceGuard(HANDLE);
+
+impl Drop for PrivateNamespaceGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // Close without `PRIVATE_NAMESPACE_FLAG_DESTROY` so other live admin holders/waiters
+            // keep sharing the same namespace until the last handle closes.
+            // SAFETY: Handle was created or opened by `CreatePrivateNamespaceW`/`OpenPrivateNamespaceW`.
+            unsafe {
+                let _ = ClosePrivateNamespace(self.0, 0);
+            }
+        }
+    }
+}
+
+struct LocalSdGuard(PSECURITY_DESCRIPTOR);
+
+impl Drop for LocalSdGuard {
+    fn drop(&mut self) {
+        if !self.0 .0.is_null() {
+            // SAFETY: Descriptor was allocated via `ConvertStringSecurityDescriptorToSecurityDescriptorW`.
+            unsafe {
+                let _ = LocalFree(HLOCAL(self.0 .0));
+            }
+        }
+    }
+}
+
+/// CLI serialization guard backed by an Admin-bound Win32 Private Namespace mutex.
+///
+/// Drop order is critical: `Drop::drop` releases mutex ownership first, then `handle`
+/// closes the mutex kernel handle, and finally `_namespace` closes the private namespace
+/// handle without destroying it while any peer still holds a handle.
 pub struct InstallLockGuard {
     handle: OwnedHandle,
+    _namespace: PrivateNamespaceGuard,
     held: bool,
 }
 
 impl Drop for InstallLockGuard {
     fn drop(&mut self) {
         if self.held {
-            // SAFETY: We acquired ownership of this mutex handle in `acquire_named_lock`.
+            // SAFETY: We acquired ownership of this mutex handle in `acquire_private_lock`.
             unsafe {
                 let _ = ReleaseMutex(HANDLE(self.handle.as_raw_handle()));
             }
@@ -725,21 +783,64 @@ impl Drop for InstallLockGuard {
     }
 }
 
-pub fn acquire_install_lock() -> Result<InstallLockGuard, ManageError> {
-    acquire_named_lock(INSTALL_MUTEX_NAME, INSTALL_LOCK_WAIT_MS, true)
+fn map_lock_win32_err(context: &str, err: WIN32_ERROR) -> ManageError {
+    if err == ERROR_ACCESS_DENIED {
+        ManageError::access_or_policy(format!("{context} ({})", err.0))
+    } else {
+        ManageError::service_stop_timeout(format!("{context} ({})", err.0))
+    }
 }
 
-pub(crate) fn acquire_named_lock(
-    name: &str,
+pub fn acquire_install_lock() -> Result<InstallLockGuard, ManageError> {
+    // Both elevated Administrators and LocalSystem carry `BUILTIN\Administrators`
+    // enabled in their tokens; standard users and unelevated split-token admins do not.
+    let mut sid_buf = [0u32; 17];
+    let mut sid_size = size_of_val(&sid_buf) as u32;
+    let admin_sid = PSID(sid_buf.as_mut_ptr().cast());
+    // SAFETY: `sid_buf` is 4-byte aligned and 68 bytes (`SECURITY_MAX_SID_SIZE`).
+    unsafe {
+        CreateWellKnownSid(WinBuiltinAdministratorsSid, None, admin_sid, &mut sid_size).map_err(
+            |e| ManageError::access_or_policy(format!("cannot build administrator SID: {e}")),
+        )?;
+    }
+    acquire_private_lock(
+        INSTALL_LOCK_BOUNDARY_NAME,
+        INSTALL_MUTEX_NAME,
+        admin_sid,
+        INSTALL_LOCK_WAIT_MS,
+        true,
+    )
+}
+
+pub(crate) fn acquire_private_lock(
+    boundary_name: &str,
+    mutex_leaf_name: &str,
+    required_sid: PSID,
     wait_ms: u32,
     protect_admin_dacl: bool,
 ) -> Result<InstallLockGuard, ManageError> {
-    let wide_name = HSTRING::from(name);
-    let mut sd = PSECURITY_DESCRIPTOR::default();
+    let wide_boundary = HSTRING::from(boundary_name);
+    // SAFETY: Creates a boundary descriptor wrapped immediately in `BoundaryGuard`.
+    let raw_boundary = unsafe { CreateBoundaryDescriptorW(&wide_boundary, 0) };
+    if raw_boundary.is_invalid() {
+        let err = unsafe { GetLastError() };
+        return Err(map_lock_win32_err(
+            "cannot create install lock boundary descriptor",
+            err,
+        ));
+    }
+    let mut boundary = BoundaryGuard(raw_boundary);
+    // SAFETY: `AddSIDToBoundaryDescriptor` may reallocate and update `boundary.0`.
+    unsafe {
+        AddSIDToBoundaryDescriptor(&mut boundary.0, required_sid).map_err(|e| {
+            ManageError::access_or_policy(format!("cannot bind install lock boundary SID: {e}"))
+        })?;
+    }
 
-    // SAFETY: If SDDL conversion allocates `sd`, it is always freed before returning.
-    let raw_handle = unsafe {
-        let sa_opt = if protect_admin_dacl {
+    let sd_guard = if protect_admin_dacl {
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: `LocalSdGuard` ensures `sd` is freed on every exit path.
+        unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
                 &HSTRING::from(INSTALL_LOCK_SDDL),
                 SDDL_REVISION_1,
@@ -749,35 +850,90 @@ pub(crate) fn acquire_named_lock(
             .map_err(|e| {
                 ManageError::service_stop_timeout(format!("cannot build install lock ACL: {e}"))
             })?;
-            Some(SECURITY_ATTRIBUTES {
-                nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-                lpSecurityDescriptor: sd.0,
-                bInheritHandle: false.into(),
-            })
-        } else {
-            None
-        };
-
-        let created = CreateMutexW(
-            sa_opt.as_ref().map(|sa| sa as *const SECURITY_ATTRIBUTES),
-            false,
-            &wide_name,
-        );
-        if !sd.0.is_null() {
-            let _ = LocalFree(HLOCAL(sd.0));
         }
-        created.map_err(|e| {
-            ManageError::service_stop_timeout(format!("cannot create install lock: {e}"))
-        })?
+        Some(LocalSdGuard(sd))
+    } else {
+        None
     };
 
-    // SAFETY: `raw_handle` is a newly created or opened mutex handle owned by this guard.
-    let handle = unsafe { OwnedHandle::from_raw_handle(raw_handle.0) };
+    let sa = sd_guard.as_ref().map(|sd| SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd.0 .0,
+        bInheritHandle: false.into(),
+    });
+    let sa_ptr = sa.as_ref().map(|s| s as *const SECURITY_ATTRIBUTES);
+
+    // `lpAliasPrefix` is strictly process-local; the kernel identifies the shared private
+    // namespace solely by the boundary descriptor. Using a unique per-call alias avoids
+    // `ERROR_DUP_NAME` when two threads in the same process open the same boundary.
+    let alias = format!(
+        "TndManageNs{}",
+        NEXT_LOCK_ALIAS_SEQ.fetch_add(1, Ordering::Relaxed)
+    );
+    let wide_alias = HSTRING::from(&alias);
+
+    let mut ns_handle = HANDLE::default();
+    for attempt in 0..8 {
+        // SAFETY: `sa_ptr` and `boundary.0` remain valid across the call.
+        let created = unsafe { CreatePrivateNamespaceW(sa_ptr, boundary.0 .0, &wide_alias) };
+        if !created.is_invalid() {
+            ns_handle = created;
+            break;
+        }
+        // SAFETY: Reads last Win32 error immediately after failed CreatePrivateNamespaceW.
+        let err = unsafe { GetLastError() };
+        if err == ERROR_ALREADY_EXISTS {
+            // SAFETY: `boundary.0` and `wide_alias` remain valid across the call.
+            let opened = unsafe { OpenPrivateNamespaceW(boundary.0 .0, &wide_alias) };
+            if !opened.is_invalid() {
+                ns_handle = opened;
+                break;
+            }
+            // SAFETY: Reads last Win32 error immediately after failed OpenPrivateNamespaceW.
+            let open_err = unsafe { GetLastError() };
+            if matches!(open_err, ERROR_PATH_NOT_FOUND | ERROR_FILE_NOT_FOUND) && attempt < 7 {
+                thread::sleep(Duration::from_millis(15));
+                continue;
+            }
+            return Err(map_lock_win32_err(
+                "cannot open install lock private namespace",
+                open_err,
+            ));
+        }
+        return Err(map_lock_win32_err(
+            "cannot create install lock private namespace",
+            err,
+        ));
+    }
+    if ns_handle.is_invalid() {
+        return Err(ManageError::service_stop_timeout(
+            "cannot acquire install lock private namespace",
+        ));
+    }
+    let namespace = PrivateNamespaceGuard(ns_handle);
+
+    let full_mutex_name = format!(r"{alias}\{mutex_leaf_name}");
+    let wide_mutex = HSTRING::from(&full_mutex_name);
+    // SAFETY: Private namespace alias is active while `namespace` is live.
+    let raw_mutex = unsafe { CreateMutexW(sa_ptr, false, &wide_mutex) }.map_err(|e| {
+        if e.code() == ERROR_ACCESS_DENIED.to_hresult() {
+            ManageError::access_or_policy(format!("cannot create install lock mutex: {e}"))
+        } else {
+            ManageError::service_stop_timeout(format!("cannot create install lock mutex: {e}"))
+        }
+    })?;
+
+    // SAFETY: `raw_mutex` is a valid mutex handle owned by this guard.
+    let handle = unsafe { OwnedHandle::from_raw_handle(raw_mutex.0) };
 
     // SAFETY: `handle` stays live throughout WaitForSingleObject.
     let wait = unsafe { WaitForSingleObject(HANDLE(handle.as_raw_handle()), wait_ms) };
     if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
-        Ok(InstallLockGuard { handle, held: true })
+        Ok(InstallLockGuard {
+            handle,
+            _namespace: namespace,
+            held: true,
+        })
     } else {
         Err(ManageError::service_stop_timeout(
             "Another TailnetDesk installation or removal is already in progress",

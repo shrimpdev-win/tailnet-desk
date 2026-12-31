@@ -29,11 +29,12 @@ use crate::{
 };
 use rand::{rngs::OsRng, RngCore};
 use session::{
-    is_desktop_controllable, is_transient_error, now_unix, read_pre_auth, run_active_session,
-    validate_monitors, write_wire_message, ActiveSessionArgs, RememberSlot, SessionShared,
+    is_desktop_controllable, now_unix, read_pre_auth, run_active_session, validate_monitors,
+    write_wire_message, ActiveSessionArgs, RememberSlot, SessionShared,
 };
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     net::{Ipv4Addr, SocketAddr},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -46,22 +47,23 @@ use tailnet_desk_capture::{
     BreakerRole, CaptureError, CircuitBreakerConfig, CrashCircuitBreaker,
     MultiMonitorCaptureManager,
 };
+use tailnet_desk_protocol::recovery::{is_transient_error, CONNECTION_CLOSED};
 use tailnet_desk_protocol::{
     effective_uac_for_session, is_trusted_for_settings, ApprovalDecision, AuthMode, AuthStatus,
     Capability, CodecSessionState, DesktopKind, EffectiveInboundPolicy, ErrorCode,
     HostNotReceiving, MonitorInfo, PeerTagPolicy, RemoteSettingsAccess,
     SecurityLogBucket::{Access, Alert},
     ServiceApprovalItem, ServiceHostOptions, ServiceHostSession, TotpStatus, UnattendedAuthMode,
-    WireMessage, DEFAULT_PORT, EXT_AUTH_TOTP_OTC, EXT_CLIPBOARD_IMAGE, EXT_CLIPBOARD_SYNC,
-    EXT_DESKTOP_STATE, EXT_DISPLAY_MODE, EXT_FILE_TRANSFER, EXT_GHOST_POINTER,
+    WireMessage, APPROVAL_TIMED_OUT, DEFAULT_PORT, EXT_AUTH_TOTP_OTC, EXT_CLIPBOARD_IMAGE,
+    EXT_CLIPBOARD_SYNC, EXT_DESKTOP_STATE, EXT_DISPLAY_MODE, EXT_FILE_TRANSFER, EXT_GHOST_POINTER,
     EXT_HOST_CURSOR_STATE, EXT_HOST_CURTAIN, EXT_HOST_PRIVACY_PAUSE, EXT_MULTI_MONITOR_STREAM,
     EXT_QUICK_ACTION_CHORD, EXT_REMEMBER_DEVICE, EXT_SESSION_RESUME, EXT_SUPPRESS_EDGE_SNAP,
     EXT_VIDEO_HEVC, EXT_VIRTUAL_DISPLAY, PROTOCOL_VERSION,
 };
 use tailnet_desk_tailnet::{
     validate_tailscale_ip, watch_local_status, AuthRateLimiter, CliTailscaleClient, PinCredential,
-    TagHistory, TailnetError, TailnetStatus, TailnetTlsListener, TailnetTlsStream, TailscaleClient,
-    VerifiedPeer,
+    PreAuthLimiter, PreAuthPermit, TagHistory, TailnetError, TailnetStatus, TailnetTlsListener,
+    TailnetTlsStream, TailscaleClient, VerifiedPeer,
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
@@ -71,7 +73,6 @@ use tokio::{
 };
 use zeroize::Zeroizing;
 
-const APPROVAL_TIMEOUT: Duration = Duration::from_secs(30);
 const RESUME_GRACE: Duration = Duration::from_secs(30);
 const CONSOLE_GRACE: Duration = Duration::from_secs(2);
 const DEVICE_CHECK_TRIES: u32 = 10;
@@ -388,6 +389,95 @@ fn permits_mode(policy: EffectiveInboundPolicy, mode: AuthMode) -> bool {
     }
 }
 
+const APPROVAL_COOLDOWN_BASE_SECS: u64 = 30;
+const APPROVAL_COOLDOWN_MAX_SECS: u64 = 3600;
+const APPROVAL_STRIKE_RESET: Duration = Duration::from_secs(3600);
+const MAX_APPROVAL_COOLDOWN_ENTRIES: usize = 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ApprovalError {
+    RateLimited(u64),
+    Rejected(String),
+}
+
+impl std::fmt::Display for ApprovalError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::RateLimited(secs) => write!(f, "Approval rate limited ({secs}s)"),
+            Self::Rejected(msg) => f.write_str(msg),
+        }
+    }
+}
+
+struct ApprovalCooldownEntry {
+    strikes: u32,
+    cooldown_until: Instant,
+    last_strike: Instant,
+}
+
+/// Per-peer escalating cooldown for denied, timed-out, or cancelled approval
+/// prompts so an unauthenticated peer cannot spam the console with popups.
+#[derive(Default)]
+struct ApprovalCooldown {
+    entries: HashMap<String, ApprovalCooldownEntry>,
+}
+
+impl ApprovalCooldown {
+    fn prune(&mut self, now: Instant) {
+        self.entries
+            .retain(|_, e| now < e.cooldown_until + APPROVAL_STRIKE_RESET);
+    }
+
+    fn check_allowed(&mut self, peer_id: &str, now: Instant) -> Result<(), u64> {
+        self.prune(now);
+        let Some(entry) = self.entries.get(peer_id) else {
+            return Ok(());
+        };
+        if entry.cooldown_until > now {
+            let rem = entry.cooldown_until.saturating_duration_since(now);
+            let secs = rem.as_secs() + u64::from(rem.subsec_nanos() > 0);
+            Err(secs.max(1))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn record_strike(&mut self, peer_id: &str, now: Instant) -> u64 {
+        self.prune(now);
+        if !self.entries.contains_key(peer_id)
+            && self.entries.len() >= MAX_APPROVAL_COOLDOWN_ENTRIES
+        {
+            if let Some(victim) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| (e.cooldown_until > now, e.cooldown_until, e.last_strike))
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&victim);
+            }
+        }
+        let entry = self
+            .entries
+            .entry(peer_id.to_owned())
+            .or_insert(ApprovalCooldownEntry {
+                strikes: 0,
+                cooldown_until: now,
+                last_strike: now,
+            });
+        let secs = APPROVAL_COOLDOWN_BASE_SECS
+            .saturating_mul(1u64 << entry.strikes.min(10))
+            .min(APPROVAL_COOLDOWN_MAX_SECS);
+        entry.strikes = entry.strikes.saturating_add(1);
+        entry.cooldown_until = now + Duration::from_secs(secs);
+        entry.last_strike = now;
+        secs
+    }
+
+    fn record_allowed(&mut self, peer_id: &str) {
+        self.entries.remove(peer_id);
+    }
+}
+
 struct ApprovalWait {
     request_id: String,
     deadline: Instant,
@@ -408,6 +498,8 @@ pub(crate) enum ApprovalReply {
     TimedOut,
     /// This control request was withdrawn, not declined by the operator.
     ControlWithdrawn,
+    /// Another authenticated session activated while this prompt was waiting.
+    Superseded,
 }
 
 impl Default for ApprovalReply {
@@ -415,10 +507,6 @@ impl Default for ApprovalReply {
         Self::Decided(ApprovalDecision::Denied)
     }
 }
-
-/// The `reason` of a rejected `AuthResponse` when nobody answered the approval prompt, as
-/// in the in-app host. A viewer that does not know it still sees a rejection.
-const APPROVAL_TIMED_OUT: &str = "approvalTimedOut";
 
 #[derive(Default)]
 pub(super) struct TemporaryDisplays {
@@ -826,6 +914,7 @@ struct WorkerInner {
     pauses: u64,
     resume: Option<ResumeTicket>,
     pending: Vec<PendingApproval>,
+    approval_cooldown: ApprovalCooldown,
 }
 
 impl WorkerInner {
@@ -934,6 +1023,7 @@ impl WorkerState {
                 pauses: now_unix_ms(),
                 resume: None,
                 pending: Vec::new(),
+                approval_cooldown: ApprovalCooldown::default(),
             }),
             display_restore: Mutex::new(()),
             display_adds: Default::default(),
@@ -1887,13 +1977,25 @@ impl WorkerState {
 
     fn prune_pending_locked(inner: &mut WorkerInner, unix: u64) {
         let now = Instant::now();
-        inner.pending.retain(|p| !p.reply.is_closed());
-        for entry in inner
+        let closed: Vec<_> = inner
+            .pending
+            .extract_if(.., |p| p.reply.is_closed())
+            .collect();
+        for entry in closed {
+            inner
+                .approval_cooldown
+                .record_strike(&entry.peer.peer_id, now);
+        }
+        let expired: Vec<_> = inner
             .pending
             .extract_if(.., |p| p.deadline <= now || p.peer.is_expired(unix))
-        {
+            .collect();
+        for entry in expired {
             // A clock change can invalidate the peer before the timer fires.
             // Dropping the sender here would look like an explicit refusal.
+            inner
+                .approval_cooldown
+                .record_strike(&entry.peer.peer_id, now);
             let _ = entry.reply.send(ApprovalReply::TimedOut);
         }
     }
@@ -1939,35 +2041,67 @@ impl WorkerState {
         }))
     }
 
+    #[cfg(test)]
     fn create_approval(
         &self,
         peer: &VerifiedPeer,
         can_remember: bool,
         view_only: bool,
-    ) -> Result<(ApprovalWait, oneshot::Receiver<ApprovalReply>), String> {
+    ) -> Result<(ApprovalWait, oneshot::Receiver<ApprovalReply>), ApprovalError> {
+        self.create_approval_checked(peer, can_remember, view_only, false)
+    }
+
+    fn create_approval_checked(
+        &self,
+        peer: &VerifiedPeer,
+        can_remember: bool,
+        view_only: bool,
+        reject_if_connected: bool,
+    ) -> Result<(ApprovalWait, oneshot::Receiver<ApprovalReply>), ApprovalError> {
         // Read the policy under the lock, so a policy change either is seen here or
         // finds this approval pending.
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.admission_closed() {
-            return Err("Host disabled".into());
+            return Err(ApprovalError::Rejected("Host disabled".into()));
         }
-        let live_policy = self.admit_peer(peer).ok_or("Connection declined")?;
+        let live_policy = self
+            .admit_peer(peer)
+            .ok_or_else(|| ApprovalError::Rejected("Connection declined".into()))?;
+        if reject_if_connected
+            && inner
+                .active
+                .as_ref()
+                .is_some_and(|a| a.summary.state != "reconnecting" || !same_peer(&a.peer, peer))
+        {
+            return Err(ApprovalError::Rejected("Host already connected".into()));
+        }
         let can_remember = can_remember && live_policy == EffectiveInboundPolicy::Normal;
         let unix = now_unix();
         Self::prune_pending_locked(&mut inner, unix);
+        let now = Instant::now();
+        if let Some(existing) = inner
+            .pending
+            .iter()
+            .find(|p| p.peer.peer_id == peer.peer_id)
+        {
+            let rem = existing.deadline.saturating_duration_since(now);
+            let secs = rem.as_secs() + u64::from(rem.subsec_nanos() > 0);
+            return Err(ApprovalError::RateLimited(secs.max(1)));
+        }
+        if let Err(retry_after) = inner.approval_cooldown.check_allowed(&peer.peer_id, now) {
+            return Err(ApprovalError::RateLimited(retry_after));
+        }
         if inner.pending.len() >= 4 {
-            return Err("Too many pending approvals".into());
+            return Err(ApprovalError::Rejected("Too many pending approvals".into()));
         }
         // Bound the prompt once, after the policy read. Neither a clock rollback
         // nor starting the socket wait late can extend the verified lifetime.
-        if peer.is_expired(unix) {
-            return Err(PEER_EXPIRED.into());
-        }
-        let remaining = peer.ttl_secs - (unix - peer.verified_at_unix);
-        let limit = APPROVAL_TIMEOUT.min(Duration::from_secs(remaining));
+        let limit = peer
+            .approval_window(unix)
+            .ok_or_else(|| ApprovalError::Rejected(PEER_EXPIRED.into()))?;
         let wait = ApprovalWait {
             request_id: random_hex_128(),
-            deadline: Instant::now() + limit,
+            deadline: now + limit,
         };
         let item = ServiceApprovalItem {
             request_id: wait.request_id.clone(),
@@ -1990,12 +2124,43 @@ impl WorkerState {
         // A cap enforced just before insertion would miss this request. Read
         // it after publication, outside the lock, as we do when answering.
         if !view_only && !self.control_allowed(&peer.tailnet_name, &peer.peer_id) {
-            self.respond_approval(&wait.request_id, false, false);
-            return Err(CONTROL_WITHDRAWN.into());
+            self.cancel_approval_without_strike(&wait.request_id);
+            return Err(ApprovalError::Rejected(CONTROL_WITHDRAWN.into()));
         }
         Ok((wait, rx))
     }
 
+    fn cancel_approval_without_strike(&self, request_id: &str) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = inner
+            .pending
+            .iter()
+            .position(|p| p.item.request_id == request_id)
+        {
+            let entry = inner.pending.remove(pos);
+            let _ = entry.reply.send(ApprovalReply::ControlWithdrawn);
+        }
+    }
+
+    fn settle_unfinished_approval(&self, request_id: &str, record_strike: bool) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Self::prune_pending_locked(&mut inner, now_unix());
+        if let Some(pos) = inner
+            .pending
+            .iter()
+            .position(|p| p.item.request_id == request_id)
+        {
+            let entry = inner.pending.remove(pos);
+            if record_strike {
+                inner
+                    .approval_cooldown
+                    .record_strike(&entry.peer.peer_id, Instant::now());
+            }
+            let _ = entry.reply.send(ApprovalReply::TimedOut);
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn respond_approval(&self, request_id: &str, allow: bool, remember: bool) -> bool {
         self.respond_approval_until(request_id, allow, remember, None)
             .unwrap_or(false)
@@ -2053,6 +2218,13 @@ impl WorkerState {
         if tags.is_some_and(|result| !result.is_ok_and(|p| permits_tags(&p, &entry.peer))) {
             let _ = entry.reply.send(ApprovalReply::default());
             return Some(false);
+        }
+        if allow {
+            inner.approval_cooldown.record_allowed(&entry.peer.peer_id);
+        } else {
+            inner
+                .approval_cooldown
+                .record_strike(&entry.peer.peer_id, Instant::now());
         }
         let decision = ApprovalDecision::new(allow, remember && entry.item.can_remember);
         Some(entry.reply.send(ApprovalReply::Decided(decision)).is_ok())
@@ -2459,10 +2631,20 @@ impl WorkerState {
         self.reserve_attempt_for(replace, "TailnetDesk")
     }
 
+    #[cfg(test)]
     fn reserve_attempt_for(
         &self,
         replace: Option<&ResumeSlot>,
         client_name: &str,
+    ) -> Result<String, String> {
+        self.reserve_attempt_with_policy(replace, client_name, self.store.totp_status().ok())
+    }
+
+    fn reserve_attempt_with_policy(
+        &self,
+        replace: Option<&ResumeSlot>,
+        client_name: &str,
+        policy: Option<TotpStatus>,
     ) -> Result<String, String> {
         // Do not start a session on displays that are still being restored.
         let mut inner = loop {
@@ -2517,7 +2699,7 @@ impl WorkerState {
             let id = random_hex_128();
             inner.attempt_in_flight = Some(AuthAttempt {
                 id: id.clone(),
-                policy: self.store.totp_status().ok(),
+                policy,
                 lock_if_abandoned: owes_lock,
                 inherited_displays: Vec::new(),
             });
@@ -2672,6 +2854,8 @@ impl WorkerState {
         };
         let allow_host_curtain = inner.options.allow_host_curtain;
         self.audit_session(&summary, "sessionAccepted");
+        inner.approval_cooldown.record_allowed(&peer.peer_id);
+        let superseded: Vec<_> = inner.pending.drain(..).map(|p| p.reply).collect();
         inner.active = Some(ActiveSlot {
             privacy,
             curtain: curtain.clone(),
@@ -2694,6 +2878,10 @@ impl WorkerState {
             codec,
         });
         curtain.set_allowed(allow_host_curtain);
+        drop(inner);
+        for reply in superseded {
+            let _ = reply.send(ApprovalReply::Superseded);
+        }
         Ok(scope_held)
     }
 
@@ -2884,6 +3072,8 @@ impl WorkerState {
             )
         };
         let allow_host_curtain = inner.options.allow_host_curtain;
+        inner.approval_cooldown.record_allowed(&peer.peer_id);
+        let superseded: Vec<_> = inner.pending.drain(..).map(|p| p.reply).collect();
         inner.active = Some(ActiveSlot {
             privacy,
             curtain: curtain.clone(),
@@ -2906,6 +3096,10 @@ impl WorkerState {
             codec,
         });
         curtain.set_allowed(allow_host_curtain);
+        drop(inner);
+        for reply in superseded {
+            let _ = reply.send(ApprovalReply::Superseded);
+        }
         Ok(scope_held)
     }
 
@@ -3380,9 +3574,6 @@ impl Drop for SessionCleanupGuard<'_> {
     }
 }
 
-/// The viewer left while the owner was asked.
-const CONNECTION_CLOSED: &str = "Connection closed";
-
 async fn approval_reply(
     reader: &mut (impl AsyncRead + Unpin),
     reply: oneshot::Receiver<ApprovalReply>,
@@ -3836,20 +4027,35 @@ async fn authorize_peer(
                 auth.view_only,
             ));
         }
-        let (wait, reply) = state.create_approval(peer, auth.can_remember(), auth.view_only)?;
+        let (wait, reply) =
+            match state.create_approval_checked(peer, auth.can_remember(), auth.view_only, true) {
+                Ok(created) => created,
+                Err(ApprovalError::RateLimited(retry_after)) => {
+                    let mut verdict =
+                        AuthVerdict::new(AuthStatus::RateLimited, pin_gen, auth.view_only);
+                    verdict.retry_after = Some(u32::try_from(retry_after).unwrap_or(u32::MAX));
+                    return Ok(verdict);
+                }
+                Err(ApprovalError::Rejected(msg)) => return Err(msg),
+            };
         let decision = approval_reply(stream, reply, wait.deadline).await;
-        if matches!(decision, Err(_) | Ok(ApprovalReply::TimedOut)) {
-            let _ = state.respond_approval(&wait.request_id, false, false);
-        }
-        let reply = decision?;
-        let status = auth.approve(match reply {
-            ApprovalReply::Decided(decision) => decision,
-            ApprovalReply::TimedOut => ApprovalDecision::Denied,
-            ApprovalReply::ControlWithdrawn => return Err(CONTROL_WITHDRAWN.into()),
-        });
-        let mut verdict = AuthVerdict::new(status, pin_gen, auth.view_only);
-        verdict.timed_out = reply == ApprovalReply::TimedOut;
-        return Ok(verdict);
+        let reply = match decision {
+            Err(err) => {
+                state.settle_unfinished_approval(&wait.request_id, err == CONNECTION_CLOSED);
+                return Err(err);
+            }
+            Ok(ApprovalReply::TimedOut) => {
+                state.settle_unfinished_approval(&wait.request_id, true);
+                let mut verdict = AuthVerdict::new(AuthStatus::Rejected, pin_gen, auth.view_only);
+                verdict.timed_out = true;
+                return Ok(verdict);
+            }
+            Ok(ApprovalReply::Superseded) => return Err("Host already connected".into()),
+            Ok(ApprovalReply::ControlWithdrawn) => return Err(CONTROL_WITHDRAWN.into()),
+            Ok(ApprovalReply::Decided(decision)) => decision,
+        };
+        let status = auth.approve(reply);
+        return Ok(AuthVerdict::new(status, pin_gen, auth.view_only));
     }
     let permit = state
         .pin_gate
@@ -4056,7 +4262,7 @@ async fn handle_incoming<S: AsyncRead + tokio::io::AsyncWrite + Unpin>(
     mut stream: S,
     mut peer: VerifiedPeer,
     first: WireMessage,
-    permit: tokio::sync::OwnedSemaphorePermit,
+    permit: PreAuthPermit,
 ) -> Result<(), String> {
     let WireMessage::Hello {
         protocol_version,
@@ -4360,30 +4566,16 @@ async fn handle_incoming<S: AsyncRead + tokio::io::AsyncWrite + Unpin>(
             (verdict, slot.session_id, vdd)
         }
     } else {
-        let reserved = match state.reserve_attempt_for(resume_offer.as_ref(), &client_name) {
-            Ok(id) => id,
-            Err(err) if err == "Connection declined" => {
-                return write_wire_message(&mut stream, store::inbound_declined()).await;
-            }
-            Err(err) if err == "Host already connected" => {
-                return write_wire_message(
-                    &mut stream,
-                    WireMessage::Error {
-                        code: ErrorCode::PeerRejected,
-                        message: "Host already connected".into(),
-                    },
-                )
-                .await;
-            }
-            Err(err) => return Err(err),
-        };
+        let pre_auth_policy = state.store.totp_status().ok();
         drop(permit);
-        attempt_guard.id = Some(reserved.clone());
         let verdict = match authorize_peer(&state, &peer, &mut auth, proof, screen, &mut stream)
             .await
         {
-            Err(err) if err == "Verification busy" => {
+            Err(err) if err == "Verification busy" || err == "Host already connected" => {
                 return write_wire_message(&mut stream, already_connected()).await;
+            }
+            Err(err) if err == "Host disabled" => {
+                return refuse(&mut stream, Refusal::HostDisabled, err).await;
             }
             Err(err) if err == SIGN_IN_DATA_UNAVAILABLE => {
                 store::append_diag_line(&format!("ts={} source=worker stage=read\n", now_unix()));
@@ -4399,7 +4591,27 @@ async fn handle_incoming<S: AsyncRead + tokio::io::AsyncWrite + Unpin>(
             }
             verdict => verdict.inspect_err(|err| state.alert_unfinished(&peer, err))?,
         };
-        (verdict, reserved, Arc::default())
+        let session_id = if verdict.status == AuthStatus::Accepted && !verdict.code_kept {
+            let reserved = match state.reserve_attempt_with_policy(
+                resume_offer.as_ref(),
+                &client_name,
+                pre_auth_policy,
+            ) {
+                Ok(id) => id,
+                Err(err) if err == "Connection declined" => {
+                    return write_wire_message(&mut stream, store::inbound_declined()).await;
+                }
+                Err(err) if err == "Host already connected" => {
+                    return write_wire_message(&mut stream, already_connected()).await;
+                }
+                Err(err) => return Err(err),
+            };
+            attempt_guard.id = Some(reserved.clone());
+            reserved
+        } else {
+            String::new()
+        };
+        (verdict, session_id, Arc::default())
     };
 
     let AuthVerdict {
@@ -4678,6 +4890,7 @@ async fn console_session_watchdog(expected_session: u32, state: &Arc<WorkerState
 }
 
 // Keep the four-handshake cap and at most one accepted socket waiting outside it.
+#[cfg(test)]
 async fn wait_for_preauth(slots: &Arc<Semaphore>) -> Option<tokio::sync::OwnedSemaphorePermit> {
     timeout(Duration::from_millis(300), slots.clone().acquire_owned())
         .await
@@ -4842,7 +5055,7 @@ async fn run_listener_supervisor(
 
         backoff.reset();
         state.set_listener_info(Some(scope.ip.to_string()), Some(fingerprint.clone()));
-        let preauth = Arc::new(Semaphore::new(4));
+        let preauth = Arc::new(PreAuthLimiter::default());
         let mut clients = JoinSet::new();
         let scope_watch = watch_local_status(&scope, HostScope::from_status);
         let session_watch = console_session_watchdog(expected_session, &state);
@@ -4895,27 +5108,36 @@ async fn run_listener_supervisor(
                         tokio::time::sleep(Duration::from_millis(80)).await;
                         continue;
                     };
-                    let Some(permit) = wait_for_preauth(&preauth).await else {
+                    let Some(permit) = preauth.try_acquire(remote.ip()) else {
                         continue;
                     };
                     let state_c = state.clone();
                     let scope_c = scope.clone();
                     let fp_c = fingerprint.clone();
                     clients.spawn(async move {
-                        let Ok((mut stream, peer)) =
-                            listener_c.finish_accept(socket, local, remote).await
+                        let Ok((mut stream, peer)) = listener_c
+                            .finish_accept_if(socket, local, remote, |peer| {
+                                // Reject self-connections, cross-tailnet, expired, and
+                                // policy/tag-blocked peers BEFORE TLS handshake and Hello wait.
+                                if peer.tailnet_name != scope_c.network
+                                    || peer.tailscale_ip == scope_c.ip
+                                    || scope_c.self_peer_id.as_deref()
+                                        == Some(peer.peer_id.as_str())
+                                    || peer.is_expired(now_unix())
+                                {
+                                    return false;
+                                }
+                                if state_c.admit_peer(peer).is_none() {
+                                    state_c.alert(peer, "blockedPeer");
+                                    return false;
+                                }
+                                true
+                            })
+                            .await
                         else {
                             return;
                         };
                         drop(listener_c);
-                        // Reject self-connections and cross-tailnet peers before any protocol parsing.
-                        if peer.tailnet_name != scope_c.network
-                            || peer.tailscale_ip == scope_c.ip
-                            || scope_c.self_peer_id.as_deref() == Some(peer.peer_id.as_str())
-                            || peer.is_expired(now_unix())
-                        {
-                            return;
-                        }
                         let Ok(Ok(first)) =
                             timeout(Duration::from_secs(5), read_pre_auth(&mut stream)).await
                         else {
@@ -6739,6 +6961,9 @@ mod tests {
     fn a_resume_ticket_opens_the_first_sign_in_screen_only_if_that_is_allowed() {
         for allowed in [false, true] {
             let (dir, state) = temp_worker_state("resume-prelogin");
+            let mut opts = state.options();
+            opts.allow_uac_control = true;
+            state.set_options(opts);
             let peer = sample_peer();
             let (id, _cancelled) = live_session(&state, &peer, AuthMode::UnattendedPin);
             let base = [EXT_SESSION_RESUME.to_owned()];
@@ -7173,37 +7398,42 @@ mod tests {
     fn peer_view_only_withdraws_pending_control_before_a_late_approval() {
         let (dir, state) = temp_worker_state("pending-control-cap");
         let peer = sample_peer();
+        let second_peer = policy_peer("peer-second", 10);
         let other = policy_peer("other", 9);
         let (first, mut first_rx) = state.create_approval(&peer, true, false).unwrap();
-        let (second, mut second_rx) = state.create_approval(&peer, true, false).unwrap();
-        let (view, mut view_rx) = state.create_approval(&peer, false, true).unwrap();
+        let (second, mut second_rx) = state.create_approval(&second_peer, true, false).unwrap();
         let (unrelated, mut other_rx) = state.create_approval(&other, false, false).unwrap();
-        state
-            .store
-            .set_peer_view_only(
-                &peer.tailnet_name,
-                &peer.peer_id,
-                &peer.host_name,
-                &peer.tailscale_ip.to_string(),
-                true,
-            )
-            .unwrap();
+        for p in [&peer, &second_peer] {
+            state
+                .store
+                .set_peer_view_only(
+                    &p.tailnet_name,
+                    &p.peer_id,
+                    &p.host_name,
+                    &p.tailscale_ip.to_string(),
+                    true,
+                )
+                .unwrap();
+        }
 
         // The persisted cap already applies, even before its command arrives.
         assert!(!state.respond_approval(&first.request_id, true, true));
         assert_eq!(first_rx.try_recv(), Ok(ApprovalReply::ControlWithdrawn));
         assert!(state.create_approval(&peer, true, false).is_err());
-        let enforce = |network: &str| {
+        // A view-only request from the capped peer still succeeds and survives enforcement.
+        let (view, mut view_rx) = state.create_approval(&peer, false, true).unwrap();
+        let enforce = |network: &str, peer_id: &str| {
             state.handle_command(WorkerCommand::EnforcePeerViewOnly {
                 network: network.into(),
-                peer_id: peer.peer_id.clone(),
+                peer_id: peer_id.into(),
             })
         };
-        enforce("elsewhere.ts.net");
+        enforce("elsewhere.ts.net", &second_peer.peer_id);
         assert!(second_rx.try_recv().is_err());
-        enforce(&peer.tailnet_name);
+        enforce(&second_peer.tailnet_name, &second_peer.peer_id);
         assert_eq!(second_rx.try_recv(), Ok(ApprovalReply::ControlWithdrawn));
         assert!(!state.respond_approval(&second.request_id, true, true));
+        enforce(&peer.tailnet_name, &peer.peer_id);
         assert!(state.respond_approval(&view.request_id, true, false));
         assert!(state.respond_approval(&unrelated.request_id, true, false));
         for reply in [&mut view_rx, &mut other_rx] {
@@ -7668,6 +7898,10 @@ mod tests {
     #[test]
     fn worker_uac_option_toggle_updates_policy_and_winlogon_resume_gating() {
         let (dir, state) = temp_worker_state("uac-resume");
+        let mut opts = state.options();
+        opts.allow_uac_control = true;
+        let (reply, _) = state.handle_command(WorkerCommand::update_options(opts));
+        assert!(matches!(reply, WorkerReply::Ack { ok: true, .. }));
         assert!(state.allows_uac_control());
         assert!(matches!(
             state.snapshot(),
@@ -8447,7 +8681,7 @@ mod tests {
         let (_tx, rx) = oneshot::channel();
         drop(client);
         assert_eq!(
-            approval_reply(&mut server, rx, Instant::now() + APPROVAL_TIMEOUT)
+            approval_reply(&mut server, rx, Instant::now() + Duration::from_secs(30))
                 .await
                 .unwrap_err(),
             CONNECTION_CLOSED
@@ -8475,24 +8709,51 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn fresh_approval_during_recovery_uses_its_own_deadline() {
         let (dir, state) = temp_worker_state("approval-during-recovery");
-        for (ttl, allow, expected) in [
-            (300, true, Some((AuthStatus::Accepted, false))),
-            (300, false, Some((AuthStatus::Rejected, false))),
-            (22, true, Some((AuthStatus::Rejected, true))),
-            (300, true, None), // The viewer closes as the operator clicks.
+        #[derive(Clone, Copy, Debug)]
+        enum Action {
+            Allow,
+            Deny,
+            CloseAndClick,
+            CancelFirst,
+        }
+        use Action::*;
+
+        // Milliseconds since disconnect. The new 30 s prompt starts at +20 s.
+        let accepted = Some((AuthStatus::Accepted, false));
+        let expired = Some((AuthStatus::Rejected, true));
+        for (at_ms, ttl, action, expected) in [
+            (42_000, 300, Allow, accepted),
+            (42_000, 300, Deny, Some((AuthStatus::Rejected, false))),
+            (42_000, 22, Allow, expired),
+            (42_000, 300, CloseAndClick, None),
+            (42_000, 300, CancelFirst, None),
+            (49_999, 300, Allow, accepted),
+            (50_000, 300, Allow, expired),
+            (50_001, 300, Allow, expired),
         ] {
+            let case = format!("S1 service {action:?} ttl={ttl}s at +{at_ms}ms");
+            let start = tokio::time::Instant::now();
             let peer = sample_peer();
             let (old, _cancel) = live_session(&state, &peer, AuthMode::HostApprovalPopup);
             let lost = state
                 .enter_resume_grace_with_desktop(&old, DesktopKind::Default, Instant::now())
                 .unwrap();
+            assert_eq!(
+                lost.deadline - start,
+                Duration::from_secs(30),
+                "{case}: grace"
+            );
             tokio::time::advance(Duration::from_secs(20)).await;
             let peer = VerifiedPeer {
                 ttl_secs: ttl,
                 ..sample_peer()
             };
+            state.expire_resume_slot(&lost);
+            assert_eq!(is_live(&state), (true, true), "{case}: +20s grace");
             let offer = state.offer_resume(&peer).unwrap().unwrap();
             let id = state.reserve_attempt(Some(&offer)).unwrap();
+            // Reservation already retired the old slot. Its timer is now stale.
+            assert_eq!(is_live(&state), (false, false), "{case}: +20s reservation");
             let (viewer, mut stream) = tokio::io::duplex(32);
             let mut auth = DeviceAuth::new(AuthMode::HostApprovalPopup, false, None);
             let decision = authorize_peer(
@@ -8506,29 +8767,61 @@ mod tests {
             tokio::pin!(decision);
             tokio::select! {
                 biased;
-                _ = &mut decision => panic!("approval did not wait for the operator"),
+                _ = &mut decision => panic!("{case}: +20s decision before click"),
                 () = std::future::ready(()) => {}
             }
             let WorkerReply::Snapshot(snapshot) = state.snapshot() else {
-                panic!("missing worker snapshot");
+                panic!("{case}: +20s missing snapshot");
             };
             let [request] = snapshot.pending_approvals.as_slice() else {
-                panic!("expected one pending approval");
+                panic!("{case}: +20s expected one prompt");
             };
             tokio::time::advance(Duration::from_secs(10)).await;
             state.expire_resume_slot(&lost);
-            tokio::time::advance(Duration::from_secs(12)).await;
-            if expected.is_none() {
+            {
+                let inner = state.inner.lock().unwrap();
+                assert!(
+                    inner.attempt_in_flight.as_ref().is_some_and(|a| a.id == id),
+                    "{case}: +30s attempt lost or replaced"
+                );
+                assert!(
+                    matches!(inner.pending.as_slice(), [p]
+                        if p.item.request_id == request.request_id),
+                    "{case}: +30s prompt lost or replaced"
+                );
+            }
+            tokio::time::advance(Duration::from_millis(at_ms - 30_000)).await;
+            assert_eq!(
+                start.elapsed(),
+                Duration::from_millis(at_ms),
+                "{case}: clock"
+            );
+            let respond = |allow| state.respond_approval(&request.request_id, allow, false);
+            if matches!(action, CloseAndClick | CancelFirst) {
                 drop(viewer);
             }
-            let answered = state.respond_approval(&request.request_id, allow, false);
-            let result = decision.await;
-            assert!(!state.respond_approval(&request.request_id, true, false));
-            assert!(state.inner.lock().unwrap().pending.is_empty());
+            if !matches!(action, CancelFirst) {
+                let answered = respond(!matches!(action, Deny));
+                assert_eq!(answered, expected != expired, "{case}: click");
+            }
+            // A click or EOF must resolve on this poll, without auto-advancing time.
+            let result = tokio::select! {
+                biased;
+                result = &mut decision => result,
+                () = std::future::ready(()) => panic!("{case}: stalled decision"),
+            };
+            assert!(
+                state.inner.lock().unwrap().pending.is_empty(),
+                "{case}: cleanup"
+            );
+            assert!(!respond(true), "{case}: late approval accepted");
             if let Some((status, timed_out)) = expected {
-                assert_eq!(answered, !timed_out);
-                let verdict = result.unwrap();
-                assert_eq!((verdict.status, verdict.timed_out), (status, timed_out));
+                let verdict = result.unwrap_or_else(|_| panic!("{case}: missing verdict"));
+                assert_eq!(
+                    (verdict.status, verdict.timed_out),
+                    (status, timed_out),
+                    "{case}: verdict"
+                );
                 if status == AuthStatus::Accepted {
                     let displays = TempVddList::default();
                     let session = SessionShared::new(
@@ -8548,16 +8841,21 @@ mod tests {
                             oneshot::channel().0,
                             displays,
                         )
-                        .unwrap();
-                    assert_ne!(id, old);
-                    assert!(is_live(&state).0);
+                        .unwrap_or_else(|_| panic!("{case}: activation failed"));
+                    assert!(id != old, "{case}: reused session");
+                    assert!(is_live(&state).0, "{case}: new session");
                     state.finish_session(&id);
                 }
             } else {
-                assert_eq!(result.err().as_deref(), Some(CONNECTION_CLOSED));
+                assert_eq!(
+                    result.err().as_deref(),
+                    Some(CONNECTION_CLOSED),
+                    "{case}: EOF"
+                );
             }
+            assert_eq!(is_live(&state), (false, false), "{case}: before release");
             state.release_attempt(&id);
-            assert_eq!(is_live(&state), (false, false));
+            assert_eq!(is_live(&state), (false, false), "{case}: teardown");
         }
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -8565,17 +8863,24 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn approval_clock_changes_cannot_revive_an_expired_peer_or_extend_a_prompt() {
         let (dir, state) = temp_worker_state("approval-clock");
-        let peer = sample_peer();
-        let verified = peer.verified_at_unix;
+        let base = sample_peer();
+        let verified = base.verified_at_unix;
         let prune =
             |unix| WorkerState::prune_pending_locked(&mut state.inner.lock().unwrap(), unix);
-        for outside in [verified - 1, verified + peer.ttl_secs] {
+        for (i, outside) in [verified - 1, verified + base.ttl_secs]
+            .into_iter()
+            .enumerate()
+        {
+            let mut peer = base.clone();
+            peer.peer_id = format!("clock-peer-{i}");
             let (item, reply) = state.create_approval(&peer, false, false).unwrap();
             prune(outside);
             prune(verified);
             assert!(!state.respond_approval(&item.request_id, true, false));
             assert_eq!(reply.await.unwrap(), ApprovalReply::TimedOut);
         }
+        let mut peer = base;
+        peer.peer_id = "clock-peer-2".into();
         let (item, reply) = state.create_approval(&peer, false, false).unwrap();
         prune(verified + 120);
         prune(verified + 1);
@@ -8635,7 +8940,8 @@ mod tests {
         assert!(!state.respond_approval(&item.request_id, true, false));
         assert_eq!(reply.await.unwrap(), ApprovalReply::TimedOut);
         // The end of hosting is no missing answer.
-        let (wait, reply) = state.create_approval(&peer, false, false).unwrap();
+        let other = policy_peer("other-timeout", 12);
+        let (wait, reply) = state.create_approval(&other, false, false).unwrap();
         state.disconnect_active();
         let (_keep, mut stream) = tokio::io::duplex(32);
         let ended = approval_reply(&mut stream, reply, wait.deadline)
@@ -10090,10 +10396,12 @@ mod tests {
             rand::random::<u64>()
         ));
         let store = HostStore::for_dir(dir.clone(), false);
+        let mut options = store::default_host_options();
+        options.allow_uac_control = true;
         let cfg = crate::HostConfig {
             enabled: true,
             pre_login_access_enabled: true,
-            options: store::default_host_options(),
+            options,
             ..crate::HostConfig::default()
         };
         let pin = PinCredential::from_pin("246810").unwrap();
@@ -10355,8 +10663,8 @@ mod tests {
                 self_peer_id: None,
                 host_name: "host".into(),
             };
-            let permits = Arc::new(tokio::sync::Semaphore::new(1));
-            let permit = permits.try_acquire_owned().unwrap();
+            let permits = PreAuthLimiter::new(1, 1);
+            let permit = permits.try_acquire(peer.tailscale_ip.into()).unwrap();
             let (host, mut viewer) = tokio::io::duplex(64 * 1024);
             let host = handle_incoming(
                 state.clone(),
@@ -11569,7 +11877,8 @@ mod tests {
                 self_peer_id: None,
                 host_name: "host".into(),
             };
-            let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+            let permits = PreAuthLimiter::new(1, 1);
+            let permit = permits.try_acquire(peer.tailscale_ip.into()).unwrap();
             handle_incoming(
                 state.clone(),
                 scope,
@@ -13522,6 +13831,288 @@ mod tests {
         ));
         drop(_vdd_held);
         state.finish_session(&id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn approval_popup_wait_does_not_block_owner_pin_or_resume_and_is_superseded() {
+        let (dir, state) = temp_worker_state("approval-supersede");
+        let pin = PinCredential::from_pin("849271").unwrap();
+        state.store.save_pin(&pin).unwrap();
+        assert!(state.reload_pin());
+
+        let attacker = policy_peer("peer-attacker", 40);
+        let owner = policy_peer("peer-owner", 41);
+
+        // Attacker enters approval popup wait (does NOT reserve attempt_in_flight).
+        let (_attacker_tx, mut attacker_rx) = tokio::io::duplex(32);
+        let mut attacker_auth = DeviceAuth::new(AuthMode::HostApprovalPopup, false, None);
+        let attacker_wait = authorize_peer(
+            &state,
+            &attacker,
+            &mut attacker_auth,
+            proof(None, None),
+            DesktopKind::Default,
+            &mut attacker_rx,
+        );
+        tokio::pin!(attacker_wait);
+        tokio::select! {
+            biased;
+            _ = &mut attacker_wait => panic!("attacker approval should stay pending"),
+            () = std::future::ready(()) => {}
+        }
+        assert!(state.inner.lock().unwrap().attempt_in_flight.is_none());
+        assert_eq!(state.inner.lock().unwrap().pending.len(), 1);
+
+        // Owner authenticates via PIN and reserves/activates while attacker is still waiting.
+        let verdict = state
+            .verify_unattended(
+                &owner,
+                AuthMode::UnattendedPin,
+                &proof(Some("849271"), None),
+                false,
+                now_unix(),
+                DesktopKind::Default,
+                |_| true,
+                || false,
+            )
+            .unwrap();
+        assert_eq!(verdict.status, AuthStatus::Accepted);
+        let attempt_id = state
+            .reserve_attempt_with_policy(None, "TailnetDesk", state.store.totp_status().ok())
+            .expect("owner must not be blocked with Host already connected");
+        let displays = TempVddList::default();
+        let shared = SessionShared::new(
+            attempt_id.clone(),
+            owner.clone(),
+            vec![EXT_SESSION_RESUME.into()],
+            false,
+            state.clone(),
+            displays.clone(),
+        );
+        let (cancel_tx, _cancel_rx) = oneshot::channel();
+        state
+            .activate_new_session_for_peer(
+                &attempt_id,
+                SettingsScope::Admin,
+                verdict.generation,
+                owner.clone(),
+                AdmissionTags::Verified,
+                AuthMode::UnattendedPin,
+                DesktopKind::Default,
+                shared.summary(),
+                cancel_tx,
+                displays.clone(),
+                shared.codec.clone(),
+            )
+            .expect("owner session activation must succeed");
+
+        // Attacker's waiting popup is automatically superseded with Host already connected.
+        assert!(state.inner.lock().unwrap().pending.is_empty());
+        assert_eq!(
+            attacker_wait.await.err().as_deref(),
+            Some("Host already connected")
+        );
+
+        // Superseding must not charge a denial strike once the owner disconnects.
+        state.finish_session(&attempt_id);
+        let (item, _rx) = state.create_approval(&attacker, false, false).unwrap();
+        assert!(state.respond_approval(&item.request_id, true, false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn approval_requests_rate_limit_duplicates_and_escalate_on_deny_timeout_cancel() {
+        let (dir, state) = temp_worker_state("approval-cooldown");
+        let attacker = policy_peer("peer-spammer", 50);
+        let friend = policy_peer("peer-friend", 51);
+
+        // 1) Concurrent duplicate approval from same peer is rate-limited.
+        let (_a1_tx, mut a1_rx) = tokio::io::duplex(32);
+        let mut auth1 = DeviceAuth::new(AuthMode::HostApprovalPopup, false, None);
+        let wait1 = authorize_peer(
+            &state,
+            &attacker,
+            &mut auth1,
+            proof(None, None),
+            DesktopKind::Default,
+            &mut a1_rx,
+        );
+        tokio::pin!(wait1);
+        tokio::select! {
+            biased;
+            _ = &mut wait1 => panic!("first approval should stay pending"),
+            () = std::future::ready(()) => {}
+        }
+
+        let (_a2_tx, mut a2_rx) = tokio::io::duplex(32);
+        let mut auth2 = DeviceAuth::new(AuthMode::HostApprovalPopup, false, None);
+        let dup = authorize_peer(
+            &state,
+            &attacker,
+            &mut auth2,
+            proof(None, None),
+            DesktopKind::Default,
+            &mut a2_rx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(dup.status, AuthStatus::RateLimited);
+        assert!(dup.retry_after.is_some_and(|s| s >= 1));
+        assert_eq!(state.inner.lock().unwrap().pending.len(), 1);
+
+        // 2) Operator denies -> 30s cooldown.
+        let req_id = state.inner.lock().unwrap().pending[0]
+            .item
+            .request_id
+            .clone();
+        assert!(state.respond_approval(&req_id, false, false));
+        assert_eq!(wait1.await.unwrap().status, AuthStatus::Rejected);
+
+        let (_tx, mut rx) = tokio::io::duplex(32);
+        let mut auth = DeviceAuth::new(AuthMode::HostApprovalPopup, false, None);
+        let limited = authorize_peer(
+            &state,
+            &attacker,
+            &mut auth,
+            proof(None, None),
+            DesktopKind::Default,
+            &mut rx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(limited.status, AuthStatus::RateLimited);
+        assert_eq!(limited.retry_after, Some(30));
+
+        // Unrelated peer is not blocked by attacker's cooldown.
+        let (friend_item, _friend_rx) = state.create_approval(&friend, false, false).unwrap();
+        assert!(state.respond_approval(&friend_item.request_id, true, false));
+
+        // 3) Advance 30s -> timeout escalates cooldown to 60s.
+        tokio::time::advance(Duration::from_secs(30)).await;
+        let (_t_tx, mut t_rx) = tokio::io::duplex(32);
+        let mut t_auth = DeviceAuth::new(AuthMode::HostApprovalPopup, false, None);
+        let wait_timeout = authorize_peer(
+            &state,
+            &attacker,
+            &mut t_auth,
+            proof(None, None),
+            DesktopKind::Default,
+            &mut t_rx,
+        );
+        tokio::pin!(wait_timeout);
+        tokio::select! {
+            biased;
+            _ = &mut wait_timeout => panic!("timeout approval should wait"),
+            () = std::future::ready(()) => {}
+        }
+        tokio::time::advance(Duration::from_secs(31)).await;
+        let timed_out = wait_timeout.await.unwrap();
+        assert_eq!(timed_out.status, AuthStatus::Rejected);
+        assert!(timed_out.timed_out);
+
+        let (_tx2, mut rx2) = tokio::io::duplex(32);
+        let mut auth_r2 = DeviceAuth::new(AuthMode::HostApprovalPopup, false, None);
+        let limited2 = authorize_peer(
+            &state,
+            &attacker,
+            &mut auth_r2,
+            proof(None, None),
+            DesktopKind::Default,
+            &mut rx2,
+        )
+        .await
+        .unwrap();
+        assert_eq!(limited2.status, AuthStatus::RateLimited);
+        assert_eq!(limited2.retry_after, Some(60));
+
+        // 4) Advance 60s -> client cancel (EOF) escalates cooldown to 120s.
+        tokio::time::advance(Duration::from_secs(60)).await;
+        let (c_tx, mut c_rx) = tokio::io::duplex(32);
+        drop(c_tx);
+        let mut c_auth = DeviceAuth::new(AuthMode::HostApprovalPopup, false, None);
+        assert_eq!(
+            authorize_peer(
+                &state,
+                &attacker,
+                &mut c_auth,
+                proof(None, None),
+                DesktopKind::Default,
+                &mut c_rx,
+            )
+            .await
+            .err()
+            .as_deref(),
+            Some(CONNECTION_CLOSED)
+        );
+        let (_tx3, mut rx3) = tokio::io::duplex(32);
+        let mut auth_r3 = DeviceAuth::new(AuthMode::HostApprovalPopup, false, None);
+        let limited3 = authorize_peer(
+            &state,
+            &attacker,
+            &mut auth_r3,
+            proof(None, None),
+            DesktopKind::Default,
+            &mut rx3,
+        )
+        .await
+        .unwrap();
+        assert_eq!(limited3.status, AuthStatus::RateLimited);
+        assert_eq!(limited3.retry_after, Some(120));
+
+        // 5) Advance 120s -> operator Allow clears cooldown so next deny resets to 30s.
+        tokio::time::advance(Duration::from_secs(120)).await;
+        let (ok_item, _ok_rx) = state.create_approval(&attacker, false, false).unwrap();
+        assert!(state.respond_approval(&ok_item.request_id, true, false));
+        let (deny_item, _deny_rx) = state.create_approval(&attacker, false, false).unwrap();
+        assert!(state.respond_approval(&deny_item.request_id, false, false));
+        assert_eq!(
+            state.create_approval(&attacker, false, false).err(),
+            Some(ApprovalError::RateLimited(30))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn worker_preauth_guard_and_tag_admission_reject_blocked_peers_without_starving_others() {
+        let (dir, state) = temp_worker_state("preauth-tag-gate");
+        state
+            .store
+            .change_peer_tag_policy(&tag_policy(&["tag:staff"]))
+            .unwrap();
+        let mut blocked = policy_peer("peer-guest", 60);
+        blocked.tags = vec!["tag:guest".into()];
+        let mut allowed = policy_peer("peer-staff", 61);
+        allowed.tags = vec!["tag:staff".into()];
+
+        let preauth = PreAuthLimiter::default();
+        // Attacker opening 5 idle connections cannot exhaust pre-auth slots for another IP.
+        let mut attacker_permits = Vec::new();
+        for _ in 0..5 {
+            if let Some(permit) = preauth.try_acquire(blocked.tailscale_ip.into()) {
+                attacker_permits.push(permit);
+            }
+        }
+        assert_eq!(
+            attacker_permits.len(),
+            tailnet_desk_tailnet::DEFAULT_PREAUTH_PER_IP_LIMIT
+        );
+        let owner_permit = preauth
+            .try_acquire(allowed.tailscale_ip.into())
+            .expect("legitimate IP must not be starved");
+
+        // Early pre-TLS admission predicate rejects tag-blocked peer immediately and admits staff.
+        assert!(state.admit_peer(&blocked).is_none());
+        assert_eq!(
+            state.admit_peer(&allowed),
+            Some(EffectiveInboundPolicy::Normal)
+        );
+        drop(owner_permit);
+        drop(attacker_permits);
+        assert_eq!(
+            preauth.available_global(),
+            tailnet_desk_tailnet::DEFAULT_PREAUTH_GLOBAL_LIMIT
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
