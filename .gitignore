@@ -17,7 +17,7 @@ playwright-report/
 *.local
 .DS_Store
 
-# Local plans, audits and design studies
+# Local plans, audits and design studies (keep only public README screenshots in docs/)
 PRD*.md
 RELEASE_AUDIT*.md
 QUALITY_REVIEW*.md
@@ -25,21 +25,6 @@ RELEASE_PLAN*.md
 docs/*
 !docs/screenshots/
 !docs/screenshots/**
-
-# Track only the requested run records, not raw tool or machine output.
-!docs/ai-evolve/
-docs/ai-evolve/**/*
-!docs/ai-evolve/**/
-!docs/ai-evolve/*/MASTER_STATE.md
-!docs/ai-evolve/*/CODEBASE_MAP.md
-!docs/ai-evolve/*/WAVE_PLAN.md
-!docs/ai-evolve/*/MASTER_SCOREBOARD.md
-!docs/ai-evolve/*/FINAL_REPORT.md
-!docs/ai-evolve/*/events.jsonl
-!docs/ai-evolve/*/replays/*.json
-!docs/ai-evolve/*/modules/*/STATUS.md
-!docs/ai-evolve/*/modules/*/WORKLOG.md
-!docs/ai-evolve/*/modules/*/HANDOFF.md
 
 # Locally built packages
 *.exe
